@@ -18,7 +18,7 @@ global_context: |
 
 stages:
   - id: prior-review
-    display_name: "🔍 Prior Work & Discovery Review"
+    display_name: "Prior Work & Discovery Review"
     owner: scientific
     metadata:
       description: "Review prior discovery artefacts (evidence spec, problem canvas) and synthesize what to reuse."
@@ -80,7 +80,7 @@ stages:
         agent_role: scientific
 
   - id: focused-prototype
-    display_name: "🛠️ Focused Prototype"
+    display_name: "Focused Prototype"
     owner: engineering
     metadata:
       description: "Implement focused slice of the follow-up hypothesis, benchmark against prior baseline."

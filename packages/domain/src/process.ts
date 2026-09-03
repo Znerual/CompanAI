@@ -215,8 +215,8 @@ export function renderManagementCard(stage: Stage): string {
   if (g.requires.length) {
     lines.push('', '**Gate requirements (all must be satisfied before the gate can open):**')
     for (const r of g.requires) {
-      const flag = r.blocking ? '🔴 BLOCKING' : '⚪ advisory'
-      const abort = r.abort_on_match ? ' — ⚠️ ABORT if matched' : ''
+      const flag = r.blocking ? 'blocking' : 'advisory'
+      const abort = r.abort_on_match ? ', aborts the run if matched' : ''
       lines.push(`- \`${r.id}\` [${r.kind}] — ${r.description} (${flag}${abort})`)
     }
   }

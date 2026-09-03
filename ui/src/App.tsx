@@ -7,7 +7,7 @@ import { PersonasView } from './PersonasView.tsx'
 import { AuditView } from './AuditView.tsx'
 
 export type Tab = 'runs' | 'gates' | 'meetings' | 'personas' | 'audit'
-const TABS: { id: Tab; label: string }[] = [{ id: 'runs', label: 'Processes & runs' }, { id: 'gates', label: 'Gates' }, { id: 'meetings', label: 'Meetings' }, { id: 'personas', label: 'Personas & memory' }, { id: 'audit', label: 'Audit & budget' }]
+const TABS: { id: Tab; label: string }[] = [{ id: 'runs', label: 'Processes' }, { id: 'gates', label: 'Decisions' }, { id: 'meetings', label: 'Meetings' }, { id: 'personas', label: 'People' }, { id: 'audit', label: 'Audit' }]
 
 function parseHash(): { tab: Tab; id?: string } {
   const [tab, id] = location.hash.replace(/^#\/?/, '').split('/')
@@ -48,13 +48,12 @@ export function App() {
   return (
     <div className="app">
       <nav className="nav">
-        <h1>CompanAI<small>process-native company OS</small></h1>
-        {TABS.map(t => <a key={t.id} href={`#/${t.id}`} className={route.tab === t.id ? 'active' : ''}>{t.label}{t.id === 'gates' && state ? <span className="badge pending">{String(state.pending_proposals ?? 0)}</span> : null}</a>)}
+        <h1>CompanAI<small>process governance</small></h1>
+        {TABS.map(t => <a key={t.id} href={`#/${t.id}`} className={route.tab === t.id ? 'active' : ''}>{t.label}{t.id === 'gates' && state && Number(state.pending_proposals) > 0 ? <span className="state pending">{String(state.pending_proposals)}</span> : null}</a>)}
         <div className="status">
-          <div><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting…'}</div>
-          {state ? <div style={{ marginTop: 6 }}>spent ${Number(state.spent_usd ?? 0).toFixed(3)} · {String(state.audit_events)} audit events · {String(state.live_agents)} live agents</div> : null}
-          {state ? <div className="small" style={{ marginTop: 6 }}>primary {(state.models as { primary: { provider: string; model: string } }).primary.provider}/{(state.models as { primary: { model: string } }).primary.model}</div> : null}
-          <div style={{ marginTop: 8 }}><a href="/" style={{ padding: 0 }}>← harness chat</a></div>
+          <div><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'Live updates on' : 'Reconnecting'}</div>
+          {state ? <div>Spent ${Number(state.spent_usd ?? 0).toFixed(2)}<br />{String(state.live_agents)} agents active<br />{(state.models as { primary: { provider: string; model: string } }).primary.provider} / {(state.models as { primary: { model: string } }).primary.model}</div> : null}
+          <div style={{ marginTop: 8 }}><a href="/" style={{ padding: 0 }}>Harness chat</a></div>
         </div>
       </nav>
       <main className="main">{view}</main>
@@ -77,7 +76,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): { data: T | 
   return { data, error, reload: () => setN(x => x + 1), loading }
 }
 
-export function Badge({ v }: { v: string }) { return <span className={`badge ${v}`}>{v.replace(/_/g, ' ')}</span> }
+export function State({ v }: { v: string }) { return <span className={`state ${v}`}>{v.replace(/_/g, ' ')}</span> }
 
 export function useAction(): { run: (fn: () => Promise<unknown>, after?: () => void) => Promise<void>; busy: boolean; error: string; clear: () => void } {
   const [busy, setBusy] = useState(false)

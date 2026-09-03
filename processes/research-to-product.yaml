@@ -21,7 +21,7 @@ global_context: |
   Budget cap USD 10 per run; any stage hinting "heavy" needs explicit budget approval.
 stages:
 - id: ideation
-  display_name: 💡 Ideation & Problem Framing
+  display_name: Ideation & Problem Framing
   owner: scientific
   entry_criteria: Human provides topic sentence or links to 1-2 seed papers.
   exit_criteria: Problem canvas approved by peer. Kill-criterion explicit.
@@ -81,7 +81,7 @@ stages:
     uses: tool:paper_search
     agent_role: scientific
 - id: validation
-  display_name: 🔬 Validation & Evidence Design
+  display_name: Validation & Evidence Design
   owner: scientific
   entry_criteria: Ideation artefacts complete.
   exit_criteria: Evidence spec peer-approved; no metric without threshold.
@@ -137,7 +137,7 @@ stages:
     uses: tool:benchmark
     agent_role: engineering
 - id: prototyping
-  display_name: 🛠️ Prototyping & Benchmark
+  display_name: Prototyping & Benchmark
   owner: engineering
   entry_criteria: Evidence spec approved.
   exit_criteria: Prototype passes Evidence spec thresholds on held-out data.
@@ -199,7 +199,7 @@ stages:
     uses: tool:test_runner
     agent_role: scientific
 - id: exploitation
-  display_name: 💼 Exploitation & Market Fit
+  display_name: Exploitation & Market Fit
   owner: business
   entry_criteria: Benchmark pack shows win over baseline on thresholds.
   exit_criteria: Market memo approved — pricing/GTM story is defensible.
@@ -262,7 +262,7 @@ stages:
     uses: tool:exploitation_model
     agent_role: business
 - id: publication
-  display_name: 📣 Publication & Scale Decision
+  display_name: Publication & Scale Decision
   owner: management
   entry_criteria: Market memo + jury synthesis available.
   exit_criteria: 'Chairman decision: scale / pivot / kill — recorded as decision + guideline delta.'
