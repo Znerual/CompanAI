@@ -318,7 +318,7 @@ export class ProcessEngine {
       if (run.waiting_proposal_id) throw new ProcessError(`Run ${runId} already waits on proposal ${run.waiting_proposal_id}`, 'ALREADY_WAITING')
       const proc = this.process(run.process_id, run.process_version)
       const stage = getStage(proc, run.current_stage_id!)
-      const stageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' })
+      const stageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id)
       if (stage.gate.type === 'none') {
         this.advance(run, proc, stage, 'no gate', stageArtefacts)
         return undefined
@@ -363,7 +363,7 @@ export class ProcessEngine {
     const stage = getStage(proc, run.current_stage_id!)
     if (run.waiting_proposal_id && run.waiting_proposal_id !== proposalId) throw new ProcessError(`Run ${runId} waits on ${run.waiting_proposal_id}, not ${proposalId}`, 'PROPOSAL_MISMATCH')
     run = this.save({ ...run, waiting_proposal_id: undefined as never })
-    const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id })
+    const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id)
     if (approved) return this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
     run = this.save({ ...run, state: 'failed', last_error: `gate rejected by ${decidedBy}: ${reason}` })
     this.core.record('process/gate-rejected', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason }, { kind: 'run', id: run.id })

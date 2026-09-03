@@ -31,7 +31,7 @@ export function RunDetail({ id, tick, onEvent, gateStage }: { id: string; tick: 
   const activeJob = jobs.find((j: Any) => j.status === 'running' || j.status === 'queued')
   const pct = Math.min(100, (budget.spent_usd / (budget.cap_usd || 1)) * 100)
   const refresh = () => d.reload()
-  const stageArtefacts = artefacts.filter((a: Any) => a.stage_id === selection.id)
+  const stageArtefacts = artefacts.filter((a: Any) => a.stage_id === selection.id && !a.meeting_id)
   const stageStepRuns = step_runs.filter((s: Any) => stage_runs.some((sr: Any) => sr.id === s.stage_run_id && sr.stage_id === selection.id))
   const isCurrent = selection.id === run.current_stage_id
   const summary = isCurrent ? (run.state === 'waiting_gate' ? 'Waiting for the gate decision.' : run.state === 'executing' ? 'Specialist agents are working on this stage.' : run.state === 'running' ? (stageArtefacts.length ? 'Artefacts are ready; propose the gate when satisfied.' : 'Ready to execute.') : run.last_error ?? run.state) : run.completed_stages.includes(selection.id) ? 'Completed.' : 'Not started yet.'
@@ -45,7 +45,7 @@ export function RunDetail({ id, tick, onEvent, gateStage }: { id: string; tick: 
       {run.last_error ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
       <div className="toolbar" style={{ margin: '4px 0 10px' }}>
         <button className="primary" disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>{activeJob ? 'Agents working…' : 'Execute stage'}</button>
-        <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose gate</button>
+        <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose gate</button>
         <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
         <button disabled={act.busy || !['interrupted', 'failed', 'blocked_budget'].includes(run.state)} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>Resume</button>
         {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
