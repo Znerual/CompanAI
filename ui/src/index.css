@@ -217,8 +217,7 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .inbox.full { max-height: none; border-bottom: 0; overflow: auto; }
 .left .inbox { overflow: auto; }
 
-.vsplit { cursor: col-resize; background: var(--rule); width: 6px; position: relative; }
-.vsplit::after, .hsplit::after { content: ''; position: absolute; inset: 0; }
-.vsplit:hover, .hsplit:hover { background: var(--accent); }
+.vsplit { cursor: col-resize; background: var(--rule); width: 6px; }
 .hsplit { cursor: row-resize; background: var(--rule); height: 6px; }
+.vsplit:hover, .hsplit:hover { background: var(--accent); }
 .left.inbox, .left.ops { grid-template-rows: none; }
