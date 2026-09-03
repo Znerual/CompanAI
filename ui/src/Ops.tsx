@@ -25,6 +25,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />
+  if (top === 'artefact' && id) return <ArtefactView id={id} tick={tick} />
   if (top === 'guidelines') return <GuidelinesView hash={id} tick={tick} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
@@ -91,7 +92,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
     {past.length ? <details className="disclosure"><summary>Finished runs ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
     {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
-    {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`run/${a.run_id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}
+    {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}
   </div>
 }
 
@@ -163,9 +164,9 @@ function Persona({ id, tick }: { id: string; tick: number }) {
       {recall ? <div className="small" style={{ marginTop: 8 }}>{(['instance', 'project', 'shared', 'global'] as const).map(k => recall[k].length ? <div key={k}><h3>{k}</h3>{recall[k].map((h: Any) => <div key={h.item.id} style={{ marginBottom: 6 }}><b>{h.item.title}</b> <span className="faint">{h.score.toFixed(2)}</span><div>{h.item.content.slice(0, 300)}</div>{k !== 'shared' ? <button className="quiet" onClick={() => act.run(() => call('personas.promote', { knowledge_id: h.item.id }))}>Promote to the role's shared pool</button> : null}</div>)}</div> : null)}</div> : null}
       <div className="form" style={{ marginTop: 10 }}><input placeholder="Title" value={mem.title} onChange={e => setMem({ ...mem, title: e.target.value })} /><textarea placeholder="Something this persona should remember" value={mem.content} onChange={e => setMem({ ...mem, content: e.target.value })} /><div><button disabled={!mem.title || !mem.content} onClick={() => act.run(() => call('personas.remember', { id, ...mem }), () => setMem({ title: '', content: '' }))}>Remember</button></div></div>
     </div></details>
-    <details className="disclosure"><summary>Artefacts ({artefacts.length})</summary><div className="rows">{artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`run/${a.run_id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {fmtDate(a.created_at)}</div></div></div>)}</div></details>
+    <details className="disclosure"><summary>Artefacts ({artefacts.length})</summary><div className="rows">{artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {fmtDate(a.created_at)}</div></div></div>)}</div></details>
     <details className="disclosure"><summary>Jury votes ({votes.length})</summary><div>{votes.map((v: Any, i: number) => <div key={i} className="small" style={{ marginBottom: 6 }}><State v={v.vote} /> <a href={`#/proposal/${v.proposal_id}`}>{v.stage_id}</a>: {v.rationale}</div>)}</div></details>
-    <details className="disclosure"><summary>Work ({steps.length} steps)</summary><div>{steps.map((s: Any) => <div key={s.id} className="small" style={{ marginBottom: 8 }}><State v={s.state} /> <a href={`#/run/${s.run_id}?stage=${s.stage_id ?? ''}&step=${s.step_id}`} title="Open this step in its run">{s.step_id}</a> <span className="faint">in {s.process_id ?? 'run'} / {s.stage_id ?? '?'} · {fmtDate(s.started_at)} · {fmtUsd(s.cost_usd)}</span><div className="muted">{s.summary}</div>{s.artefact_titles?.length ? <div className="faint">Produced: {s.artefact_titles.join('; ')}</div> : null}</div>)}</div></details>
+    <details className="disclosure"><summary>Work ({steps.length} steps)</summary><div>{steps.map((s: Any) => <div key={s.id} className="small" style={{ marginBottom: 8 }}><State v={s.state} /> <a href={`#/run/${s.run_id}?stage=${s.stage_id ?? ''}&step=${s.step_id}`} title="Open this step in its run">{s.step_id}</a> <span className="faint">in {s.process_id ?? 'run'} / {s.stage_id ?? '?'} · {fmtDate(s.started_at)} · {fmtUsd(s.cost_usd)}</span><div className="muted">{s.summary}</div>{s.artefacts?.length ? <div className="faint">Produced: {s.artefacts.map((a: Any, i: number) => <span key={a.id}>{i ? '; ' : ''}<a href={`#/artefact/${a.id}`}>{a.title}</a>{a.kind ? ` (${a.kind})` : ''}</span>)}</div> : null}</div>)}</div></details>
     <details className="disclosure"><summary>Meeting turns ({turns.length})</summary><div>{turns.map((t: Any) => <div key={t.id} className="small" style={{ marginBottom: 6 }}><a href={`#/meeting/${t.meeting_id}`}>{fmtDate(t.created_at)}</a>: {t.text}</div>)}</div></details>
   </div>
 }
@@ -436,5 +437,27 @@ function GuidelinesView({ hash, tick }: { hash?: string; tick: number }) {
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">Company guidelines</div><div className="meta">version {g.hash} · {g.files.length} files{g.captured_at ? ` · captured ${fmtDate(g.captured_at)}` : ''}</div></div>{g.current ? <span className="state approved">current</span> : <span className="state pending">superseded — current is <a href={`#/guidelines/${g.current_hash}`}>{g.current_hash}</a></span>}</div>
     <p className="small muted">The hash identifies the exact set of files below as injected into every specialist's system prompt at that time. A persona created under an older hash keeps that reference until it is recreated; the running prompt always uses the current files.</p>
     {g.files.map((f: Any) => <details key={f.name} className="disclosure" open={g.files.length <= 3}><summary>{f.name} <span className="faint">{f.hash}</span></summary><div><Markdown text={f.text} /></div></details>)}
+  </div>
+}
+
+
+function ArtefactView({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('artefacts.get', { id }), [id, tick])
+  if (q.error) return <div className="error">{q.error}</div>
+  const a = q.data
+  if (!a) return <div className="muted">Loading…</div>
+  return <div>
+    <div className="crumbs">{a.project_id ? <span><a href={`#/project/${a.project_id}`}>{a.project_id}</a></span> : <span><a href="#/">Projects</a></span>}{a.run_id ? <span><a href={`#/run/${a.run_id}?stage=${a.stage_id}${a.step_id ? `&step=${a.step_id}` : ''}`}>{a.process_id} / {a.stage_id}{a.step_id ? ` / ${a.step_id}` : ''}</a></span> : a.meeting_id ? <span><a href={`#/meeting/${a.meeting_id}`}>meeting</a></span> : null}<span>{a.title}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{a.title}</div><div className="meta">{a.kind} · by <a href={a.created_by.includes(':') ? `#/persona/${a.created_by}` : `#/role/${a.created_by}`}>{a.created_by}</a> · {fmtDate(a.created_at)}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">agent session</a></> : null}{a.cost_usd !== undefined ? ` · ${fmtUsd(a.cost_usd)}` : ''}</div></div><span className="mono faint">{a.content_hash}</span></div>
+    <ArtefactBody kind={a.kind} content={a.content} />
+    <details className="disclosure" style={{ marginTop: 12 }}><summary>Provenance</summary><div className="facts"><dl>
+      <dt>Id</dt><dd className="mono">{a.id}</dd>
+      <dt>Process</dt><dd>{a.process_id}{a.process_version ? <> <a href={`#/process/${a.process_id}?v=${a.process_version}`}>v{a.process_version}</a></> : null} · stage {a.stage_id}{a.step_id ? ` · step ${a.step_id}` : ''}</dd>
+      {a.run_id ? <><dt>Run</dt><dd><a href={`#/run/${a.run_id}`}>{a.run_id}</a></dd></> : null}
+      {a.meeting_id ? <><dt>Meeting</dt><dd><a href={`#/meeting/${a.meeting_id}`}>{a.meeting_id}</a></dd></> : null}
+      <dt>Participants</dt><dd>{a.participants.length ? a.participants.map((p: Any) => <div key={p.instance_id}><a href={`#/persona/${p.instance_id}`}>{p.display_name ?? p.instance_id}</a> <span className="faint">{p.role}{p.persona_version ? ` · persona v${p.persona_version}` : ''}{p.guideline_hash ? <> · <a href={`#/guidelines/${p.guideline_hash}`}>guidelines {p.guideline_hash}</a></> : null}{p.model ? ` · ${p.provider ?? ''}/${p.model}` : ''}</span></div>) : '—'}</dd>
+      <dt>Lineage</dt><dd>{a.lineage.length ? a.lineage.map((l: string) => <a key={l} href={`#/artefact/${l}`} style={{ marginRight: 8 }}>{l}</a>) : 'root'}</dd>
+      <dt>File</dt><dd className="mono">{a.file_path ?? '—'}</dd>
+    </dl></div></details>
   </div>
 }
