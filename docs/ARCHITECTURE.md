@@ -113,7 +113,17 @@ signed cookie (`requestRejection`); the SPA index goes through `authorizeIndex` 
 - Long work is always a job (stage execution, meeting prepare, workers); the API returns immediately and the UI follows via SSE.
 - Provider stalls are bounded by pi-ai `streamIdleTimeoutMs` (120 s in the dev patch) and CompanAI's own turn timeouts; providers are marked unhealthy and routes fall back.
 
-## 11. Testing
+## 11. Collaboration (`collaboration.ts`)
+
+Per-project **message topology** (channels with members; pair/group/report/broadcast), proposed by the management
+persona when the project's first run is created (fallback hub-and-spoke), enforced on every `companai_send_message`
+(no shared channel → blocked + audited), delivered as an inbox digest in each step prompt and via
+`companai_read_messages`. Changes go through a `TopologyChangeRequest` that the management and budget personas both
+approve (utility model votes with their persona prompts); the human can override. Step owners can spawn short
+same-persona **workers** (`companai_spawn_worker` / `companai_await_worker`) for narrow sub-tasks. See
+`COLLABORATION.md`.
+
+## 12. Testing
 
 `pnpm test` — `packages/domain/tests` (DSL, policy, jury, hashing, embeddings), `packages/store/tests` (repos,
 chains, vector search, ledger), `packages/runtime/tests` (a full five-gate walk, requirement blocking, budget block,

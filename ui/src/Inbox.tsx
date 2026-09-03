@@ -11,6 +11,7 @@ export function Inbox({ tick, full }: { tick: number; full: boolean }) {
     else if (t.ref_kind === 'run') go(`run/${t.ref_id}`)
     else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
     else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)
+    else if (t.ref_kind === 'project') go(`project/${t.ref_id}`)
     else go('audit')
   }
   return (

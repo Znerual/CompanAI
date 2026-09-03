@@ -226,6 +226,80 @@ describe('meet now', () => {
   })
 })
 
+describe('collaboration: topology, messages, change gate, workers', () => {
+  it('management proposes a topology at project start; messages follow it; the two-role gate changes it; workers report back', async () => {
+    const votes: string[] = []
+    const { services, ctx } = makeServices(cooperative, {
+      json: (system, user) => {
+        if (system.includes('Design the message topology')) return { channels: [
+          { name: 'sci ↔ eng', kind: 'pair', members: ['scientific:collab-p:default', 'engineering:collab-p:default'], purpose: 'hand-over of evidence to implementation' },
+          { name: 'reports', kind: 'group', members: ['scientific:collab-p:default', 'engineering:collab-p:default', 'management:collab-p:default'], purpose: 'status' },
+        ], rationale: 'evidence flows from science to engineering; management hears everything' }
+        if (system.includes('gate topology changes')) { const role = system.includes('for cost') ? 'budget' : 'management'; votes.push(role); return { outcome: 'approved', reason: `${role} agrees` } }
+        if (user.includes('Rationale: too noisy')) return { outcome: 'rejected', reason: 'no' }
+        return { speakers: [] }
+      },
+    })
+    const { engine, core } = services
+    const collab = core.collaboration
+    const events: string[] = []
+    ctx.on('companai/event', e => events.push(e.type))
+
+    const run = engine.createRun({ process_id: 'research-to-product', project_id: 'collab-p', run_context: { topic: 'collab test' } })
+    const t1 = await collab.ensureTopology('collab-p')
+    expect(t1.version).toBe(1)
+    expect(t1.source).toBe('proposed')
+    // invariants added on top of the proposal: everyone reports to management, one channel includes the human
+    expect(t1.channels.some(c => c.members.includes('human'))).toBe(true)
+    expect(t1.channels.some(c => c.members.includes('business:collab-p:default') && c.members.includes('management:collab-p:default'))).toBe(true)
+    expect(events).toContain('topology/initialized')
+    expect(core.specialists.listInstances({ project_id: 'collab-p' }).map(i => i.role).sort()).toEqual(expect.arrayContaining(['scientific', 'engineering', 'business', 'management']))
+
+    // allowed: scientific → engineering via the pair; blocked: business → engineering (business only has its report line to management)
+    const m = collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'finding', text: 'p95 is 4.1s on the 27B model', run_id: run.id })
+    expect(m.channel_id).toBe(t1.channels.find(c => c.name === 'sci ↔ eng')!.id)
+    expect(() => collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' })).toThrow(/no shared channel/)
+    expect(events).toContain('message/blocked')
+    // inbox digest delivers and marks read (audited)
+    const digest = collab.inboxDigest('collab-p', 'engineering:collab-p:default', { run_id: run.id })
+    expect(digest).toContain('p95 is 4.1s')
+    expect(collab.visible('collab-p', 'engineering:collab-p:default', { unreadOnly: true })).toHaveLength(0)
+    expect(events).toContain('message/delivered')
+    // the step prompt carries the digest and the reachable colleagues
+    // (run the first stage: scripted agents publish; the prompt is what we check)
+    const calls: string[] = []
+    const orig = core.runAgent.bind(core)
+    core.runAgent = async (spec, prompt, attribution, hooks) => { calls.push(prompt); return orig(spec, prompt, attribution, hooks) }
+    await engine.executeStageNow(run.id)
+    expect(calls.some(p => p.includes('Colleagues you can message'))).toBe(true)
+
+    // change request: business wants a pair to engineering; management + budget approve → v2 applied
+    const { request, done } = collab.requestChange({ project_id: 'collab-p', requested_by: 'business:collab-p:default', rationale: 'need direct line for market constraints', channels: [...t1.channels, { id: 'biz-eng', name: 'biz ↔ eng', kind: 'pair', members: ['business:collab-p:default', 'engineering:collab-p:default'], purpose: 'market constraints', cross_project: false }] })
+    expect(request.status).toBe('pending')
+    const settled = await done
+    expect(settled.status).toBe('applied')
+    expect(votes.sort()).toEqual(['budget', 'management'])
+    expect(collab.topology('collab-p')!.version).toBe(2)
+    expect(collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' }).channel_id).toBe('biz-eng')
+    expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/vote', 'topology/change-approved', 'topology/changed']))
+    // human override rejects a pending request before the agents vote
+    const r2 = collab.requestChange({ project_id: 'collab-p', requested_by: 'engineering:collab-p:default', rationale: 'too noisy', channels: t1.channels })
+    const dec = collab.decide(r2.request.id, 'rejected', 'human', 'keep v2')
+    expect(dec.status).toBe('rejected')
+    await r2.done
+    expect(collab.topology('collab-p')!.version).toBe(2)
+
+    // worker: spawned by the step owner, runs as a one-shot agent, result stored on the job, audited
+    const stepRun = core.store.stepRuns.list({ run_id: run.id })[0]!
+    const job = collab.spawnWorker({ actor: stepRun.actor, run: engine.run(run.id), stage_id: stepRun.step_id, step_id: stepRun.step_id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: run.process_id, process_version: run.process_version, title: 'extract table', brief: 'pull the numbers', expected: 'a summary', allowTools: [] })
+    const finished = await collab.awaitWorker(job.id, 10_000)
+    expect(finished.status).toBe('done')
+    expect(String(finished.result?.summary)).toContain('Did worker/')
+    expect(events).toEqual(expect.arrayContaining(['worker/spawned', 'worker/done']))
+    expect(core.store.audit.verify().ok).toBe(true)
+  })
+})
+
 describe('model tiers and staffing', () => {
   it('staffs personas on a tier, demotes self-service, promotes via the next level', async () => {
     const { services } = makeServices(cooperative, { json: (system) => system.includes('Assign a model tier') ? { tier: 'medium', rationale: 'analysis role' } : { speakers: [] } })

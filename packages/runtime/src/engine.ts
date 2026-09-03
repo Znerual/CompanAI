@@ -95,6 +95,8 @@ export class ProcessEngine {
     }
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
+    // Project start: instantiate the team the process needs and let management propose how they talk (idempotent, background).
+    if (projectId) void this.core.collaboration.ensureTopology(projectId, proc, run).catch(error => this.ctx.logger.warn('companai topology init failed: %o', error))
     return run
   }
 
@@ -135,6 +137,7 @@ export class ProcessEngine {
     })
 
     try {
+      if (run.project_id) await this.core.collaboration.ensureTopology(run.project_id, proc, run)
       // Budget bites first: pessimistic pre-flight for the whole worker batch.
       const promptChars = renderManagementCard(stage).length + (proc.global_context?.length ?? 0) + 4000
       // Pre-flight on the most expensive tier any step of this stage will run on.
@@ -180,7 +183,7 @@ export class ProcessEngine {
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
-    const tools = this.stepTools(run, proc, stage, step, actor.actor, published)
+    const tools = this.stepTools(run, proc, stage, step, actor.actor, published, stepRun)
     const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${stage.metadata.description} ${step.name} ${step.description ?? ''}`)) : ''
     const priorArtefacts = this.store.artefacts.list({ run_id: run.id }, { orderBy: 'created_at ASC' })
     const persona = this.core.specialists.prompt(actor, [
@@ -188,7 +191,8 @@ export class ProcessEngine {
       { title: 'Current stage (management card)', text: renderManagementCard(stage) },
       ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
     ])
-    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage)
+    const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
+    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox)
     const route = this.core.specialists.routeFor(actor, this.core.route())
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
@@ -218,9 +222,12 @@ export class ProcessEngine {
   }
 
   /** CompanAI tools registered on the step agent's own scope. */
-  private stepTools(run: ProcessRun, proc: Process, stage: Stage, step: Step, actor: string, published: string[]): ToolDefinition[] {
+  private stepTools(run: ProcessRun, proc: Process, stage: Stage, step: Step, actor: string, published: string[], stepRun?: StepRun): ToolDefinition[] {
     const core = this.core
     const participants = this.participantSnapshots(run, actor)
+    const collab = this.core.collaboration
+    const projectId = run.project_id
+    const stepRunId = stepRun?.id ?? 'meeting-worker'
     return [
       defineTool({
         name: 'companai_publish_artefact',
@@ -247,6 +254,76 @@ export class ProcessEngine {
           if (!actor.includes(':')) return 'model changes require a persona instance'
           const r = core.staffing.request(actor, args.direction as 'up' | 'down', args.reason, actor, run.id)
           return r.status === 'applied' ? `Demoted to tier ${r.to_tier}; it applies from your next task. ${r.budget_view}` : `Promotion to tier ${r.to_tier} requested (${r.id}); ${r.decider} decides. ${r.budget_view} Continue on the current model for now.`
+        },
+      }),
+      defineTool({
+        name: 'companai_send_message',
+        description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). Use it to share a finding, ask for input, or hand work over. The addressee sees it in their next task or when they read messages.',
+        parameters: {
+          to: { type: 'string', required: true, description: 'Persona id of the colleague (e.g. engineering:proj:default) or "human".' },
+          kind: { type: 'string', enum: ['info', 'finding', 'request', 'answer', 'handoff'], required: true },
+          text: { type: 'string', required: true, description: 'Concrete and short: what, why, what you need back (if anything).' },
+          artefact_ids: { type: 'array', items: { type: 'string' }, description: 'Artefacts the message points at.' },
+          in_reply_to: { type: 'string', description: 'Message id you are answering.' },
+        },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!projectId) return 'this run has no project, so there is no message topology'
+          try {
+            const m = collab.send({ project_id: projectId, from: actor, to: args.to, kind: args.kind as never, text: args.text, artefact_ids: args.artefact_ids ?? [], run_id: run.id, stage_id: stage.id, step_run_id: stepRunId, ...(args.in_reply_to ? { in_reply_to: args.in_reply_to } : {}) })
+            return `sent ${m.id} to ${args.to} via channel "${m.channel_id}"`
+          } catch (error) { return error instanceof Error ? error.message : String(error) }
+        },
+      }),
+      defineTool({
+        name: 'companai_read_messages',
+        description: 'Read messages addressed to you or posted in your channels on this project (newest last). Use unread_only=true to poll for answers from colleagues working in parallel.',
+        parameters: { unread_only: { type: 'boolean' }, limit: { type: 'integer', description: 'default 20' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!projectId) return 'this run has no project, so there are no messages'
+          const list = collab.visible(projectId, actor, { unreadOnly: Boolean(args.unread_only), limit: args.limit ?? 20 })
+          collab.markRead(actor, list, 'tool', { run_id: run.id, step_run_id: stepRunId })
+          return list.length ? list.map(m => `- ${m.id} [${m.kind}] ${m.from}${m.to ? ` → ${m.to}` : ''} (${new Date(m.created_at).toISOString()}): ${m.text}${m.artefact_ids.length ? ` [artefacts: ${m.artefact_ids.join(', ')}]` : ''}`).join('\n') : 'no messages'
+        },
+      }),
+      defineTool({
+        name: 'companai_spawn_worker',
+        description: 'Spawn a short, specialised worker (your own persona, fresh context) for ONE narrow sub-task, e.g. "extract the table from artefact X" or "check prior art for Y". Use it to keep your own context small; you remain responsible for the step. Returns a job id; collect the result with companai_await_worker.',
+        parameters: { title: { type: 'string', required: true }, brief: { type: 'string', required: true, description: 'Exact sub-task, inputs (artefact ids) and the expected output.' }, expected: { type: 'string', required: true, description: 'What the worker must hand back (summary, a table artefact, ...).' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!stepRun) return 'workers are only available inside a process step'
+          const job = collab.spawnWorker({ actor, run, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: proc.id, process_version: proc.version, title: args.title, brief: args.brief, expected: args.expected, allowTools: [] })
+          return `worker ${job.id} started; call companai_await_worker with this id when you need the result`
+        },
+      }),
+      defineTool({
+        name: 'companai_await_worker',
+        description: 'Wait for a worker you spawned and get its summary and artefact ids.',
+        parameters: { job_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 300' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const j = await collab.awaitWorker(args.job_id, (args.timeout_seconds ?? 300) * 1000)
+          if (j.status === 'done') return `worker ${j.id} done.\nSummary: ${String(j.result?.summary ?? '')}\nArtefacts: ${((j.result?.artefact_ids as string[] | undefined) ?? []).join(', ') || 'none'}`
+          if (j.status === 'failed') return `worker ${j.id} failed: ${j.error ?? 'unknown error'}`
+          return `worker ${j.id} still ${j.status}; wait again or continue without it`
+        },
+      }),
+      defineTool({
+        name: 'companai_request_topology_change',
+        description: 'Request a change of the project message topology (e.g. a new channel between you and a colleague you cannot reach). Management and the budget controller decide; the human can override. Give the complete new channel list.',
+        parameters: {
+          rationale: { type: 'string', required: true },
+          channels: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string', required: true }, name: { type: 'string', required: true }, kind: { type: 'string', enum: ['pair', 'group', 'report', 'broadcast'], required: true }, members: { type: 'array', items: { type: 'string' }, required: true }, purpose: { type: 'string' } } }, description: 'Full new topology: keep existing channels you still need.' },
+        },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!projectId) return 'this run has no project, so there is no topology'
+          try {
+            const { request } = collab.requestChange({ project_id: projectId, requested_by: actor, rationale: args.rationale, channels: (args.channels as never[]), run_id: run.id })
+            return `topology change ${request.id} filed; management and budget vote, you will see the new channels in your next task if approved. Continue with the channels you have.`
+          } catch (error) { return error instanceof Error ? error.message : String(error) }
         },
       }),
       defineTool({
@@ -464,7 +541,7 @@ function groupSteps(steps: Step[]): Step[][] {
   return groups
 }
 
-function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[]): string {
+function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = ''): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
   if (step.description) lines.push(step.description, '')
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
@@ -479,11 +556,12 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
     for (const a of prior) lines.push(`- \`${a.id}\` **${a.title}** [${a.kind}] stage ${a.stage_id} by ${a.created_by}${priorInStage.includes(a.id) ? ' (this stage)' : ''} — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`)
     lines.push('')
   }
+  if (inbox) lines.push(inbox)
   lines.push('## Deliverables',
     `Expected artefacts for this stage: ${stage.metadata.expected_artefacts.join('; ') || 'at least one markdown report'}.`,
     step.expected_artefact_kinds.length ? `This step MUST publish artefact kind(s): ${step.expected_artefact_kinds.join(', ')}.` : 'Publish at least one artefact.',
     'Checklist to satisfy before finishing:', ...stage.metadata.checklist.map(c => `- ${c}`),
-    '', 'Work step by step. Publish every deliverable with `companai_publish_artefact`, then finish by calling `companai_submit` with a summary and the artefact ids.')
+    '', 'Work step by step. Do the work yourself; spawn a worker (`companai_spawn_worker`) only for a narrow sub-task that would flood your context. Share findings colleagues need with `companai_send_message`. Publish every deliverable with `companai_publish_artefact`, then finish by calling `companai_submit` with a summary and the artefact ids.')
   return lines.join('\n')
 }
 

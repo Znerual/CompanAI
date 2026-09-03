@@ -89,6 +89,11 @@
 
 ---
 
+### D-014 — Collaboration: message topology, two-role change gate, short workers
+- **Decision (2026-09-03):** personas of a project communicate only along a versioned **message topology** proposed by the management persona at project start (fallback hub-and-spoke). Changes need approval of **management and budget** (persona votes via the utility model); the human may override. Task splitting is "owner does the work, spawns short same-persona workers for narrow sub-tasks"; cooperation between personas is by message (findings, requests, hand-overs), not by delegating steps. Cross-project members are allowed as the exception. Every message, delivery, vote and worker is audited.
+- **Why:** LLM agents flood each other with context if allowed to talk freely; a topology keeps communication explicit, cheap and reconstructible, and gives the manager and the financial expert a lever over the cost of coordination.
+- **Consequences:** `packages/domain/src/collaboration.ts`, `packages/runtime/src/collaboration.ts`, five step tools, Collaboration panel on the project page, `docs/COLLABORATION.md`.
+
 ## 3  Resolved open questions (OQ-001 … OQ-011 + sprint-2 Q1 … Q8)
 
 All human answers below are **implemented or architecturally reserved**; no blocker.
@@ -207,3 +212,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-03 12:00 | Muse Spark | Docs pass: `frontend/dist` → `/ui/`, `proc-gate` → `process gate`, `human-in-the-loop` → “management gives feedback” per OQ-004 |
 | 2026-09-03 14:00 | Human + AI | Resolved OQ-001…011 + Q1…Q8 (see §3); decided: OQ-002 JSONL, OQ-009 skip-harness-for-now |
 | 2026-09-03 15:00 | Muse Spark | **Docs complete** — SPEC + PROCESSES + SPECIALISTS + README updated, harness defer noted |
+| 2026-09-03 17:30 | Claude | D-014 collaboration: topology + messaging + two-role change gate + step workers (`collaboration.ts`, tests 23 passed) |

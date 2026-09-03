@@ -260,3 +260,25 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .people .person.static .plink { opacity: 1; }
 .dmbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 10px; margin-bottom: 6px; font-size: 13px; background: var(--accent-soft); border-radius: 4px; }
 @media (max-width: 900px) { .room { grid-template-columns: 1fr; } .people { position: static; border-left: 0; padding-left: 0; } }
+
+/* Collaboration: topology graph + message log */
+.topo { display: block; width: 100%; max-width: 720px; margin: 6px 0 2px; }
+.topo .edge line, .topo .hub line { stroke: var(--ink-3); stroke-width: 1.5; cursor: pointer; }
+.topo .edge.pair line { stroke: var(--accent); stroke-width: 2; }
+.topo .edge.report line { stroke-dasharray: 4 3; }
+.topo .hub rect { fill: #fff; stroke: var(--rule); cursor: pointer; }
+.topo .hub.broadcast rect { stroke-dasharray: 3 2; }
+.topo .hub text { font-size: 10.5px; fill: var(--ink-2); pointer-events: none; }
+.topo .edge.sel line, .topo .hub.sel line { stroke: var(--ink); stroke-width: 2.5; }
+.topo .hub.sel rect { stroke: var(--ink); }
+.topo .dim { opacity: .25; }
+.topo .node circle { fill: var(--ink); }
+.topo .node.human circle { fill: #fff; stroke: var(--ink); stroke-width: 2; }
+.topo .node text { font-size: 11.5px; fill: var(--ink); }
+.topo .node a text { fill: var(--accent); }
+.rowitem.sel .t { text-decoration: underline; }
+.msgs { border-top: 1px solid var(--rule-2); }
+.msg { display: grid; grid-template-columns: 170px 1fr; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--rule-2); font-size: 13px; }
+.msg .who { color: var(--ink-2); font-size: 12.5px; }
+.disclosure.inline { display: inline-block; }
+.disclosure.inline > summary { font-size: 12.5px; color: var(--accent); cursor: pointer; }
