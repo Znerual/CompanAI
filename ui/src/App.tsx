@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useLayout } from './layout.ts'
 import { call, subscribe, type CompanaiEvent } from './api.ts'
 import { Inbox } from './Inbox.tsx'
 import { Calendar } from './Calendar.tsx'
@@ -27,9 +28,7 @@ export function App() {
   useEffect(() => subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral && !e.replay) setTick(t => t + 1) }, setConnected), [])
   useEffect(() => { call<Record<string, unknown>>('state').then(setState).catch(() => setState(null)) }, [tick])
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
-  type Left = 'both' | 'inbox' | 'ops'
-  const [layout, setLayout] = useState<{ left: Left; ops: boolean; cal: boolean }>(() => { try { return { left: 'both', ops: true, cal: true, ...JSON.parse(localStorage.getItem('companai.layout') ?? '{}') } } catch { return { left: 'both', ops: true, cal: true } } })
-  const update = (patch: Partial<{ left: Left; ops: boolean; cal: boolean }>) => setLayout(l => { const n = { ...l, ...patch }; if (!n.ops && !n.cal) n.cal = true; try { localStorage.setItem('companai.layout', JSON.stringify(n)) } catch { /* ignore */ } return n })
+  const layout = useLayout()
   const top = route.path[0] ?? ''
   const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
@@ -48,15 +47,18 @@ export function App() {
           <a href="/">Harness chat</a>
         </div>
       </header>
-      <div className={`halves ${!layout.cal ? 'cal-collapsed' : ''} ${!layout.ops ? 'ops-collapsed' : ''}`}>
-        {layout.ops ? <section className={`left ${layout.left}`}>
-          {layout.left === 'ops' ? <div className="hstrip" onClick={() => update({ left: 'both' })}>Inbox</div> : <Inbox tick={tick} full={layout.left === 'inbox'} onFull={() => update({ left: layout.left === 'inbox' ? 'both' : 'inbox' })} />}
-          {layout.left === 'inbox' ? <div className="hstrip" onClick={() => update({ left: 'both' })}>Projects and work</div> : <div className="ops">
-            <div className="pane-head" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button><span className="pane-ctl"><button className="link" onClick={() => update({ left: layout.left === 'ops' ? 'both' : 'ops' })}>{layout.left === 'ops' ? 'Show inbox' : 'Full height'}</button>{layout.cal ? <button className="link" onClick={() => update({ cal: false })}>Hide calendar</button> : <button className="link" onClick={() => update({ cal: true })}>Show calendar</button>}{layout.cal ? <button className="link" onClick={() => update({ ops: false })}>Hide this pane</button> : null}</span></div>
-            <Ops route={route} tick={tick} onEvent={onEvent} />
-          </div>}
-        </section> : <div className="strip leftside" onClick={() => update({ ops: true })} title="Show inbox and projects"><span>Inbox · Projects</span></div>}
-        {layout.cal ? <section className="right"><Calendar tick={tick} route={route} onCollapse={() => update({ cal: false })} onFull={layout.ops ? () => update({ ops: false }) : undefined} /></section> : <div className="strip" onClick={() => update({ cal: true })} title="Show the calendar"><span>Calendar</span></div>}
+      <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
+        {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show inbox and projects"><span>Inbox · Projects</span></div>
+          : <section className="left" ref={layout.leftRef} style={{ gridTemplateRows: layout.inboxCollapsed ? '30px 1fr' : layout.opsCollapsed ? '1fr 30px' : `${layout.inboxPx}px 6px 1fr` }}>
+            {layout.inboxCollapsed ? <div className="hstrip" onClick={layout.expandInbox}>Inbox</div> : <Inbox tick={tick} full={layout.opsCollapsed} />}
+            {!layout.inboxCollapsed && !layout.opsCollapsed ? <div className="hsplit" onMouseDown={layout.startInboxDrag} role="separator" aria-orientation="horizontal" aria-label="Resize inbox" /> : null}
+            {layout.opsCollapsed ? <div className="hstrip" onClick={layout.expandOps}>Projects and work</div> : <div className="ops">
+              <button className="backbtn" onClick={() => history.back()} title="Back" style={{ marginBottom: 6 }}>‹ Back</button>
+              <Ops route={route} tick={tick} onEvent={onEvent} />
+            </div>}
+          </section>}
+        {!layout.leftCollapsed && !layout.calCollapsed ? <div className="vsplit" onMouseDown={layout.startLeftDrag} role="separator" aria-orientation="vertical" aria-label="Resize panes" /> : null}
+        {layout.calCollapsed ? <div className="strip" onClick={layout.expandCal} title="Show the calendar"><span>Calendar</span></div> : <section className="right"><Calendar tick={tick} route={route} /></section>}
       </div>
     </div>
   )

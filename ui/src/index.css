@@ -128,10 +128,10 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .topbar .brand { font-weight: 600; font-size: 15px; margin-right: 6px; }
 .topbar a { color: var(--ink-2); } .topbar a.active { color: var(--ink); font-weight: 500; }
 .topbar .right { margin-left: auto; display: flex; gap: 16px; color: var(--ink-2); align-items: center; }
-.halves { display: grid; grid-template-columns: minmax(520px, 1fr) minmax(480px, 1fr); min-height: 0; }
-.left { border-right: 1px solid var(--rule); display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
+.halves { display: grid; min-height: 0; }
+.left { display: grid; min-height: 0; }
 .right { min-height: 0; overflow: auto; padding: 18px 22px; }
-.inbox { border-bottom: 1px solid var(--rule); padding: 14px 22px 10px; max-height: 42vh; overflow: auto; }
+.inbox { padding: 14px 22px 10px; overflow: auto; min-height: 0; }
 .inbox h2 { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
 .inbox h2 .count { font-size: 13px; color: var(--ink-2); font-weight: 400; }
 .task { display: grid; grid-template-columns: 8px 1fr auto; gap: 12px; align-items: start; padding: 8px 0; border-bottom: 1px solid var(--rule-2); cursor: pointer; }
@@ -216,3 +216,9 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .left.ops { grid-template-rows: auto minmax(0, 1fr); }
 .inbox.full { max-height: none; border-bottom: 0; overflow: auto; }
 .left .inbox { overflow: auto; }
+
+.vsplit { cursor: col-resize; background: var(--rule); width: 6px; position: relative; }
+.vsplit::after, .hsplit::after { content: ''; position: absolute; inset: 0; }
+.vsplit:hover, .hsplit:hover { background: var(--accent); }
+.hsplit { cursor: row-resize; background: var(--rule); height: 6px; }
+.left.inbox, .left.ops { grid-template-rows: none; }

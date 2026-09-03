@@ -3,7 +3,7 @@ import { go, useAsync } from './App.tsx'
 
 type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number }
 
-export function Inbox({ tick, full, onFull }: { tick: number; full: boolean; onFull: () => void }) {
+export function Inbox({ tick, full }: { tick: number; full: boolean }) {
   const q = useAsync(() => call<Task[]>('inbox.list'), [tick])
   const items = q.data ?? []
   const openTask = (t: Task) => {
@@ -15,7 +15,7 @@ export function Inbox({ tick, full, onFull }: { tick: number; full: boolean; onF
   }
   return (
     <div className={`inbox ${full ? 'full' : ''}`}>
-      <div className="pane-head"><h2 style={{ margin: 0 }}>Inbox <span className="count">{items.length ? `${items.length} item${items.length === 1 ? '' : 's'} need you` : 'nothing needs you right now'}</span></h2><span className="pane-ctl"><button className="link" onClick={onFull}>{full ? 'Show projects' : 'Full height'}</button></span></div>
+      <div className="pane-head"><h2 style={{ margin: 0 }}>Inbox <span className="count">{items.length ? `${items.length} item${items.length === 1 ? '' : 's'} need you` : 'nothing needs you right now'}</span></h2></div>
       {(full ? items : items.slice(0, 12)).map(t => (
         <div key={t.id} className="task" onClick={() => openTask(t)}>
           <span className={`pri p${t.priority}`} title={`priority ${t.priority}`} />
