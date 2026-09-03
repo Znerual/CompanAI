@@ -163,9 +163,10 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .cal .today { stroke: var(--ink); stroke-dasharray: 3 3; }
 .cal .axis text.ctx { fill: var(--ink-3); font-size: 11px; }
 .cal .axis text.val { fill: var(--ink); font-size: 15px; font-weight: 500; }
-.cal .lanelabel { fill: var(--ink); font-size: 12px; }
-.cal .lanelabel .p { fill: var(--ink-3); }
-.cal .run { stroke-width: 4; stroke-linecap: round; opacity: .9; }
+.cal .lanelabel .name { fill: var(--ink); font-size: 14px; font-weight: 500; }
+.cal .lanelabel .p { fill: var(--ink-3); font-size: 10.5px; }
+.cal text.lanelabel { fill: var(--ink); font-size: 14px; }
+.cal .run { stroke-width: 5; stroke-linecap: round; opacity: .9; }
 .cal .run.dim { opacity: .35; }
 .cal .gate { cursor: pointer; }
 .cal .gate rect { stroke: #fff; stroke-width: 1.5; }

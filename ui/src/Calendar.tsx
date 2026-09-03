@@ -20,7 +20,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const q = useAsync(() => call<Timeline>('timeline.list', { from, to }), [tick, from, to])
   const d = q.data
   const focusProject = route.path[0] === 'project' ? route.path[1] : undefined
-  const W = 900, LX = 150, H0 = 46, LH = 30, PAD = 12
+  const W = 900, LX = 160, H0 = 46, LH = 44, PAD = 12
   const lanes = (d?.lanes ?? []).filter(l => !focusProject || l.project_id === focusProject)
   const meetingsByLane = new Map<string, Any[]>()
   const loose: Any[] = []
@@ -74,10 +74,10 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           const active = l.run_id === route.path[1] || (route.path[0] === 'run' && route.path[1] === l.run_id)
           return (
             <g key={l.run_id}>
-              <text className="lanelabel" x={8} y={y + 4}><tspan style={{ fill: color }}>■ </tspan>{trunc(projectName(l.project_id), 12)} <tspan className="p">{trunc(l.process_id, 14)}</tspan></text>
+              <LaneLabel name={projectName(l.project_id)} process={l.process_id} color={color} y={y} width={LX - 16} />
               <rect className="hit" x={LX} y={y - LH / 2} width={W - LX - 10} height={LH} onClick={e => go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting for this run</title></rect>
               <line className={`run ${active ? '' : route.path[0] === 'run' ? 'dim' : ''}`} x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
-              {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 5} y={y - 5} width={10} height={10} rx={1.5} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
+              {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
               {(meetingsByLane.get(l.run_id) ?? []).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={color} />)}
             </g>
           )
@@ -92,7 +92,33 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
 }
 
 function MeetingMark({ m, cx, cy, color }: { m: Any; cx: number; cy: number; color: string }) {
-  return <g className={`meeting ${m.status}`} onClick={() => go(`meeting/${m.meeting_id}`)}><circle cx={cx} cy={cy - 11} r={5} stroke={color} /><title>{m.title} · {m.purpose} · {m.status}</title></g>
+  return <g className={`meeting ${m.status}`} onClick={() => go(`meeting/${m.meeting_id}`)}><circle cx={cx} cy={cy - 14} r={7} stroke={color} /><title>{m.title} · {m.purpose} · {m.status}</title></g>
+}
+/** Project name at 14px, wrapped onto at most two lines; the process id sits underneath in small type. */
+function LaneLabel({ name, process, color, y, width }: { name: string; process: string; color: string; y: number; width: number }) {
+  const lines = wrap(name, Math.max(6, Math.floor((width - 14) / 7.4)), 2)
+  const two = lines.length > 1
+  return (
+    <g className="lanelabel">
+      <rect x={8} y={y - 7} width={4} height={14} fill={color} />
+      {lines.map((ln, i) => <text key={i} className="name" x={18} y={two ? y - 10 + i * 15 : y - 2}>{ln}</text>)}
+      <text className="p" x={18} y={two ? y + 17 : y + 12}>{process}</text>
+      <title>{name} · {process}</title>
+    </g>
+  )
+}
+function wrap(s: string, perLine: number, maxLines: number): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const w of s.split(/\s+/).filter(Boolean)) {
+    if (!cur) cur = w
+    else if ((cur + ' ' + w).length <= perLine) cur += ' ' + w
+    else { out.push(cur); cur = w }
+    if (out.length === maxLines) break
+  }
+  if (out.length < maxLines && cur) out.push(cur)
+  else if (out.length === maxLines && cur !== out[maxLines - 1]) out[maxLines - 1] = trunc(out[maxLines - 1] + ' ' + cur, perLine)
+  return out.map(l => trunc(l, perLine))
 }
 function fmtSpan(days: number): string { return days >= 1 ? String(Math.round(days * 10) / 10) : String(Math.round(days * 100) / 100) }
 function startOfDay(t: number): number { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime() }
