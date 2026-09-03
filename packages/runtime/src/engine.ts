@@ -259,6 +259,7 @@ export class ProcessEngine {
       { title: 'Process', text: renderProcessOverview(proc) },
       { title: 'Current stage (management card)', text: renderManagementCard(stage) },
       ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+      ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
       ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\`. Your cwd is your personal workspace (or the root before it exists). Working files, data, code and results live there per the project-folder-structure guideline; writes outside the project folder are held for management.` }] : []),
     ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
     const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
@@ -311,6 +312,7 @@ export class ProcessEngine {
     return [
       ...companyTools,
       ...workspaceTools,
+      this.core.guidelines.readTool(),
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
@@ -340,7 +342,7 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_send_message',
-        description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). kind=request or handoff schedules the colleague to answer (they may decline); info/finding are read in their next task. Use companai_await_reply when you must wait for the answer.',
+        description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). kind=request or handoff schedules the colleague to answer (they may decline); info/finding are read in their next task. Unsure which kind? Read guideline message-types (companai_read_guideline). Use companai_await_reply when you must wait for the answer.',
         parameters: {
           to: { type: 'string', required: true, description: 'Persona id of the colleague (e.g. engineering:proj:default) or "human".' },
           kind: { type: 'string', enum: ['info', 'finding', 'request', 'answer', 'handoff'], required: true },

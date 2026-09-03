@@ -12,7 +12,7 @@ export function GuidelineLibrary({ tick }: { tick: number }) {
   const [draft, setDraft] = useState<{ id: string; change: string } | null>(null)
   const current = (q.data ?? []).filter(g => g.current && g.status === 'active')
   const retired = [...new Set((q.data ?? []).filter(g => g.status === 'retired').map(g => g.guideline_id))]
-  const scope = (g: Any) => [g.applies_to.roles.length ? `roles: ${g.applies_to.roles.join(', ')}` : 'all roles', g.applies_to.processes.length ? `processes: ${g.applies_to.processes.join(', ')}` : null, g.applies_to.stages.length ? `stages: ${g.applies_to.stages.join(', ')}` : null].filter(Boolean).join(' · ')
+  const scope = (g: Any) => [g.on_demand ? 'on demand (read with a tool, not injected)' : null, g.applies_to.roles.length ? `roles: ${g.applies_to.roles.join(', ')}` : 'all roles', g.applies_to.processes.length ? `processes: ${g.applies_to.processes.join(', ')}` : null, g.applies_to.stages.length ? `stages: ${g.applies_to.stages.join(', ')}` : null].filter(Boolean).join(' · ')
   return <div style={{ marginTop: 22 }}>
     <div className="row between"><h2>Guidelines</h2><button onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Propose a guideline</button></div>
     <p className="small muted">Versioned doctrine. A guideline reaches a prompt when it applies to the role, process and stage at hand or when a process references it. Changes go through the guideline-change process (management jury), retirements through guideline-retire (chairman jury).</p>

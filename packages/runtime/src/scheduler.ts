@@ -68,9 +68,11 @@ export class Scheduler {
         { title: 'Situation', text: `A colleague addressed you on project \`${fresh.project_id}\`${run ? ` (run ${run.id}, ${run.process_id} at ${run.current_stage_id ?? 'done'})` : ''}. You are not in a process step right now; this is a short exchange. Answer concretely from what you know and the artefacts you can read, or decline with a reason, or defer to your next task if it needs real work. Do not start large work here — a worker (companai_spawn_worker) is fine for one narrow lookup.` },
         { title: 'Thread', text: thread },
         ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+        ...(core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: core.guidelines.onDemandNote() }] : []),
       ], '- Reply in at most five sentences; point at artefact ids. Answer with companai_send_message (in_reply_to = the message id), then finish with companai_submit.', { ...(run ? { process_id: run.process_id } : {}), ...(run?.current_stage_id ? { stage_id: run.current_stage_id } : {}) })
       let answered = false
       const tools: ToolDefinition[] = [
+        core.guidelines.readTool(),
         defineTool({
           name: 'companai_send_message',
           description: 'Send your answer to the colleague (or a message to anyone you can reach on the topology).',

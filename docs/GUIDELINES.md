@@ -22,6 +22,13 @@ history is kept, retirement keeps the records and clears `current`.
   `companai_propose_guideline_retirement`; the **chairman** jury gates; effect `retire_guideline`.
 - **Meetings** — accepted guideline deltas still append to `meeting-deltas` (a guideline like any other).
 
+## On-demand guidelines
+
+A guideline with `on_demand: true` in its front matter is **not** injected by scope. Every step and reply prompt lists
+the on-demand guidelines by id ("Guidelines available on demand") and every agent has `companai_read_guideline` to
+read one in full when the situation calls for it. `message-types` is the first: which message kind to use, when the
+addressee is scheduled, and what belongs in an artefact or a meeting instead.
+
 ## Where they go
 
 `Specialists.guidelinesFor({ role, process_id, stage_id, explicit })` selects the active guidelines that apply plus
@@ -41,6 +48,7 @@ prompt renders each as `### Title (id vX.Y.Z)` under "Company guidelines (bindin
 | collaboration-messaging | all | own step first, workers for narrow tasks, topology |
 | memory-hygiene | reflection, memory-review | what deserves a memory |
 | artefact-standards | all | what an artefact is |
+| message-types | on demand | which message kind to use, and what is not a message |
 
 Console: Processes → Guidelines (list, scope, references), a guideline page with versions and diffs, "Propose a
 guideline" / "Propose an update" / "Retire" start the processes. API: `guidelines.list|get|diff|request_change|retire|set`.

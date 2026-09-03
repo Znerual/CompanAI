@@ -27,6 +27,8 @@ export const Guideline = z.object({
   body_md: z.string(),
   applies_to: GuidelineAppliesTo.default(() => ({ roles: [], processes: [], stages: [] })),
   tags: z.array(z.string()).default([]),
+  /** Not injected into prompts by scope; listed as readable on demand (companai_read_guideline). */
+  on_demand: z.boolean().default(false),
   /** The version currently in force for this guideline id. */
   current: z.boolean(),
   status: z.enum(['active', 'retired']).default('active'),
@@ -47,6 +49,7 @@ export function guidelineContentHash(g: Pick<Guideline, 'guideline_id' | 'versio
 
 /** Does a guideline apply to this role / process / stage? Empty lists mean "all". */
 export function guidelineApplies(g: Guideline, ctx: { role?: string; process_id?: string; stage_id?: string }): boolean {
+  if (g.on_demand) return false
   const a = g.applies_to
   if (a.roles.length && (!ctx.role || !a.roles.includes(ctx.role))) return false
   if (a.processes.length && (!ctx.process_id || !a.processes.includes(ctx.process_id))) return false
@@ -55,7 +58,7 @@ export function guidelineApplies(g: Guideline, ctx: { role?: string; process_id?
 }
 
 /** Parse a `guidelines/*.md` file: YAML-ish front matter (id, version, title, applies_to, tags) + markdown body. */
-export function parseGuidelineFile(text: string, fallbackId: string): { guideline_id: string; version: string; title: string; body_md: string; applies_to: GuidelineAppliesTo; tags: string[] } {
+export function parseGuidelineFile(text: string, fallbackId: string): { guideline_id: string; version: string; title: string; body_md: string; applies_to: GuidelineAppliesTo; tags: string[]; on_demand: boolean } {
   const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(text)
   const meta: Record<string, unknown> = {}
   let body = text
@@ -78,6 +81,7 @@ export function parseGuidelineFile(text: string, fallbackId: string): { guidelin
     title, body_md: body.trim(),
     applies_to: { roles: arr('roles'), processes: arr('processes'), stages: arr('stages') },
     tags: arr('tags'),
+    on_demand: meta.on_demand === 'true' || meta.on_demand === 'yes',
   }
 }
 

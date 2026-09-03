@@ -32,12 +32,12 @@ export class GuidelineEngine {
   }
 
   /** Store a version and make it current (previous current is kept as history). */
-  put(input: { guideline_id: string; version: string; title: string; body_md: string; applies_to: Guideline['applies_to']; tags?: string[]; source: Guideline['source']; created_by: string; change_summary: string; run_id?: string; source_path?: string }): Guideline {
+  put(input: { guideline_id: string; version: string; title: string; body_md: string; applies_to: Guideline['applies_to']; tags?: string[]; on_demand?: boolean; source: Guideline['source']; created_by: string; change_summary: string; run_id?: string; source_path?: string }): Guideline {
     const prev = this.current(input.guideline_id)
     if (prev && compareSemver(input.version, prev.version) <= 0) throw new ProcessError(`guideline ${input.guideline_id} version ${input.version} must be higher than ${prev.version}`, 'BAD_REQUEST')
     const applies = GuidelineAppliesTo.parse(input.applies_to)
     const g: Guideline = {
-      id: guidelineRecordId(input.guideline_id, input.version), guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies, tags: input.tags ?? [],
+      id: guidelineRecordId(input.guideline_id, input.version), guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies, tags: input.tags ?? [], on_demand: input.on_demand ?? prev?.on_demand ?? false,
       current: true, status: 'active', source: input.source, change_summary: input.change_summary, created_by: input.created_by, created_at: Date.now(),
       content_hash: guidelineContentHash({ guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies }),
       ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.source_path ? { source_path: input.source_path } : {}),
@@ -83,6 +83,23 @@ export class GuidelineEngine {
     return this.active().filter(g => explicit.has(g.guideline_id) || guidelineApplies(g, ctx))
   }
   render(gs: Guideline[]): { name: string; text: string }[] { return gs.map(g => ({ name: `${g.title} (${g.guideline_id} v${g.version})`, text: renderGuideline(g) })) }
+  /** Guidelines agents read only when they need them (listed in every prompt, fetched with companai_read_guideline). */
+  onDemand(): Guideline[] { return this.active().filter(g => g.on_demand) }
+  onDemandNote(): string {
+    const gs = this.onDemand()
+    return gs.length ? `Read on demand with companai_read_guideline when the situation calls for it: ${gs.map(g => `\`${g.guideline_id}\` (${g.title})`).join(', ')}.` : ''
+  }
+  /** Generic read tool for every step and reply agent. */
+  readTool(): ToolDefinition {
+    const self = this
+    return defineTool({
+      name: 'companai_read_guideline',
+      description: 'Read a company guideline in full (e.g. message-types before messaging a colleague when unsure which kind to use).',
+      parameters: { guideline_id: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) { const g = self.current(args.guideline_id); return g ? renderGuideline(g, 20000) : `guideline ${args.guideline_id} not found; existing: ${self.active().map(x => x.guideline_id).join(', ')}` },
+    })
+  }
   /** Hash of the active set (persona snapshots reference it). */
   hash(): string { return sha256(this.active().map(g => g.content_hash).join('|')).slice(0, 12) }
 
@@ -112,13 +129,6 @@ export class GuidelineEngine {
     const self = this
     return [
       defineTool({
-        name: 'companai_read_guideline',
-        description: 'Read the current version of a guideline (title, version, where it applies, text).',
-        parameters: { guideline_id: { type: 'string', required: true } },
-        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) { const g = self.current(args.guideline_id); return g ? `${renderGuideline(g, 20000)}\n\napplies_to: ${JSON.stringify(g.applies_to)}\nreferenced by: ${self.references(g.guideline_id).map(r => r.process_id + (r.stage_id ? '/' + r.stage_id : '')).join(', ') || 'no process'}` : `guideline ${args.guideline_id} not found; existing: ${self.active().map(x => x.guideline_id).join(', ')}` },
-      }),
-      defineTool({
         name: 'companai_propose_guideline',
         description: 'Submit the complete guideline version this run proposes (stored when the gate approves). Keep it short and scoped: empty roles/processes/stages mean "applies to all".',
         parameters: {
@@ -126,6 +136,7 @@ export class GuidelineEngine {
           title: { type: 'string', required: true }, body_md: { type: 'string', required: true },
           roles: { type: 'array', items: { type: 'string' } }, processes: { type: 'array', items: { type: 'string' } }, stages: { type: 'array', items: { type: 'string' } },
           change_summary: { type: 'string', required: true },
+          on_demand: { type: 'boolean', description: 'true = not injected by scope; agents read it with companai_read_guideline when needed' },
         },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
@@ -135,7 +146,7 @@ export class GuidelineEngine {
           if (cur && compareSemver(args.version, cur.version) <= 0) return `not accepted: version must be higher than the current ${cur.version}`
           const target = run.run_context.guideline_id as string | null | undefined
           if (target && target !== args.guideline_id) return `not accepted: this run changes ${target}`
-          const proposed = { guideline_id: args.guideline_id, version: args.version, title: args.title, body_md: args.body_md, applies_to: { roles: args.roles ?? [], processes: args.processes ?? [], stages: args.stages ?? [] }, change_summary: args.change_summary, by: actor }
+          const proposed = { guideline_id: args.guideline_id, version: args.version, title: args.title, body_md: args.body_md, applies_to: { roles: args.roles ?? [], processes: args.processes ?? [], stages: args.stages ?? [] }, change_summary: args.change_summary, on_demand: Boolean(args.on_demand), by: actor }
           self.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, proposed_guideline: proposed } }))
           self.core.record('guideline/proposed', actor, { run_id: run.id, guideline_id: args.guideline_id, version: args.version, title: args.title, applies_to: proposed.applies_to, change_summary: args.change_summary, chars: args.body_md.length }, { kind: 'run', id: run.id })
           return `guideline ${args.guideline_id}@${args.version} recorded; it becomes current when the gate approves`
@@ -156,7 +167,7 @@ export class GuidelineEngine {
   }
 
   applyGuidelineEffect = (run: ProcessRun, decidedBy: string): void => {
-    const p = run.run_context.proposed_guideline as { guideline_id: string; version: string; title: string; body_md: string; applies_to: Guideline['applies_to']; change_summary: string; by: string } | undefined
+    const p = run.run_context.proposed_guideline as { guideline_id: string; version: string; title: string; body_md: string; applies_to: Guideline['applies_to']; change_summary: string; on_demand?: boolean; by: string } | undefined
     if (!p) throw new ProcessError(`run ${run.id} approved without a proposed guideline (call companai_propose_guideline)`, 'BAD_STATE')
     this.put({ ...p, source: 'process', created_by: p.by, change_summary: `${p.change_summary} (approved by ${decidedBy})`, run_id: run.id })
   }
