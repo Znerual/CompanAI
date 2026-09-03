@@ -1,0 +1,112 @@
+import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  parseProcessYaml, parseProcess, ProcessValidationError, renderManagementCard, renderProcessOverview, nextStageId,
+  evaluatePolicy, synthesizeVotes, violatesAuthorReviewer, isAuthorizedDecider, deltaDiff, renderAbstract,
+  computeAuditHash, verifyAuditChain, type AuditEvent,
+  lexicalEmbedding, cosine, detectTemplate, extractMarkedDeltas, buildPersonaPrompt, costUsd, DEFAULT_PRICING, canonicalJson,
+} from '../src/index.ts'
+
+const root = resolve(import.meta.dirname, '../../..')
+
+describe('process DSL', () => {
+  it('parses the canonical research-to-product process', () => {
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/research-to-product.yaml'), 'utf8'))
+    expect(proc.id).toBe('research-to-product')
+    expect(proc.stages.map(s => s.id)).toEqual(['ideation', 'validation', 'prototyping', 'exploitation', 'publication'])
+    for (const s of proc.stages) {
+      expect(s.metadata.description.length).toBeGreaterThan(5)
+      expect(s.metadata.key_questions.length).toBeGreaterThan(0)
+      expect(renderManagementCard(s)).toContain(s.display_name)
+    }
+    expect(renderProcessOverview(proc)).toContain('## Stages')
+    expect(nextStageId(proc, 'publication')).toBeUndefined()
+    expect(nextStageId(proc, 'ideation')).toBe('validation')
+  })
+  it('parses the linked follow-up process with gate requirements', () => {
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/qwen-eval-followup.yaml'), 'utf8'))
+    const req = proc.stages[0]!.gate.requires
+    expect(req.map(r => r.id)).toEqual(['prior-evidence-spec', 'prior-knowledge-search'])
+    expect(req[0]!.blocking).toBe(true)
+    expect(req[1]!.blocking).toBe(false)
+  })
+  it('fails loud on missing metadata / duplicate ids', () => {
+    expect(() => parseProcess({ id: 'x', display_name: 'X', stages: [{ id: 's', display_name: 'S', owner: 'scientific', metadata: {} }] })).toThrow(ProcessValidationError)
+    expect(() => parseProcess({ id: 'x', display_name: 'X', stages: [
+      { id: 's', display_name: 'S', owner: 'scientific', metadata: { description: 'd' } },
+      { id: 's', display_name: 'S2', owner: 'scientific', metadata: { description: 'd' } },
+    ] })).toThrow(/duplicate stage ids/)
+    expect(() => parseProcess({ id: 'Bad Id', display_name: 'X', stages: [{ id: 's', display_name: 'S', owner: 'scientific', metadata: { description: 'd' } }] })).toThrow(/slug/)
+  })
+})
+
+describe('decision policy + jury', () => {
+  it('auto-approves only low-risk confident non-management gates', () => {
+    expect(evaluatePolicy({ risk: 'low', confidence: 0.95, gate_type: 'peer_review' }).action).toBe('auto_approve')
+    expect(evaluatePolicy({ risk: 'low', confidence: 0.95, gate_type: 'management' }).action).toBe('needs_review')
+    expect(evaluatePolicy({ risk: 'medium', confidence: 0.95, gate_type: 'peer_review' }).action).toBe('needs_review')
+  })
+  it('synthesizes votes with budget veto', () => {
+    const s = synthesizeVotes([
+      { vote: 'approve', rationale: 'ok', role: 'scientific', missing: [] },
+      { vote: 'approve', rationale: 'ok', role: 'engineering', missing: [] },
+      { vote: 'reject', rationale: 'too expensive', role: 'budget', missing: [] },
+    ])
+    expect(s.recommendation).toBe('needs_discussion')
+    expect(s.budget_veto).toBe(true)
+    expect(synthesizeVotes([{ vote: 'approve', rationale: '', role: 'a', missing: [] }, { vote: 'abstain', rationale: '', role: 'b', missing: [] }]).recommendation).toBe('approve')
+  })
+  it('enforces author ≠ reviewer and decider authorization', () => {
+    expect(violatesAuthorReviewer('scientific', 'scientific')).toBe(true)
+    expect(violatesAuthorReviewer('scientific', 'scientific:p:dr-aris')).toBe(true)
+    expect(violatesAuthorReviewer('scientific:p:dr-aris', 'scientific:p:dr-chen')).toBe(false)
+    expect(violatesAuthorReviewer('scientific', 'chairman')).toBe(false)
+    expect(isAuthorizedDecider('budget', { type: 'budget_check', reviewers: ['budget'] })).toBe(true)
+    expect(isAuthorizedDecider('engineering', { type: 'budget_check', reviewers: ['budget'] })).toBe(false)
+    expect(isAuthorizedDecider('human:alice', { type: 'chairman', reviewers: [] })).toBe(true)
+  })
+  it('computes deltas and abstracts', () => {
+    const d = deltaDiff({ a: 1, b: 2 }, { a: 1, b: 3, c: 4 })
+    expect(d.map(x => x.op).sort()).toEqual(['add', 'replace'])
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/research-to-product.yaml'), 'utf8'))
+    expect(renderAbstract(proc, proc.stages[0]!, 'go', ['Canvas'], false)).toContain('Ideation')
+  })
+})
+
+describe('audit chain', () => {
+  it('verifies and detects tamper', () => {
+    const events: AuditEvent[] = []
+    let prev = ''
+    for (let i = 0; i < 3; i++) {
+      const base = { seq: i + 1, ts: 1000 + i, type: 't', actor: 'a', payload: { i }, prev_hash: prev }
+      const hash = computeAuditHash(base)
+      events.push({ ...base, hash })
+      prev = hash
+    }
+    expect(verifyAuditChain(events).ok).toBe(true)
+    events[1]!.payload = { i: 99 }
+    expect(verifyAuditChain(events).ok).toBe(false)
+    expect(canonicalJson({ b: 1, a: [2, { d: 1, c: 2 }] })).toBe('{"a":[2,{"c":2,"d":1}],"b":1}')
+  })
+})
+
+describe('misc', () => {
+  it('lexical embeddings rank related text higher', () => {
+    const q = lexicalEmbedding('qwen benchmark results on MMLU')
+    const a = lexicalEmbedding('The Qwen benchmark on MMLU shows a 12% lift')
+    const b = lexicalEmbedding('Quarterly pricing strategy for enterprise customers')
+    expect(cosine(q, a)).toBeGreaterThan(cosine(q, b))
+  })
+  it('meeting helpers', () => {
+    expect(detectTemplate('Review validation evidence spec — should we tighten metrics?')).toBe('research')
+    expect(detectTemplate('anything template: market')).toBe('market')
+    expect(extractMarkedDeltas('GUIDELINE: Every evidence spec must include a negative case.\nACTION: update checklist now').map(d => d.kind)).toEqual(['guideline', 'action'])
+  })
+  it('persona prompt + cost', () => {
+    const p = buildPersonaPrompt({ role: { role: 'scientific', display_name: 'Sci', persona_md: 'Cite or it did not happen.', tools: [] }, guidelines: [{ name: 'mission.md', text: 'Be good.' }], instance: { display_name: 'Dr Aris', character_id: 'dr-aris', seniority: 3, project_id: 'p' } })
+    expect(p).toContain('Dr Aris')
+    expect(p).toContain('mission.md')
+    expect(costUsd(DEFAULT_PRICING, 'x', 'y', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.0035)
+  })
+})

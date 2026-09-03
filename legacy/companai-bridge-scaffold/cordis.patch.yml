@@ -1,0 +1,16 @@
+# Harness patch — mount CompanAI bridge over any base-backed profile.
+# Usage:
+#   DSH_HOME=/path/to/isolated/dsh_home  # or default ~/.dsh
+#   dsh --profile web --patch /home/ruzickal/Code/Privat/CompanAI/packages/companai-bridge/cordis.patch.yml "hello"
+# Or create a dedicated profile (see harness-profile/package.json).
+#
+# This patch inserts the bridge after dsh-base. The bridge's `apiBase` points to the
+# running FastAPI backend (default http://localhost:8000). Override via env:
+#   COMPANAI_API_BASE=http://localhost:8000 dsh --profile companai ...
+
+- insert:
+    - id: companai-bridge
+      name: '/home/ruzickal/Code/Privat/CompanAI/packages/companai-bridge/src/index.ts'
+      config:
+        apiBase: !!js process.env.COMPANAI_API_BASE || 'http://localhost:8000'
+        timeoutMs: 15000

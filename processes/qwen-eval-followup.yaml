@@ -1,0 +1,121 @@
+# Follow-up process that links to prior discovery — illustrates Q3 cross-process edge + Q8 example.
+# Discovery (research-to-product ideation+validation) produces artefacts that this process consumes.
+
+id: qwen-eval-followup
+version: 1.0.0
+display_name: "Qwen Follow-up — Prototype Validation (linked)"
+mission: "Validate Qwen 3.5 35B follow-up hypotheses using artefacts from the discovery run."
+owners: ["scientific", "engineering"]
+tags: ["qwen", "followup", "linked"]
+project_id: qwen-eval
+depends_on: ["research-to-product"]
+description: |
+  Second chain in the discovery→prototype dag. Reuses validation artefacts from the
+  prior process; its first gate blocks until prior discovery's validation spec exists.
+global_context: |
+  We only prototype what prior discovery validated. This follow-up must cite the prior
+  evidence spec — not invent new metrics.
+
+stages:
+  - id: prior-review
+    display_name: "🔍 Prior Work & Discovery Review"
+    owner: scientific
+    metadata:
+      description: "Review prior discovery artefacts (evidence spec, problem canvas) and synthesize what to reuse."
+      purpose: "Guarantees that we build on validated evidence, not duplicated. Vector search is secondary; primary is the explicit process link."
+      comments: |
+        Management: inspect the **Prior artefact table** — it lists artefacts pulled from the linked discovery run (`research-to-product` validation stage).
+        If that prior run's artefacts are missing (first project), the gate is advisory — process may still proceed but must note “no prior work” in the review artefact.
+        For later runs, the artefact requirement is blocking.
+      key_questions:
+        - "Which artefacts from the prior discovery are reused vs discarded?"
+        - "What new hypotheses depend on prior evidence vs are greenfield?"
+      expected_artefacts:
+        - "markdown: Prior review memo"
+        - "table: Reused artefact map"
+      inputs:
+        - "Prior process research-to-product / stage validation / artefact: Evidence spec"
+      outputs:
+        - "Prior review memo"
+      risks:
+        - "Over-relying on prior validation that was under-powered"
+      links: []
+      checklist:
+        - "Prior artefacts cited by id (hash), not vague 'previous report'"
+        - "Reuse rationale 1 sentence per reused artefact"
+      budget_hint: "tiny — vector search + markdown"
+      owner_notes: "Use gate.requires to enforce artefact link — cross_project edge is explicit."
+    gate:
+      type: peer_review
+      reviewers: ["scientific:qwen-eval:dr-aris-2"]
+      sla_seconds: 3600
+      escalation: escalate
+      jury: []
+      require_artefact: true
+      confidence_threshold: 0.80
+      requires:
+        - id: prior-evidence-spec
+          kind: artefact
+          description: "Evidence spec artefact from research-to-product / validation must exist (blocking after first project)"
+          blocking: true
+          process_id: research-to-product
+          stage_id: validation
+          artefact_kind: markdown
+        - id: prior-knowledge-search
+          kind: knowledge
+          description: "At least one prior finding about Qwen benchmarks in shared memory"
+          blocking: false
+          query: "qwen benchmark"
+          min_hits: 1
+    steps:
+      - id: pull_prior
+        name: "Pull prior discovery artefacts"
+        description: "List artefacts from linked process via ArtefactStore and copy relevant sections."
+        uses: "tool:knowledge_search"
+        agent_role: scientific
+      - id: write_memo
+        name: "Write prior review memo"
+        description: "Memo stating reuse decisions + new hypotheses."
+        uses: "tool:evidence_assess"
+        agent_role: scientific
+
+  - id: focused-prototype
+    display_name: "🛠️ Focused Prototype"
+    owner: engineering
+    metadata:
+      description: "Implement focused slice of the follow-up hypothesis, benchmark against prior baseline."
+      purpose: "Minimal build that directly tests whether follow-up improves on prior prototype."
+      comments: |
+        Management: check that benchmark compares against the prior run's artefact hash, not a new ad-hoc baseline.
+      key_questions:
+        - "Does the new slice move the metric that prior validation declared primary?"
+      expected_artefacts:
+        - "table: Delta benchmark vs prior"
+        - "image: Delta chart"
+      inputs:
+        - "Prior review memo"
+      outputs:
+        - "Delta benchmark"
+      risks:
+        - "Follow-up overfits to prior dataset"
+      links: []
+      checklist:
+        - "Prior baseline hash cited"
+      budget_hint: "moderate — one prototype + chart"
+    gate:
+      type: budget_check
+      reviewers: ["budget"]
+      sla_seconds: 3600
+      escalation: escalate
+      jury: []
+      require_artefact: true
+      confidence_threshold: 0.85
+    steps:
+      - id: build
+        name: "Build focused slice"
+        uses: "tool:sandbox"
+        agent_role: engineering
+      - id: bench
+        name: "Benchmark vs prior"
+        uses: "tool:benchmark"
+        agent_role: engineering

@@ -1,0 +1,196 @@
+/**
+ * Specialists — role doctrine (specialists_configs/<role>.md + guidelines/*.md) and persona instances
+ * (role × project × character) with layered memory (instance → project → role shared pool → global).
+ */
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import YAML from 'yaml'
+import {
+  buildPersonaPrompt, guidelineHash, newId, parseActorRef, personaId, personaVersion, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
+} from '@companai/domain'
+import type { CompanaiStore, KnowledgeItem, KnowledgeHit } from '@companai/store'
+import type { Embeddings } from './embeddings.ts'
+import type { ModelRoute } from './config.ts'
+
+/** Harness global tool names (dsh-base): web_search, web_fetch, read, write, edit, glob, grep, bash, str_replace_editor, todo_write, skill. */
+const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
+  scientific: ['web_search', 'web_fetch', 'read', 'grep', 'glob'],
+  engineering: ['bash', 'read', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search'],
+  business: ['web_search', 'web_fetch', 'read'],
+  budget: ['read'],
+  management: ['read'],
+  chairman: [],
+  research: ['web_search', 'web_fetch', 'read', 'grep', 'glob'],
+  general: ['web_search', 'web_fetch', 'read', 'grep', 'glob'],
+}
+
+const DISPLAY_NAMES: Record<string, string> = {
+  scientific: 'Scientific & Research Lead', engineering: 'Engineering & Implementation Lead', business: 'Business & Exploitation Lead',
+  budget: 'Budget & Resource Controller', management: 'Management Council', chairman: 'Chairman', research: 'Research Assistant', general: 'Generalist',
+}
+
+/** `specialists_configs/<role>.md` may start with YAML front matter: display_name, tools, provider, model. */
+function parseRoleFile(role: string, text: string): RoleSpec {
+  let body = text
+  let meta: Record<string, unknown> = {}
+  const fm = /^---\n([\s\S]*?)\n---\n?/.exec(text)
+  if (fm) { meta = (YAML.parse(fm[1]!) as Record<string, unknown>) ?? {}; body = text.slice(fm[0].length) }
+  const tools = Array.isArray(meta.tools) ? (meta.tools as string[]) : DEFAULT_ROLE_TOOLS[role] ?? []
+  return {
+    role,
+    display_name: typeof meta.display_name === 'string' ? meta.display_name : DISPLAY_NAMES[role] ?? role,
+    persona_md: body.trim(),
+    tools,
+    ...(typeof meta.provider === 'string' ? { provider: meta.provider } : {}),
+    ...(typeof meta.model === 'string' ? { model: meta.model } : {}),
+  }
+}
+
+export interface RecallResult { instance: KnowledgeHit[]; project: KnowledgeHit[]; shared: KnowledgeHit[]; global: KnowledgeHit[] }
+
+export class Specialists {
+  private roles = new Map<string, RoleSpec>()
+  private guidelines: { name: string; text: string }[] = []
+  private gHash = ''
+
+  constructor(private readonly store: CompanaiStore, private readonly embeddings: Embeddings, private readonly dirs: { specialistsDir: string; guidelinesDir: string }) {
+    this.reload()
+  }
+
+  /** Re-read role files + guidelines (called after meeting deltas are applied). */
+  reload(): { roles: string[]; guidelines: string[] } {
+    this.roles.clear()
+    if (existsSync(this.dirs.specialistsDir)) {
+      for (const f of readdirSync(this.dirs.specialistsDir).filter(f => f.endsWith('.md')).sort()) {
+        const role = basename(f, '.md')
+        this.roles.set(role, parseRoleFile(role, readFileSync(join(this.dirs.specialistsDir, f), 'utf8')))
+      }
+    }
+    for (const role of Object.keys(DEFAULT_ROLE_TOOLS)) {
+      if (!this.roles.has(role)) this.roles.set(role, { role, display_name: DISPLAY_NAMES[role] ?? role, persona_md: `You are the ${DISPLAY_NAMES[role] ?? role}. Be rigorous, auditable and concise.`, tools: DEFAULT_ROLE_TOOLS[role] ?? [] })
+    }
+    this.guidelines = existsSync(this.dirs.guidelinesDir)
+      ? readdirSync(this.dirs.guidelinesDir).filter(f => f.endsWith('.md')).sort().map(f => ({ name: f, text: readFileSync(join(this.dirs.guidelinesDir, f), 'utf8') }))
+      : []
+    this.gHash = guidelineHash(this.guidelines)
+    return { roles: [...this.roles.keys()], guidelines: this.guidelines.map(g => g.name) }
+  }
+
+  listRoles(): RoleSpec[] { return [...this.roles.values()] }
+  role(role: string): RoleSpec {
+    const r = this.roles.get(role)
+    if (!r) throw new Error(`Unknown role ${role}. Known: ${[...this.roles.keys()].join(', ')}`)
+    return r
+  }
+  guidelineFiles(): { name: string; text: string }[] { return this.guidelines }
+  guidelineHash(): string { return this.gHash }
+
+  // -- projects / instances --------------------------------------------------------
+  createProject(input: { id: string; display_name: string; description?: string; process_ids?: string[]; created_by?: string }): Project {
+    if (this.store.projects.has(input.id)) throw new Error(`Project ${input.id} already exists`)
+    return this.store.projects.put({ id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), process_ids: input.process_ids ?? [], created_by: input.created_by ?? 'human', created_at: Date.now() })
+  }
+  ensureProject(id: string): Project {
+    return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, process_ids: [], created_by: 'system', created_at: Date.now() })
+  }
+
+  createInstance(input: { role: string; project_id: string; character_id: string; display_name?: string; seniority?: number; character_md?: string; provider?: string; model?: string; created_by?: string }): PersonaInstance {
+    const role = this.role(input.role)
+    this.ensureProject(input.project_id)
+    const id = personaId(input.role, input.project_id, input.character_id)
+    if (this.store.personas.has(id)) throw new Error(`Persona ${id} already exists (character_id must be unique per role × project)`)
+    const text = buildPersonaPrompt({ role, guidelines: this.guidelines })
+    return this.store.personas.put({
+      id, role: input.role, project_id: input.project_id, character_id: input.character_id,
+      display_name: input.display_name ?? input.character_id, seniority: input.seniority ?? 1,
+      persona_version: personaVersion(input.role, text, this.gHash, input.model), guideline_hash: this.gHash,
+      ...(input.provider ? { provider: input.provider } : {}), ...(input.model ? { model: input.model } : {}),
+      ...(input.character_md ? { character_md: input.character_md } : {}),
+      memory_count: 0, created_by: input.created_by ?? 'human', created_at: Date.now(),
+    })
+  }
+
+  getInstance(id: string): PersonaInstance | undefined { return this.store.personas.get(id) }
+  listInstances(filter: { project_id?: string; role?: string } = {}): PersonaInstance[] {
+    return this.store.personas.list(filter).sort((a, b) => b.seniority - a.seniority || a.character_id.localeCompare(b.character_id))
+  }
+  peers(instanceId: string): PersonaInstance[] {
+    const inst = this.store.personas.require(instanceId)
+    return this.listInstances({ project_id: inst.project_id }).filter(p => p.id !== instanceId)
+  }
+
+  /**
+   * Resolve an actor reference to a concrete acting persona:
+   * instance id → that instance; bare role + project → most senior instance of that role in the project
+   * (auto-created as `<role>:<project>:default` when none exists); bare role without project → role-level actor.
+   */
+  resolveActor(ref: string, projectId?: string): { actor: string; role: RoleSpec; instance?: PersonaInstance } {
+    const parsed = parseActorRef(ref)
+    if (parsed.kind === 'instance') {
+      const inst = this.store.personas.get(ref) ?? this.createInstance({ role: parsed.role, project_id: parsed.project_id!, character_id: parsed.character_id!, created_by: 'system' })
+      return { actor: inst.id, role: this.role(inst.role), instance: inst }
+    }
+    const role = this.role(parsed.role)
+    if (projectId) {
+      const inst = this.listInstances({ project_id: projectId, role: role.role })[0]
+        ?? this.createInstance({ role: role.role, project_id: projectId, character_id: 'default', display_name: role.display_name, created_by: 'system' })
+      return { actor: inst.id, role, instance: inst }
+    }
+    return { actor: role.role, role }
+  }
+
+  routeFor(actor: { role: RoleSpec; instance?: PersonaInstance }, fallback: ModelRoute): ModelRoute {
+    const provider = actor.instance?.provider ?? actor.role.provider
+    const model = actor.instance?.model ?? actor.role.model
+    return provider && model ? { provider, model } : fallback
+  }
+
+  /** Full system persona for an actor plus situational sections. */
+  prompt(actor: { role: RoleSpec; instance?: PersonaInstance }, extra: PromptParts['extra'] = [], brevity?: string): string {
+    return buildPersonaPrompt({ role: actor.role, guidelines: this.guidelines, ...(actor.instance ? { instance: actor.instance } : {}), extra, ...(brevity ? { brevity } : {}) })
+  }
+
+  // -- memory ---------------------------------------------------------------------
+  async remember(instanceId: string, input: { title: string; content: string; kind?: string; tags?: string[]; scope?: 'instance' | 'project'; source_artefact_id?: string; run_id?: string; process_id?: string; stage_id?: string }): Promise<KnowledgeItem> {
+    const inst = this.store.personas.require(instanceId)
+    const scope = input.scope ?? 'instance'
+    const item: KnowledgeItem = {
+      id: newId('know'), title: input.title, content: input.content, kind: input.kind ?? 'finding', scope,
+      ...(scope === 'instance' ? { owner: instanceId } : {}), project_id: inst.project_id,
+      ...(input.process_id ? { process_id: input.process_id } : {}), ...(input.stage_id ? { stage_id: input.stage_id } : {}), ...(input.run_id ? { run_id: input.run_id } : {}),
+      ...(input.source_artefact_id ? { source_artefact_id: input.source_artefact_id } : {}),
+      created_by: instanceId, tags: input.tags ?? [], created_at: Date.now(),
+    }
+    this.store.knowledge.put(item, await this.embeddings.embed(`${item.title}\n${item.content}`))
+    this.store.personas.update(instanceId, p => ({ ...p, memory_count: p.memory_count + 1 }))
+    return item
+  }
+
+  async recall(instanceId: string, query: string, topK = 5): Promise<RecallResult> {
+    const inst = this.store.personas.require(instanceId)
+    const q = await this.embeddings.embed(query)
+    const instance = this.store.knowledge.search(q, { scopes: [{ scope: 'instance', owner: instanceId }] }, topK)
+    const project = this.store.knowledge.search(q, { scopes: [{ scope: 'project' }], project_id: inst.project_id }, topK)
+    const shared = this.store.knowledge.search(q, { scopes: [{ scope: 'shared', owner: inst.role }] }, topK)
+    const global = this.store.knowledge.search(q, { scopes: [{ scope: 'global' }] }, topK)
+    return { instance, project, shared, global }
+  }
+
+  /** Promote an instance memory into the role's shared pool (management-gated by the caller). */
+  async promote(knowledgeId: string, promotedBy: string): Promise<KnowledgeItem> {
+    const src = this.store.knowledge.get(knowledgeId)
+    if (!src) throw new Error(`knowledge ${knowledgeId} not found`)
+    const owner = src.owner ? parseActorRef(src.owner).role : src.created_by.split(':')[0]!
+    const item: KnowledgeItem = { ...src, id: newId('know'), scope: 'shared', owner, tags: [...src.tags, `promoted_by:${promotedBy}`, `source:${src.id}`], created_at: Date.now() }
+    this.store.knowledge.put(item, await this.embeddings.embed(`${item.title}\n${item.content}`))
+    return item
+  }
+
+  renderRecall(r: RecallResult, maxChars = 3000): string {
+    const lines: string[] = []
+    const push = (label: string, hits: KnowledgeHit[]) => { for (const h of hits) if (h.score > 0.05) lines.push(`- [${label}] **${h.item.title}** (score ${h.score.toFixed(2)}): ${h.item.content.slice(0, 300).replace(/\s+/g, ' ')}`) }
+    push('mine', r.instance); push('project', r.project); push('shared', r.shared); push('global', r.global)
+    if (!lines.length) return ''
+    return lines.join('\n').slice(0, maxChars)
+  }
+}

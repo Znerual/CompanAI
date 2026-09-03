@@ -1,0 +1,82 @@
+/** Artefacts — human-readable outputs with full provenance. The only way findings enter the system. */
+import { z } from 'zod'
+import { shortHash } from './ids.ts'
+
+export const ArtefactKind = z.enum(['text', 'markdown', 'html', 'image', 'table', 'mermaid', 'json', 'video', 'diff'])
+export type ArtefactKind = z.infer<typeof ArtefactKind>
+
+export const ParticipantSnapshot = z.object({
+  instance_id: z.string(),
+  role: z.string(),
+  project_id: z.string().optional(),
+  character_id: z.string().optional(),
+  display_name: z.string().optional(),
+  persona_version: z.string().optional(),
+  guideline_hash: z.string().optional(),
+  seniority: z.number().optional(),
+  model: z.string().optional(),
+  provider: z.string().optional(),
+  /** Harness session id if this participant acted through an agent session. */
+  session_id: z.string().optional(),
+  contribution: z.string().optional(),
+})
+export type ParticipantSnapshot = z.infer<typeof ParticipantSnapshot>
+
+export const Artefact = z.object({
+  id: z.string(),
+  process_id: z.string(),
+  process_version: z.string().optional(),
+  stage_id: z.string(),
+  step_id: z.string().optional(),
+  run_id: z.string().optional(),
+  meeting_id: z.string().optional(),
+  project_id: z.string().optional(),
+  kind: ArtefactKind,
+  title: z.string(),
+  content: z.string(),
+  content_hash: z.string(),
+  created_by: z.string(),
+  /** Harness session id of the producing agent — replay the exact prompt from the session log. */
+  agent_session_id: z.string().optional(),
+  participants: z.array(ParticipantSnapshot).default([]),
+  lineage: z.array(z.string()).default([]),
+  cost_usd: z.number().optional(),
+  tags: z.array(z.string()).default([]),
+  file_path: z.string().optional(),
+  created_at: z.number(),
+})
+export type Artefact = z.infer<typeof Artefact>
+
+export function artefactContentHash(content: string): string {
+  return shortHash(content, 16)
+}
+
+export const ARTEFACT_EXT: Record<ArtefactKind, string> = {
+  text: 'txt', markdown: 'md', html: 'html', image: 'png.b64', table: 'md', mermaid: 'mmd', json: 'json', video: 'json', diff: 'diff',
+}
+
+export function artefactSlice(a: Artefact, max = 240): string {
+  const preview = a.content.slice(0, max).replace(/\s+/g, ' ')
+  const cost = a.cost_usd !== undefined ? ` $${a.cost_usd.toFixed(4)}` : ''
+  return `[${a.kind}] ${a.title} by ${a.created_by}${cost} — ${preview}${a.content.length > max ? '…' : ''} (hash ${a.content_hash})`
+}
+
+/** Render the artefact bundle management reads at a gate. */
+export function renderArtefactPack(stageId: string, artefacts: Artefact[], maxArtefacts = 12, maxChars = 6000): string {
+  if (artefacts.length === 0) return '*No artefacts attached — the gate requires evidence before it can be proposed.*'
+  const lines = [`# Artefact pack — \`${stageId}\` (${artefacts.length} item${artefacts.length === 1 ? '' : 's'})`, '']
+  for (const a of artefacts.slice(0, maxArtefacts)) {
+    const who = a.participants.length ? a.participants.map(p => p.instance_id).join(', ') : a.created_by
+    lines.push(`## ${a.title} \`[${a.kind}]\` by \`${who}\`${a.process_version ? ` v${a.process_version}` : ''}${a.cost_usd !== undefined ? ` • $${a.cost_usd.toFixed(4)}` : ''}`)
+    lines.push(`*hash \`${a.content_hash}\` • lineage ${a.lineage.length ? a.lineage.join(', ') : 'root'}${a.agent_session_id ? ` • session \`${a.agent_session_id}\`` : ''}*`, '')
+    if (a.kind === 'image') lines.push(`*(image, ${a.content.length} bytes base64)*`)
+    else lines.push(a.content.length > maxChars ? `${a.content.slice(0, maxChars)}\n\n*… truncated (${a.content.length} chars total)*` : a.content)
+    lines.push('', '---', '')
+  }
+  if (artefacts.length > maxArtefacts) lines.push(`*… ${artefacts.length - maxArtefacts} more artefact(s) omitted from the pack*`)
+  return lines.join('\n')
+}
+
+export function tableMarkdown(headers: string[], rows: (string | number)[][]): string {
+  return [`| ${headers.join(' | ')} |`, `| ${headers.map(() => '---').join(' | ')} |`, ...rows.map(r => `| ${r.map(String).join(' | ')} |`)].join('\n')
+}

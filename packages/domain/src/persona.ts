@@ -1,0 +1,96 @@
+/** Specialists — roles (shared doctrine) and persona instances (role × project × character). */
+import { z } from 'zod'
+import { shortHash } from './ids.ts'
+
+export const Project = z.object({
+  id: z.string(),
+  display_name: z.string(),
+  description: z.string().optional(),
+  process_ids: z.array(z.string()).default([]),
+  created_by: z.string().default('human'),
+  created_at: z.number(),
+})
+export type Project = z.infer<typeof Project>
+
+export const RoleSpec = z.object({
+  role: z.string(),
+  display_name: z.string(),
+  /** Persona markdown (from specialists_configs/<role>.md). */
+  persona_md: z.string(),
+  /** Global tool names this role may use (subset of the harness tool registry). */
+  tools: z.array(z.string()).default([]),
+  /** Preferred model route for this role, else the runtime default. */
+  provider: z.string().optional(),
+  model: z.string().optional(),
+})
+export type RoleSpec = z.infer<typeof RoleSpec>
+
+export const PersonaInstance = z.object({
+  id: z.string(),
+  role: z.string(),
+  project_id: z.string(),
+  character_id: z.string(),
+  display_name: z.string(),
+  seniority: z.number().int().min(1).max(5).default(1),
+  persona_version: z.string(),
+  guideline_hash: z.string(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  /** Character-specific flavour appended to the role persona. */
+  character_md: z.string().optional(),
+  memory_count: z.number().int().default(0),
+  created_by: z.string().default('human'),
+  created_at: z.number(),
+})
+export type PersonaInstance = z.infer<typeof PersonaInstance>
+
+export function personaId(role: string, projectId: string, characterId: string): string {
+  return `${role}:${projectId}:${characterId}`
+}
+
+export function parseActorRef(ref: string): { role: string; project_id?: string; character_id?: string; kind: 'human' | 'role' | 'instance' } {
+  const parts = ref.split(':')
+  if (parts[0] === 'human') return { role: 'human', kind: 'human', ...(parts[1] ? { character_id: parts[1] } : {}) }
+  if (parts.length >= 3) return { role: parts[0]!, project_id: parts[1]!, character_id: parts.slice(2).join(':'), kind: 'instance' }
+  return { role: parts[0]!, kind: 'role' }
+}
+
+export function personaVersion(role: string, personaText: string, guidelineHash: string, model?: string): string {
+  return shortHash(`${role}|${personaText}|${guidelineHash}|${model ?? ''}`, 12)
+}
+
+export function guidelineHash(files: { name: string; text: string }[]): string {
+  return shortHash(files.map(f => `${f.name}\n${f.text}`).sort().join('\n---\n'), 12)
+}
+
+export interface PromptParts {
+  role: RoleSpec
+  guidelines: { name: string; text: string }[]
+  instance?: Pick<PersonaInstance, 'display_name' | 'character_md' | 'seniority' | 'project_id' | 'character_id'>
+  /** Extra situational sections (stage card, meeting agenda, memory recall). */
+  extra?: { title: string; text: string }[]
+  brevity?: string
+}
+
+const SENIORITY_LABEL: Record<number, string> = { 1: 'junior', 2: 'mid-level', 3: 'senior', 4: 'principal', 5: 'staff/head' }
+
+/** Assemble the persona system prompt: role doctrine → company guidelines → character → situational context. */
+export function buildPersonaPrompt(parts: PromptParts): string {
+  const out: string[] = [`# Role: ${parts.role.display_name} (\`${parts.role.role}\`)`, parts.role.persona_md.trim()]
+  if (parts.instance) {
+    const i = parts.instance
+    out.push(`## You are ${i.display_name} (\`${i.character_id}\`), ${SENIORITY_LABEL[i.seniority] ?? 'level ' + i.seniority} ${parts.role.display_name} on project \`${i.project_id}\`.`)
+    if (i.character_md) out.push(i.character_md.trim())
+  }
+  if (parts.guidelines.length) {
+    out.push('## Company guidelines (binding)')
+    for (const g of parts.guidelines) out.push(`### ${g.name}\n${g.text.trim().slice(0, 4000)}`)
+  }
+  out.push('## Operating rules',
+    '- Every claim cites an artefact (title or hash), a paper, or a measurement. Never invent citations.',
+    '- Findings enter the company only as artefacts published through the process tools. Text you do not publish is lost.',
+    '- Stay in role. If a question is outside your domain, say which role should answer.',
+    parts.brevity ?? '- Be precise and compact. Prefer tables and bullet lists over prose.')
+  for (const e of parts.extra ?? []) out.push(`## ${e.title}\n${e.text.trim()}`)
+  return out.join('\n\n')
+}

@@ -1,0 +1,157 @@
+# Processes — How to Author a Company Process
+
+Every company procedure is a YAML file in `processes/`. The engine is strict: it validates with zod (`@companai/domain`) and fails loud on missing metadata (see `D-003`). Files are loaded at start-up and on `processes.reload`; every `(id, version)` is kept, the latest is current.
+
+## Minimal template
+
+See `processes/template.yaml` — copy it:
+
+```bash
+cp processes/template.yaml processes/my_process.yaml
+```
+
+Then edit.
+
+## Required concepts
+
+### Process (`process`)
+
+```yaml
+id: my-process              # kebab-case, unique
+version: 1.0.0              # semver bump on breaking gate change
+display_name: "My Process"
+mission: "One-line why"
+owners: ["management"]
+tags: ["ops"]
+description: |               # longer narrative, goes into management overview
+global_context: |            # strategy blurb propagated to every stage's abstract
+stages: [...]
+```
+
+### Stage (`stage`)
+
+Order matters — engine walks sequentially. A stage is **tightly coupled internally** (steps may share sandbox files) but **loosely coupled globally** (only artefacts + abstract cross the gate).
+
+```yaml
+- id: stage_one              # kebab-case, unique within process
+  display_name: "Stage One"
+  owner: scientific          # scientific|engineering|business|budget|management|chairman
+  metadata:                  # ← every field here is rendered to management at gate
+    description: "What happens here."           # required, 1-3 sentences
+    purpose: "Why this stage exists."           # business/scientific rationale
+    comments: |                                # free-form markdown, caveats for management
+      Tip: check artefact X before approving.
+    key_questions:                              # management must answer these to approve
+      - "Is X true?"
+    expected_artefacts: ["markdown: Report", "table: Results"]
+    inputs: ["Problem canvas"]
+    outputs: ["Report"]
+    risks: ["Risk if threshold moved"]
+    links: ["guidelines/mission.md"]
+    checklist: ["Kill-criterion written"]       # grunt checklist, tick before proposing gate
+    budget_hint: "moderate — 5k tokens"
+    owner_notes: "Note to management from owner"
+    abstract_for_next_level: "Stage {stage} → {reason}."  # template for hierarchical propagation
+  gate:                       # controls exit — OQ-004 (management = inline block until correct level decides)
+    type: peer_review         # none|peer_review|budget_check|management|chairman
+    reviewers: ["scientific"] # role or persona instance role:project:character (author≠reviewer enforced)
+    sla_seconds: 3600         # after this, escalation fires
+    escalation: escalate      # escalate|auto_approve|auto_reject
+    jury: []                  # specialist roles/personas to consult in parallel at this gate (Q7: static per gate)
+    require_artefact: true    # if true, gate rejects if no artefact attached
+    confidence_threshold: 0.85
+    requires:                 # Q3: multiple blocking requirements (AND); advisory vs blocking; abort_on_match
+      - id: prior-evidence-spec
+        kind: artefact        # artefact|knowledge|web_search|checklist|manual
+        description: "Evidence spec artefact from research-to-product/validation must exist"
+        blocking: true        # gate stays closed until satisfied
+        abort_on_match: false # if true, a match aborts the process (e.g. existing IP → abort)
+        process_id: research-to-product  # omit = current process; cross_project for cross-process edge
+        stage_id: validation
+        artefact_kind: markdown
+        scope: project        # project (default: same project cohort) | run | global
+        query: "qwen benchmark"  # for kind: knowledge
+        min_hits: 1
+  entry_criteria: "What must be done before entering"
+  exit_criteria: "What must be true before gating"
+  project_id: qwen-eval       # optional: scope gate to persona project cohort
+  steps:                      # ordered, may be parallelized by executor
+    - id: step_one
+      name: "Do thing"
+      description: "..."
+      uses: "tool:paper_search"   # hint shown to the agent (which approach/tool to prefer)
+      agent_role: scientific       # which specialist executes (resolved to the project's persona instance)
+      allowed_tools: [web_search]  # extra harness tools for this step (on top of the role's allowlist)
+      expected_artefact_kinds: [markdown, table]   # step fails unless it publishes these kinds
+      parallel_group: research     # steps sharing a group run concurrently; others run in order
+      timeout_seconds: 600
+```
+
+### Gate types
+
+| type | when to use | SLA default | jury typical |
+|------|-------------|-------------|--------------|
+| `none` | no approval needed (auto-advance) | — | — |
+| `peer_review` | scientific/tech review, cheap | 1800s | [] |
+| `budget_check` | may be spendy | 7200s | [] |
+| `management` | big decision, needs jury | 7200s | `["budget","scientific","engineering","business"]` |
+| `chairman` | final scale/pivot/kill | 14400s | [] (but sees jury synthesis) |
+
+### Gate requirements (`requires[]` — Q3)
+
+All `requires[]` are ANDed. `blocking: true` → gate stays closed (`REQUIREMENTS_BLOCKED` error naming the missing ids). `blocking: false` → advisory (flagged in management card but doesn't block). `abort_on_match: true` → a match **aborts** (run `aborted` + `DecisionRecord aborted`). Kinds: `artefact` (check artefact lookup by process/stage/kind within scope — supports `cross_project` for rare cross-process edges), `knowledge` (vector search hits ≥ `min_hits` — secondary, primary is explicit `artefact` link), `web_search` (stub, future `ctx.web`), `checklist`/`manual` (`run_context.checklist_done[id]` / `manual_done` / `web_search_done`). Cross-process edges via `process_id`/`cross_project` are rare (most processes isolated sequential pipelines, Q3); a gate may have multiple requirements (e.g. `prior-evidence-spec` blocking + `prior-knowledge-search` advisory, as in `qwen-eval-followup.yaml:25`). Inspect in the run view (requirements tab) or `runs.get` → `requirements`; tick checklist/manual items with `runs.tick_requirement`.
+
+### Hierarchical propagation
+
+When a gate is `approved`, engine renders `abstract` (via `stage.metadata.abstract_for_next_level` or deterministic synthesis, or custom the deterministic abstract renderer) and emits it to the next stage. Next level's specialists/jury see only this abstract + artefacts, not raw logs — that's the loose hierarchical coupling.
+
+## Writing good management metadata (the point of the exercise)
+
+The user requirement: "There should be comments and metadata for the stages that are needed for the management to understand."
+
+Checklist for each stage:
+
+- [ ] `metadata.description` is 1-3 sentences — not jargon.
+- [ ] `metadata.purpose` explains why this stage exists (kill a bad idea? validate? de-risk?).
+- [ ] `metadata.comments` tells management what to watch for — where people cut corners, what question kills the project cheaply.
+- [ ] `key_questions` are actual yes/no answerable at gate — not vague.
+- [ ] `expected_artefacts` names the human-readable output (markdown report, table, plot, video) — management should demand it.
+- [ ] `checklist` is tick-before-proposing — grunts fill it.
+- [ ] `links` point to guidelines or papers — traceability.
+- [ ] `budget_hint` helps Budget specialist — tiny/moderate/heavy plus ballpark tokens.
+
+The console renders the management card exactly as the gate proposal carries it (`runs.get` → `management_card`).
+
+## Execution
+
+Every step is executed by a real specialist agent (harness session) with the role's tool allowlist plus the CompanAI
+tools `companai_publish_artefact`, `companai_read_artefact`, `companai_search_knowledge`, `companai_remember`. The
+agent must finish with `companai_submit {summary, artefact_ids, open_questions}`; a step that publishes no artefact
+fails the stage (steerable: fix the instruction with `steer`, then execute again).
+
+## Lifecycle
+
+```
+create run → execute steps → propose gate → (jury?) → approve/reject/amend → advance → …
+                  ↓                    ↓
+              BUDGET BLOCK        SLA escalate/auto
+                  ↓                    ↓
+            steer(resume)         tick() handler
+                  ↓
+             meeting (any time) → guideline deltas → refresh specialists
+```
+
+## Examples
+
+- `processes/research-to-product.yaml` — 5-stage pipeline (ideation→validation→prototyping→exploitation→publication) with rich metadata, `project_id` optional, no cross edges.
+- `processes/qwen-eval-followup.yaml:1` — linked follow-up (`project_id: qwen-eval`, `depends_on: ["research-to-product"]`, `prior-review` stage with blocking `artefact: research-to-product/validation` + advisory `knowledge: "qwen benchmark"`), validates Q3 + Q8.
+
+See `docs/SPEC.md` for the rationale (primary artefact links, vector search secondary).
+
+## Validation
+
+```bash
+pnpm test                                  # includes parsing every YAML in processes/
+node --import tsx/esm -e "import {parseProcessYaml} from './packages/domain/src/index.ts'; import {readFileSync} from 'node:fs'; console.log(parseProcessYaml(readFileSync('processes/my_process.yaml','utf8')).stages.length)"
+```
+The console (`/companai/`) shows the management card exactly as the gate renders it.

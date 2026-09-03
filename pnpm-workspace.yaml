@@ -1,0 +1,10 @@
+packages:
+  - packages/*
+  - ui
+# Harness packages are NOT pnpm deps: scripts/link-harness.mjs symlinks them from ../deepseek-harness
+# (postinstall) so one module instance is shared with the running dsh process.
+autoInstallPeers: false
+strictPeerDependencies: false
+linkWorkspacePackages: true
+allowBuilds:
+  esbuild: true

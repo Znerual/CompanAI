@@ -1,0 +1,58 @@
+# CompanAI dev overlay — mounts the runtime from SOURCE (needs `pnpm dsh` = tsx). Use via scripts/dsh.sh.
+- id: llm-pi-ai
+  config:
+    providers:
+      lmstudio:
+        displayName: LM Studio (LAN)
+        api: openai-completions
+        baseURL: !!js process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
+        apiKeyEnv: LM_STUDIO_API_KEY
+        streamIdleTimeoutMs: 45000
+        models:
+          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 16384 }
+          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 16384 }
+          - { id: gpt-oss-20b, name: GPT-OSS 20B, contextWindow: 131072, maxTokens: 16384 }
+          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 16384 }
+      openrouter:
+        displayName: OpenRouter
+        api: openai-completions
+        baseURL: https://openrouter.ai/api/v1
+        apiKeyEnv: OPENROUTER_API_KEY
+        streamIdleTimeoutMs: 45000
+        models:
+          - { id: qwen/qwen3.8-flash, name: Qwen 3.8 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
+          - { id: deepseek/deepseek-v4-flash, name: DeepSeek V4 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
+          - { id: anthropic/claude-sonnet-4.6, name: Claude Sonnet 4.6 (OpenRouter), contextWindow: 200000, maxTokens: 16384 }
+- id: agent-default-model
+  config:
+    provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
+    model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+- insert:
+    - id: companai
+      name: './packages/runtime/src/index.ts'
+      config:
+        dataDir: !!js dshHomePath('companai')
+        processesDir: !!js process.env.COMPANAI_ROOT + '/processes'
+        guidelinesDir: !!js process.env.COMPANAI_ROOT + '/guidelines'
+        specialistsDir: !!js process.env.COMPANAI_ROOT + '/specialists_configs'
+        pricingPath: !!js process.env.COMPANAI_ROOT + '/pricing.yaml'
+        uiDist: !!js process.env.COMPANAI_ROOT + '/ui/dist'
+        models:
+          primary:
+            provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
+            model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+          fallback:
+            provider: !!js process.env.COMPANAI_FALLBACK_PROVIDER || 'openrouter'
+            model: !!js process.env.COMPANAI_FALLBACK_MODEL || 'qwen/qwen3.8-flash'
+          utility:
+            provider: !!js process.env.COMPANAI_UTILITY_PROVIDER || process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
+            model: !!js process.env.COMPANAI_UTILITY_MODEL || process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+        embeddings:
+          # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
+          provider: !!js process.env.COMPANAI_EMBEDDINGS_PROVIDER || 'openai-compatible'
+          baseURL: !!js process.env.COMPANAI_EMBEDDINGS_BASE_URL || process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
+          apiKeyEnv: !!js process.env.COMPANAI_EMBEDDINGS_API_KEY_ENV || 'LM_STUDIO_API_KEY'
+          model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'text-embedding-nomic-embed-text-v1.5'
+        budget:
+          defaultRunCapUsd: 10
+        slaTickSeconds: 60

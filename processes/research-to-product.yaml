@@ -1,0 +1,319 @@
+# Research → Product — canonical example process (every stage carries management metadata, D-003).
+id: research-to-product
+version: 1.0.0
+display_name: Research → Product Pipeline
+mission: Turn a novel research idea into a validated, market-ready prototype under budget.
+owners:
+- scientific
+- management
+tags:
+- research
+- pipeline
+- slice
+description: |
+  Canonical vertical slice that exercises every tier: process engine → specialist jury →
+  artefacts → budget gate → human HITL → meeting. Inspired by HIVE/SynthOrg but
+  Company-specific: ideation through exploitation. Use this process to validate the OS
+  before encoding real company processes.
+global_context: |
+  Company strategy: move fast but evidence-backed. Every gate must show a human-readable
+  artefact (plot/table/report). Management decides on abstract summaries, not raw logs.
+  Budget cap USD 10 per run; any stage hinting "heavy" needs explicit budget approval.
+stages:
+- id: ideation
+  display_name: 💡 Ideation & Problem Framing
+  owner: scientific
+  entry_criteria: Human provides topic sentence or links to 1-2 seed papers.
+  exit_criteria: Problem canvas approved by peer. Kill-criterion explicit.
+  metadata:
+    description: Frame the problem, collect 3-5 prior papers, define hypotheses.
+    purpose: Without sharp problem framing the downstream benchmark is unfalsifiable. This stage protects
+      us from 'solution in search of problem'.
+    comments: |
+      Management: read the **Problem canvas** artefact carefully. Ask: is the problem real
+      (customer pull) or inferred (tech push)? If unclear, request a 2-slide customer summary
+      before approving. This is the cheapest stage to kill a bad idea.
+      Budget hint is tiny — < USD 0.5 if we use hash embeddings / echo LLM.
+    key_questions:
+    - Is the problem statement falsifiable and tied to a customer or scientific gap?
+    - Do the 3-5 cited papers exist and argue for this niche? Any recent SOTA we missed?
+    - What is the kill-criterion? Under what evidence do we stop entire process?
+    expected_artefacts:
+    - 'markdown: Problem canvas (1 page)'
+    - 'mermaid: Hypothesis graph'
+    - 'table: Related-work gap table'
+    inputs:
+    - Human prompt or ticket
+    outputs:
+    - Problem canvas
+    - Hypothesis list
+    risks:
+    - Choosing a fashionable problem that fails customer discovery
+    - Hallucinated citations — require artefact to include literal bib snippet
+    links:
+    - guidelines/mission.md
+    - https://arxiv.org — search for prior work
+    checklist:
+    - Problem written in 'X for Y under constraint Z' form
+    - 3+ real papers cited with 1-line takeaway each
+    - Kill-criterion defined in one sentence
+    budget_hint: tiny — < 2k input + 1k output tokens, mostly search stubs
+    owner_notes: Keep montage tight. If human intervenes via steer, reframe immediately.
+    abstract_for_next_level: 'Ideation approved — problem `{stage}` for `{process}`: {reason}. Kill-criterion
+      set. Proceed to validation.'
+  gate:
+    type: peer_review
+    reviewers:
+    - scientific
+    sla_seconds: 1800
+    escalation: escalate
+    require_artefact: true
+    confidence_threshold: 0.8
+  steps:
+  - id: frame_problem
+    name: Frame problem canvas
+    description: 'Single-page canvas: problem, why now, for whom, constraints.'
+    uses: tool:knowledge_search
+    agent_role: scientific
+  - id: gather_papers
+    name: Gather 3-5 prior works
+    description: Search + 2-line takeaway per paper + gap.
+    uses: tool:paper_search
+    agent_role: scientific
+- id: validation
+  display_name: 🔬 Validation & Evidence Design
+  owner: scientific
+  entry_criteria: Ideation artefacts complete.
+  exit_criteria: Evidence spec peer-approved; no metric without threshold.
+  metadata:
+    description: 'Design validation: metrics, ablations, datasets; produce evidence plan before coding.'
+    purpose: Prevents expensive prototyping on an un-validatable idea. Management judges whether evidence
+      design is credible before we burn compute.
+    comments: |
+      Management: this stage's artefact is the **Evidence spec** — not results yet, just the plan.
+      Judge: are metrics the right ones? Is baseline strong enough to impress reviewers/customers?
+      Budget expert will flag if metric count implies large compute. Budget hint moderate.
+      Key risk is p-hacked metrics; checklist demands that the spec lists negative cases too.
+    key_questions:
+    - Are success/failure thresholds quantitative and pre-registered?
+    - Are baselines SOTA (not straw-mans) and datasets public/reproducible?
+    - What negative evidence would falsify our hypothesis?
+    expected_artefacts:
+    - 'markdown: Evidence spec (metrics + datasets + baselines + ablations)'
+    - 'table: Metric×dataset matrix with success thresholds'
+    - 'image: Expected-vs-baseline bar chart (mock)'
+    inputs:
+    - Problem canvas
+    outputs:
+    - Evidence spec
+    - Metric thresholds
+    risks:
+    - Metrics chosen post-hoc to favor our method
+    - Dataset licensing traps (check link)
+    links:
+    - guidelines/chain_of_command.md
+    checklist:
+    - At least 2 baselines named
+    - Pre-registered success thresholds (numbers, not 'good')
+    - One negative/failure case described
+    budget_hint: moderate — ~3k tokens, one plot artefact
+    owner_notes: Invite business specialist to validate that metrics have market meaning.
+  gate:
+    type: peer_review
+    reviewers:
+    - scientific
+    - engineering
+    sla_seconds: 3600
+    escalation: escalate
+    require_artefact: true
+    confidence_threshold: 0.85
+  steps:
+  - id: design_metrics
+    name: Define metrics & thresholds
+    uses: tool:evidence_assess
+    agent_role: scientific
+  - id: select_datasets
+    name: Select datasets & baselines
+    uses: tool:benchmark
+    agent_role: engineering
+- id: prototyping
+  display_name: 🛠️ Prototyping & Benchmark
+  owner: engineering
+  entry_criteria: Evidence spec approved.
+  exit_criteria: Prototype passes Evidence spec thresholds on held-out data.
+  metadata:
+    description: Implement minimal vertical slice, benchmark vs baselines, log artefacts.
+    purpose: The 'grunt work' tier — engineers + research assistants implement, validate, benchmark. Management
+      sees a benchmark pack, not raw logs.
+    comments: |
+      Management: look at **Benchmark pack** artefact (table + bar chart). Ask: does it meet
+      pre-registered thresholds from Validation? Was any threshold moved post-hoc? Any 'we tried but omitted' baseline?
+      This is the costliest stage: expect token + compute. Budget gate will auto-check worst-case before starting steps.
+      All ops are sandbox-confined via `ctx.sandbox` (tool:bash/test_runner). If prototype diverges, human may steer or interrupt here.
+    key_questions:
+    - Do results meet Validation's pre-registered thresholds? If not, why not halt?
+    - What was omitted (failed runs, baselines that beat us)?
+    - Can the artefact be reproduced from the Session transcript alone?
+    expected_artefacts:
+    - 'table: Benchmark results (method × metric)'
+    - 'image: Bar chart (method vs metric)'
+    - 'mermaid: Architecture diagram'
+    - 'markdown: Limitations & next experiment'
+    inputs:
+    - Evidence spec
+    outputs:
+    - Prototype codebase (sandbox)
+    - Benchmark pack
+    risks:
+    - Training cost overrun (budget blowout)
+    - Works on toy data, not real distribution
+    - No rollback plan if demo crashes live
+    links:
+    - https://github.com — repo for prototype
+    checklist:
+    - Repro pass rate ≥ 95% (replay transcript → same results)
+    - At least 1 ablation artefact
+    - Limitations section written (not empty)
+    budget_hint: heavy — up to 10k tokens + sandbox compute; may need budget gate
+    owner_notes: If Budget governor blocks, either cap max_tokens or request budget increase via meeting.
+  gate:
+    type: budget_check
+    reviewers:
+    - budget
+    - engineering
+    sla_seconds: 7200
+    escalation: escalate
+    require_artefact: true
+    confidence_threshold: 0.85
+  steps:
+  - id: build_slice
+    name: Implement minimal slice
+    uses: tool:sandbox
+    agent_role: engineering
+  - id: run_benchmark
+    name: Run benchmark & chart
+    uses: tool:benchmark
+    agent_role: engineering
+  - id: ablate
+    name: One ablation / robustness check
+    uses: tool:test_runner
+    agent_role: scientific
+- id: exploitation
+  display_name: 💼 Exploitation & Market Fit
+  owner: business
+  entry_criteria: Benchmark pack shows win over baseline on thresholds.
+  exit_criteria: Market memo approved — pricing/GTM story is defensible.
+  metadata:
+    description: 'Translate technical win into market story: ICP, pricing, GTM, ROI vs cost.'
+    purpose: Engineering reality meets business reality — together they decide exploitation path. Management
+      needs the Market memo, not code.
+    comments: |
+      Management: management + business + engineering decide together on ideal path. Key artifact is **Market memo**.
+      Ask: who pays? Why now? What's the moat vs SOTA baseline that already sells? If ROI < cost, propose pivot or kill.
+      Jury at next gate will include all specialists — this stage's artefact is the briefing for that jury.
+    key_questions:
+    - Who is the ICP and what is their current (paid) alternative?
+    - What pricing and package captures 1-3% of their willingness to pay?
+    - What is the GTM motion (sales vs PLG) and what's the CAC assumption?
+    - 'Defensibility: what stops a competitor with our evidence spec from cloning in 3 months?'
+    expected_artefacts:
+    - 'markdown: Market memo (ICP, pricing, GTM, ROI model)'
+    - 'table: ROI vs cost model'
+    - 'mermaid: GTM funnel'
+    inputs:
+    - Benchmark pack
+    outputs:
+    - Market memo
+    - Pricing hypothesis
+    risks:
+    - Tech win with no buyer
+    - GTM underestimates sales cycle
+    - Pricing anchored to cost, not value
+    checklist:
+    - ICP described with 2 quotes or analogs
+    - Pricing table has 3 tiers
+    - ROI model shows breakeven in 6-12 months
+    budget_hint: moderate — business writing, little compute
+    owner_notes: Invite Scientific to deflate any over-claim from Prototyping.
+  gate:
+    type: management
+    reviewers:
+    - management
+    jury:
+    - budget
+    - scientific
+    - engineering
+    - business
+    sla_seconds: 7200
+    escalation: escalate
+    require_artefact: true
+    confidence_threshold: 0.85
+  steps:
+  - id: draft_memo
+    name: Draft market memo
+    uses: tool:market_search
+    agent_role: business
+  - id: roi_model
+    name: Build ROI vs cost model
+    uses: tool:pricing
+    agent_role: business
+  - id: gtm_outline
+    name: Outline GTM motion
+    uses: tool:exploitation_model
+    agent_role: business
+- id: publication
+  display_name: 📣 Publication & Scale Decision
+  owner: management
+  entry_criteria: Market memo + jury synthesis available.
+  exit_criteria: 'Chairman decision: scale / pivot / kill — recorded as decision + guideline delta.'
+  metadata:
+    description: Management synthesizes jury + market memo + benchmark pack and recommends scale/pivot/kill
+      to Chairman.
+    purpose: 'Hierarchical apex: most abstract level. Different specialists (jury) have already voted;
+      management synthesizes and Chairman decides. Artefact must be a one-page decision memo that a human
+      can act on in < 2 minutes.'
+    comments: |
+      Management / Chairman: this is not a detailed review. Read only the **Decision memo** (1 page) plus the jury synthesis snippet.
+      The decision propagates upward: Chairman's 'scale' unlocks next hires/budget; 'pivot' loops to Ideation with delta; 'kill' archives process.
+      If Chairman hasn't decided within SLA, escalation auto-rejects (conservative) to avoid limbo.
+    key_questions:
+    - Given jury tallies + cost + market memo, is the recommendation to scale defensible?
+    - What is the committed resource envelope (budget, headcount, timeline) if we scale?
+    - What is the kill/pivot trigger post-scale (so we don't escalate commitment)?
+    expected_artefacts:
+    - 'markdown: Decision memo (1 page — recommendation + envelope + kill trigger)'
+    - 'table: Resource envelope'
+    - 'mermaid: Decision tree (scale/pivot/kill)'
+    inputs:
+    - Benchmark pack
+    - Market memo
+    - Jury synthesis
+    outputs:
+    - Decision memo
+    - Guideline delta (if scale)
+    risks:
+    - Management approves without reading jury dissent
+    - Chairman auto-reject on timeout loses good idea — but conservative is intentional
+    checklist:
+    - Jury synthesis included verbatim (no selective excerpt)
+    - Resource envelope has numbers, not 'as needed'
+    - Kill trigger stated as observable metric
+    budget_hint: tiny — synthesis writing only
+    owner_notes: If escalated, ensure chairman sees full artefact pack, not just abstract.
+  gate:
+    type: chairman
+    reviewers:
+    - chairman
+    sla_seconds: 14400
+    escalation: auto_reject
+    require_artefact: true
+    confidence_threshold: 0.9
+  steps:
+  - id: synthesize
+    name: Synthesize jury + memos into decision memo
+    uses: tool:synthesis
+    agent_role: management
+  - id: envelope
+    name: Draft resource envelope
+    uses: tool:decision_review
+    agent_role: management

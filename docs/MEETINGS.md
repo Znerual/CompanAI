@@ -1,0 +1,33 @@
+# Meetings
+
+A meeting is a conversation between you and the specialists involved in a process, not a report generator.
+
+## Flow
+
+1. **Schedule** — agenda (markdown), participants (roles or persona ids), optionally a linked run/proposal. The template
+   (`status_review | design_review | sprint_planning | brainstorming | decision | retrospective | research | market`) is
+   detected from keywords or forced with `template: <name>` in the agenda.
+2. **Prepare** (automatic) — every participant writes a pre-read brief as an artefact; the deck bundles agenda, linked
+   context and briefs. Watch progress in the meeting view (job).
+3. **Start** — participants become live agents (one harness session each). The system turn lists their `@handles`.
+4. **Talk** — type; the facilitator picks 1–2 speakers unless you address someone with `@handle`. Replies are short
+   (`reply_sentences`, default 2), streamed live, one point each. A speaker may hand over once to a colleague
+   (cross-talk). If nobody asked you anything, the facilitator asks one question to keep the agenda moving.
+   Real work (a chart, a memo, an analysis) is delegated: the participant calls `companai_spawn_worker`, and the result
+   appears as a worker turn + artefact when done.
+5. **Close** — minutes (summary, decisions, actions) plus guideline deltas: explicit markers in the conversation
+   (`GUIDELINE: …`, `ADAPTATION: …`, `ACTION: …`, `DECISION: …`, `IDEA: …`) and what the minute-taker model extracts.
+   Accepting a guideline/adaptation appends it to `guidelines/meeting_deltas.md` and refreshes every specialist.
+
+## Settings (`meeting.settings`, defaults from plugin config)
+
+| key | default | meaning |
+|---|---|---|
+| `max_speakers_per_turn` | 2 | facilitator picks at most this many participants per user message |
+| `reply_sentences` | 2 | each reply is clamped to this many sentences (+1 tolerance) |
+| `allow_crosstalk` | true | one agent→agent exchange per round when a reply mentions `@colleague` |
+
+## From the chat agent
+
+`companai_meeting schedule|start|say|transcript|close` — the harness chat agent can hold the meeting for you; `say`
+returns the replies of the round.

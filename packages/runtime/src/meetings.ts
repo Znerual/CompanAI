@@ -1,0 +1,436 @@
+/**
+ * MeetingEngine — agenda → per-participant briefs + deck → live facilitated conversation → summary + guideline deltas.
+ *
+ * Live phase is conversational on purpose: the user speaks, the facilitator picks 1-2 participants, each answers in
+ * ≤ N sentences (streamed), at most one cross-talk exchange, then the floor returns to the user with one question.
+ * Long work never happens in the conversation: a participant spawns a worker that publishes an artefact later.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { z } from 'zod'
+import {
+  TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, renderManagementCard, renderTranscript,
+  type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingTurn,
+} from '@companai/domain'
+import type { Job } from '@companai/store'
+import type { PersonaAgent } from './agents.ts'
+import type { Companai } from './core.ts'
+import type { ProcessEngine } from './engine.ts'
+import { ProcessError } from './engine.ts'
+import { KeyedMutex, mapLimit } from './mutex.ts'
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+
+const BRIEF_SCHEMA: ObjectJsonSchema = {
+  type: 'object', additionalProperties: false, required: ['brief_md'],
+  properties: {
+    brief_md: { type: 'string', description: 'Your pre-read for the meeting, ≤ 250 words markdown: position, evidence (artefact hashes), risks, ask.' },
+    questions: { type: 'array', items: { type: 'string' }, description: 'Up to 3 questions you want answered in the meeting.' },
+  },
+} as unknown as ObjectJsonSchema
+
+const FacilitatorPick = z.object({ speakers: z.array(z.string()).max(4), rationale: z.string().optional() })
+const Summary = z.object({
+  summary_md: z.string(),
+  decisions: z.array(z.string()).default([]),
+  actions: z.array(z.object({ text: z.string(), owner: z.string().optional() })).default([]),
+  guidelines: z.array(z.string()).default([]),
+  adaptations: z.array(z.string()).default([]),
+  ideas: z.array(z.string()).default([]),
+})
+
+export class MeetingEngine {
+  private readonly locks = new KeyedMutex()
+  private readonly live = new Map<string, Map<string, PersonaAgent>>()
+  private readonly roundRobin = new Map<string, number>()
+
+  constructor(private readonly ctx: Context, private readonly core: Companai, private readonly engine: ProcessEngine) {
+    ctx.effect(() => async () => { for (const id of [...this.live.keys()]) await this.disposeAgents(id) }, 'companai: meetings teardown')
+  }
+
+  private get store() { return this.core.store }
+  meeting(id: string): Meeting { return this.store.meetings.require(id) }
+  list(filter: { status?: string } = {}): Meeting[] { return this.store.meetings.list(filter, { orderBy: 'created_at DESC' }) }
+  turns(meetingId: string, sinceSeq = 0): MeetingTurn[] { return this.store.turns.list({ meeting_id: meetingId }, { orderBy: 'seq ASC' }).filter(t => t.seq > sinceSeq) }
+  deltas(meetingId: string): GuidelineDelta[] { return this.store.deltas.list({ meeting_id: meetingId }) }
+  private save(m: Meeting): Meeting { return this.store.meetings.put({ ...m, updated_at: Date.now() }) }
+
+  schedule(input: { title?: string; agenda_md: string; participants: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; project_id?: string; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
+    if (!input.participants.length) throw new ProcessError('a meeting needs at least one participant', 'BAD_REQUEST')
+    const run = input.linked_run_id ? this.engine.run(input.linked_run_id) : undefined
+    const projectId = input.project_id ?? run?.project_id
+    const participants: MeetingParticipant[] = input.participants.flatMap(p => p.split(',')).map(s => s.trim()).filter(Boolean).map(ref => {
+      const a = this.core.specialists.resolveActor(ref, projectId)
+      return { actor: a.actor, display_name: a.instance?.display_name ?? a.role.display_name, role: a.role.role }
+    })
+    const now = Date.now()
+    const cfg = this.core.config.meeting
+    const meeting: Meeting = {
+      id: newId('mtg'), title: input.title ?? input.agenda_md.split('\n')[0]!.replace(/^#+\s*/, '').slice(0, 80), agenda_md: input.agenda_md, template: detectTemplate(input.agenda_md), status: 'scheduled',
+      participants, created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
+      cost_usd: 0, created_at: now, updated_at: now,
+      ...(input.scheduled_at ? { scheduled_at: input.scheduled_at } : {}), ...(run ? { linked_run_id: run.id, linked_process_id: run.process_id, ...(run.current_stage_id ? { linked_stage_id: run.current_stage_id } : {}) } : {}),
+      ...(input.linked_proposal_id ? { linked_proposal_id: input.linked_proposal_id } : {}), ...(projectId ? { project_id: projectId } : {}),
+    }
+    this.store.meetings.put(meeting)
+    this.core.record('meeting/scheduled', meeting.created_by, { meeting_id: meeting.id, title: meeting.title, template: meeting.template, participants: participants.map(p => p.actor), linked_run_id: meeting.linked_run_id ?? null }, { kind: 'meeting', id: meeting.id })
+    const job = input.prepare === false ? undefined : this.prepare(meeting.id, meeting.created_by).job
+    return { meeting, ...(job ? { job } : {}) }
+  }
+
+  /** Every participant prepares a brief (one-shot agent); the deck is assembled from agenda + template + briefs. */
+  prepare(meetingId: string, requestedBy = 'human'): { job: Job; done: Promise<Job> } {
+    const m = this.meeting(meetingId)
+    if (!['scheduled', 'ready'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+    this.save({ ...m, status: 'preparing' })
+    return this.core.startJob('meeting-prepare', `Prepare ${m.title}`, requestedBy, { meeting_id: meetingId }, async () => {
+      const context = this.linkedContext(m)
+      const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
+        const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
+        const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
+        const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, 12000) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
+        const r = await this.core.runAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: BRIEF_SCHEMA }, `Prepare your pre-read for this meeting.\n\n# Agenda\n${m.agenda_md}\n\nTemplate: ${m.template}. Then call companai_submit.`, { meeting_id: m.id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+        const s = r.structured as { brief_md?: string; questions?: string[] } | undefined
+        const briefMd = s?.brief_md ?? r.text ?? `(no brief: ${r.error ?? 'empty'})`
+        const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Briefing — ${part.display_name}`, content: `# Briefing — ${part.display_name} (${actor.actor})\n\n${briefMd}${s?.questions?.length ? `\n\n## Questions\n${s.questions.map(q => `- ${q}`).join('\n')}` : ''}`, created_by: actor.actor, meeting_id: m.id, agent_session_id: r.sessionId, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+        return { part, briefMd, questions: s?.questions ?? [], artefactId: art.id, sessionId: r.sessionId }
+      })
+      const sections = TEMPLATE_SECTIONS[m.template]
+      const deck = [`# ${m.title}`, '', `**Template:** ${m.template}  |  **Participants:** ${m.participants.map(p => p.display_name).join(', ')}`, '', '## Agenda', m.agenda_md.trim(), '',
+        ...(context ? ['## Linked context', context.slice(0, 4000), ''] : []),
+        '## Pre-reads', ...briefs.flatMap(b => [`### ${b.part.display_name} (\`${b.part.actor}\`)`, b.briefMd.trim(), ...(b.questions.length ? ['', '**Questions:**', ...b.questions.map(q => `- ${q}`)] : []), '']),
+        '## Structure', ...sections.map((s, i) => `${i + 1}. **${s}**`), ''].join('\n')
+      const deckArt = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Deck — ${m.title}`, content: deck, created_by: 'facilitator', meeting_id: m.id, lineage: briefs.map(b => b.artefactId), ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+      const fresh = this.meeting(meetingId)
+      this.save({ ...fresh, status: 'ready', deck_artefact_id: deckArt.id, participants: fresh.participants.map(p => ({ ...p, brief_artefact_id: briefs.find(b => b.part.actor === p.actor)?.artefactId as never })), cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
+      this.core.record('meeting/ready', 'system', { meeting_id: m.id, deck_artefact_id: deckArt.id, briefs: briefs.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId })) }, { kind: 'meeting', id: m.id })
+      return { deck_artefact_id: deckArt.id, brief_artefact_ids: briefs.map(b => b.artefactId) }
+    })
+  }
+
+  private linkedContext(m: Meeting): string {
+    const parts: string[] = []
+    if (m.linked_run_id && this.store.runs.has(m.linked_run_id)) {
+      const d = this.engine.runDetail(m.linked_run_id)
+      parts.push(`Linked run ${d.run.id} (${d.process.display_name} v${d.process.version}) — state ${d.run.state}, stage ${d.run.current_stage_id ?? 'completed'}.`)
+      if (d.stage) parts.push(renderManagementCard(d.stage))
+      const abstracts = (d.run.run_context.abstracts as Record<string, string> | undefined) ?? {}
+      for (const [k, v] of Object.entries(abstracts)) parts.push(`### Abstract ${k}\n${v}`)
+      parts.push('### Artefacts', ...d.artefacts.map(a => `- ${a.id} **${a.title}** [${a.kind}] by ${a.created_by} — ${a.content.slice(0, 200).replace(/\s+/g, ' ')}`))
+    }
+    if (m.linked_proposal_id && this.store.proposals.has(m.linked_proposal_id)) {
+      const p = this.store.proposals.require(m.linked_proposal_id)
+      parts.push(`### Gate proposal ${p.id} (${p.status})`, String(p.payload.management_card), String(p.payload.artefact_pack).slice(0, 8000), p.jury ? `Jury: ${p.jury.synthesis.rationale}` : '')
+    }
+    return parts.join('\n\n')
+  }
+
+  // -- live ------------------------------------------------------------------------------------
+  async start(meetingId: string, actor = 'human'): Promise<Meeting> {
+    return this.locks.run(meetingId, async () => {
+      const m = this.meeting(meetingId)
+      if (!['ready', 'scheduled', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+      if (m.status === 'live' && this.live.has(meetingId)) return m
+      await this.ensureAgents(m)
+      const live = this.save({ ...m, status: 'live', participants: m.participants.map(p => ({ ...p, agent_session_id: this.live.get(meetingId)!.get(p.actor)!.sessionId })) })
+      this.addTurn(live, 'system', 'facilitator', `Meeting is live. Participants: ${live.participants.map(p => `${p.display_name} (@${handle(p)})`).join(', ')}. Address someone with @handle or let the facilitator pick.`, 0)
+      this.core.record('meeting/live', actor, { meeting_id: meetingId, sessions: live.participants.map(p => ({ actor: p.actor, session_id: p.agent_session_id })) }, { kind: 'meeting', id: meetingId })
+      return live
+    })
+  }
+
+  private async ensureAgents(m: Meeting): Promise<Map<string, PersonaAgent>> {
+    let agents = this.live.get(m.id)
+    if (agents) return agents
+    agents = new Map()
+    this.live.set(m.id, agents)
+    const deck = m.deck_artefact_id ? this.store.artefacts.get(m.deck_artefact_id)?.content ?? '' : ''
+    const context = this.linkedContext(m)
+    const n = m.settings.reply_sentences
+    for (const part of m.participants) {
+      const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
+      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
+      const roster = m.participants.filter(p => p.actor !== part.actor).map(p => `@${handle(p)} (${p.display_name}, ${p.role})`).join(', ')
+      const persona = this.core.specialists.prompt(actor, [
+        { title: 'Meeting', text: `You are in a live meeting: **${m.title}**.\n\n${m.agenda_md}\n\nColleagues present: ${roster || 'none'}.` },
+        ...(deck ? [{ title: 'Deck (pre-reads)', text: deck.slice(0, 5000) }] : []),
+        ...(context ? [{ title: 'Linked context', text: context.slice(0, 4000) }] : []),
+        ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+      ], [
+        `- This is a live conversation: answer immediately and briefly, do not deliberate at length. Reply in at most ${n} sentence${n === 1 ? '' : 's'}: ONE point, concrete, grounded in an artefact or number.`,
+        '- Do not summarise what others said. Do not list options. If you need to hand over, mention exactly one colleague as @handle.',
+        '- End with at most one short question when a decision needs the human; otherwise end with a statement.',
+        '- Anything that takes real work (analysis, chart, memo) is NOT done in the conversation: call companai_spawn_worker with a precise task and say you started it.',
+      ].join('\n'))
+      const agent = await this.core.createPersistentAgent({
+        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: this.participantTools(m, actor.actor),
+      }, { meeting_id: m.id, actor: actor.actor })
+      agents.set(part.actor, agent)
+    }
+    return agents
+  }
+
+  private participantTools(m: Meeting, actor: string): ToolDefinition[] {
+    const core = this.core
+    const engine = this.engine
+    const self = this
+    return [
+      defineTool({
+        name: 'companai_spawn_worker',
+        description: 'Delegate real work (analysis, chart, memo, research) to a background worker that publishes an artefact into this meeting. Returns immediately.',
+        parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const { job } = core.startJob('meeting-worker', args.task.slice(0, 80), actor, { meeting_id: m.id, actor }, async () => {
+            const a = core.specialists.resolveActor(actor, m.project_id)
+            const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
+            const proc = run ? engine.process(run.process_id, run.process_version) : undefined
+            const stage = run ? engine.currentStage(run) : undefined
+            const published: string[] = []
+            const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: args.task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
+            const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
+            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${args.task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor })
+            const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
+            const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
+            const summary = s?.summary ?? r.text.slice(0, 400) ?? ''
+            const fresh = self.meeting(m.id)
+            if (fresh.status === 'live') {
+              const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${summary}${ids.length ? ` Artefacts: ${ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), ids, r.sessionId)
+              for (const [id, ag] of self.live.get(m.id) ?? []) if (id !== a.actor) ag.inject(`[worker result from ${a.actor}] ${turn.text}`)
+            }
+            return { summary, artefact_ids: ids, session_id: r.sessionId }
+          })
+          return `worker started (job ${job.id}); its result will appear in the meeting when done`
+        },
+      }),
+      defineTool({
+        name: 'companai_read_artefact',
+        description: 'Read an artefact in full by id.',
+        parameters: { artefact_id: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
+      }),
+    ]
+  }
+
+  private standaloneWorkerTools(m: Meeting, actor: string, published: string[]): ToolDefinition[] {
+    const core = this.core
+    return [defineTool({
+      name: 'companai_publish_artefact',
+      description: 'Publish a human-readable artefact for this meeting (markdown, table, mermaid, json). Returns the artefact id.',
+      parameters: { kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text'], required: true }, title: { type: 'string', required: true }, content: { type: 'string', required: true } },
+      output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published ${v.artefact_id}.` }] },
+      async execute(args, exec) {
+        const art = core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: args.kind as never, title: args.title, content: args.content, created_by: actor, meeting_id: m.id, ...(m.project_id ? { project_id: m.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
+        published.push(art.id)
+        return { artefact_id: art.id }
+      },
+    })]
+  }
+
+  private currentRound(meetingId: string): number {
+    const last = this.store.turns.list({ meeting_id: meetingId }, { orderBy: 'seq DESC', limit: 1 })[0]
+    return last?.round ?? 0
+  }
+
+  private addTurn(m: Meeting, kind: MeetingTurn['kind'], speaker: string, text: string, round: number, artefactIds: string[] = [], sessionId?: string, addressedTo?: string): MeetingTurn {
+    const last = this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]
+    const turn: MeetingTurn = { id: newId('turn'), meeting_id: m.id, seq: (last?.seq ?? 0) + 1, kind, speaker, text, artefact_ids: artefactIds, round, created_at: Date.now(), ...(sessionId ? { agent_session_id: sessionId } : {}), ...(addressedTo ? { addressed_to: addressedTo } : {}) }
+    this.store.turns.put(turn)
+    this.core.record('meeting/turn', speaker, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, addressed_to: addressedTo ?? null, artefact_ids: artefactIds }, { kind: 'meeting', id: m.id }, sessionId)
+    return turn
+  }
+
+  /** The user (or an agent acting as human proxy) speaks. Returns the recorded turn at once; the round runs in the background. */
+  say(meetingId: string, text: string, speaker = 'human'): { turn: MeetingTurn; round: number; done: Promise<MeetingTurn[]> } {
+    const m = this.meeting(meetingId)
+    if (m.status !== 'live') throw new ProcessError(`meeting ${meetingId} is ${m.status}; start it first`, 'BAD_STATE')
+    const round = this.currentRound(meetingId) + 1
+    const turn = this.addTurn(m, 'user', speaker, text, round)
+    const done = this.locks.run(meetingId, () => this.round(meetingId, turn, round)).catch(error => {
+      this.ctx.logger.warn('companai meeting round failed: %o', error)
+      const fresh = this.meeting(meetingId)
+      if (fresh.status === 'live') this.addTurn(fresh, 'system', 'facilitator', `Round failed: ${error instanceof Error ? error.message : String(error)}`, round)
+      return [] as MeetingTurn[]
+    })
+    return { turn, round, done }
+  }
+
+  private async round(meetingId: string, userTurn: MeetingTurn, round: number): Promise<MeetingTurn[]> {
+    const m = this.meeting(meetingId)
+    if (m.status !== 'live') return []
+    const agents = await this.ensureAgents(m)
+    const produced: MeetingTurn[] = []
+    const speakers = await this.pickSpeakers(m, userTurn)
+    this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor) }, { kind: 'meeting', id: m.id })
+    let crosstalkUsed = false
+    for (const part of speakers) {
+      const reply = await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, produced), userTurn.speaker)
+      produced.push(reply)
+      const mention = this.mentioned(m, reply.text).find(p => p.actor !== part.actor)
+      if (mention && m.settings.allow_crosstalk && !crosstalkUsed && !speakers.includes(mention)) {
+        crosstalkUsed = true
+        const cross = await this.speak(m, agents, mention, round, `${part.display_name} said: "${reply.text}"\nRespond to them directly in one short point, then hand back to the human.`, part.actor, 'crosstalk')
+        produced.push(cross)
+      }
+    }
+    const asked = produced.some(t => /\?\s*$/.test(t.text.trim()) || /\?/.test(t.text.slice(-120)))
+    if (!asked) {
+      const q = await this.facilitatorQuestion(m, userTurn, produced)
+      if (q) produced.push(this.addTurn(this.meeting(meetingId), 'question', 'facilitator', q, round, [], undefined, userTurn.speaker))
+    }
+    const cost = this.store.ledger.sum({ meeting_id: m.id }).cost_usd
+    this.save({ ...this.meeting(meetingId), cost_usd: cost })
+    this.core.emitEphemeral('meeting/round-done', 'facilitator', { meeting_id: m.id, round, turns: produced.map(t => t.id), cost_usd: cost }, { kind: 'meeting', id: m.id })
+    return produced
+  }
+
+  private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent'): Promise<MeetingTurn> {
+    const agent = agents.get(part.actor)!
+    const turnId = newId('turn')
+    this.core.emitEphemeral('meeting/turn-start', part.actor, { meeting_id: m.id, turn_id: turnId, round, speaker: part.actor, display_name: part.display_name }, { kind: 'meeting', id: m.id })
+    let streamed = ''
+    const result = await agent.send(prompt, {
+      timeoutMs: this.core.config.agents.replyTimeoutMs,
+      onText: delta => { streamed += delta; this.core.emitEphemeral('meeting/turn-delta', part.actor, { meeting_id: m.id, turn_id: turnId, delta }, { kind: 'meeting', id: m.id }) },
+    })
+    let text = (result.text || streamed).trim()
+    if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
+    text = clampSentences(text, m.settings.reply_sentences + 1)
+    const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
+    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, tool_calls: result.toolCalls.map(t => t.name), error: result.error ?? null }, { kind: 'meeting', id: m.id }, result.sessionId)
+    return turn
+  }
+
+  private turnPrompt(m: Meeting, part: MeetingParticipant, userTurn: MeetingTurn, produced: MeetingTurn[]): string {
+    const lastMine = this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC' }).find(t => t.speaker === part.actor && t.kind !== 'worker')
+    const since = this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq ASC' }).filter(t => t.seq > (lastMine?.seq ?? 0) && t.seq < userTurn.seq && t.kind !== 'system')
+    const lines: string[] = []
+    if (since.length) lines.push('Since you last spoke:', ...since.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
+    if (produced.length) lines.push('Earlier in this round:', ...produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
+    lines.push(`${userTurn.speaker === 'human' ? 'The human' : userTurn.speaker} says: "${userTurn.text}"`, '', `Reply as ${part.display_name} — at most ${m.settings.reply_sentences} sentence(s), one point.`)
+    return lines.join('\n')
+  }
+
+  private name(m: Meeting, actor: string): string { return m.participants.find(p => p.actor === actor)?.display_name ?? actor }
+
+  private mentioned(m: Meeting, text: string): MeetingParticipant[] {
+    const low = text.toLowerCase()
+    return m.participants.filter(p => low.includes(`@${handle(p).toLowerCase()}`) || low.includes(`@${p.display_name.toLowerCase()}`) || low.includes(`@${p.role.toLowerCase()}`))
+  }
+
+  private async pickSpeakers(m: Meeting, userTurn: MeetingTurn): Promise<MeetingParticipant[]> {
+    const max = m.settings.max_speakers_per_turn
+    const explicit = this.mentioned(m, userTurn.text)
+    if (explicit.length) return explicit.slice(0, max)
+    if (m.participants.length === 1) return m.participants
+    const recent = this.turns(m.id).slice(-8).map(t => `${this.name(m, t.speaker)}: ${t.text.slice(0, 200)}`).join('\n')
+    try {
+      const { value } = await this.core.llm.json(this.core.route('utility'),
+        `You facilitate a short business meeting. Pick the ${max === 1 ? 'one participant' : `1 to ${max} participants`} best placed to answer the human's latest message, given roles and what was said. Return {"speakers": [actor ids], "rationale": "..."}.`,
+        `Participants:\n${m.participants.map(p => `- ${p.actor} — ${p.display_name} (${p.role})`).join('\n')}\n\nAgenda: ${m.agenda_md.slice(0, 800)}\n\nRecent turns:\n${recent}\n\nLatest human message: "${userTurn.text}"`,
+        v => FacilitatorPick.parse(v))
+      const picked = value.speakers.map(id => m.participants.find(p => p.actor === id || handle(p) === id || p.display_name === id)).filter((p): p is MeetingParticipant => Boolean(p))
+      if (picked.length) return [...new Set(picked)].slice(0, max)
+    } catch (error) {
+      this.ctx.logger.debug('companai facilitator pick failed, round robin: %s', String(error))
+    }
+    const idx = this.roundRobin.get(m.id) ?? 0
+    this.roundRobin.set(m.id, idx + 1)
+    return [m.participants[idx % m.participants.length]!]
+  }
+
+  private async facilitatorQuestion(m: Meeting, userTurn: MeetingTurn, produced: MeetingTurn[]): Promise<string | undefined> {
+    if (!produced.length) return undefined
+    try {
+      const r = await this.core.llm.text(this.core.route('utility'),
+        'You facilitate a meeting. Given the human\'s message and the replies, write ONE short question (≤ 25 words) that moves the agenda to the next decision. Output only the question.',
+        `Agenda: ${m.agenda_md.slice(0, 600)}\nHuman: ${userTurn.text}\nReplies:\n${produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`).join('\n')}`, { maxTokens: 80 })
+      const q = r.text.trim().split('\n')[0]!.trim()
+      return q.length > 3 ? q : undefined
+    } catch { return undefined }
+  }
+
+  // -- close ------------------------------------------------------------------------------------
+  async close(meetingId: string, actor = 'human'): Promise<{ meeting: Meeting; deltas: GuidelineDelta[]; summary_artefact_id?: string }> {
+    return this.locks.run(meetingId, async () => {
+      const m = this.meeting(meetingId)
+      if (m.status === 'done') return { meeting: m, deltas: this.deltas(meetingId), ...(m.summary_artefact_id ? { summary_artefact_id: m.summary_artefact_id } : {}) }
+      this.save({ ...m, status: 'closing' })
+      await this.disposeAgents(meetingId)
+      const turns = this.turns(meetingId)
+      const transcript = renderTranscript(turns)
+      const deltas: GuidelineDelta[] = []
+      const mk = (kind: DeltaKind, content: string, targets: string[] = []) => deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now() })
+      for (const d of extractMarkedDeltas(transcript)) mk(d.kind, d.content, m.participants.map(p => p.role))
+      let summaryMd = `# ${m.title} — summary\n\n${turns.length} turns, ${m.participants.length} participants.\n\n## Transcript\n\n${transcript}`
+      if (turns.some(t => t.kind !== 'system')) {
+        try {
+          const { value } = await this.core.llm.json(this.core.route('utility'),
+            'You are the minute-taker of a company meeting. From the transcript, produce JSON: {"summary_md": markdown ≤ 300 words, "decisions": [..], "actions": [{"text","owner"}], "guidelines": [new standing rules the team agreed], "adaptations": [changes to existing practice], "ideas": [..]}. Only include items actually agreed or clearly proposed.',
+            `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`, v => Summary.parse(v), { maxTokens: 2000 })
+          summaryMd = `# ${m.title} — summary\n\n${value.summary_md}\n\n${value.decisions.length ? `## Decisions\n${value.decisions.map(d => `- ${d}`).join('\n')}\n\n` : ''}${value.actions.length ? `## Actions\n${value.actions.map(a => `- ${a.text}${a.owner ? ` (owner: ${a.owner})` : ''}`).join('\n')}\n\n` : ''}## Transcript\n\n${transcript}`
+          for (const g of value.guidelines) if (!deltas.some(d => d.content === g)) mk('guideline', g, m.participants.map(p => p.role))
+          for (const a of value.adaptations) if (!deltas.some(d => d.content === a)) mk('adaptation', a, m.participants.map(p => p.role))
+          for (const d of value.decisions) mk('decision', d)
+          for (const a of value.actions) mk('action', a.owner ? `${a.text} (owner: ${a.owner})` : a.text, a.owner ? [a.owner] : [])
+          for (const i of value.ideas) mk('idea', i)
+        } catch (error) {
+          this.ctx.logger.warn('companai meeting summary failed, marker deltas only: %s', String(error))
+        }
+      }
+      for (const d of deltas) this.store.deltas.put(d)
+      const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Minutes — ${m.title}`, content: summaryMd, created_by: 'facilitator', meeting_id: m.id, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+      const done = this.save({ ...this.meeting(meetingId), status: 'done', summary_artefact_id: art.id, cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
+      this.core.record('meeting/done', actor, { meeting_id: m.id, turns: turns.length, deltas: deltas.map(d => ({ id: d.id, kind: d.kind, title: d.title })), summary_artefact_id: art.id, cost_usd: done.cost_usd }, { kind: 'meeting', id: m.id })
+      return { meeting: done, deltas, summary_artefact_id: art.id }
+    })
+  }
+
+  async cancel(meetingId: string, actor = 'human', reason = ''): Promise<Meeting> {
+    await this.disposeAgents(meetingId)
+    const m = this.save({ ...this.meeting(meetingId), status: 'cancelled' })
+    this.core.record('meeting/cancelled', actor, { meeting_id: meetingId, reason }, { kind: 'meeting', id: meetingId })
+    return m
+  }
+
+  /** Accept a delta: guidelines/adaptations are appended to `guidelines/meeting_deltas.md` and specialists reload. */
+  applyDelta(deltaId: string, actor = 'human'): GuidelineDelta {
+    const d = this.store.deltas.require(deltaId)
+    if (d.kind === 'guideline' || d.kind === 'adaptation') {
+      mkdirSync(this.core.paths.guidelinesDir, { recursive: true })
+      const m = this.meeting(d.meeting_id)
+      appendFileSync(join(this.core.paths.guidelinesDir, 'meeting_deltas.md'), `\n## ${d.kind === 'guideline' ? 'Guideline' : 'Adaptation'} (from meeting ${m.id} — ${m.title}, ${new Date(d.created_at).toISOString().slice(0, 10)})\n\n${d.content}\n`, 'utf8')
+      this.core.specialists.reload()
+    }
+    const applied = this.store.deltas.put({ ...d, status: 'applied' })
+    this.core.record('guideline/applied', actor, { delta_id: d.id, kind: d.kind, content: d.content, meeting_id: d.meeting_id, targets: d.targets }, { kind: 'meeting', id: d.meeting_id })
+    return applied
+  }
+
+  rejectDelta(deltaId: string, actor = 'human'): GuidelineDelta {
+    const d = this.store.deltas.put({ ...this.store.deltas.require(deltaId), status: 'rejected' })
+    this.core.record('guideline/rejected', actor, { delta_id: d.id }, { kind: 'meeting', id: d.meeting_id })
+    return d
+  }
+
+  private async disposeAgents(meetingId: string): Promise<void> {
+    const agents = this.live.get(meetingId)
+    if (!agents) return
+    this.live.delete(meetingId)
+    await Promise.allSettled([...agents.values()].map(a => a.dispose()))
+  }
+}
+
+/** Mention handle: the character id, or the role when the character is the auto-created `default`. */
+export function handle(p: MeetingParticipant): string {
+  const parts = p.actor.split(':')
+  const character = parts.length >= 3 ? parts.slice(2).join(':') : undefined
+  return character && character !== 'default' ? character : p.role
+}
+
+function clampSentences(text: string, max: number): string {
+  const sentences = text.match(/[^.!?]+[.!?]+["')\]]*|[^.!?]+$/g) ?? [text]
+  if (sentences.length <= max) return text
+  return sentences.slice(0, max).join('').trim()
+}

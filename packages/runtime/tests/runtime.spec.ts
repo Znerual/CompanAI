@@ -1,0 +1,190 @@
+import { describe, expect, it } from 'vitest'
+import { callTool, makeServices, type Script } from './harness.ts'
+
+/** Step agents publish one markdown artefact and submit; jury votes approve. */
+const cooperative: Script = async (call, tools) => {
+  if (call.spec.label.startsWith('jury/')) return { structured: { vote: call.spec.label.includes('budget') ? 'approve' : 'approve', rationale: `looks fine (${call.spec.label})`, confidence: 0.8, missing: [] } }
+  if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: ['Is the kill criterion falsifiable?'] } }
+  if (call.spec.label.startsWith('ask/')) return { text: 'One point: the threshold is falsifiable because it names a number. Other facets: budget, timeline.' }
+  if (tools.has('companai_publish_artefact')) {
+    const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\nEvidence for ${call.spec.label}. qwen benchmark shows 12% lift on MMLU.` }) as { artefact_id: string }
+    return { structured: { summary: `Did ${call.spec.label}`, artefact_ids: [r.artefact_id], open_questions: [] } }
+  }
+  return { text: 'ok' }
+}
+
+describe('process engine end-to-end (scripted agents)', () => {
+  it('walks research-to-product through all gates with audit chain intact', async () => {
+    const { services, calls } = makeServices(cooperative)
+    const { engine, decisions, core } = services
+    expect(engine.listProcesses().map(p => p.id).sort()).toEqual(['qwen-eval-followup', 'research-to-product'])
+
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human:alice', project_id: 'qwen-eval', run_context: { topic: 'Evaluate Qwen 3.5 for document QA' } })
+    expect(run.state).toBe('running')
+    expect(run.current_stage_id).toBe('ideation')
+
+    const approvers: Record<string, string> = { ideation: 'chairman', validation: 'engineering', prototyping: 'budget', exploitation: 'management', publication: 'chairman' }
+    for (const stageId of ['ideation', 'validation', 'prototyping', 'exploitation', 'publication']) {
+      expect(engine.run(run.id).current_stage_id).toBe(stageId)
+      const sr = await engine.executeStageNow(run.id)
+      expect(sr.state).toBe('done')
+      expect(sr.artefact_ids.length).toBeGreaterThanOrEqual(1)
+      expect(engine.run(run.id).state).toBe('running')
+      const proposal = await engine.proposeGate(run.id, { confidence: 0.9 })
+      expect(proposal).toBeDefined()
+      expect(proposal!.status).toBe('pending')
+      expect(engine.run(run.id).state).toBe('waiting_gate')
+      if (stageId === 'exploitation') {
+        const jury = await decisions.runJury(proposal!.id)
+        expect(jury.votes.length).toBe(4)
+        expect(jury.synthesis.recommendation).toBe('approve')
+        const ask = await decisions.ask(proposal!.id, 'Is the threshold falsifiable?', 'scientific')
+        expect(ask.answer.length).toBeLessThanOrEqual(400)
+      }
+      // author ≠ reviewer + authorization
+      await expect(decisions.decide(proposal!.id, 'approved', proposal!.proposer, 'self')).rejects.toThrow(/Author≠Reviewer/)
+      const rec = await decisions.decide(proposal!.id, 'approved', approvers[stageId]!, `approve ${stageId}`)
+      expect(rec.outcome).toBe('approved')
+      await expect(decisions.decide(proposal!.id, 'approved', 'chairman', 'again')).rejects.toThrow(/already/)
+    }
+    const done = engine.run(run.id)
+    expect(done.state).toBe('completed')
+    expect(done.completed_stages).toEqual(['ideation', 'validation', 'prototyping', 'exploitation', 'publication'])
+    expect(Object.keys((done.run_context.abstracts as Record<string, string>))).toHaveLength(5)
+
+    // provenance
+    const arts = core.store.artefacts.list({ run_id: run.id })
+    expect(arts.length).toBeGreaterThanOrEqual(10)
+    expect(arts.every(a => a.agent_session_id === undefined || a.agent_session_id.startsWith('ses_test'))).toBe(true)
+    expect(arts[0]!.participants.some(p => p.instance_id === 'scientific:qwen-eval:default')).toBe(true)
+    expect(core.store.decisions.verify().ok).toBe(true)
+    expect(core.store.audit.verify().ok).toBe(true)
+    expect(core.store.audit.list({ ref_id: run.id }).length).toBeGreaterThan(20)
+    // budget metered per run
+    expect(engine.runDetail(run.id).budget.spent_usd).toBeGreaterThan(0)
+    expect(calls.filter(c => c.attribution.run_id === run.id).length).toBeGreaterThan(10)
+    // memory: instance default persona exists for project
+    expect(core.specialists.listInstances({ project_id: 'qwen-eval' }).length).toBeGreaterThan(0)
+  })
+
+  it('blocks a gate on unsatisfied requirements until the prior artefact exists', async () => {
+    const { services } = makeServices(cooperative)
+    const { engine } = services
+    const run = engine.createRun({ process_id: 'qwen-eval-followup', initiator: 'human' })
+    await engine.executeStageNow(run.id)
+    await expect(engine.proposeGate(run.id)).rejects.toThrow(/blocked.*prior-evidence-spec/)
+    const reqs = engine.evaluateRequirements(engine.currentStage(engine.run(run.id))!, engine.run(run.id))
+    expect(reqs.find(r => r.id === 'prior-evidence-spec')!.satisfied).toBe(false)
+    // produce the prior artefact via the discovery process in the same project
+    const prior = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'qwen-eval' })
+    for (const approver of ['chairman', 'engineering']) {
+      await engine.executeStageNow(prior.id)
+      const p = await engine.proposeGate(prior.id)
+      await services.decisions.decide(p!.id, 'approved', approver, 'ok')
+    }
+    const p2 = await engine.proposeGate(run.id)
+    expect(p2!.status).toBe('pending')
+  })
+
+  it('fails a step that publishes nothing, steer unblocks, interrupt/resume, budget block', async () => {
+    const lazy: Script = async () => ({ text: 'I did some thinking but published nothing.' })
+    const { services } = makeServices(lazy)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    const sr = await engine.executeStageNow(run.id)
+    expect(sr.state).toBe('failed')
+    expect(engine.run(run.id).state).toBe('failed')
+    expect(engine.run(run.id).last_error).toMatch(/no artefact/)
+    engine.steer(run.id, 'Publish the canvas as a markdown artefact', 'human')
+    expect(engine.run(run.id).state).toBe('running')
+    engine.interrupt(run.id, 'pause')
+    expect(engine.run(run.id).state).toBe('interrupted')
+    engine.resume(run.id)
+    expect(engine.run(run.id).state).toBe('running')
+    engine.setBudgetCap(run.id, 0.000001)
+    const blocked = await engine.executeStageNow(run.id)
+    expect(blocked.state).toBe('failed')
+    expect(engine.run(run.id).state).toBe('blocked_budget')
+    expect(core.store.audit.list({ type: 'process/blocked-budget' }).length).toBe(1)
+  })
+
+  it('SLA tick escalates then auto-approves per gate policy', async () => {
+    const { services } = makeServices(cooperative)
+    const { engine, decisions, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    await engine.executeStageNow(run.id)
+    const p = (await engine.proposeGate(run.id))!
+    const future = p.deadline_at + 1000
+    const a1 = await decisions.tick(future)
+    expect(a1).toEqual([{ proposal_id: p.id, action: 'escalated:L1' }])
+    expect(decisions.proposal(p.id).sla_seconds).toBe(p.sla_seconds * 2)
+    core.store.proposals.put({ ...decisions.proposal(p.id), escalation: 'auto_approve', deadline_at: future - 1 })
+    const a2 = await decisions.tick(future)
+    expect(a2).toEqual([{ proposal_id: p.id, action: 'auto_approved' }])
+    expect(engine.run(run.id).current_stage_id).toBe('validation')
+  })
+})
+
+describe('meetings (scripted agents)', () => {
+  it('schedules, prepares briefs + deck, runs facilitated rounds, closes with deltas', async () => {
+    const { services, ctx } = makeServices(cooperative, {
+      json: (system) => system.includes('facilitate') ? { speakers: ['scientific:qwen-eval:default'] } : { summary_md: 'We agreed on a negative-case rule.', decisions: ['Adopt negative case'], actions: [{ text: 'update checklist', owner: 'scientific' }], guidelines: ['Every evidence spec must include a negative case.'], adaptations: [], ideas: [] },
+      text: () => 'Which metric should be primary?',
+    })
+    const { meetings, core } = services
+    // live agents: fake the runner's persistent agent creation
+    core.createPersistentAgent = (async (spec) => ({
+      sessionId: `ses_live_${spec.label}`, agent: {} as never, route: spec.route,
+      async send(prompt: string, hooks: { onText?: (d: string) => void } = {}) {
+        const text = spec.label.includes('scientific') ? 'The 12% MMLU lift is real (art hash abc). @business should confirm the market fit.' : 'Market fit holds for enterprise QA; pricing at $20/seat works.'
+        hooks.onText?.(text)
+        return { sessionId: `ses_live_${spec.label}`, text, usage: { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls: [], retries: 0, turnEnd: 'completed', route: spec.route, startSeq: 0, endSeq: 1 }
+      },
+      inject() {}, cancel() {}, async dispose() {},
+    })) as never
+    const events: string[] = []
+    ctx.on('companai/event', e => events.push(e.type))
+
+    const { meeting, job } = meetings.schedule({ agenda_md: 'Review validation evidence spec — research: should we tighten metrics?', participants: ['scientific', 'business'], project_id: 'qwen-eval' })
+    expect(meeting.template).toBe('research')
+    expect(meeting.participants.map(p => p.actor)).toEqual(['scientific:qwen-eval:default', 'business:qwen-eval:default'])
+    expect(job).toBeDefined()
+    const prepared = await waitJob(services, job!.id)
+    expect(prepared.status).toBe('done')
+    const ready = meetings.meeting(meeting.id)
+    expect(ready.status).toBe('ready')
+    expect(core.store.artefacts.require(ready.deck_artefact_id!).content).toContain('Pre-reads')
+
+    const live = await meetings.start(meeting.id)
+    expect(live.status).toBe('live')
+    const { done } = meetings.say(meeting.id, 'Is the 12% lift trustworthy?')
+    const replies = await done
+    // scientific answers, cross-talk to business, then facilitator question
+    expect(replies.map(t => t.kind)).toEqual(['agent', 'crosstalk', 'question'])
+    expect(replies[0]!.speaker).toBe('scientific:qwen-eval:default')
+    expect(replies[1]!.speaker).toBe('business:qwen-eval:default')
+    expect(events).toContain('meeting/turn')
+
+    const turnsBefore = meetings.turns(meeting.id).length
+    const r2 = meetings.say(meeting.id, '@business what price? GUIDELINE: Every evidence spec must include a negative case.')
+    const replies2 = await r2.done
+    expect(replies2[0]!.speaker).toBe('business:qwen-eval:default')
+    expect(meetings.turns(meeting.id).length).toBeGreaterThan(turnsBefore)
+
+    const closed = await meetings.close(meeting.id)
+    expect(closed.meeting.status).toBe('done')
+    expect(closed.deltas.some(d => d.kind === 'guideline' && d.content.includes('negative case'))).toBe(true)
+    expect(closed.deltas.some(d => d.kind === 'action')).toBe(true)
+    expect(core.store.artefacts.require(closed.summary_artefact_id!).content).toContain('Transcript')
+    expect(core.store.audit.verify().ok).toBe(true)
+  })
+})
+
+async function waitJob(services: ReturnType<typeof makeServices>['services'], id: string) {
+  for (let i = 0; i < 200; i++) {
+    const j = services.core.store.jobs.require(id)
+    if (j.status === 'done' || j.status === 'failed') return j
+    await new Promise(r => setTimeout(r, 20))
+  }
+  throw new Error('job did not finish')
+}

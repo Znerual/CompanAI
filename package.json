@@ -1,0 +1,54 @@
+{
+  "name": "companai-workspace",
+  "private": true,
+  "type": "module",
+  "version": "0.2.0",
+  "packageManager": "pnpm@11.7.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -b tsconfig.json",
+    "test": "vitest run",
+    "build": "pnpm -r --filter './packages/*' run build",
+    "build:ui": "pnpm --filter companai-ui run build",
+    "dsh": "bash scripts/dsh.sh",
+    "dsh:dump": "bash scripts/dsh.sh --dump-config",
+    "postinstall": "node scripts/link-harness.mjs",
+    "ui:dev": "pnpm --filter companai-ui run dev",
+    "test:watch": "vitest",
+    "check": "pnpm typecheck && pnpm test && pnpm build:ui"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "vitest": "4.1.8",
+    "tsdown": "0.22.2",
+    "tsx": "4.22.4",
+    "@types/node": "22.20.0",
+    "vite-tsconfig-paths": "^5.1.4",
+    "zod": "^4.4.3",
+    "yaml": "^2.8.0"
+  },
+  "companai": {
+    "harnessDir": "../deepseek-harness",
+    "harnessLinks": {
+      "@deepseek-ai/cordis": "vendor/cordis",
+      "@deepseek-ai/cordis-plugin-timer": "vendor/timer",
+      "@deepseek-ai/dsh-agent": "packages/core/agent",
+      "@deepseek-ai/dsh-agent-loop": "packages/core/agent-loop",
+      "@deepseek-ai/dsh-brand": "packages/util/brand",
+      "@deepseek-ai/dsh-client-connection": "packages/client/connection",
+      "@deepseek-ai/dsh-home-paths": "packages/util/home-paths",
+      "@deepseek-ai/dsh-host-webserver": "packages/host/webserver",
+      "@deepseek-ai/dsh-launch-environment": "packages/util/launch-environment",
+      "@deepseek-ai/dsh-llm": "packages/llm/llm",
+      "@deepseek-ai/dsh-scope": "packages/core/scope",
+      "@deepseek-ai/dsh-session": "packages/core/session",
+      "@deepseek-ai/dsh-subagent": "packages/subagent/subagent",
+      "@deepseek-ai/dsh-system-prompt": "packages/core/system-prompt",
+      "@deepseek-ai/dsh-tools": "packages/core/tools",
+      "@deepseek-ai/dsh-util-values": "packages/util/values",
+      "@deepseek-ai/schemastery": "vendor/schemastery"
+    }
+  }
+}

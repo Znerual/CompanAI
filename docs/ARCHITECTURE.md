@@ -1,0 +1,121 @@
+# CompanAI Architecture
+
+CompanAI is a Cordis plugin mounted into DeepSeek Harness. This document is the *how*; `DECISIONS.md` is the *why*,
+`SPEC.md` the original requirements and Q&A.
+
+## 1. Packages
+
+```
+@companai/domain   pure: schemas (zod), state types, policy/jury/abstract functions, hashing, lexical embeddings
+@companai/store    node:sqlite: JsonRepo<T> per record type, audit chain, decision chain, knowledge vectors, ledger
+@companai/runtime  harness plugin: Companai (core service) + AgentRunner + ProcessEngine + DecisionChain + MeetingEngine + tools + API
+@companai/dsh-bundle  cordis.patch.yml inserting the runtime row (installable via `dsh plugin add`)
+ui/                React console, static files served by the runtime under /companai/
+```
+
+Dependencies point downwards only: runtime → store → domain. The harness is reached exclusively from `runtime`.
+Harness packages are **peer dependencies** resolved at runtime through the harness installation (dev: symlinks
+created by `scripts/link-harness.mjs`; installed: `$DSH_HOME/profiles/node_modules`), so exactly one module
+instance of `@deepseek-ai/cordis` and friends exists in the process.
+
+## 2. Plugin entry (`packages/runtime/src/index.ts`)
+
+One Loader row (`id: companai`) with a schemastery `Config` (`config.ts`). `apply(ctx, config)`:
+
+1. `createCompanai(ctx, config)` builds the graph: `Companai` (provides `ctx.companai`), `ProcessEngine`, `DecisionChain`, `MeetingEngine`, and provides `ctx.companaiServices`.
+2. loads `processes/*.yaml` into the versioned process table (`process/definition-loaded` audit events),
+3. registers the model-facing tools (`tools.ts`),
+4. starts the SLA scanner on `ctx.timer` (every `slaTickSeconds`),
+5. restart hygiene: queued/running jobs → failed, live meetings → ready, executing runs → failed (steerable),
+6. `ctx.inject(['webServer','connection'])` mounts the HTTP API + console when a web server exists (web profile only).
+
+`inject = ['tools','agents','sessions','systemPrompt','llm']` so the Loader waits for the harness core.
+
+## 3. Companai core (`core.ts`)
+
+- **Paths**: `dataDir` (SQLite, artefact files, agent workspace) + repo dirs resolved against `COMPANAI_ROOT`.
+- **Store**: `CompanaiStore` opened on `<dataDir>/companai.sqlite` (WAL). Closed on plugin unload.
+- **Events**: `record(type, actor, payload, ref, sessionId)` = audit row + `companai/event` Cordis emit + SSE fan-out; `emitEphemeral()` skips the audit row (stream deltas, progress, usage ticks).
+- **Model routing**: `route('primary'|'utility')` returns the configured route unless its provider is marked unhealthy (then the fallback). `runAgent()` retries once on the fallback when a turn fails before any usage (`isInfrastructureFailure`) and records `agent/fallback`.
+- **Budget**: `meter()` prices provider-reported usage per assistant message (`pricing.yaml`, key `provider/model` or `model`) into the ledger with run/stage/step/meeting/proposal attribution. `preflight()` throws `BudgetExceededError` when `workers × 3 calls × (prompt + headroom + max output)` does not fit the remaining run cap (or the global cap).
+- **Artefacts**: `publishArtefact()` is the only write path — content hash, file mirror under `artefacts/<process>/<stage>/`, `artefact/published` audit event with the producing session id.
+- **Jobs**: `startJob()` runs long work in the background with a durable `Job` record and `job/*` events.
+
+## 4. Agents (`agents.ts`)
+
+Every specialist invocation is a real harness agent created with `ctx.agents.create({ sessionId, agentOptions, setup })`.
+In `setup(agentCtx)` — before the agent is announced — the runner:
+
+- shadows the deployment persona with the specialist persona (`systemPrompt.section({ name: 'deployment:persona', … })`),
+- restricts inherited global tools to the role allowlist (`tools.restrict({ allow })`, unknown names dropped),
+- registers CompanAI tools on the agent scope (`companai_publish_artefact`, `companai_read_artefact`, `companai_search_knowledge`, `companai_remember`, `companai_spawn_worker`, …),
+- attaches the structured-output contract when requested: a scoped `companai_submit` tool whose parameters are the JSON schema, an instruction section, a monotonic guard and a `tools/result` commit (same pattern as the harness in-process subagent driver),
+- subscribes to `session/event` for streaming (`assistant/chunk`), tool calls, usage (`assistant/message.usage`) and incidents (`llm/retry`, `turn/end` errors).
+
+`PersonaAgent.send(prompt)` = `agent.followup(userMessage)` + `whenIdle()` bounded by a per-purpose timeout (steps 600 s, jury 240 s, meeting reply 120 s, ask 90 s) with a hard cancel + 30 s grace so a stalled provider can never block a run. The turn's events (`snapshotEvents(startSeq)`) are summarized into text, tool calls, usage, retries and the `turn/end` reason. One-shot runs dispose the agent afterwards; meeting participants stay alive for the meeting.
+
+Because each agent has its own harness session, the harness web UI can open any specialist's full transcript;
+artefacts, votes, step runs and meeting turns store that `agent_session_id`.
+
+## 5. Process engine (`engine.ts`)
+
+`ProcessRun` is mutated only here, under a per-run `KeyedMutex`. Stage execution is a job:
+
+1. `preflight` (budget) for the stage's worker batch,
+2. steps run in order; steps sharing `parallel_group` run concurrently (`mapLimit(agents.maxParallel)`),
+3. each step resolves its actor (`step.agent_role ?? stage.owner` → persona instance for the run's project, auto-created as `<role>:<project>:default`), builds the persona (role doctrine → guidelines → character → process overview → management card → memory recall) and the task prompt (brief, human steers, abstracts of completed stages, artefacts so far, deliverables, checklist), then runs the agent with the step tools and the `{summary, artefact_ids, open_questions}` output schema,
+4. a step that publishes nothing fails (findings must be artefacts); expected artefact kinds are enforced,
+5. `StageRun`/`StepRun` records carry cost, tokens, session id, summary, error; the run becomes `running` (ready to propose) or `failed`/`blocked_budget` (steerable).
+
+`proposeGate` assembles the payload (management card, process overview, artefact pack, artefact list, requirement evaluation, step summaries, open questions, previous abstracts, participants, costs, gate) and hands it to the decision chain. `gate.type: none` advances directly. Requirements: `artefact` (scoped to project/run/global, cross-process via `process_id`/`cross_project`), `knowledge` (lexical vector hit threshold), `checklist`/`manual`/`web_search` (ticked via `runs.tick_requirement`); `abort_on_match` aborts the run with a decision record.
+
+`resolveGate` (called by the chain) advances with a rendered abstract stored in `run_context.abstracts[stage]`, or marks the run `failed` on rejection. `steer` records the instruction (binding for later steps) and unblocks failed/blocked/interrupted runs; `interrupt`/`resume`/`setBudgetCap` are audited.
+
+## 6. Decision chain (`decisions.ts`)
+
+- `propose` → `evaluatePolicy`: low risk + confidence ≥ threshold + non-management gate → `auto_approved` immediately; otherwise `pending` with `deadline_at = now + sla`.
+- `decide(approved|rejected|amended)` enforces `violatesAuthorReviewer` (same actor or same role-level actor) and `isAuthorizedDecider` (gate reviewers + escalation ladder; `human:*`/`chairman` always), computes the amendment delta, appends a hash-chained `DecisionRecord`, then `engine.resolveGate`.
+- `runJury` fans out to the gate's `jury[]` (or the four default roles) — each vote is a one-shot agent with the `JURY_VOTE_JSON_SCHEMA` contract, grounded in the persona's memory recall — then `synthesizeVotes` (majority, budget veto → `needs_discussion`).
+- `ask` is the interactive, short-answer channel (≤400 chars, one point); `spawnWorker: 'visual'|'deep_think'` starts a background agent that publishes a chart/table or memo artefact while the short answer returns.
+- `tick` applies the gate's escalation to expired proposals: `auto_approve`/`auto_reject` settle; `escalate` doubles the SLA and raises the level.
+
+## 7. Meetings (`meetings.ts`)
+
+Lifecycle `scheduled → preparing → ready → live → closing → done`:
+
+- **schedule**: participants resolved to persona instances (project cohort), template detected from the agenda.
+- **prepare** (job): each participant writes a brief (`{brief_md, questions}`) as an artefact; the deck artefact = agenda + linked context (run card, abstracts, artefacts, proposal) + pre-reads + template sections.
+- **start**: one persistent agent per participant with persona + meeting context + brevity rules; participants get `companai_spawn_worker` and `companai_read_artefact`.
+- **say**: the user's turn is recorded and the round runs in the background under the meeting mutex: explicit `@handle` mentions pick speakers, otherwise the utility model picks 1–`max_speakers_per_turn`; each speaker replies (streamed as `meeting/turn-delta`, clamped to `reply_sentences + 1`); one cross-talk exchange if a reply mentions a colleague; if nobody asked the human anything, the facilitator adds one short question. Worker results are posted as `worker` turns and injected into every participant.
+- **close**: agents disposed; minutes via the utility model (`summary_md, decisions, actions, guidelines, adaptations, ideas`) plus marker-based deltas (`GUIDELINE:`, `ACTION:`, `DECISION:`, …) → `GuidelineDelta` rows; minutes artefact. `deltas.apply` appends guidelines/adaptations to `guidelines/meeting_deltas.md` and reloads the specialists.
+
+## 8. Specialists & memory (`specialists.ts`)
+
+Roles come from `specialists_configs/<role>.md` (front matter: `display_name`, `tools`, optional `provider`/`model`);
+guidelines from `guidelines/*.md`; both hashed into `persona_version`/`guideline_hash` snapshots. Persona instances
+are `role:project:character` with seniority. Memory scopes in the knowledge table: `instance` (private), `project`,
+`shared` (per role, via `promote`), `global`. `recall()` searches all four with the configured embeddings
+(OpenAI-compatible endpoint when configured, deterministic lexical vectors otherwise).
+
+## 9. HTTP API & console (`api.ts`, `ui/`)
+
+`POST /companai/api/<op>` with a JSON body (GET with query params works for reads). Auth: the harness connection's
+signed cookie (`requestRejection`); the SPA index goes through `authorizeIndex` (token → cookie). `GET
+/companai/api/events` is an SSE stream of all events (`?since=<seq>` replays audit rows). Ops are listed in
+`CompanaiApi` (`state`, `processes.*`, `runs.*`, `proposals.*`, `decisions.*`, `artefacts.*`, `knowledge.*`,
+`projects.*`, `roles.*`, `personas.*`, `meetings.*`, `deltas.*`, `jobs.*`, `audit.*`, `budget.*`).
+
+## 10. Concurrency & scale
+
+- All run mutations serialize per run (`KeyedMutex`); different runs proceed in parallel; step fan-out is bounded by `agents.maxParallel`.
+- Idempotency guards: a proposal can be decided once; a run cannot execute while waiting or executing; `withdraw` releases a waiting run.
+- SQLite in WAL mode with synchronous calls: every write is atomic; multi-row changes use `transaction()`.
+- Long work is always a job (stage execution, meeting prepare, workers); the API returns immediately and the UI follows via SSE.
+- Provider stalls are bounded by pi-ai `streamIdleTimeoutMs` (120 s in the dev patch) and CompanAI's own turn timeouts; providers are marked unhealthy and routes fall back.
+
+## 11. Testing
+
+`pnpm test` — `packages/domain/tests` (DSL, policy, jury, hashing, embeddings), `packages/store/tests` (repos,
+chains, vector search, ledger), `packages/runtime/tests` (a full five-gate walk, requirement blocking, budget block,
+SLA tick, meeting rounds/cross-talk/deltas) on a bare Cordis `Context` with a scripted `runAgent` and fake direct LLM
+(`tests/harness.ts`). Live verification uses `scripts/smoke.sh` against a running harness.

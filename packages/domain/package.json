@@ -1,0 +1,29 @@
+{
+  "name": "@companai/domain",
+  "version": "0.2.0",
+  "description": "CompanAI domain model: process DSL (zod), state machines, policies, hashing \u2014 pure, no I/O",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types/index.d.ts",
+  "exports": {
+    ".": {
+      "companai-source": "./src/index.ts",
+      "types": "./lib/types/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./src/*": "./src/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/types/**/*.d.ts"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc -b && tsdown"
+  },
+  "dependencies": {
+    "zod": "^4.4.3",
+    "yaml": "^2.8.0"
+  }
+}

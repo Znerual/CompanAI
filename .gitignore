@@ -1,0 +1,24 @@
+# node / build
+node_modules/
+lib/
+ui/dist/
+*.tsbuildinfo
+# runtime data (SQLite, artefact files, agent sessions, logs, cookies)
+dsh_home/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+# secrets
+.env
+.env.*
+!.env.example
+# legacy prototype data
+legacy/artefacts-python-run/
+legacy/sessions-python-run/
+legacy/**/__pycache__/
+legacy/**/dist/
+.pytest_cache/
+# editors / os
+.idea/
+.vscode/
+.DS_Store

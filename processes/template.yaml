@@ -1,0 +1,43 @@
+# Template for new company processes — copy and fill.
+# Every stage MUST have rich metadata for management (see docs/DECISIONS.md D-003).
+id: new-process-id
+version: 1.0.0
+display_name: "New Process (rename me)"
+mission: "One-line mission"
+owners: ["management"]
+tags: []
+description: "Longer narrative if needed."
+global_context: "Strategy context propagated hierarchically."
+stages:
+  - id: stage_one
+    display_name: "Stage One"
+    owner: scientific
+    metadata:
+      description: "What happens here."
+      purpose: "Why this stage exists."
+      comments: "What management should watch for. Markdown allowed."
+      key_questions:
+        - "Question management must answer?"
+      expected_artefacts: ["markdown: Report"]
+      inputs: []
+      outputs: []
+      risks: []
+      links: []
+      checklist: ["Checklist item"]
+      budget_hint: "tiny | moderate | heavy"
+    gate:
+      type: peer_review   # none | peer_review | budget_check | management | chairman
+      reviewers: ["scientific"]
+      sla_seconds: 3600
+      escalation: escalate  # escalate | auto_approve | auto_reject
+      jury: []
+      require_artefact: true
+      confidence_threshold: 0.85
+    entry_criteria: ""
+    exit_criteria: ""
+    steps:
+      - id: step_one
+        name: "Do thing"
+        description: "Details"
+        uses: "tool:stub"
+        agent_role: scientific

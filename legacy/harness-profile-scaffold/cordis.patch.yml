@@ -1,0 +1,46 @@
+# CompanAI dedicated profile — web + companai bridge + LM Studio + OpenRouter via llm-pi-ai
+# Launch:
+#   pnpm --filter @deepseek-ai/dsh-cli exec dsh --profile /home/ruzickal/Code/Privat/CompanAI/harness-profile "hello"
+# or via DSH_HOME:
+#   DSH_HOME=/tmp/companai-dsh-home dsh --profile companai --patch /home/ruzickal/Code/Privat/CompanAI/harness-profile/cordis.patch.yml
+
+# Keep deepseek adapter for direct DeepSeek calls, add pi-ai for LM Studio + OpenRouter multi-provider
+- id: llm-pi-ai
+  config:
+    providers:
+      lmstudio:
+        api: openai-completions
+        baseURL: !!js process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
+        apiKeyEnv: LMSTUDIO_API_KEY
+        models:
+          - id: qwen3.5-35b-a3b
+            name: Qwen 3.5 35B A3B (LM Studio)
+            contextWindow: 131072
+          - id: qwen3-27b
+            name: Qwen3 27B
+            contextWindow: 131072
+      openrouter:
+        api: openai-completions
+        baseURL: https://openrouter.ai/api/v1
+        apiKeyEnv: OPENROUTER_API_KEY
+        models:
+          - id: qwen/qwen-3-32b
+            name: Qwen 3 32B (OpenRouter)
+            contextWindow: 131072
+          - id: anthropic/claude-3.5-sonnet
+            name: Claude 3.5 Sonnet (OpenRouter)
+            contextWindow: 200000
+
+# Default model for new agents — use LM Studio Qwen locally (cheap), model catalog offers OpenRouter toggle
+- id: agent-default-model
+  config:
+    provider: lmstudio
+    model: qwen3.5-35b-a3b
+
+# CompanAI bridge — mount after llm + session
+- insert:
+    - id: companai-bridge
+      name: '/home/ruzickal/Code/Privat/CompanAI/packages/companai-bridge/src/index.ts'
+      config:
+        apiBase: !!js process.env.COMPANAI_API_BASE || 'http://localhost:8000'
+        timeoutMs: 15000

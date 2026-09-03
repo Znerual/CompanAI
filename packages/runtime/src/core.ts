@@ -1,0 +1,247 @@
+/**
+ * Companai — the `ctx.companai` service: store, config, pricing, model routing, budget metering,
+ * artefact publishing, background jobs, and the audit/event fan-out every other module uses.
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
+import { Context, Service } from '@deepseek-ai/cordis'
+import {
+  ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
+  type Artefact, type ArtefactKind, type ParticipantSnapshot, type PricingTable, type Usage,
+} from '@companai/domain'
+import { CompanaiStore, type Job } from '@companai/store'
+import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
+import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
+import { createEmbeddings, type Embeddings } from './embeddings.ts'
+import { EventHub, type CompanaiEvent } from './events.ts'
+import { DirectLlm } from './llm.ts'
+import { Specialists } from './specialists.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context { companai: Companai }
+}
+
+export interface Attribution {
+  run_id?: string; stage_id?: string; stage_run_id?: string; step_run_id?: string; meeting_id?: string; proposal_id?: string; actor?: string
+}
+
+export interface ResolvedPaths { rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
+
+export class BudgetExceededError extends Error {
+  constructor(message: string, readonly details: Record<string, unknown>) { super(message); this.name = 'BudgetExceededError' }
+}
+
+export class Companai extends Service {
+  readonly paths: ResolvedPaths
+  readonly store: CompanaiStore
+  readonly hub: EventHub
+  readonly llm: DirectLlm
+  readonly runner: AgentRunner
+  readonly embeddings: Embeddings
+  readonly specialists: Specialists
+  pricing: PricingTable
+  readonly models: ResolvedModels
+  private unhealthy = new Map<string, number>()
+
+  constructor(ctx: Context, readonly config: Config) {
+    super(ctx, 'companai')
+    this.models = resolveModels(config.models)
+    const rootDir = resolve(process.env.COMPANAI_ROOT ?? process.cwd())
+    const abs = (p: string) => (isAbsolute(p) ? p : resolve(rootDir, p))
+    const dataDir = abs(config.dataDir)
+    this.paths = {
+      rootDir, dataDir, dbPath: join(dataDir, 'companai.sqlite'), artefactsDir: join(dataDir, 'artefacts'),
+      processesDir: abs(config.processesDir), guidelinesDir: abs(config.guidelinesDir), specialistsDir: abs(config.specialistsDir),
+      pricingPath: abs(config.pricingPath), uiDist: abs(config.uiDist), workspaceDir: config.workspaceDir ? abs(config.workspaceDir) : join(dataDir, 'workspace'),
+    }
+    mkdirSync(this.paths.artefactsDir, { recursive: true })
+    mkdirSync(this.paths.workspaceDir, { recursive: true })
+    this.store = new CompanaiStore({ path: this.paths.dbPath })
+    this.pricing = existsSync(this.paths.pricingPath) ? parsePricingYaml(readFileSync(this.paths.pricingPath, 'utf8')) : DEFAULT_PRICING
+    this.hub = new EventHub(ctx)
+    this.llm = new DirectLlm(ctx)
+    this.embeddings = createEmbeddings(ctx, config.embeddings)
+    this.specialists = new Specialists(this.store, this.embeddings, { specialistsDir: this.paths.specialistsDir, guidelinesDir: this.paths.guidelinesDir })
+    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir })
+    for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)
+    ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
+    ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))
+  }
+
+  // -- audit + events -----------------------------------------------------------------
+  /** Durable event: written to the audit chain, then fanned out to Cordis + UI subscribers. */
+  record(type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }, sessionId?: string): CompanaiEvent {
+    const ev = this.store.audit.append({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}) })
+    return this.hub.publish({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}), seq: ev.seq } as never)
+  }
+  /** Ephemeral event (stream deltas, progress): UI only, no audit row. */
+  emitEphemeral(type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }): void {
+    this.hub.publish({ type, actor, payload, ephemeral: true, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}) })
+  }
+
+  // -- model routing ------------------------------------------------------------------
+  route(kind: 'primary' | 'utility' = 'primary'): ModelRoute {
+    const m = this.models
+    const preferred = kind === 'utility' ? (m.utility ?? m.primary) : m.primary
+    if (this.isHealthy(preferred.provider)) return preferred
+    if (m.fallback && this.isHealthy(m.fallback.provider)) return m.fallback
+    return preferred
+  }
+  isHealthy(provider: string): boolean { return (this.unhealthy.get(provider) ?? 0) < Date.now() }
+  markUnhealthy(provider: string, reason: string, ms = 5 * 60_000): void {
+    this.unhealthy.set(provider, Date.now() + ms)
+    this.store.kvSet('provider_unhealthy', Object.fromEntries(this.unhealthy))
+    this.ctx.logger.warn('companai: provider %s marked unhealthy for %ds (%s)', provider, Math.round(ms / 1000), reason)
+    this.record('model/unhealthy', 'system', { provider, reason, until: Date.now() + ms })
+  }
+  providerHealth(): Record<string, { healthy: boolean; until?: number }> {
+    const out: Record<string, { healthy: boolean; until?: number }> = {}
+    for (const r of [this.models.primary, this.models.fallback, this.models.utility]) {
+      if (r) { const until = this.unhealthy.get(r.provider); out[r.provider] = { healthy: this.isHealthy(r.provider), ...(until !== undefined ? { until } : {}) } }
+    }
+    return out
+  }
+
+  /**
+   * Run a one-shot specialist agent with metering and automatic provider fallback: when the preferred
+   * route fails before producing anything (credentials, connectivity), the provider is marked unhealthy
+   * and the run is retried once on the fallback route.
+   */
+  async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
+    const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
+    const attempt = async (route: ModelRoute): Promise<TurnResult> => {
+      const result = await this.runner.runOnce({
+        ...spec, route, onUsage: r => this.meter(r, attribution),
+        onIncident: i => {
+          this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail)
+          this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref)
+        },
+      }, prompt, hooks)
+      if (result.error) this.record('agent/turn-failed', attribution.actor ?? 'agent', { label: spec.label, error: result.error, retries: result.retries, route, turn_end: result.turnEnd }, ref, result.sessionId)
+      return result
+    }
+    let result = await attempt(spec.route)
+    const fb = this.models.fallback
+    if (isInfrastructureFailure(result) && fb && (fb.provider !== spec.route.provider || fb.model !== spec.route.model)) {
+      this.markUnhealthy(spec.route.provider, result.error ?? 'unknown failure')
+      this.record('agent/fallback', 'system', { from: spec.route, to: fb, error: result.error, label: spec.label }, attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined)
+      result = await attempt(fb)
+    }
+    return result
+  }
+
+  /**
+   * Create a persistent specialist agent (meetings) on a healthy route. `sendWithFallback` retries a turn that failed
+   * before producing anything on the fallback route by recreating the agent there (persistent agents cannot switch model).
+   */
+  async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
+    const ref = attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined
+    const make = (route: ModelRoute) => this.runner.create({
+      ...spec, route, onUsage: r => this.meter(r, attribution),
+      onIncident: i => { this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail); this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref) },
+    })
+    let route = spec.route && this.isHealthy(spec.route.provider) ? spec.route : this.route()
+    let agent = await make(route)
+    const core = this
+    const wrapped: PersonaAgent = {
+      get sessionId() { return agent.sessionId }, get agent() { return agent.agent }, get route() { return agent.route },
+      async send(prompt, hooks) {
+        let result = await agent.send(prompt, hooks)
+        const fb = core.models.fallback
+        if (isInfrastructureFailure(result) && fb && (fb.provider !== route.provider || fb.model !== route.model) && core.isHealthy(fb.provider)) {
+          core.markUnhealthy(route.provider, result.error ?? 'unknown failure')
+          core.record('agent/fallback', 'system', { from: route, to: fb, error: result.error, label: spec.label, persistent: true }, ref)
+          const old = agent
+          route = fb
+          agent = await make(route)
+          await old.dispose().catch(() => undefined)
+          result = await agent.send(prompt, hooks)
+        }
+        if (result.error) core.record('agent/turn-failed', attribution.actor ?? 'agent', { label: spec.label, error: result.error, retries: result.retries, route, turn_end: result.turnEnd }, ref, result.sessionId)
+        return result
+      },
+      inject: text => agent.inject(text), cancel: reason => agent.cancel(reason), dispose: () => agent.dispose(),
+    }
+    return wrapped
+  }
+
+  // -- budget ---------------------------------------------------------------------------
+  meter(report: UsageReport, attribution: Attribution): number {
+    const u: Usage = { input_tokens: report.usage.inputTokens, output_tokens: report.usage.outputTokens, cache_read_tokens: report.usage.cacheReadTokens ?? 0, cache_write_tokens: report.usage.cacheWriteTokens ?? 0 }
+    const cost = costUsd(this.pricing, report.provider, report.model, u)
+    this.store.ledger.add({ kind: 'actual', provider: report.provider, model: report.model, ...u, cache_read_tokens: u.cache_read_tokens ?? 0, cache_write_tokens: u.cache_write_tokens ?? 0, cost_usd: cost, agent_session_id: report.sessionId, ...strip(attribution) })
+    this.emitEphemeral('budget/usage', attribution.actor ?? 'agent', { ...strip(attribution), provider: report.provider, model: report.model, ...u, cost_usd: cost, session_id: report.sessionId })
+    return cost
+  }
+  runSpend(runId: string): number { return this.store.ledger.sum({ run_id: runId }).cost_usd }
+  runCap(runId: string): number { return this.store.runs.get(runId)?.budget_cap_usd ?? this.config.budget.defaultRunCapUsd }
+  /** Pessimistic pre-flight: throws BudgetExceededError when the worst-case stage cost cannot fit the remaining run budget. */
+  preflight(runId: string, route: ModelRoute, workers: number, promptChars: number, stageId: string): { worst_case_usd: number; remaining_usd: number } {
+    const worst = preflightEstimateUsd(this.pricing, route.provider, route.model, workers, promptChars)
+    const remaining = this.runCap(runId) - this.runSpend(runId)
+    const global = this.config.budget.globalCapUsd
+    if (global !== undefined && this.store.ledger.total() + worst > global) throw new BudgetExceededError(`Global budget cap $${global.toFixed(2)} would be exceeded (worst case +$${worst.toFixed(4)})`, { worst_case_usd: worst, global_cap_usd: global, spent_usd: this.store.ledger.total(), stage_id: stageId })
+    if (worst > remaining) throw new BudgetExceededError(`Budget pre-flight blocked stage ${stageId}: worst case $${worst.toFixed(4)} (${workers} worker(s)) > remaining $${remaining.toFixed(4)} of cap $${this.runCap(runId).toFixed(2)}`, { worst_case_usd: worst, remaining_usd: remaining, workers, stage_id: stageId })
+    return { worst_case_usd: worst, remaining_usd: remaining }
+  }
+
+  // -- artefacts ------------------------------------------------------------------------
+  publishArtefact(input: {
+    process_id: string; stage_id: string; kind: ArtefactKind; title: string; content: string; created_by: string
+    process_version?: string; step_id?: string; run_id?: string; meeting_id?: string; project_id?: string; agent_session_id?: string
+    participants?: ParticipantSnapshot[]; lineage?: string[]; cost_usd?: number; tags?: string[]
+  }): Artefact {
+    const id = newId('art')
+    const dir = join(this.paths.artefactsDir, safe(input.process_id), safe(input.stage_id))
+    mkdirSync(dir, { recursive: true })
+    const filePath = join(dir, `${id}.${ARTEFACT_EXT[input.kind]}`)
+    writeFileSync(filePath, input.content, 'utf8')
+    const art: Artefact = {
+      id, process_id: input.process_id, stage_id: input.stage_id, kind: input.kind, title: input.title, content: input.content,
+      content_hash: artefactContentHash(input.content), created_by: input.created_by, participants: input.participants ?? [], lineage: input.lineage ?? [],
+      tags: input.tags ?? [], file_path: filePath, created_at: Date.now(),
+      ...(input.process_version ? { process_version: input.process_version } : {}), ...(input.step_id ? { step_id: input.step_id } : {}),
+      ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.meeting_id ? { meeting_id: input.meeting_id } : {}), ...(input.project_id ? { project_id: input.project_id } : {}),
+      ...(input.agent_session_id ? { agent_session_id: input.agent_session_id } : {}), ...(input.cost_usd !== undefined ? { cost_usd: input.cost_usd } : {}),
+    }
+    this.store.artefacts.put(art)
+    this.record('artefact/published', input.created_by, { artefact_id: id, kind: art.kind, title: art.title, hash: art.content_hash, process_id: art.process_id, stage_id: art.stage_id, run_id: art.run_id, meeting_id: art.meeting_id, chars: art.content.length }, { kind: 'artefact', id }, input.agent_session_id)
+    return art
+  }
+
+  // -- jobs -------------------------------------------------------------------------------
+  /** Start a background job; the promise resolves with the job record when it settles. Errors are captured, never thrown. */
+  startJob(kind: string, title: string, requestedBy: string, ref: Record<string, unknown>, work: (job: Job) => Promise<Record<string, unknown> | void>): { job: Job; done: Promise<Job> } {
+    const now = Date.now()
+    let job = this.store.jobs.put({ id: newId('job'), kind, title, status: 'queued', requested_by: requestedBy, ref, created_at: now, updated_at: now })
+    this.record('job/queued', requestedBy, { job_id: job.id, kind, title, ref }, { kind: 'job', id: job.id })
+    const done = (async () => {
+      job = this.store.jobs.put({ ...job, status: 'running', updated_at: Date.now() })
+      this.emitEphemeral('job/running', 'system', { job_id: job.id, kind, title }, { kind: 'job', id: job.id })
+      try {
+        const result = await work(job)
+        job = this.store.jobs.put({ ...job, status: 'done', ...(result ? { result } : {}), updated_at: Date.now() })
+        this.record('job/done', 'system', { job_id: job.id, kind, title, result: result ?? null }, { kind: 'job', id: job.id })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        job = this.store.jobs.put({ ...job, status: 'failed', error: message, updated_at: Date.now() })
+        this.ctx.logger.warn('companai job %s (%s) failed: %o', job.id, kind, error)
+        this.record('job/failed', 'system', { job_id: job.id, kind, title, error: message }, { kind: 'job', id: job.id })
+      }
+      return job
+    })()
+    return { job, done }
+  }
+
+  snapshot(): Record<string, unknown> {
+    return {
+      db: this.paths.dbPath, processes: this.store.processes.list().map(p => `${p.id}@${p.version}`), runs: this.store.runs.count(),
+      pending_proposals: this.store.proposals.count({ status: 'pending' }), artefacts: this.store.artefacts.count(), knowledge: this.store.knowledge.count(),
+      meetings: this.store.meetings.count(), audit_events: this.store.audit.count(), audit_head: this.store.audit.head(), spent_usd: this.store.ledger.total(),
+      live_agents: this.runner.liveCount(), models: this.models, providers: this.providerHealth(), embeddings: this.embeddings.describe(),
+    }
+  }
+}
+
+function strip(a: Attribution): Attribution { return Object.fromEntries(Object.entries(a).filter(([, v]) => v !== undefined)) as Attribution }
+function safe(s: string): string { return s.replace(/[^a-zA-Z0-9._-]/g, '_') }

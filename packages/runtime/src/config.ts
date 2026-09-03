@@ -1,0 +1,67 @@
+/** Plugin configuration (schemastery — validated by the Loader from the patch row). */
+import z from '@deepseek-ai/schemastery'
+
+export interface ModelRoute { provider: string; model: string }
+
+export interface Config {
+  /** Root for the SQLite db, artefact files and logs. */
+  dataDir: string
+  /** Repo-level definition folders. */
+  processesDir: string
+  guidelinesDir: string
+  specialistsDir: string
+  pricingPath: string
+  /** Built React UI (served at /companai/). */
+  uiDist: string
+  models: {
+    primary: ModelRoute
+    fallback: ModelRoute
+    /** Cheap route for facilitator / summaries / classification. */
+    utility: ModelRoute
+  }
+  embeddings: { provider: 'openai-compatible' | 'lexical'; baseURL?: string; apiKeyEnv?: string; model?: string }
+  budget: { defaultRunCapUsd: number; globalCapUsd?: number }
+  meeting: { maxSpeakersPerTurn: number; replySentences: number; allowCrosstalk: boolean }
+  agents: { maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number }
+  /** Seconds between SLA scans. */
+  slaTickSeconds: number
+  /** Directory the step agents use as cwd (sandbox for bash/edit tools). */
+  workspaceDir: string
+}
+
+// Schemastery materializes absent nested objects as {}, so routes are all-optional strings; empty = absent (normalized in core).
+const route = z.object({ provider: z.string().default(''), model: z.string().default('') })
+
+export const Config: z<Config> = z.object({
+  dataDir: z.string().required(),
+  processesDir: z.string().default('processes'),
+  guidelinesDir: z.string().default('guidelines'),
+  specialistsDir: z.string().default('specialists_configs'),
+  pricingPath: z.string().default('pricing.yaml'),
+  uiDist: z.string().default('ui/dist'),
+  models: z.object({
+    primary: route,
+    fallback: route,
+    utility: route,
+  }).default({} as never),
+  embeddings: z.object({
+    provider: z.union(['openai-compatible', 'lexical']).default('lexical'),
+    baseURL: z.string(),
+    apiKeyEnv: z.string(),
+    model: z.string(),
+  }).default({ provider: 'lexical' } as never),
+  budget: z.object({ defaultRunCapUsd: z.number().default(10), globalCapUsd: z.number() }).default({ defaultRunCapUsd: 10 } as never),
+  meeting: z.object({ maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true) }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192) }).default({} as never),
+  slaTickSeconds: z.number().default(60),
+  workspaceDir: z.string().default(''),
+})
+
+export interface ResolvedModels { primary: ModelRoute; fallback?: ModelRoute; utility?: ModelRoute }
+
+/** Drop empty routes; the primary route is mandatory. */
+export function resolveModels(models: Config['models']): ResolvedModels {
+  const has = (r: ModelRoute | undefined): r is ModelRoute => Boolean(r && r.provider && r.model)
+  if (!has(models.primary)) throw new Error('companai config: models.primary.provider and models.primary.model are required')
+  return { primary: models.primary, ...(has(models.fallback) ? { fallback: models.fallback } : {}), ...(has(models.utility) ? { utility: models.utility } : {}) }
+}

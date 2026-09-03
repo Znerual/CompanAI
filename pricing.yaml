@@ -1,0 +1,38 @@
+# Pricing table — local list-price estimates (not invoices), mirroring AgentForge.
+# USD per 1k tokens. Used by BudgetGovernor pre-flight (D-008).
+# Adjust after you see real provider bills. Tweak `mem_mb_per_1k` for OOM gating.
+
+default:
+  input_per_1k: 0.0015
+  output_per_1k: 0.0020
+
+models:
+  default:
+    input_per_1k: 0.0015
+    output_per_1k: 0.0020
+    mem_mb_per_1k: 0.5
+    compute_ms_per_1k: 80
+
+  qwen3.5-35b:
+    input_per_1k: 0.0012
+    output_per_1k: 0.0018
+    mem_mb_per_1k: 0.4
+    compute_ms_per_1k: 90
+
+  deepseek-v4-flash:
+    input_per_1k: 0.001
+    output_per_1k: 0.002
+    mem_mb_per_1k: 0.5
+    compute_ms_per_1k: 75
+
+  gpt-oss-20b:
+    input_per_1k: 0.0005
+    output_per_1k: 0.0015
+    mem_mb_per_1k: 0.3
+    compute_ms_per_1k: 70
+
+  echo:
+    input_per_1k: 0.0
+    output_per_1k: 0.0
+    mem_mb_per_1k: 0.1
+    compute_ms_per_1k: 5

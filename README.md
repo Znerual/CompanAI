@@ -1,0 +1,90 @@
+# CompanAI — process-native AI company OS (DeepSeek Harness plugin)
+
+CompanAI maps real company processes into stage-gated agent workflows. Specialist agents do the work inside a
+stage, gates block until the right level of management decides, every action lands in a hash-chained audit log,
+and humans steer at any point — including live, conversational meetings with the agents involved.
+
+It is built **as a plugin bundle for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)**
+(`dsh`, Cordis). Harness owns agents, sessions, tools, model routing and the web app; CompanAI adds the
+company OS on top: process engine, decision chain, specialists with layered memory, budget governor, meetings,
+console UI and a set of model-facing tools so the harness chat agent can drive processes by conversation.
+
+```
+ harness web UI ──chat──▶ root agent ──companai_* tools──┐
+ /companai/ console ──RPC+SSE──▶ CompanaiApi ─────────────┼──▶ ProcessEngine ─▶ StageRun ─▶ specialist Agents (harness sessions)
+                                                          ├──▶ DecisionChain ─▶ jury Agents · human decisions · SLA
+                                                          ├──▶ MeetingEngine ─▶ persistent participant Agents · facilitator
+                                                          └──▶ Companai core: SQLite store · audit chain · budget ledger · artefacts · embeddings
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `packages/domain` | Pure domain model: process DSL (zod), runs, proposals/decisions, artefacts, personas, meetings, budget, audit hashing, lexical embeddings. No I/O. |
+| `packages/store` | `node:sqlite` store (WAL): every record, hash-chained audit + decision logs, vector knowledge, budget ledger. |
+| `packages/runtime` | The harness plugin: `Companai` service, `AgentRunner`, `ProcessEngine`, `DecisionChain`, `MeetingEngine`, model tools, HTTP API. |
+| `packages/bundle` | Installable `dsh` bundle (`dsh plugin add …`). |
+| `ui/` | React console (Vite) served by the harness web server at `/companai/`. |
+| `processes/` | Process definitions (YAML). `research-to-product.yaml` is the canonical example, `template.yaml` the starting point. |
+| `specialists_configs/` | Role personas (markdown + front matter: tools, optional model route). |
+| `guidelines/` | Company doctrine injected into every specialist prompt; meeting deltas append to `meeting_deltas.md`. |
+| `pricing.yaml` | List prices per model for the budget governor. |
+| `docs/` | `ARCHITECTURE.md` (how), `PROCESSES.md` (authoring), `SPECIALISTS.md`, `MEETINGS.md`, `DECISIONS.md` (why), `SPEC.md` (original requirement spec + Q&A). |
+| `legacy/` | The previous Python prototype and scaffolds, kept for reference only. |
+
+## Run (development)
+
+Prerequisites: Node ≥ 24, pnpm 11 (corepack), a built checkout of DeepSeek Harness next to this repo
+(`../deepseek-harness`, `pnpm install && pnpm run build` there once).
+
+```bash
+pnpm install                 # also symlinks harness packages into node_modules (scripts/link-harness.mjs)
+pnpm build:ui                # build the console once (rebuild after UI changes)
+cp .env.example .env         # set LM_STUDIO_API_KEY / OPENROUTER_API_KEY
+pnpm dsh                     # = pnpm dsh in ../deepseek-harness with companai.dev.patch.yml, DSH_HOME=./dsh_home
+```
+
+The harness web app listens on http://127.0.0.1:3080 (the launch URL with `?token=` is printed; `make start OPEN=1` opens it).
+The CompanAI console is at **/companai/** (same cookie auth). The runtime is loaded from source (`tsx`), so edit
+and restart — no build step. `pnpm dsh --dump-config` prints the composed plugin tree.
+
+Model routes: LM Studio primary (`qwen3.8-27b@q4_k_s`), OpenRouter fallback, LM Studio embeddings (see `companai.dev.patch.yml`; override with `COMPANAI_*` env, e.g. `COMPANAI_PRIMARY_MODEL=gpt-oss-20b`).
+When the primary route fails before producing anything (auth, connectivity) the run is retried on the fallback
+and the provider is marked unhealthy for 5 minutes — visible in the audit log (`agent/fallback`).
+
+```bash
+make test                    # typecheck + 20 tests: domain, store, engine/decisions/meetings with scripted agents
+pnpm build                   # tsc + tsdown → packages/*/lib (for the installable bundle)
+```
+
+## Install into any harness profile
+
+```bash
+pnpm build
+export DSH_HOME=/path/to/home COMPANAI_ROOT=/abs/path/CompanAI
+dsh plugin --profile companai add @deepseek-ai/dsh-web-app          # once, for the console
+dsh plugin --profile companai add /abs/path/CompanAI/packages/bundle
+dsh --profile companai
+```
+Configure provider routes (`llm-pi-ai`) and `agent-default-model` in that profile's `cordis.patch.yml`
+(see `companai.dev.patch.yml` for a working example).
+
+## Talk to it
+
+From the harness chat: *"start the research-to-product process on evaluating Qwen for document QA, then execute the
+first stage"* → the root agent calls `companai_run`, specialists work, `companai_gate` runs the jury, you approve.
+
+From the console: **Processes & runs** (stage stepper, management card, artefacts, steps, requirements, budget,
+steer/interrupt/resume) · **Gates** (card + artefact pack, jury, one-point questions, decide) · **Meetings**
+(schedule → briefs + deck → live chat with streaming replies → minutes + guideline deltas) · **Personas & memory** ·
+**Audit & budget** (hash-chain verification, live events, ledger).
+
+## Guarantees
+
+- **Insertion via processes only** — findings exist only as artefacts published by agents through `companai_publish_artefact`, each carrying process/stage/step/run ids, participants snapshots and the harness session id of the producing agent (replay the exact prompt in the harness UI).
+- **Management cards are law** — every stage explains itself; the card, artefact pack and requirement checks are the gate payload.
+- **Gates block** — `none` auto-advances; `peer_review`/`budget_check` may auto-approve only when low risk + high confidence; `management`/`chairman` always wait. Author ≠ reviewer and decider authorization are enforced. SLA expiry escalates or auto-decides per gate policy.
+- **Budget bites twice** — pessimistic pre-flight before each stage batch (`blocked_budget` is a first-class state, steerable) and per-message metering from provider-reported usage into a ledger attributed to run/stage/step/meeting.
+- **Hash-chained audit** — one global chain for every event plus a chained decision log; `audit.verify` / `decisions.verify` expose integrity.
+- **Meetings are conversations** — ≤2 speakers per turn, ≤2 sentences each, one cross-talk max, one question back to you; real work goes to background workers that publish artefacts.

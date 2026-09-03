@@ -1,0 +1,57 @@
+/** Direct model calls (no agent): facilitator decisions, summaries, JSON extraction. */
+import type { Context } from '@deepseek-ai/cordis'
+import { BlockAssembler, createUserMessage, type Message, type TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ModelRoute } from './config.ts'
+
+export interface DirectCallResult { text: string; usage?: TokenUsage; route: ModelRoute; finish: string }
+
+export class DirectLlm {
+  constructor(private readonly ctx: Context) {}
+
+  async text(route: ModelRoute, system: string, user: string, opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<DirectCallResult> {
+    const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })]
+    const ac = new AbortController()
+    const timer = setTimeout(() => ac.abort(new Error('direct llm call timed out')), opts.timeoutMs ?? 120_000)
+    const onAbort = () => ac.abort(opts.signal?.reason)
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
+    const assembler = new BlockAssembler()
+    try {
+      for await (const chunk of this.ctx.llm.stream({ provider: route.provider, model: route.model, messages, system, maxTokens: opts.maxTokens ?? 2048, ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}), signal: ac.signal })) {
+        assembler.push(chunk)
+      }
+    } finally {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = assembler.finish
+    if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(`llm ${route.provider}/${route.model} failed: ${finish.failure.code} ${finish.failure.message}`)
+    const text = assembler.blocks().filter(b => b.type === 'text').map(b => (b as { text: string }).text).join('')
+    return { text, ...(assembler.usage ? { usage: assembler.usage } : {}), route, finish: finish.kind }
+  }
+
+  /** Ask for JSON; tolerant parse (strips fences / leading prose). Retries once with a stricter reminder. */
+  async json<T>(route: ModelRoute, system: string, user: string, validate: (v: unknown) => T, opts: { maxTokens?: number; signal?: AbortSignal } = {}): Promise<{ value: T; usage?: TokenUsage; raw: string }> {
+    let prompt = user
+    let lastErr: unknown
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await this.text(route, `${system}\n\nRespond with a single JSON object and nothing else.`, prompt, { ...opts, temperature: 0 })
+      try {
+        const value = validate(extractJson(r.text))
+        return { value, ...(r.usage ? { usage: r.usage } : {}), raw: r.text }
+      } catch (e) {
+        lastErr = e
+        prompt = `${user}\n\nYour previous answer was not valid JSON for the schema (${String(e).slice(0, 200)}). Answer again with ONLY the JSON object.`
+      }
+    }
+    throw new Error(`llm json failed: ${String(lastErr)}`)
+  }
+}
+
+export function extractJson(text: string): unknown {
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text)
+  const candidate = (fenced?.[1] ?? text).trim()
+  const start = candidate.indexOf('{')
+  const end = candidate.lastIndexOf('}')
+  if (start < 0 || end < start) throw new Error('no JSON object found')
+  return JSON.parse(candidate.slice(start, end + 1))
+}

@@ -1,0 +1,11 @@
+/** @companai/domain — pure domain model. No I/O, no harness dependency. */
+export * from './ids.ts'
+export * from './process.ts'
+export * from './run.ts'
+export * from './artefact.ts'
+export * from './decision.ts'
+export * from './persona.ts'
+export * from './meeting.ts'
+export * from './budget.ts'
+export * from './audit.ts'
+export * from './embedding.ts'

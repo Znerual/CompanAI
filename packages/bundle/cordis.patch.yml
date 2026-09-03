@@ -1,0 +1,31 @@
+# CompanAI bundle layer — inserted above dsh-base (+ dsh-web-app for the console UI).
+# Installed form: `dsh plugin --profile companai add /abs/path/CompanAI/packages/bundle` after `pnpm build` in CompanAI.
+# Provider routes (llm-pi-ai) and agent-default-model are deliberately NOT set here: configure them in the
+# profile's cordis.patch.yml or $DSH_HOME/settings.yaml. companai.dev.patch.yml in the repo root shows an example.
+- insert:
+    - id: companai
+      name: '@companai/runtime'
+      config:
+        dataDir: !!js dshHomePath('companai')
+        # Repo-level definitions (processes/, guidelines/, specialists_configs/, pricing.yaml, ui/dist) resolve
+        # relative to COMPANAI_ROOT (env) or the process cwd.
+        processesDir: processes
+        guidelinesDir: guidelines
+        specialistsDir: specialists_configs
+        pricingPath: pricing.yaml
+        uiDist: ui/dist
+        models:
+          primary:
+            provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
+            model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+          fallback:
+            provider: !!js process.env.COMPANAI_FALLBACK_PROVIDER || ''
+            model: !!js process.env.COMPANAI_FALLBACK_MODEL || ''
+          utility:
+            provider: !!js process.env.COMPANAI_UTILITY_PROVIDER || ''
+            model: !!js process.env.COMPANAI_UTILITY_MODEL || ''
+        embeddings:
+          provider: !!js "process.env.COMPANAI_EMBEDDINGS_BASE_URL ? 'openai-compatible' : 'lexical'"
+          baseURL: !!js process.env.COMPANAI_EMBEDDINGS_BASE_URL || ''
+          apiKeyEnv: !!js process.env.COMPANAI_EMBEDDINGS_API_KEY_ENV || 'LM_STUDIO_API_KEY'
+          model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'text-embedding-nomic-embed-text-v1.5'

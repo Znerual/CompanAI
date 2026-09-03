@@ -1,0 +1,198 @@
+/**
+ * DecisionChain — proposals, policy routing, juries of specialist agents, human/management decisions,
+ * short interactive Q&A at the gate, and SLA escalation. Every outcome is a hash-chained DecisionRecord.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import {
+  DEFAULT_POLICY, JURY_VOTE_JSON_SCHEMA, JuryVote, deltaDiff, evaluatePolicy, isAuthorizedDecider, newId, proposalPromptHash, synthesizeVotes, violatesAuthorReviewer,
+  type DecisionOutcome, type DecisionRecord, type Process, type ProcessRun, type Proposal, type RiskLevel, type Stage,
+} from '@companai/domain'
+import type { Companai } from './core.ts'
+import type { ProcessEngine } from './engine.ts'
+import { ProcessError } from './engine.ts'
+import { mapLimit } from './mutex.ts'
+
+const ASK_MAX_CHARS = 400
+
+export class DecisionChain {
+  engine!: ProcessEngine
+
+  constructor(private readonly ctx: Context, private readonly core: Companai) {}
+
+  private get store() { return this.core.store }
+
+  propose(input: { run: ProcessRun; proc: Process; stage: Stage; payload: Record<string, unknown>; confidence: number; risk: RiskLevel; proposer: string }): Proposal {
+    const { run, proc, stage } = input
+    const now = Date.now()
+    const gate = stage.gate
+    if (gate.reviewers.length === 1 && gate.reviewers[0] === input.proposer) this.ctx.logger.warn('companai: proposer %s is the sole reviewer of gate %s/%s (author≠reviewer risk)', input.proposer, proc.id, stage.id)
+    let proposal: Proposal = {
+      id: newId('prop'), run_id: run.id, process_id: proc.id, process_version: proc.version, stage_id: stage.id, gate_type: gate.type, status: 'pending', proposer: input.proposer,
+      confidence: input.confidence, risk: input.risk, payload: input.payload, prompt_hash: proposalPromptHash(input.payload, input.confidence, input.risk),
+      sla_seconds: gate.sla_seconds, escalation: gate.escalation, escalated_level: 0, deadline_at: now + gate.sla_seconds * 1000, created_at: now, updated_at: now,
+    }
+    const route = evaluatePolicy(proposal, DEFAULT_POLICY)
+    if (route.action === 'auto_approve') {
+      proposal = this.store.proposals.put({ ...proposal, status: 'auto_approved' })
+      this.core.record('decision/proposed', input.proposer, { proposal_id: proposal.id, run_id: run.id, stage_id: stage.id, gate: gate.type, auto: true, reason: route.reason }, { kind: 'proposal', id: proposal.id })
+      this.settle(proposal, 'auto_approved', 'policy', route.reason)
+      return this.store.proposals.require(proposal.id)
+    }
+    this.store.proposals.put(proposal)
+    this.core.record('decision/proposed', input.proposer, { proposal_id: proposal.id, run_id: run.id, stage_id: stage.id, gate: gate.type, risk: proposal.risk, confidence: proposal.confidence, sla_seconds: proposal.sla_seconds, reviewers: gate.reviewers, jury: gate.jury, reason: route.reason }, { kind: 'proposal', id: proposal.id })
+    return proposal
+  }
+
+  proposal(id: string): Proposal { return this.store.proposals.require(id) }
+  pending(): Proposal[] { return this.store.proposals.list({ status: 'pending' }, { orderBy: 'created_at ASC' }) }
+
+  /** Human or management decision. Idempotent guard: only a pending proposal can be decided. */
+  async decide(proposalId: string, outcome: 'approved' | 'rejected' | 'amended', decidedBy: string, reason: string, amendedPayload?: Record<string, unknown>): Promise<DecisionRecord> {
+    const p0 = this.proposal(proposalId)
+    return this.engine.withRun(p0.run_id, async () => {
+      const p = this.proposal(proposalId)
+      if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is already ${p.status}`, 'ALREADY_DECIDED')
+      if (violatesAuthorReviewer(p.proposer, decidedBy)) throw new ProcessError(`Author≠Reviewer: ${decidedBy} cannot decide a proposal made by ${p.proposer}`, 'AUTHOR_IS_REVIEWER')
+      const gate = p.payload.gate as Stage['gate']
+      if (!isAuthorizedDecider(decidedBy, gate)) throw new ProcessError(`${decidedBy} is not authorized to decide a ${gate.type} gate (reviewers: ${gate.reviewers.join(', ') || 'ladder only'})`, 'NOT_AUTHORIZED')
+      let delta: DecisionRecord['delta'] = []
+      if (outcome === 'amended') {
+        if (!amendedPayload) throw new ProcessError('amended outcome requires amended_payload', 'BAD_REQUEST')
+        delta = deltaDiff(p.payload, amendedPayload)
+        this.store.proposals.put({ ...p, payload: { ...p.payload, ...amendedPayload, _original_hash: p.prompt_hash } })
+      }
+      return this.settle(this.proposal(proposalId), outcome, decidedBy, reason, delta)
+    })
+  }
+
+  private settle(p: Proposal, outcome: DecisionOutcome, decidedBy: string, reason: string, delta: DecisionRecord['delta'] = []): DecisionRecord {
+    const approved = outcome === 'approved' || outcome === 'amended' || outcome === 'auto_approved'
+    const status = outcome === 'aborted' ? 'rejected' : outcome
+    this.store.proposals.put({ ...p, status: status as Proposal['status'], updated_at: Date.now() })
+    const rec = this.store.decisions.append({
+      proposal_id: p.id, run_id: p.run_id, process_id: p.process_id, stage_id: p.stage_id, outcome, decided_by: decidedBy, reason, delta,
+      approved_payload_hash: approved ? proposalPromptHash(p.payload, p.confidence, p.risk) : undefined as never, jury: p.jury ?? undefined as never,
+    })
+    this.core.record(approved ? 'decision/approved' : 'decision/rejected', decidedBy, { proposal_id: p.id, run_id: p.run_id, stage_id: p.stage_id, outcome, reason, decision_id: rec.id, hash: rec.hash, delta_ops: delta.length, jury: p.jury?.synthesis.recommendation ?? null }, { kind: 'proposal', id: p.id })
+    try {
+      this.engine.resolveGate(p.run_id, p.id, approved, reason, outcome === 'amended', decidedBy)
+    } catch (error) {
+      this.ctx.logger.warn('companai: resolveGate failed for %s: %o', p.id, error)
+    }
+    return rec
+  }
+
+  // -- jury -----------------------------------------------------------------------------------
+  /** Fan out to the gate's jury (or the given actors) in parallel; each vote is a real agent run with structured output. */
+  async runJury(proposalId: string, actors?: string[], requestedBy = 'human'): Promise<NonNullable<Proposal['jury']>> {
+    const p = this.proposal(proposalId)
+    if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is ${p.status}`, 'ALREADY_DECIDED')
+    const run = this.engine.run(p.run_id)
+    const gate = p.payload.gate as Stage['gate']
+    const roster = actors?.length ? actors : gate.jury.length ? gate.jury : ['budget', 'scientific', 'engineering', 'business']
+    this.core.record('jury/started', requestedBy, { proposal_id: p.id, actors: roster }, { kind: 'proposal', id: p.id })
+    const votes = await mapLimit(roster, this.core.config.agents.maxParallel, async ref => {
+      const actor = this.core.specialists.resolveActor(ref, run.project_id)
+      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${p.payload.stage_display} ${p.payload.management_card}`.slice(0, 2000))) : ''
+      const persona = this.core.specialists.prompt(actor, [
+        { title: 'Your task', text: 'You sit on the jury of a stage gate. Read the management card and the artefact pack, then vote. Vote `needs_discussion` when evidence is missing and name exactly what artefact would fix it. Vote `reject` only for a fundamental flaw.' },
+        ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+      ])
+      const prompt = juryPrompt(p)
+      const started = Date.now()
+      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
+      const parsed = JuryVote.safeParse({ ...(result.structured as object ?? {}), role: actor.role.role, instance_id: actor.actor, agent_session_id: result.sessionId, cost_usd: cost })
+      const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], agent_session_id: result.sessionId, cost_usd: cost }
+      this.core.record('jury/vote', actor.actor, { proposal_id: p.id, vote: vote.vote, rationale: vote.rationale, missing: vote.missing, cost_usd: cost, ms: Date.now() - started }, { kind: 'proposal', id: p.id }, result.sessionId)
+      return vote
+    })
+    const synthesis = synthesizeVotes(votes)
+    const jury = { votes, synthesis, ran_at: Date.now() }
+    this.store.proposals.put({ ...this.proposal(proposalId), jury, updated_at: Date.now() })
+    this.core.record('jury/completed', 'system', { proposal_id: p.id, recommendation: synthesis.recommendation, tallies: synthesis.tallies, budget_veto: synthesis.budget_veto }, { kind: 'proposal', id: p.id })
+    return jury
+  }
+
+  /**
+   * One-point interactive question to a specialist during gate deliberation (short answer, ≤ ASK_MAX_CHARS).
+   * With `spawnWorker`, a background agent additionally compiles a deeper artefact while the short answer returns.
+   */
+  async ask(proposalId: string, question: string, toActor: string, opts: { from?: string; spawnWorker?: 'visual' | 'deep_think' } = {}): Promise<{ answer: string; session_id: string; job_id?: string }> {
+    const p = this.proposal(proposalId)
+    const run = this.engine.run(p.run_id)
+    const actor = this.core.specialists.resolveActor(toActor, run.project_id)
+    const persona = this.core.specialists.prompt(actor, [{ title: 'Gate under discussion', text: `${p.payload.management_card}\n\n${String(p.payload.artefact_pack).slice(0, 6000)}` }],
+      `- Answer in at most 2 sentences (≤ ${ASK_MAX_CHARS} characters): ONE point, precise, citing the artefact it rests on. If other facets matter, name them in three words each so the asker can follow up.`)
+    const result = await this.core.runAgent({ label: `ask/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route('utility')), allowTools: [] }, question, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs })
+    const answer = (result.text || (result.error ? `(no answer: ${result.error})` : '(no answer)')).slice(0, ASK_MAX_CHARS)
+    let jobId: string | undefined
+    if (opts.spawnWorker) {
+      const kind = opts.spawnWorker
+      const { job } = this.core.startJob(`gate-worker:${kind}`, `${kind} for "${question.slice(0, 60)}"`, opts.from ?? 'human', { proposal_id: p.id, run_id: p.run_id, actor: actor.actor }, async () => {
+        const workerPersona = this.core.specialists.prompt(actor, [{ title: 'Gate under discussion', text: `${p.payload.management_card}\n\n${String(p.payload.artefact_pack).slice(0, 12000)}` }])
+        const task = kind === 'visual'
+          ? `Build a visual artefact answering: "${question}". Publish ONE artefact of kind mermaid or table (markdown table) with a one-paragraph caption. Then submit.`
+          : `Deep-think: compile the evidence bearing on "${question}" into a structured markdown memo (findings, gaps, recommendation, sources by artefact hash). Use companai_search_knowledge. Publish it as a markdown artefact, then submit.`
+        const tools = this.engine['stepTools'](run, this.engine.process(run.process_id, run.process_version), this.engine.currentStage(run)!, { id: `gate-${kind}`, name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [] }, actor.actor, [])
+        const r = await this.core.runAgent({ label: `worker/${kind}/${p.id}`, persona: workerPersona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'artefact_ids'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, task, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor })
+        const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
+        return { summary: s?.summary ?? r.text.slice(0, 500), artefact_ids: s?.artefact_ids ?? [], session_id: r.sessionId, error: r.error ?? null }
+      })
+      jobId = job.id
+    }
+    this.core.record('jury/ask', opts.from ?? 'human', { proposal_id: p.id, to: actor.actor, question, answer, job_id: jobId ?? null }, { kind: 'proposal', id: p.id }, result.sessionId)
+    return { answer, session_id: result.sessionId, ...(jobId ? { job_id: jobId } : {}) }
+  }
+
+  // -- SLA -------------------------------------------------------------------------------------
+  /** Apply escalation policy to every expired pending proposal. */
+  async tick(now = Date.now()): Promise<{ proposal_id: string; action: string }[]> {
+    const actions: { proposal_id: string; action: string }[] = []
+    for (const p of this.pending()) {
+      if (p.deadline_at > now) continue
+      await this.engine.withRun(p.run_id, async () => {
+        const fresh = this.proposal(p.id)
+        if (fresh.status !== 'pending' || fresh.deadline_at > now) return
+        if (fresh.escalation === 'auto_approve') { this.settle(fresh, 'auto_approved', 'policy:sla', `SLA ${fresh.sla_seconds}s expired → auto approve`); actions.push({ proposal_id: p.id, action: 'auto_approved' }) }
+        else if (fresh.escalation === 'auto_reject') { this.settle(fresh, 'auto_rejected', 'policy:sla', `SLA ${fresh.sla_seconds}s expired → auto reject`); actions.push({ proposal_id: p.id, action: 'auto_rejected' }) }
+        else {
+          const level = fresh.escalated_level + 1
+          const sla = fresh.sla_seconds * 2
+          this.store.proposals.put({ ...fresh, escalated_level: level, sla_seconds: sla, deadline_at: now + sla * 1000, updated_at: now })
+          this.core.record('decision/escalated', 'policy:sla', { proposal_id: p.id, run_id: p.run_id, level, next_deadline_at: now + sla * 1000 }, { kind: 'proposal', id: p.id })
+          actions.push({ proposal_id: p.id, action: `escalated:L${level}` })
+        }
+      })
+    }
+    return actions
+  }
+
+  withdraw(proposalId: string, actor: string, reason: string): Proposal {
+    const p = this.proposal(proposalId)
+    if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is ${p.status}`, 'ALREADY_DECIDED')
+    const updated = this.store.proposals.put({ ...p, status: 'withdrawn', updated_at: Date.now() })
+    this.store.runs.update(p.run_id, r => ({ ...r, state: 'running', waiting_proposal_id: undefined as never }))
+    this.core.record('decision/withdrawn', actor, { proposal_id: p.id, reason }, { kind: 'proposal', id: p.id })
+    return updated
+  }
+
+  metrics(): Record<string, number> {
+    const all = this.store.decisions.list({}, 100000)
+    const count = (f: (d: DecisionRecord) => boolean) => all.filter(f).length
+    return { total: all.length, approved: count(d => ['approved', 'amended', 'auto_approved'].includes(d.outcome)), rejected: count(d => ['rejected', 'auto_rejected', 'aborted'].includes(d.outcome)), amended: count(d => d.delta.length > 0), auto: count(d => d.outcome.startsWith('auto')), pending: this.pending().length }
+  }
+}
+
+function juryPrompt(p: Proposal): string {
+  const pay = p.payload
+  return [
+    `# Gate proposal ${p.id} — stage \`${pay.stage_id}\` of process \`${pay.process_id}\` (gate ${p.gate_type}, proposer ${p.proposer}, confidence ${p.confidence})`,
+    '', String(pay.management_card), '', '## Artefact pack', String(pay.artefact_pack).slice(0, 14000), '',
+    '## Step summaries', ...((pay.step_summaries as { step_id: string; actor: string; summary?: string; state: string }[]) ?? []).map(s => `- ${s.step_id} (${s.actor}, ${s.state}): ${s.summary ?? '—'}`),
+    '', `## Budget: stage $${Number(pay.stage_cost_usd ?? 0).toFixed(4)}, run $${Number(pay.run_cost_usd ?? 0).toFixed(4)} of cap $${Number(pay.budget_cap_usd ?? 0).toFixed(2)}`,
+    ...((pay.advisory_missing as string[])?.length ? ['', `Advisory requirements not met: ${(pay.advisory_missing as string[]).join(', ')}`] : []),
+    '', 'Answer the key questions of the management card from your role\'s perspective, then call companai_submit with your vote.',
+  ].join('\n')
+}

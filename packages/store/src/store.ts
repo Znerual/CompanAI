@@ -1,0 +1,239 @@
+/**
+ * CompanaiStore — one SQLite database (node:sqlite, WAL) holding every durable CompanAI record.
+ * Synchronous API: DatabaseSync makes each call atomic; `transaction()` groups several.
+ */
+import { DatabaseSync } from 'node:sqlite'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import {
+  Artefact, DecisionRecord, GuidelineDelta, Meeting, MeetingTurn, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun,
+  canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
+  type AuditEvent, type AuditEventInput, type Process,
+} from '@companai/domain'
+import { JsonRepo } from './repo.ts'
+import { Job, KnowledgeItem, LedgerEntry, ProcessRecord } from './types.ts'
+
+export interface StoreOptions { path: string }
+
+export class CompanaiStore {
+  readonly db: DatabaseSync
+  readonly projects: JsonRepo<Project>
+  readonly personas: JsonRepo<PersonaInstance>
+  readonly runs: JsonRepo<ProcessRun>
+  readonly stageRuns: JsonRepo<StageRun>
+  readonly stepRuns: JsonRepo<StepRun>
+  readonly proposals: JsonRepo<Proposal>
+  readonly artefacts: JsonRepo<Artefact>
+  readonly meetings: JsonRepo<Meeting>
+  readonly turns: JsonRepo<MeetingTurn>
+  readonly deltas: JsonRepo<GuidelineDelta>
+  readonly jobs: JsonRepo<Job>
+  readonly processRecords: JsonRepo<ProcessRecord>
+  private readonly decisionRepo: JsonRepo<DecisionRecord>
+  private auditHead = ''
+  private decisionHead = ''
+
+  constructor(readonly options: StoreOptions) {
+    if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true })
+    this.db = new DatabaseSync(options.path)
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
+    this.processRecords = new JsonRepo(this.db, { table: 'process_defs', schema: ProcessRecord, indexes: { process_id: r => r.process_id, version: r => r.version, current: r => r.current ? 1 : 0 } })
+    this.projects = new JsonRepo(this.db, { table: 'projects', schema: Project, indexes: {} })
+    this.personas = new JsonRepo(this.db, { table: 'personas', schema: PersonaInstance, indexes: { role: r => r.role, project_id: r => r.project_id } })
+    this.runs = new JsonRepo(this.db, { table: 'runs', schema: ProcessRun, indexes: { process_id: r => r.process_id, project_id: r => r.project_id ?? null, state: r => r.state, waiting_proposal_id: r => r.waiting_proposal_id ?? null, created_at: r => r.created_at } })
+    this.stageRuns = new JsonRepo(this.db, { table: 'stage_runs', schema: StageRun, indexes: { run_id: r => r.run_id, stage_id: r => r.stage_id, state: r => r.state } })
+    this.stepRuns = new JsonRepo(this.db, { table: 'step_runs', schema: StepRun, indexes: { run_id: r => r.run_id, stage_run_id: r => r.stage_run_id, state: r => r.state, agent_session_id: r => r.agent_session_id ?? null } })
+    this.proposals = new JsonRepo(this.db, { table: 'proposals', schema: Proposal, indexes: { run_id: r => r.run_id, process_id: r => r.process_id, stage_id: r => r.stage_id, status: r => r.status, deadline_at: r => r.deadline_at } })
+    this.decisionRepo = new JsonRepo(this.db, { table: 'decisions', schema: DecisionRecord, indexes: { proposal_id: r => r.proposal_id, run_id: r => r.run_id, outcome: r => r.outcome, created_at: r => r.created_at } })
+    this.artefacts = new JsonRepo(this.db, { table: 'artefacts', schema: Artefact, indexes: { run_id: r => r.run_id ?? null, process_id: r => r.process_id, stage_id: r => r.stage_id, project_id: r => r.project_id ?? null, kind: r => r.kind, meeting_id: r => r.meeting_id ?? null, created_by: r => r.created_by, created_at: r => r.created_at } })
+    this.meetings = new JsonRepo(this.db, { table: 'meetings', schema: Meeting, indexes: { status: r => r.status, project_id: r => r.project_id ?? null, linked_run_id: r => r.linked_run_id ?? null, created_at: r => r.created_at } })
+    this.turns = new JsonRepo(this.db, { table: 'meeting_turns', schema: MeetingTurn, indexes: { meeting_id: r => r.meeting_id, seq: r => r.seq, round: r => r.round } })
+    this.deltas = new JsonRepo(this.db, { table: 'guideline_deltas', schema: GuidelineDelta, indexes: { meeting_id: r => r.meeting_id, status: r => r.status, kind: r => r.kind } })
+    this.jobs = new JsonRepo(this.db, { table: 'jobs', schema: Job, indexes: { status: r => r.status, kind: r => r.kind, created_at: r => r.created_at } })
+    this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
+      ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_audit_ref ON audit(ref_id); CREATE INDEX IF NOT EXISTS idx_audit_type ON audit(type);
+      CREATE TABLE IF NOT EXISTS knowledge (id TEXT PRIMARY KEY, scope TEXT, owner TEXT, project_id TEXT, process_id TEXT, kind TEXT, created_at REAL, data TEXT NOT NULL, embedding BLOB, dim INTEGER);
+      CREATE INDEX IF NOT EXISTS idx_knowledge_scope ON knowledge(scope, owner); CREATE INDEX IF NOT EXISTS idx_knowledge_project ON knowledge(project_id);
+      CREATE TABLE IF NOT EXISTS ledger (id TEXT PRIMARY KEY, ts REAL, kind TEXT, run_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, agent_session_id TEXT, provider TEXT, model TEXT, cost_usd REAL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_ledger_run ON ledger(run_id); CREATE INDEX IF NOT EXISTS idx_ledger_meeting ON ledger(meeting_id); CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger(agent_session_id);
+      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`)
+    const head = this.db.prepare('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').get() as { hash: string } | undefined
+    this.auditHead = head?.hash ?? ''
+    const dhead = this.db.prepare('SELECT data FROM decisions ORDER BY created_at DESC, rowid DESC LIMIT 1').get() as { data: string } | undefined
+    this.decisionHead = dhead ? (JSON.parse(dhead.data) as DecisionRecord).hash : ''
+  }
+
+  static memory(): CompanaiStore { return new CompanaiStore({ path: ':memory:' }) }
+
+  close(): void { this.db.close() }
+
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try { const r = fn(); this.db.exec('COMMIT'); return r } catch (e) { this.db.exec('ROLLBACK'); throw e }
+  }
+
+  // -- kv ----------------------------------------------------------------------
+  kvGet<T>(key: string): T | undefined {
+    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: string } | undefined
+    return row ? JSON.parse(row.value) as T : undefined
+  }
+  kvSet(key: string, value: unknown): void {
+    this.db.prepare('INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify(value))
+  }
+
+  // -- process definitions (versioned) -----------------------------------------
+  readonly processes = {
+    put: (proc: Process, sourcePath?: string, yaml?: string): ProcessRecord => this.transaction(() => {
+      for (const prev of this.processRecords.list({ process_id: proc.id, current: 1 })) this.processRecords.put({ ...prev, current: false })
+      const rec: ProcessRecord = { id: `${proc.id}@${proc.version}`, process_id: proc.id, version: proc.version, current: true, yaml: yaml ?? serializeProcessYaml(proc), definition: proc, loaded_at: Date.now(), ...(sourcePath ? { source_path: sourcePath } : {}) }
+      return this.processRecords.put(rec)
+    }),
+    get: (processId: string, version?: string): Process | undefined => {
+      const rec = version ? this.processRecords.get(`${processId}@${version}`) : this.processRecords.list({ process_id: processId, current: 1 })[0]
+      return rec ? parseProcess(rec.definition) : undefined
+    },
+    require: (processId: string, version?: string): Process => {
+      const p = this.processes.get(processId, version)
+      if (!p) throw new Error(`Process ${processId}${version ? `@${version}` : ''} not found. Known: ${this.processes.list().map(p => p.id).join(', ') || '(none)'}`)
+      return p
+    },
+    list: (): Process[] => this.processRecords.list({ current: 1 }).map(r => parseProcess(r.definition)),
+    versions: (processId: string): ProcessRecord[] => this.processRecords.list({ process_id: processId }),
+  }
+
+  // -- decisions (hash-chained) -------------------------------------------------
+  readonly decisions = {
+    append: (input: Omit<DecisionRecord, 'id' | 'prev_hash' | 'hash' | 'created_at'>): DecisionRecord => this.transaction(() => {
+      const base = { ...input, id: newId('dec'), created_at: Date.now(), prev_hash: this.decisionHead }
+      const rec: DecisionRecord = { ...base, hash: computeDecisionHash(base) }
+      this.decisionRepo.put(rec)
+      this.decisionHead = rec.hash
+      return rec
+    }),
+    byProposal: (proposalId: string): DecisionRecord[] => this.decisionRepo.list({ proposal_id: proposalId }, { orderBy: 'created_at ASC' }),
+    list: (where: { run_id?: string } = {}, limit = 500): DecisionRecord[] => this.decisionRepo.list(where, { orderBy: 'created_at ASC', limit }),
+    verify: (): { ok: boolean; count: number; error?: string; head: string } => {
+      let prev = ''
+      let count = 0
+      for (const r of this.decisionRepo.list({}, { orderBy: 'created_at ASC, rowid ASC' })) {
+        if (r.prev_hash !== prev) return { ok: false, count, error: `link broken at ${r.id}`, head: prev }
+        const { hash, ...rest } = r
+        if (computeDecisionHash(rest) !== hash) return { ok: false, count, error: `hash mismatch at ${r.id}`, head: prev }
+        prev = hash
+        count++
+      }
+      return { ok: true, count, head: prev }
+    },
+  }
+
+  // -- audit chain ---------------------------------------------------------------
+  readonly audit = {
+    append: (input: AuditEventInput): AuditEvent => {
+      const seqRow = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM audit').get() as { seq: number }
+      const base = { ...input, seq: seqRow.seq, ts: Date.now(), prev_hash: this.auditHead }
+      const hash = computeAuditHash(base)
+      this.db.prepare('INSERT INTO audit (seq, ts, type, actor, ref_kind, ref_id, session_id, payload, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?,?)')
+        .run(base.seq, base.ts, base.type, base.actor, base.ref_kind ?? null, base.ref_id ?? null, base.session_id ?? null, canonicalJson(base.payload), base.prev_hash, hash)
+      this.auditHead = hash
+      return { ...base, hash }
+    },
+    list: (opts: { since_seq?: number; type?: string; ref_id?: string; limit?: number } = {}): AuditEvent[] => {
+      const clauses: string[] = []
+      const params: (string | number)[] = []
+      if (opts.since_seq !== undefined) { clauses.push('seq > ?'); params.push(opts.since_seq) }
+      if (opts.type) { clauses.push('type LIKE ?'); params.push(opts.type.replace(/\*/g, '%')) }
+      if (opts.ref_id) { clauses.push('ref_id = ?'); params.push(opts.ref_id) }
+      const sql = `SELECT * FROM audit${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY seq ASC LIMIT ${opts.limit ?? 1000}`
+      return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToAudit)
+    },
+    verify: () => verifyAuditChain((this.db.prepare('SELECT * FROM audit ORDER BY seq ASC').all() as Record<string, unknown>[]).map(rowToAudit)),
+    head: () => this.auditHead,
+    count: () => (this.db.prepare('SELECT COUNT(*) AS n FROM audit').get() as { n: number }).n,
+  }
+
+  // -- knowledge (vectors) -------------------------------------------------------
+  readonly knowledge = {
+    put: (item: KnowledgeItem, embedding: Float32Array): KnowledgeItem => {
+      const parsed = KnowledgeItem.parse(item)
+      this.db.prepare('INSERT INTO knowledge (id, scope, owner, project_id, process_id, kind, created_at, data, embedding, dim) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, embedding=excluded.embedding, dim=excluded.dim, scope=excluded.scope, owner=excluded.owner, project_id=excluded.project_id')
+        .run(parsed.id, parsed.scope, parsed.owner ?? null, parsed.project_id ?? null, parsed.process_id ?? null, parsed.kind, parsed.created_at, JSON.stringify(parsed), new Uint8Array(embedding.buffer, embedding.byteOffset, embedding.byteLength), embedding.length)
+      return parsed
+    },
+    get: (id: string): KnowledgeItem | undefined => {
+      const row = this.db.prepare('SELECT data FROM knowledge WHERE id = ?').get(id) as { data: string } | undefined
+      return row ? KnowledgeItem.parse(JSON.parse(row.data)) : undefined
+    },
+    delete: (id: string): boolean => this.db.prepare('DELETE FROM knowledge WHERE id = ?').run(id).changes > 0,
+    count: (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM knowledge').get() as { n: number }).n,
+    list: (filter: KnowledgeFilter = {}, limit = 200): KnowledgeItem[] => {
+      const { sql, params } = knowledgeWhere(filter)
+      return (this.db.prepare(`SELECT data FROM knowledge ${sql} ORDER BY created_at DESC LIMIT ${limit}`).all(...params) as { data: string }[]).map(r => KnowledgeItem.parse(JSON.parse(r.data)))
+    },
+    /** Cosine search over the filtered subset. Scopes are OR-ed: e.g. instance memory of X + project P + shared pool of role R. */
+    search: (query: Float32Array, filter: KnowledgeFilter = {}, topK = 8): KnowledgeHit[] => {
+      const { sql, params } = knowledgeWhere(filter)
+      const rows = this.db.prepare(`SELECT data, embedding, dim FROM knowledge ${sql}`).all(...params) as { data: string; embedding: Uint8Array | null; dim: number }[]
+      const scored: KnowledgeHit[] = []
+      for (const r of rows) {
+        if (!r.embedding || r.dim !== query.length) continue
+        const buf = r.embedding
+        const vec = new Float32Array(buf.buffer, buf.byteOffset, r.dim)
+        scored.push({ item: KnowledgeItem.parse(JSON.parse(r.data)), score: cosine(query, vec) })
+      }
+      scored.sort((a, b) => b.score - a.score)
+      return scored.slice(0, topK)
+    },
+  }
+
+  // -- budget ledger -------------------------------------------------------------
+  readonly ledger = {
+    add: (entry: Omit<LedgerEntry, 'id' | 'ts'> & { id?: string; ts?: number }): LedgerEntry => {
+      const parsed = LedgerEntry.parse({ ...entry, id: entry.id ?? newId('led'), ts: entry.ts ?? Date.now() })
+      this.db.prepare('INSERT INTO ledger (id, ts, kind, run_id, stage_run_id, step_run_id, meeting_id, proposal_id, agent_session_id, provider, model, cost_usd, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(parsed.id, parsed.ts, parsed.kind, parsed.run_id ?? null, parsed.stage_run_id ?? null, parsed.step_run_id ?? null, parsed.meeting_id ?? null, parsed.proposal_id ?? null, parsed.agent_session_id ?? null, parsed.provider, parsed.model, parsed.cost_usd, JSON.stringify(parsed))
+      return parsed
+    },
+    sum: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}): { cost_usd: number; entries: number; input_tokens: number; output_tokens: number } => {
+      const rows = this.ledger.list(where, 100000)
+      return rows.reduce((acc, e) => ({ cost_usd: acc.cost_usd + (e.kind === 'actual' ? e.cost_usd : 0), entries: acc.entries + 1, input_tokens: acc.input_tokens + e.input_tokens, output_tokens: acc.output_tokens + e.output_tokens }), { cost_usd: 0, entries: 0, input_tokens: 0, output_tokens: 0 })
+    },
+    total: (): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual'").get() as { c: number }).c,
+    list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}, limit = 1000): LedgerEntry[] => {
+      const clauses: string[] = []
+      const params: string[] = []
+      for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
+      return (this.db.prepare(`SELECT data FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY ts ASC LIMIT ${limit}`).all(...params) as { data: string }[]).map(r => LedgerEntry.parse(JSON.parse(r.data)))
+    },
+  }
+}
+
+export interface KnowledgeFilter {
+  scopes?: { scope: KnowledgeItem['scope']; owner?: string }[]
+  project_id?: string
+  process_id?: string
+  kind?: string
+}
+export interface KnowledgeHit { item: KnowledgeItem; score: number }
+
+function knowledgeWhere(filter: KnowledgeFilter): { sql: string; params: string[] } {
+  const clauses: string[] = []
+  const params: string[] = []
+  if (filter.scopes && filter.scopes.length) {
+    const parts = filter.scopes.map(s => { if (s.owner) { params.push(s.scope, s.owner); return '(scope = ? AND owner = ?)' } params.push(s.scope); return 'scope = ?' })
+    clauses.push(`(${parts.join(' OR ')})`)
+  }
+  if (filter.project_id) { clauses.push('project_id = ?'); params.push(filter.project_id) }
+  if (filter.process_id) { clauses.push('process_id = ?'); params.push(filter.process_id) }
+  if (filter.kind) { clauses.push('kind = ?'); params.push(filter.kind) }
+  return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params }
+}
+
+function rowToAudit(r: Record<string, unknown>): AuditEvent {
+  return {
+    seq: r.seq as number, ts: r.ts as number, type: r.type as string, actor: r.actor as string,
+    ...(r.ref_kind ? { ref_kind: r.ref_kind as string } : {}), ...(r.ref_id ? { ref_id: r.ref_id as string } : {}), ...(r.session_id ? { session_id: r.session_id as string } : {}),
+    payload: JSON.parse(r.payload as string) as Record<string, unknown>, prev_hash: r.prev_hash as string, hash: r.hash as string,
+  }
+}

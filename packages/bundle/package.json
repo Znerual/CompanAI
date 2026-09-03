@@ -1,0 +1,13 @@
+{
+  "name": "@companai/dsh-bundle",
+  "version": "0.2.0",
+  "description": "Installable DeepSeek Harness bundle for CompanAI (process-native AI company OS). Install with: dsh plugin --profile <p> add /abs/path/to/CompanAI/packages/bundle",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": { ".": "./lib/index.js", "./cordis.patch.yml": "./cordis.patch.yml", "./package.json": "./package.json" },
+  "files": ["lib/index.js", "cordis.patch.yml"],
+  "license": "MIT",
+  "scripts": { "build": "mkdir -p lib && echo 'export {}' > lib/index.js" },
+  "dependencies": { "@companai/runtime": "workspace:*" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "@companai/dsh-bridge",
+  "version": "0.1.0",
+  "description": "Harness-native bridge: exposes CompanAI process/decision services inside DSH via cordis (host side) + proxies to Python backend",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["lib/**"],
+  "keywords": ["dsh-plugin", "companai"],
+  "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "workspace:*",
+    "@deepseek-ai/dsh-tools": "workspace:*",
+    "@deepseek-ai/dsh-session": "workspace:*",
+    "@deepseek-ai/dsh-llm": "workspace:*"
+  }
+}

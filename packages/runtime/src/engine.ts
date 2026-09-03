@@ -1,0 +1,474 @@
+/**
+ * ProcessEngine — the only mutator of ProcessRun state.
+ * Stage execution: every step is a real specialist agent run; artefacts are the only output that counts.
+ * Gates: assembled management card + artefact pack + requirements → DecisionChain.
+ */
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import {
+  ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun,
+} from '@companai/domain'
+import type { Job } from '@companai/store'
+import { BudgetExceededError, type Companai } from './core.ts'
+import type { DecisionChain } from './decisions.ts'
+import { KeyedMutex, mapLimit } from './mutex.ts'
+
+export class ProcessError extends Error {
+  constructor(message: string, readonly code = 'PROCESS_ERROR') { super(message); this.name = 'ProcessError' }
+}
+
+const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
+  type: 'object', additionalProperties: false, required: ['summary', 'artefact_ids'],
+  properties: {
+    summary: { type: 'string', description: '2-4 sentences: what you did, what you found, what remains uncertain.' },
+    artefact_ids: { type: 'array', items: { type: 'string' }, description: 'Ids returned by companai_publish_artefact for every artefact you published.' },
+    open_questions: { type: 'array', items: { type: 'string' }, description: 'Questions for management or peers.' },
+  },
+} as unknown as ObjectJsonSchema
+
+export interface RequirementEvaluation { id: string; kind: string; description: string; blocking: boolean; abort_on_match: boolean; satisfied: boolean; evidence: string }
+
+export class ProcessEngine {
+  private readonly locks = new KeyedMutex()
+  decisions!: DecisionChain
+
+  constructor(private readonly ctx: Context, private readonly core: Companai) {}
+
+  private get store() { return this.core.store }
+
+  // -- definitions ---------------------------------------------------------------------
+  loadProcessDir(dir = this.core.paths.processesDir): { loaded: string[]; errors: { file: string; error: string }[] } {
+    const loaded: string[] = []
+    const errors: { file: string; error: string }[] = []
+    if (!existsSync(dir)) return { loaded, errors }
+    for (const f of readdirSync(dir).filter(f => /\.ya?ml$/.test(f) && !f.startsWith('template')).sort()) {
+      const path = join(dir, f)
+      try {
+        const yaml = readFileSync(path, 'utf8')
+        const proc = parseProcessYaml(yaml)
+        const existing = this.store.processes.get(proc.id, proc.version)
+        if (!existing || JSON.stringify(existing) !== JSON.stringify(proc)) {
+          this.store.processes.put(proc, path, yaml)
+          this.core.record('process/definition-loaded', 'system', { process_id: proc.id, version: proc.version, path, stages: proc.stages.length }, { kind: 'process', id: proc.id })
+        }
+        loaded.push(`${proc.id}@${proc.version}`)
+      } catch (error) {
+        errors.push({ file: f, error: error instanceof Error ? error.message : String(error) })
+        this.ctx.logger.warn('companai: failed to load process %s: %s', f, String(error))
+      }
+    }
+    return { loaded, errors }
+  }
+
+  registerProcess(yaml: string, source: string, actor: string): Process {
+    const proc = parseProcessYaml(yaml)
+    const current = this.store.processes.get(proc.id)
+    if (current && current.version === proc.version && JSON.stringify(current) !== JSON.stringify(proc)) throw new ProcessError(`Process ${proc.id} v${proc.version} already exists with different content — bump the version`, 'VERSION_CONFLICT')
+    this.store.processes.put(proc, source, yaml)
+    this.core.record('process/definition-registered', actor, { process_id: proc.id, version: proc.version, source }, { kind: 'process', id: proc.id })
+    return proc
+  }
+
+  process(id: string, version?: string): Process { return this.store.processes.require(id, version) }
+  listProcesses(): Process[] { return this.store.processes.list() }
+
+  // -- runs ------------------------------------------------------------------------------
+  createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number }): ProcessRun {
+    const proc = this.process(input.process_id)
+    const projectId = input.project_id ?? proc.project_id ?? (typeof input.run_context?.project_id === 'string' ? input.run_context.project_id : undefined)
+    if (projectId) this.core.specialists.ensureProject(projectId)
+    const now = Date.now()
+    const run: ProcessRun = {
+      id: newId('run'), process_id: proc.id, process_version: proc.version, state: 'running', current_stage_id: proc.stages[0]!.id,
+      completed_stages: [], participants: input.initiator && input.initiator.includes(':') ? [input.initiator] : [], run_context: input.run_context ?? {}, stage_attempt: {},
+      created_at: now, updated_at: now, ...(projectId ? { project_id: projectId } : {}), ...(input.initiator ? { initiator: input.initiator } : {}),
+      ...(input.budget_cap_usd !== undefined ? { budget_cap_usd: input.budget_cap_usd } : {}),
+    }
+    this.store.runs.put(run)
+    this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
+    return run
+  }
+
+  run(id: string): ProcessRun { return this.store.runs.require(id) }
+  listRuns(filter: { process_id?: string; project_id?: string; state?: string } = {}): ProcessRun[] { return this.store.runs.list(filter, { orderBy: 'created_at DESC' }) }
+  currentStage(run: ProcessRun): Stage | undefined { return run.current_stage_id ? getStage(this.process(run.process_id, run.process_version), run.current_stage_id) : undefined }
+
+  private save(run: ProcessRun): ProcessRun { return this.store.runs.put({ ...run, updated_at: Date.now() }) }
+
+  /** Serialize all mutations of one run. */
+  withRun<T>(runId: string, fn: (run: ProcessRun) => Promise<T>): Promise<T> {
+    return this.locks.run(runId, () => fn(this.run(runId)))
+  }
+
+  // -- stage execution ---------------------------------------------------------------------
+  /** Execute the current stage in the background; returns the job immediately. */
+  executeStage(runId: string, requestedBy = 'human'): { job: Job; done: Promise<Job> } {
+    const run = this.run(runId)
+    if (!canExecute(run)) throw new ProcessError(`Run ${runId} cannot execute (state=${run.state}${run.waiting_proposal_id ? `, waiting on ${run.waiting_proposal_id}` : ''})`, 'NOT_RUNNABLE')
+    const stage = this.currentStage(run)!
+    return this.core.startJob('stage-execution', `Execute ${stage.display_name} for ${run.process_id}`, requestedBy, { run_id: runId, stage_id: stage.id }, async job => {
+      const stageRun = await this.executeStageNow(runId, job.id)
+      return { stage_run_id: stageRun.id, state: stageRun.state, artefact_ids: stageRun.artefact_ids, cost_usd: stageRun.cost_usd }
+    })
+  }
+
+  async executeStageNow(runId: string, jobId?: string): Promise<StageRun> {
+    const { run, proc, stage, stageRun } = await this.withRun(runId, async run => {
+      if (!canExecute(run)) throw new ProcessError(`Run ${runId} cannot execute (state=${run.state})`, 'NOT_RUNNABLE')
+      const proc = this.process(run.process_id, run.process_version)
+      const stage = getStage(proc, run.current_stage_id!)
+      const attempt = (run.stage_attempt[stage.id] ?? 0) + 1
+      const stageRun: StageRun = { id: newId('stg'), run_id: run.id, stage_id: stage.id, attempt, state: 'running', artefact_ids: [], cost_usd: 0, started_at: Date.now() }
+      this.store.stageRuns.put(stageRun)
+      run = this.save({ ...run, state: 'executing', stage_attempt: { ...run.stage_attempt, [stage.id]: attempt } })
+      this.core.record('process/stage-started', run.initiator ?? 'system', { run_id: run.id, stage_id: stage.id, attempt, stage_run_id: stageRun.id, job_id: jobId }, { kind: 'run', id: run.id })
+      return { run, proc, stage, stageRun }
+    })
+
+    try {
+      // Budget bites first: pessimistic pre-flight for the whole worker batch.
+      const promptChars = renderManagementCard(stage).length + (proc.global_context?.length ?? 0) + 4000
+      this.core.preflight(run.id, this.core.route(), Math.max(1, stage.steps.length), promptChars, stage.id)
+
+      const steps = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
+      const groups = groupSteps(steps)
+      const produced: string[] = []
+      let cost = 0
+      let failed: string[] = []
+      for (const group of groups) {
+        const results = await mapLimit(group, this.core.config.agents.maxParallel, step => this.executeStep(run, proc, stage, stageRun, step, produced))
+        for (const r of results) {
+          produced.push(...r.artefact_ids); cost += r.cost_usd
+          if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
+        }
+      }
+      const finished = await this.withRun(runId, async run => {
+        const sr = this.store.stageRuns.put({ ...stageRun, state: failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(failed.length ? { error: failed.join('; ') } : {}) })
+        this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
+        this.core.record(failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed }, { kind: 'run', id: run.id })
+        return sr
+      })
+      return finished
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return this.withRun(runId, async run => {
+        const blocked = error instanceof BudgetExceededError
+        const sr = this.store.stageRuns.put({ ...stageRun, state: 'failed', ended_at: Date.now(), error: message })
+        this.save({ ...run, state: blocked ? 'blocked_budget' : 'failed', last_error: message })
+        this.core.record(blocked ? 'process/blocked-budget' : 'process/stage-failed', 'system', { run_id: run.id, stage_id: stage.id, error: message, ...(blocked ? (error as BudgetExceededError).details : {}) }, { kind: 'run', id: run.id })
+        return sr
+      })
+    }
+  }
+
+  private async executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
+    const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
+    this.store.stepRuns.put(stepRun)
+    this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
+    const published: string[] = []
+    const tools = this.stepTools(run, proc, stage, step, actor.actor, published)
+    const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${stage.metadata.description} ${step.name} ${step.description ?? ''}`)) : ''
+    const priorArtefacts = this.store.artefacts.list({ run_id: run.id }, { orderBy: 'created_at ASC' })
+    const persona = this.core.specialists.prompt(actor, [
+      { title: 'Process', text: renderProcessOverview(proc) },
+      { title: 'Current stage (management card)', text: renderManagementCard(stage) },
+      ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+    ])
+    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage)
+    const route = this.core.specialists.routeFor(actor, this.core.route())
+    const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
+    const result = await this.core.runAgent(
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, allowTools: [...actor.role.tools, ...step.allowed_tools], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never },
+      prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
+      { timeoutMs: step.timeout_seconds * 1000, onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
+    )
+    const structured = result.structured as { summary?: string; artefact_ids?: string[]; open_questions?: string[] } | undefined
+    const spent = this.core.store.ledger.sum({ step_run_id: stepRun.id }).cost_usd - before.cost_usd
+    const artefactIds = [...new Set([...published, ...(structured?.artefact_ids ?? []).filter(id => this.store.artefacts.has(id))])]
+    let error = result.error
+    if (!error && artefactIds.length === 0) error = 'step produced no artefact (findings must be published with companai_publish_artefact)'
+    if (step.expected_artefact_kinds.length && !error) {
+      const kinds = new Set(artefactIds.map(id => this.store.artefacts.require(id).kind))
+      const missing = step.expected_artefact_kinds.filter(k => !kinds.has(k as ArtefactKind))
+      if (missing.length) error = `missing expected artefact kinds: ${missing.join(', ')}`
+    }
+    const done: StepRun = {
+      ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens,
+      agent_session_id: result.sessionId, ended_at: Date.now(), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
+    }
+    this.store.stepRuns.put(done)
+    if (actor.instance && !run.participants.includes(actor.actor)) this.store.runs.update(run.id, r => ({ ...r, participants: [...r.participants, actor.actor] }))
+    if (structured?.open_questions?.length) this.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, open_questions: [...((r.run_context.open_questions as string[] | undefined) ?? []), ...structured.open_questions!.map(q => `[${stage.id}/${step.id}] ${q}`)] } }))
+    this.core.record(error ? 'process/step-failed' : 'process/step-done', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, artefact_ids: artefactIds, cost_usd: spent, tokens: result.usage, tool_calls: result.toolCalls.length, turn_end: result.turnEnd, error: error ?? null, summary: done.summary }, { kind: 'run', id: run.id }, result.sessionId)
+    return done
+  }
+
+  /** CompanAI tools registered on the step agent's own scope. */
+  private stepTools(run: ProcessRun, proc: Process, stage: Stage, step: Step, actor: string, published: string[]): ToolDefinition[] {
+    const core = this.core
+    const participants = this.participantSnapshots(run, actor)
+    return [
+      defineTool({
+        name: 'companai_publish_artefact',
+        description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
+        parameters: {
+          kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true, description: 'Artefact kind.' },
+          title: { type: 'string', required: true, description: 'Short human title, e.g. "Problem canvas".' },
+          content: { type: 'string', required: true, description: 'Full content. Markdown for reports; a markdown table for kind=table; mermaid source for kind=mermaid.' },
+          lineage: { type: 'array', items: { type: 'string' }, description: 'Ids of artefacts this one builds on.' },
+        },
+        output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, hash: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published artefact ${v.artefact_id} (hash ${v.hash}).` }] },
+        async execute(args, exec) {
+          const art = core.publishArtefact({ process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
+          published.push(art.id)
+          return { artefact_id: art.id, hash: art.content_hash }
+        },
+      }),
+      defineTool({
+        name: 'companai_read_artefact',
+        description: 'Read a prior artefact of this run (or any artefact by id) in full.',
+        parameters: { artefact_id: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) { const a = core.store.artefacts.get(args.artefact_id); if (!a) return `artefact ${args.artefact_id} not found`; return `# ${a.title} [${a.kind}] by ${a.created_by} (hash ${a.content_hash})\n\n${a.content}` },
+      }),
+      defineTool({
+        name: 'companai_search_knowledge',
+        description: 'Semantic search over company knowledge (prior findings, promoted insights, your own memory).',
+        parameters: { query: { type: 'string', required: true }, top_k: { type: 'integer', description: 'default 5' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const q = await core.embeddings.embed(args.query)
+          const hits = core.store.knowledge.search(q, { ...(run.project_id ? { project_id: run.project_id } : {}) }, args.top_k ?? 5)
+          const globalHits = core.store.knowledge.search(q, { scopes: [{ scope: 'shared' }, { scope: 'global' }] }, args.top_k ?? 5)
+          const all = [...hits, ...globalHits].filter((h, i, arr) => arr.findIndex(x => x.item.id === h.item.id) === i).sort((a, b) => b.score - a.score).slice(0, args.top_k ?? 5)
+          return all.length ? all.map(h => `- (${h.score.toFixed(2)}) **${h.item.title}** [${h.item.scope}]: ${h.item.content.slice(0, 400)}`).join('\n') : 'no relevant knowledge found'
+        },
+      }),
+      defineTool({
+        name: 'companai_remember',
+        description: 'Store a durable note in your private memory (recalled in future work on this project).',
+        parameters: { title: { type: 'string', required: true }, content: { type: 'string', required: true }, tags: { type: 'array', items: { type: 'string' } } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!actor.includes(':')) return 'memory requires a persona instance (role-level actors have no private memory)'
+          const item = await core.specialists.remember(actor, { title: args.title, content: args.content, tags: args.tags ?? [], run_id: run.id, process_id: proc.id, stage_id: stage.id })
+          return `remembered ${item.id}`
+        },
+      }),
+    ]
+  }
+
+  participantSnapshots(run: ProcessRun, actor?: string) {
+    const ids = new Set([...run.participants, ...(actor ? [actor] : []), ...(run.initiator ? [run.initiator] : [])])
+    return [...ids].map(id => {
+      const inst = id.includes(':') ? this.core.specialists.getInstance(id) : undefined
+      if (inst) return { instance_id: inst.id, role: inst.role, project_id: inst.project_id, character_id: inst.character_id, display_name: inst.display_name, persona_version: inst.persona_version, guideline_hash: inst.guideline_hash, seniority: inst.seniority, ...(inst.model ? { model: inst.model } : {}), ...(inst.provider ? { provider: inst.provider } : {}) }
+      return { instance_id: id, role: id.split(':')[0]! }
+    })
+  }
+
+  // -- gates ------------------------------------------------------------------------------------
+  evaluateRequirements(stage: Stage, run: ProcessRun): RequirementEvaluation[] {
+    return stage.gate.requires.map(req => this.evaluateRequirement(req, run))
+  }
+
+  private evaluateRequirement(req: GateRequirement, run: ProcessRun): RequirementEvaluation {
+    const base = { id: req.id, kind: req.kind, description: req.description, blocking: req.blocking, abort_on_match: req.abort_on_match }
+    try {
+      switch (req.kind) {
+        case 'artefact': {
+          const filter: Record<string, string | undefined> = { process_id: req.process_id ?? run.process_id, stage_id: req.stage_id, kind: req.artefact_kind }
+          if (req.scope === 'run') filter.run_id = run.id
+          else if (req.scope === 'project' && run.project_id) filter.project_id = run.project_id
+          let arts = this.store.artefacts.list(filter)
+          if (req.cross_project) arts = arts.concat(this.store.artefacts.list({ process_id: req.cross_project, ...(req.stage_id ? { stage_id: req.stage_id } : {}) }))
+          return { ...base, satisfied: arts.length >= Math.max(1, req.min_hits), evidence: arts.length ? `found ${arts.length}: ${arts.slice(0, 3).map(a => `${a.title} (${a.id})`).join(', ')}` : 'no matching artefact' }
+        }
+        case 'knowledge': {
+          if (!req.query) return { ...base, satisfied: false, evidence: 'no query configured' }
+          // Synchronous path uses the lexical index; the async embedder is used by the tool surface.
+          const hits = this.store.knowledge.search(lexicalQuery(req.query), { ...(run.project_id ? { project_id: run.project_id } : {}) }, Math.max(req.min_hits, 3)).filter(h => h.score >= 0.15)
+          return { ...base, satisfied: hits.length >= req.min_hits, evidence: hits.length ? hits.map(h => `${h.item.title} (${h.score.toFixed(2)})`).join(', ') : 'no relevant knowledge' }
+        }
+        case 'checklist': return { ...base, satisfied: Boolean((run.run_context.checklist_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'run_context.checklist_done' }
+        case 'manual': return { ...base, satisfied: Boolean((run.run_context.manual_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'run_context.manual_done' }
+        case 'web_search': return { ...base, satisfied: Boolean((run.run_context.web_search_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'web search results are recorded by a step; tick via run_context.web_search_done' }
+      }
+    } catch (error) {
+      return { ...base, satisfied: false, evidence: `evaluation failed: ${String(error)}` }
+    }
+  }
+
+  tickRequirement(runId: string, reqId: string, kind: 'checklist' | 'manual' | 'web_search', actor: string, done = true): ProcessRun {
+    const key = `${kind}_done`
+    const run = this.store.runs.update(runId, r => ({ ...r, run_context: { ...r.run_context, [key]: { ...((r.run_context[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } } }))
+    this.core.record('process/requirement-ticked', actor, { run_id: runId, requirement_id: reqId, kind, done }, { kind: 'run', id: runId })
+    return run
+  }
+
+  /** Assemble the gate proposal for the current stage. Returns the proposal (pending or auto-approved). */
+  async proposeGate(runId: string, input: { confidence?: number; proposer?: string; notes?: string } = {}) {
+    return this.withRun(runId, async run => {
+      if (run.state !== 'running') throw new ProcessError(`Run ${runId} cannot propose a gate in state ${run.state}`, 'NOT_RUNNABLE')
+      if (run.waiting_proposal_id) throw new ProcessError(`Run ${runId} already waits on proposal ${run.waiting_proposal_id}`, 'ALREADY_WAITING')
+      const proc = this.process(run.process_id, run.process_version)
+      const stage = getStage(proc, run.current_stage_id!)
+      const stageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' })
+      if (stage.gate.type === 'none') {
+        this.advance(run, proc, stage, 'no gate', stageArtefacts)
+        return undefined
+      }
+      if (stage.gate.require_artefact && stageArtefacts.length === 0) throw new ProcessError(`Gate on stage ${stage.id} requires at least one artefact — execute the stage first`, 'NO_ARTEFACT')
+      const evaluated = this.evaluateRequirements(stage, run)
+      const aborts = evaluated.filter(e => e.abort_on_match && e.satisfied)
+      if (aborts.length) {
+        this.save({ ...run, state: 'aborted', last_error: `abort condition matched: ${aborts.map(a => a.id).join(', ')}` })
+        this.store.decisions.append({ proposal_id: 'none', run_id: run.id, process_id: proc.id, stage_id: stage.id, outcome: 'aborted', decided_by: 'policy', reason: `requirement(s) matched abort condition: ${aborts.map(a => `${a.id} (${a.evidence})`).join('; ')}`, delta: [] })
+        this.core.record('process/aborted', 'policy', { run_id: run.id, stage_id: stage.id, requirements: aborts }, { kind: 'run', id: run.id })
+        throw new ProcessError(`Process aborted at ${stage.id}: ${aborts.map(a => a.description).join('; ')}`, 'ABORTED')
+      }
+      const blocking = evaluated.filter(e => e.blocking && !e.satisfied)
+      if (blocking.length) throw new ProcessError(`Gate ${stage.id} blocked — unsatisfied requirement(s): ${blocking.map(b => `${b.id}: ${b.description} [${b.evidence}]`).join('; ')}`, 'REQUIREMENTS_BLOCKED')
+      const stageRuns = this.store.stageRuns.list({ run_id: run.id, stage_id: stage.id })
+      const stepRuns = stageRuns.flatMap(sr => this.store.stepRuns.list({ stage_run_id: sr.id }))
+      const proposer = input.proposer ?? this.core.specialists.resolveActor(stage.owner, run.project_id).actor
+      const payload = {
+        process_id: proc.id, process_version: proc.version, project_id: run.project_id, stage_id: stage.id, stage_display: stage.display_name, run_id: run.id,
+        management_card: renderManagementCard(stage), process_overview: renderProcessOverview(proc), artefact_pack: renderArtefactPack(stage.id, stageArtefacts),
+        artefact_ids: stageArtefacts.map(a => a.id), artefacts: stageArtefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, hash: a.content_hash, created_by: a.created_by, session_id: a.agent_session_id })),
+        requirements: evaluated, advisory_missing: evaluated.filter(e => !e.blocking && !e.satisfied).map(e => e.id),
+        step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd })),
+        open_questions: run.run_context.open_questions ?? [], previous_abstracts: run.run_context.abstracts ?? {},
+        participants: this.participantSnapshots(run), stage_cost_usd: stageRuns.reduce((s, r) => s + r.cost_usd, 0), run_cost_usd: this.core.runSpend(run.id), budget_cap_usd: this.core.runCap(run.id),
+        notes: input.notes ?? '', gate: stage.gate,
+      }
+      const proposal = this.decisions.propose({ run, proc, stage, payload, confidence: input.confidence ?? 0.9, risk: inferRisk(stage.gate.type), proposer })
+      if (proposal.status === 'pending') {
+        this.save({ ...run, state: 'waiting_gate', waiting_proposal_id: proposal.id })
+        this.core.record('process/waiting-gate', proposer, { run_id: run.id, stage_id: stage.id, proposal_id: proposal.id, gate: stage.gate.type, deadline_at: proposal.deadline_at }, { kind: 'run', id: run.id })
+      }
+      return this.store.proposals.require(proposal.id)
+    })
+  }
+
+  /** Called by the DecisionChain once a proposal is settled. Must run inside the run lock held by the caller or acquire it. */
+  resolveGate(runId: string, proposalId: string, approved: boolean, reason: string, amended: boolean, decidedBy: string): ProcessRun {
+    let run = this.run(runId)
+    const proc = this.process(run.process_id, run.process_version)
+    const stage = getStage(proc, run.current_stage_id!)
+    if (run.waiting_proposal_id && run.waiting_proposal_id !== proposalId) throw new ProcessError(`Run ${runId} waits on ${run.waiting_proposal_id}, not ${proposalId}`, 'PROPOSAL_MISMATCH')
+    run = this.save({ ...run, waiting_proposal_id: undefined as never })
+    const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id })
+    if (approved) return this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
+    run = this.save({ ...run, state: 'failed', last_error: `gate rejected by ${decidedBy}: ${reason}` })
+    this.core.record('process/gate-rejected', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason }, { kind: 'run', id: run.id })
+    return run
+  }
+
+  private advance(run: ProcessRun, proc: Process, stage: Stage, reason: string, artefacts: Artefact[], amended = false, decidedBy = 'system'): ProcessRun {
+    const abstract = renderAbstract(proc, stage, reason, artefacts.map(a => a.title), amended)
+    const next = nextStageId(proc, stage.id)
+    const updated = this.save({
+      ...run, completed_stages: [...run.completed_stages, stage.id], current_stage_id: next as never, state: next ? 'running' : 'completed', waiting_proposal_id: undefined as never,
+      run_context: { ...run.run_context, abstracts: { ...((run.run_context.abstracts as Record<string, string> | undefined) ?? {}), [stage.id]: abstract } },
+    })
+    this.core.record(next ? 'process/advanced' : 'process/completed', decidedBy, { run_id: run.id, from_stage: stage.id, to_stage: next ?? null, reason, abstract, artefact_ids: artefacts.map(a => a.id) }, { kind: 'run', id: run.id })
+    return updated
+  }
+
+  // -- human intervention ---------------------------------------------------------------------------
+  steer(runId: string, instruction: string, actor = 'human'): ProcessRun {
+    let run = this.run(runId)
+    const steers = [...((run.run_context.steers as unknown[] | undefined) ?? []), { at: Date.now(), by: actor, text: instruction }]
+    const unblock = STEERABLE_STATES.has(run.state)
+    run = this.save({ ...run, run_context: { ...run.run_context, steers }, ...(unblock ? { state: 'running', last_error: undefined as never } : {}) })
+    this.core.record('process/steered', actor, { run_id: runId, instruction, unblocked: unblock, state: run.state }, { kind: 'run', id: runId })
+    return run
+  }
+  interrupt(runId: string, reason = 'human interrupt', actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    if (run.state === 'waiting_gate') throw new ProcessError('Run is waiting at a gate — decide or steer instead of interrupting', 'WAITING_GATE')
+    if (run.state === 'completed' || run.state === 'aborted') throw new ProcessError(`Run is ${run.state}`, 'TERMINAL')
+    const updated = this.save({ ...run, state: 'interrupted', run_context: { ...run.run_context, interrupt_reason: reason } })
+    this.core.record('process/interrupted', actor, { run_id: runId, reason }, { kind: 'run', id: runId })
+    return updated
+  }
+  resume(runId: string, actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    if (run.state !== 'interrupted' && run.state !== 'failed' && run.state !== 'blocked_budget') throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
+    const updated = this.save({ ...run, state: 'running', last_error: undefined as never })
+    this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
+    return updated
+  }
+  setBudgetCap(runId: string, capUsd: number, actor = 'human'): ProcessRun {
+    const updated = this.save({ ...this.run(runId), budget_cap_usd: capUsd })
+    this.core.record('budget/cap-set', actor, { run_id: runId, cap_usd: capUsd }, { kind: 'run', id: runId })
+    return updated
+  }
+
+  /** Everything the UI needs for one run. */
+  runDetail(runId: string) {
+    const run = this.run(runId)
+    const proc = this.process(run.process_id, run.process_version)
+    const stage = this.currentStage(run)
+    const stageRuns = this.store.stageRuns.list({ run_id: runId })
+    const stepRuns = this.store.stepRuns.list({ run_id: runId })
+    const artefacts = this.store.artefacts.list({ run_id: runId }, { orderBy: 'created_at ASC' }).map(a => ({ ...a, content: a.content.length > 20000 ? a.content.slice(0, 20000) + '\n\n*… truncated*' : a.content }))
+    const proposals = this.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC' })
+    const decisions = this.store.decisions.list({ run_id: runId })
+    const spend = this.core.store.ledger.sum({ run_id: runId })
+    return {
+      run, process: proc, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
+      stage_runs: stageRuns, step_runs: stepRuns, artefacts, proposals, decisions,
+      budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
+      jobs: this.store.jobs.list({ kind: 'stage-execution' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.ref.run_id === runId),
+    }
+  }
+}
+
+function groupSteps(steps: Step[]): Step[][] {
+  const groups: Step[][] = []
+  const byGroup = new Map<string, Step[]>()
+  for (const s of steps) {
+    if (s.parallel_group) {
+      const g = byGroup.get(s.parallel_group)
+      if (g) { g.push(s); continue }
+      const fresh = [s]; byGroup.set(s.parallel_group, fresh); groups.push(fresh)
+    } else groups.push([s])
+  }
+  return groups
+}
+
+function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[]): string {
+  const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
+  if (step.description) lines.push(step.description, '')
+  if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
+  const topic = run.run_context.topic ?? run.run_context.prompt ?? run.run_context.goal
+  if (topic) lines.push(`## Run brief`, String(topic), '')
+  const steers = (run.run_context.steers as { text: string; by: string }[] | undefined) ?? []
+  if (steers.length) lines.push('## Human steering (binding, latest last)', ...steers.map(s => `- (${s.by}) ${s.text}`), '')
+  const abstracts = (run.run_context.abstracts as Record<string, string> | undefined) ?? {}
+  if (Object.keys(abstracts).length) lines.push('## Abstracts from completed stages', ...Object.entries(abstracts).map(([k, v]) => `### ${k}\n${v}`), '')
+  if (prior.length) {
+    lines.push('## Artefacts available so far in this run (read with companai_read_artefact)')
+    for (const a of prior) lines.push(`- \`${a.id}\` **${a.title}** [${a.kind}] stage ${a.stage_id} by ${a.created_by}${priorInStage.includes(a.id) ? ' (this stage)' : ''} — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`)
+    lines.push('')
+  }
+  lines.push('## Deliverables',
+    `Expected artefacts for this stage: ${stage.metadata.expected_artefacts.join('; ') || 'at least one markdown report'}.`,
+    step.expected_artefact_kinds.length ? `This step MUST publish artefact kind(s): ${step.expected_artefact_kinds.join(', ')}.` : 'Publish at least one artefact.',
+    'Checklist to satisfy before finishing:', ...stage.metadata.checklist.map(c => `- ${c}`),
+    '', 'Work step by step. Publish every deliverable with `companai_publish_artefact`, then finish by calling `companai_submit` with a summary and the artefact ids.')
+  return lines.join('\n')
+}
+
+function lexicalQuery(q: string): Float32Array {
+  // Lazy import avoided: the domain lexical embedding is deterministic and cheap.
+  return lexicalEmbed(q)
+}
+import { lexicalEmbedding as lexicalEmbed } from '@companai/domain'

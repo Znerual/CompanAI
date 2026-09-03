@@ -1,0 +1,207 @@
+/** Decision chain domain — proposals, policy routing, jury synthesis, decision records, abstracts. */
+import { z } from 'zod'
+import { canonicalJson, sha256 } from './ids.ts'
+import type { Process, Stage, GateType } from './process.ts'
+import { nextStageId } from './process.ts'
+
+export const RiskLevel = z.enum(['low', 'medium', 'high', 'critical'])
+export type RiskLevel = z.infer<typeof RiskLevel>
+
+export const ProposalStatus = z.enum(['pending', 'approved', 'rejected', 'amended', 'escalated', 'auto_approved', 'auto_rejected', 'withdrawn'])
+export type ProposalStatus = z.infer<typeof ProposalStatus>
+
+export const DecisionOutcome = z.enum(['approved', 'rejected', 'amended', 'escalated', 'auto_approved', 'auto_rejected', 'aborted'])
+export type DecisionOutcome = z.infer<typeof DecisionOutcome>
+
+export const JuryVote = z.object({
+  vote: z.enum(['approve', 'reject', 'needs_discussion', 'abstain']),
+  rationale: z.string(),
+  role: z.string(),
+  instance_id: z.string().optional(),
+  confidence: z.number().min(0).max(1).optional(),
+  missing: z.array(z.string()).default([]),
+  agent_session_id: z.string().optional(),
+  cost_usd: z.number().optional(),
+})
+export type JuryVote = z.infer<typeof JuryVote>
+
+/** JSON schema handed to jury agents as their structured-output contract. */
+export const JURY_VOTE_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['vote', 'rationale'],
+  properties: {
+    vote: { type: 'string', enum: ['approve', 'reject', 'needs_discussion', 'abstain'], description: 'Your verdict on this gate.' },
+    rationale: { type: 'string', description: 'One paragraph, evidence-backed. Name the artefact (by title or hash) you base it on.' },
+    confidence: { type: 'number', description: '0..1 confidence in your verdict.' },
+    missing: { type: 'array', items: { type: 'string' }, description: 'Concrete artefacts/evidence that would change your vote.' },
+  },
+} as const
+
+export const JurySynthesis = z.object({
+  recommendation: z.enum(['approve', 'reject', 'needs_discussion']),
+  tallies: z.object({ approve: z.number(), reject: z.number(), needs_discussion: z.number(), abstain: z.number() }),
+  rationale: z.string(),
+  budget_veto: z.boolean().default(false),
+})
+export type JurySynthesis = z.infer<typeof JurySynthesis>
+
+export const Proposal = z.object({
+  id: z.string(),
+  run_id: z.string(),
+  process_id: z.string(),
+  process_version: z.string().optional(),
+  stage_id: z.string(),
+  gate_type: z.string(),
+  status: ProposalStatus,
+  proposer: z.string(),
+  confidence: z.number().min(0).max(1),
+  risk: RiskLevel,
+  /** Everything management needs: card, artefact ids, metadata, participants, costs. */
+  payload: z.record(z.string(), z.unknown()),
+  prompt_hash: z.string(),
+  sla_seconds: z.number().int(),
+  escalation: z.string(),
+  escalated_level: z.number().int().default(0),
+  deadline_at: z.number(),
+  jury: z.object({ votes: z.array(JuryVote), synthesis: JurySynthesis, ran_at: z.number() }).optional(),
+  created_at: z.number(),
+  updated_at: z.number(),
+})
+export type Proposal = z.infer<typeof Proposal>
+
+export const DecisionRecord = z.object({
+  id: z.string(),
+  proposal_id: z.string(),
+  run_id: z.string(),
+  process_id: z.string(),
+  stage_id: z.string(),
+  outcome: DecisionOutcome,
+  decided_by: z.string(),
+  reason: z.string(),
+  approved_payload_hash: z.string().optional(),
+  delta: z.array(z.object({ op: z.enum(['add', 'remove', 'replace']), path: z.string(), value: z.unknown().optional(), old: z.unknown().optional() })).default([]),
+  jury: z.unknown().optional(),
+  prev_hash: z.string(),
+  hash: z.string(),
+  created_at: z.number(),
+})
+export type DecisionRecord = z.infer<typeof DecisionRecord>
+
+export function computeDecisionHash(record: Omit<DecisionRecord, 'hash'>): string {
+  return sha256(canonicalJson(record) + record.prev_hash)
+}
+
+export function proposalPromptHash(payload: unknown, confidence: number, risk: RiskLevel): string {
+  return sha256(canonicalJson({ payload, confidence, risk })).slice(0, 16)
+}
+
+// ---------------------------------------------------------------------------
+// Policy — routes a proposal to auto-approve or review.
+// ---------------------------------------------------------------------------
+
+export interface PolicyConfig {
+  confidence_threshold: number
+  /** Gate types that may auto-approve when risk is low and confidence is high. */
+  auto_approve_gates: GateType[]
+}
+
+export const DEFAULT_POLICY: PolicyConfig = { confidence_threshold: 0.85, auto_approve_gates: ['peer_review', 'budget_check'] }
+
+export type PolicyRoute = { action: 'auto_approve' | 'needs_review'; reason: string }
+
+export function evaluatePolicy(p: Pick<Proposal, 'risk' | 'confidence' | 'gate_type'>, policy: PolicyConfig = DEFAULT_POLICY): PolicyRoute {
+  if (p.risk === 'low' && p.confidence >= policy.confidence_threshold && (policy.auto_approve_gates as string[]).includes(p.gate_type)) {
+    return { action: 'auto_approve', reason: 'low risk + high confidence + non-management gate' }
+  }
+  if (p.risk === 'critical') return { action: 'needs_review', reason: 'critical risk requires chairman/management' }
+  if (p.confidence < policy.confidence_threshold) return { action: 'needs_review', reason: `confidence ${p.confidence.toFixed(2)} < threshold ${policy.confidence_threshold.toFixed(2)}` }
+  if (p.gate_type === 'management' || p.gate_type === 'chairman') return { action: 'needs_review', reason: `gate ${p.gate_type} always requires review` }
+  return { action: 'needs_review', reason: 'route to gate reviewers' }
+}
+
+export function inferRisk(gate: GateType): RiskLevel {
+  switch (gate) {
+    case 'none': return 'low'
+    case 'peer_review': return 'medium'
+    case 'budget_check': return 'medium'
+    case 'management': return 'high'
+    case 'chairman': return 'critical'
+  }
+}
+
+/** Who may decide this gate: reviewers from the gate, plus the escalation ladder above the gate type. */
+export const DECISION_LADDER: Record<GateType, string[]> = {
+  none: [],
+  peer_review: ['management', 'chairman'],
+  budget_check: ['budget', 'management', 'chairman'],
+  management: ['management', 'chairman'],
+  chairman: ['chairman'],
+}
+
+export function isAuthorizedDecider(decidedBy: string, gate: Pick<Stage['gate'], 'type' | 'reviewers'>): boolean {
+  const role = decidedBy.split(':')[0] ?? decidedBy
+  if (role === 'human' || role === 'chairman') return true
+  const allowed = new Set<string>([...gate.reviewers, ...gate.reviewers.map(r => r.split(':')[0] ?? r), ...DECISION_LADDER[gate.type]])
+  return allowed.has(decidedBy) || allowed.has(role)
+}
+
+/** Author ≠ reviewer: same actor (or same role for role-level actors) may not decide their own proposal. */
+export function violatesAuthorReviewer(proposer: string, decidedBy: string): boolean {
+  if (proposer === decidedBy) return true
+  const pr = proposer.split(':')[0]
+  const dr = decidedBy.split(':')[0]
+  // role-level proposer vs same-role instance (or vice versa) is still self-review
+  return (!proposer.includes(':') || !decidedBy.includes(':')) && pr === dr && pr !== 'human'
+}
+
+// ---------------------------------------------------------------------------
+// Jury synthesis (deterministic; the management specialist reads it).
+// ---------------------------------------------------------------------------
+
+export function synthesizeVotes(votes: JuryVote[], notes = ''): JurySynthesis {
+  const tallies = { approve: 0, reject: 0, needs_discussion: 0, abstain: 0 }
+  for (const v of votes) tallies[v.vote]++
+  const voting = votes.length - tallies.abstain
+  let recommendation: JurySynthesis['recommendation'] = 'needs_discussion'
+  if (voting > 0 && tallies.approve > voting / 2) recommendation = 'approve'
+  else if (voting > 0 && tallies.reject > voting / 2) recommendation = 'reject'
+  let budget_veto = false
+  const budget = votes.find(v => v.role === 'budget')
+  if (budget && budget.vote === 'reject' && recommendation === 'approve') { recommendation = 'needs_discussion'; budget_veto = true }
+  const parts = votes.map(v => `${v.instance_id ?? v.role}: ${v.vote}`)
+  const rationale = `Jury of ${votes.length} (${parts.join('; ')}) → ${recommendation}.${budget_veto ? ' Budget veto downgraded approve → needs_discussion.' : ''}${notes ? ` ${notes}` : ''}`
+  return { recommendation, tallies, rationale, budget_veto }
+}
+
+// ---------------------------------------------------------------------------
+// Delta + abstract
+// ---------------------------------------------------------------------------
+
+export function deltaDiff(original: Record<string, unknown>, amended: Record<string, unknown>): DecisionRecord['delta'] {
+  const deltas: DecisionRecord['delta'] = []
+  for (const k of new Set([...Object.keys(original), ...Object.keys(amended)])) {
+    if (!(k in original)) deltas.push({ op: 'add', path: `/${k}`, value: amended[k] })
+    else if (!(k in amended)) deltas.push({ op: 'remove', path: `/${k}` })
+    else if (canonicalJson(original[k]) !== canonicalJson(amended[k])) deltas.push({ op: 'replace', path: `/${k}`, old: original[k], value: amended[k] })
+  }
+  return deltas
+}
+
+/** Hierarchical abstract propagated to the next stage — the next level sees this, not raw logs. */
+export function renderAbstract(proc: Process, stage: Stage, reason: string, artefactTitles: string[], amended: boolean): string {
+  const template = stage.metadata.abstract_for_next_level
+  const next = nextStageId(proc, stage.id)
+  if (template) {
+    return template.replace(/\{stage\}/g, stage.display_name).replace(/\{process\}/g, proc.display_name).replace(/\{reason\}/g, reason || '—').replace(/\{next\}/g, next ?? 'process complete')
+  }
+  return [
+    `**Abstract for the next hierarchy level** — stage \`${stage.display_name}\` (${stage.id}) in \`${proc.display_name}\` approved.`,
+    `- Outcome: ${reason || '—'}`,
+    `- Purpose served: ${stage.metadata.purpose ?? stage.metadata.description}`,
+    `- Artefacts: ${artefactTitles.length ? artefactTitles.join('; ') : 'none'}`,
+    `- Risks flagged: ${stage.metadata.risks.length ? stage.metadata.risks.join('; ') : 'none'}`,
+    `- Amended by reviewer: ${amended ? 'yes — see decision delta' : 'no'}`,
+    `- Next: ${next ?? 'process complete'}`,
+  ].join('\n')
+}
