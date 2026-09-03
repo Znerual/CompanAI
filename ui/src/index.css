@@ -158,7 +158,9 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .disclosure[open] > summary::after { content: 'Hide'; }
 .disclosure > div { padding: 4px 0 14px; }
 .cal { position: relative; }
-.cal svg { display: block; width: 100%; }
+.cal svg { display: block; width: 100%; cursor: grab; user-select: none; }
+.cal svg.dragging { cursor: grabbing; }
+.cal svg.dragging * { cursor: grabbing !important; }
 .cal .grid line { stroke: var(--rule-2); }
 .cal .today { stroke: var(--ink); stroke-dasharray: 3 3; }
 .cal .axis text.ctx { fill: var(--ink-3); font-size: 11px; }

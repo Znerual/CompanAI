@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { call } from './api.ts'
 import { go, projectColor, useAsync, type Route } from './App.tsx'
 
@@ -16,8 +16,38 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const zoom = (factor: number, anchor = 0.65) => setWin(w => { const span = Math.min(365 * DAY, Math.max(6 * 3600_000, (w.to - w.from) * factor)); const pivot = w.from + (w.to - w.from) * anchor; return { from: pivot - span * anchor, to: pivot + span * (1 - anchor) } })
   const pan = (fraction: number) => setWin(w => { const d = (w.to - w.from) * fraction; return { from: w.from + d, to: w.to + d } })
   const setSpan = (ms: number) => setWin(w => { const pivot = w.from + (w.to - w.from) * 0.65; return { from: pivot - ms * 0.65, to: pivot + ms * 0.35 } })
-  useMemo(() => undefined, [])
-  const q = useAsync(() => call<Timeline>('timeline.list', { from, to }), [tick, from, to])
+  // Fetch for a debounced copy of the window so dragging and wheel zooming do not fire a request per frame.
+  const [qwin, setQwin] = useState(win)
+  useEffect(() => { const h = setTimeout(() => setQwin(win), 120); return () => clearTimeout(h) }, [win.from, win.to])
+  const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to }), [tick, qwin.from, qwin.to])
+  // Drag to pan. A pointer that moves more than a few pixels becomes a drag and swallows the click that would otherwise schedule a meeting.
+  const svgRef = useRef<SVGSVGElement>(null)
+  const drag = useRef<{ x0: number; from: number; to: number; moved: boolean } | null>(null)
+  const [dragging, setDragging] = useState(false)
+  const onPointerDown = (e: React.PointerEvent<SVGSVGElement>) => { if (e.button !== 0) return; drag.current = { x0: e.clientX, from: win.from, to: win.to, moved: false }; e.currentTarget.setPointerCapture(e.pointerId) }
+  const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    const g = drag.current; if (!g) return
+    const dx = e.clientX - g.x0
+    if (!g.moved && Math.abs(dx) < 4) return
+    if (!g.moved) { g.moved = true; setDragging(true) }
+    const r = e.currentTarget.getBoundingClientRect(); const ms = -(dx / r.width * W) / (W - LX - 10) * (g.to - g.from)
+    setWin({ from: g.from + ms, to: g.to + ms })
+  }
+  const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => { const g = drag.current; drag.current = null; if (g?.moved) { setDragging(false); setTimeout(() => { suppressClick.current = false }, 0); suppressClick.current = true }; e.currentTarget.releasePointerCapture?.(e.pointerId) }
+  const suppressClick = useRef(false)
+  // Wheel zooms around the cursor; a horizontal wheel or shift + wheel pans. React registers wheel listeners as passive, so attach natively to be able to prevent page scroll.
+  useEffect(() => {
+    const el = svgRef.current; if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const rect = el.getBoundingClientRect()
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { pan((e.deltaX || e.deltaY) / 800); return }
+      const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10)))
+      zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15, fx)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
   const d = q.data
   const focusProject = route.path[0] === 'project' ? route.path[1] : undefined
   const W = 900, LX = 160, H0 = 46, LH = 44, PAD = 12
@@ -53,14 +83,14 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           <span className="sep" />
           <button className="iconbtn" onClick={() => zoom(2)} title="Zoom out">−</button>
           <input className="spaninput" aria-label="Visible range in days" value={spanEdit ?? fmtSpan(days)} onFocus={() => setSpanEdit(fmtSpan(days))} onChange={e => setSpanEdit(e.target.value)} onBlur={() => { const v = parseFloat(spanEdit ?? ''); if (v > 0) setSpan(Math.min(365, Math.max(0.25, v)) * DAY); setSpanEdit(null) }} onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} /><span className="small muted">days</span>
-          <button className="iconbtn" onClick={() => zoom(0.5)} title="Zoom in (Ctrl + wheel over the calendar)">+</button>
+          <button className="iconbtn" onClick={() => zoom(0.5)} title="Zoom in (or wheel over the calendar)">+</button>
           <span className="sep" />
           <button onClick={() => go('meeting/new', { at: String(Date.now()) })}>Schedule a meeting</button>
         </div>
       </div>
       <div className="calwrap">
       <button className="iconbtn" onClick={() => pan(-0.5)} title="Earlier" aria-label="Earlier">‹</button>
-      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time" onWheel={e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect(); const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10))); zoom(e.deltaY > 0 ? 1.25 : 0.8, fx) } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); pan(e.deltaX / 800) } }} style={{ touchAction: 'none' }}>
+      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time" ref={svgRef} className={dragging ? 'dragging' : undefined} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onClickCapture={e => { if (suppressClick.current) { e.stopPropagation(); e.preventDefault() } }} style={{ touchAction: 'none' }}>
         <g className="grid axis">
           {axis.map(a => <g key={a.t}><line x1={x(a.t)} y1={H0 - 6} x2={x(a.t)} y2={height - PAD} />{a.ctx ? <text className="ctx" x={x(a.t) + 3} y={13}>{a.ctx}</text> : null}<text className="val" x={x(a.t) + 3} y={H0 - 10}>{a.val}</text></g>)}
           {d ? <line className="today" x1={x(d.now)} y1={H0 - 6} x2={x(d.now)} y2={height - PAD} /> : null}
@@ -86,7 +116,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
       </svg>
       <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
       </div>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting at that time · Ctrl + wheel zooms</span></div>
+      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting at that time · drag to move · wheel to zoom</span></div>
     </div>
   )
 }
