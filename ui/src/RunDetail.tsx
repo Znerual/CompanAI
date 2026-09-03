@@ -8,13 +8,13 @@ import { GateDetail } from './GateDetail.tsx'
 type Any = Record<string, any>
 
 /** One run: graph first, then only the selected stage or gate — everything else behind a click. */
-export function RunDetail({ id, tick, onEvent, gateStage }: { id: string; tick: number; onEvent: EventSink; gateStage?: string }) {
+export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; focusStage?: string; focusStep?: string }) {
   const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
   const [live, setLive] = useState<string[]>([])
-  const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : null)
+  const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null)
   const [steer, setSteer] = useState('')
   const act = useAction()
-  useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : null) }, [id, gateStage])
+  useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null) }, [id, gateStage, focusStage])
   useEffect(() => onEvent(e => {
     if (e.ref_id !== id) return
     if (e.type === 'process/step-delta') setLive(l => appendDelta(l, e.actor, String(e.payload.delta)))
@@ -61,7 +61,7 @@ export function RunDetail({ id, tick, onEvent, gateStage }: { id: string; tick: 
         <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
         <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
         <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts artefacts={stageArtefacts} /></div></details>
-        <details className="disclosure"><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} /></div></details>
+        <details className="disclosure" open={Boolean(focusStep)}><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} artefacts={stageArtefacts} decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id)} {...(focusStep ? { focusStep } : {})} /></div></details>
         {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} runId={id} onTick={refresh} /></div></details> : null}
         {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
         {(run.run_context.open_questions as string[] | undefined)?.length ? <details className="disclosure"><summary>Questions from the agents ({(run.run_context.open_questions as string[]).length})</summary><div><ul className="small" style={{ paddingLeft: 18 }}>{(run.run_context.open_questions as string[]).map((q, i) => <li key={i}>{q}</li>)}</ul></div></details> : null}
@@ -86,9 +86,12 @@ export function Artefacts({ artefacts }: { artefacts: Any[] }) {
   if (!artefacts.length) return <div className="muted small">None yet — executing the stage makes the agents publish here.</div>
   return <div>{artefacts.map(a => <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}><summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</span></span></summary><div><ArtefactBody kind={a.kind} content={a.content} /><div className="faint mono" style={{ marginTop: 6 }}>{a.id} · hash {a.content_hash}</div></div></details>)}</div>
 }
-function Steps({ stepRuns }: { stepRuns: Any[] }) {
+function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[]; artefacts: Any[]; decisions: Any[]; focusStep?: string }) {
   if (!stepRuns.length) return <div className="muted small">This stage has not been executed yet.</div>
-  return <table><tbody>{[...stepRuns].reverse().map(s => <tr key={s.id}><td style={{ width: 130 }}>{s.step_id}<br /><State v={s.state} /></td><td style={{ width: 200 }} className="muted">{s.actor}<br />{s.agent_session_id ? <a href={`/?session=${s.agent_session_id}`} target="_blank" rel="noreferrer">session {short(s.agent_session_id)}</a> : null}<br />{fmtUsd(s.cost_usd)}</td><td>{s.error ? <div className="error">{s.error}</div> : null}<div className="wrap">{s.summary}</div></td></tr>)}</tbody></table>
+  return <div>
+    <table><tbody>{[...stepRuns].reverse().map(s => { const produced = artefacts.filter(a => s.artefact_ids.includes(a.id)); const hit = focusStep === s.step_id; return <tr key={s.id} style={hit ? { background: 'var(--accent-soft)' } : undefined}><td style={{ width: 130 }}>{s.step_id}<br /><State v={s.state} /></td><td style={{ width: 200 }} className="muted"><a href={`#/persona/${s.actor}`}>{s.actor}</a><br />{s.agent_session_id ? <a href={`/?session=${s.agent_session_id}`} target="_blank" rel="noreferrer">session {short(s.agent_session_id)}</a> : null}<br />{fmtUsd(s.cost_usd)}</td><td>{s.error ? <div className="error">{s.error}</div> : null}<div className="wrap">{s.summary}</div>{produced.length ? <div className="small muted" style={{ marginTop: 4 }}>Produced: {produced.map(a => a.title).join('; ')} — see Artefacts above</div> : null}</td></tr> })}</tbody></table>
+    {decisions.length ? <p className="small muted" style={{ marginTop: 8 }}>Led to: {decisions.map(x => `${x.outcome.replace('_', ' ')} by ${x.decided_by} (${x.reason})`).join('; ')}</p> : <p className="small faint" style={{ marginTop: 8 }}>No gate decision on this stage yet.</p>}
+  </div>
 }
 function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
   const act = useAction()

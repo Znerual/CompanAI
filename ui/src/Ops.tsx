@@ -21,9 +21,11 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
-  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} /></>
+  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
+  if (top === 'role' && id) return <RoleView role={id} tick={tick} />
+  if (top === 'guidelines') return <GuidelinesView hash={id} tick={tick} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
   return <div className="empty">Nothing here. <a href="#/">Back to projects</a></div>
@@ -135,6 +137,7 @@ function Persona({ id, tick }: { id: string; tick: number }) {
   const [query, setQuery] = useState('')
   const [recall, setRecall] = useState<Any | null>(null)
   const [mem, setMem] = useState({ title: '', content: '' })
+  const [showPrompt, setShowPrompt] = useState(false)
   const act = useAction()
   if (q.error) return <div className="error">{q.error}</div>
   if (!q.data) return <div className="muted">Loading…</div>
@@ -142,7 +145,8 @@ function Persona({ id, tick }: { id: string; tick: number }) {
   const tierIdx = (tiers as Any[]).findIndex((t: Any) => t.name === p.tier)
   return <div>
     <div className="crumbs"><span><a href="#/people">People</a></span><span>{p.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.role} · <a href={`#/project/${p.project_id}`}>{p.project_id}</a> · seniority {p.seniority} · persona v{p.persona_version} · guidelines {p.guideline_hash}{p.model ? ` · ${p.provider}/${p.model}` : ''}</div></div><span className="small muted">spent {fmtUsd(spent_usd)}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{p.display_name}</div><div className="meta">Role <a href={`#/role/${p.role}`} title="What this role is, its tools and shared system prompt">{p.role}</a> · project <a href={`#/project/${p.project_id}`}>{p.project_id}</a> · seniority {p.seniority} · <a href="#prompt" onClick={e => { e.preventDefault(); setShowPrompt(x => !x) }} title="This persona's own system prompt">persona {p.id}</a> v{p.persona_version} · <a href={`#/guidelines/${p.guideline_hash}`} title="The company guidelines this persona was created with">guidelines {p.guideline_hash}</a>{p.model ? ` · ${p.provider}/${p.model}` : ''}</div></div><span className="small muted">spent {fmtUsd(spent_usd)}</span></div>
+    {showPrompt ? <PersonaPrompt id={id} /> : null}
     <p className="small muted">{artefacts.length} artefacts · {steps.length} steps · {votes.length} votes · {turns.length} meeting turns · {p.memory_count} memories</p>
     <div className="section" style={{ paddingTop: 6 }}>
       <div className="row"><span className="small muted">Model tier</span>{(tiers as Any[]).map((t: Any, i: number) => <span key={t.name} className={`state ${t.name === p.tier ? 'approved' : ''}`} title={`${t.provider}/${t.model}${t.description ? ` — ${t.description}` : ''}`}>{t.name}{i < (tiers as Any[]).length - 1 ? '' : ''}</span>)}<span className="faint small">{p.provider}/{p.model} · set by {p.tier_source}</span></div>
@@ -161,7 +165,7 @@ function Persona({ id, tick }: { id: string; tick: number }) {
     </div></details>
     <details className="disclosure"><summary>Artefacts ({artefacts.length})</summary><div className="rows">{artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`run/${a.run_id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {fmtDate(a.created_at)}</div></div></div>)}</div></details>
     <details className="disclosure"><summary>Jury votes ({votes.length})</summary><div>{votes.map((v: Any, i: number) => <div key={i} className="small" style={{ marginBottom: 6 }}><State v={v.vote} /> <a href={`#/proposal/${v.proposal_id}`}>{v.stage_id}</a>: {v.rationale}</div>)}</div></details>
-    <details className="disclosure"><summary>Work ({steps.length} steps)</summary><div>{steps.map((s: Any) => <div key={s.id} className="small" style={{ marginBottom: 6 }}><State v={s.state} /> <a href={`#/run/${s.run_id}`}>{s.step_id}</a> · {fmtUsd(s.cost_usd)}<div className="muted">{s.summary}</div></div>)}</div></details>
+    <details className="disclosure"><summary>Work ({steps.length} steps)</summary><div>{steps.map((s: Any) => <div key={s.id} className="small" style={{ marginBottom: 8 }}><State v={s.state} /> <a href={`#/run/${s.run_id}?stage=${s.stage_id ?? ''}&step=${s.step_id}`} title="Open this step in its run">{s.step_id}</a> <span className="faint">in {s.process_id ?? 'run'} / {s.stage_id ?? '?'} · {fmtDate(s.started_at)} · {fmtUsd(s.cost_usd)}</span><div className="muted">{s.summary}</div>{s.artefact_titles?.length ? <div className="faint">Produced: {s.artefact_titles.join('; ')}</div> : null}</div>)}</div></details>
     <details className="disclosure"><summary>Meeting turns ({turns.length})</summary><div>{turns.map((t: Any) => <div key={t.id} className="small" style={{ marginBottom: 6 }}><a href={`#/meeting/${t.meeting_id}`}>{fmtDate(t.created_at)}</a>: {t.text}</div>)}</div></details>
   </div>
 }
@@ -398,3 +402,39 @@ function gateExplain(t: string): string {
 function humanSeconds(s: number): string { return s >= 86400 ? `${Math.round(s / 86400)} day${s >= 172800 ? 's' : ''}` : s >= 3600 ? `${Math.round(s / 3600)} h` : `${s} s` }
 function YamlSource({ id, version }: { id: string; version: string }) { const q = useAsync(() => call<Any>('processes.yaml', { id, version }), [id, version]); return <pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10 }}>{q.data?.yaml ?? (q.error || 'Loading…')}</pre> }
 function cmpVer(a: string, b: string): number { const pa = a.split('.').map(Number), pb = b.split('.').map(Number); for (let i = 0; i < 3; i++) { const d = (pa[i] ?? 0) - (pb[i] ?? 0); if (d) return d } return 0 }
+
+
+function PersonaPrompt({ id }: { id: string }) {
+  const q = useAsync(() => call<Any>('personas.prompt', { id }), [id])
+  return <details className="disclosure" open><summary>System prompt of this persona (role doctrine → character → guidelines → operating rules)</summary><div><pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10, maxHeight: '50vh', overflow: 'auto' }}>{q.data?.prompt ?? (q.error || 'Loading…')}</pre></div></details>
+}
+
+function RoleView({ role, tick }: { role: string; tick: number }) {
+  const q = useAsync(() => call<Any>('roles.get', { role }), [role, tick])
+  if (q.error) return <div className="error">{q.error}</div>
+  const r = q.data
+  if (!r) return <div className="muted">Loading…</div>
+  return <div>
+    <div className="crumbs"><span><a href="#/people">People</a></span><span>Role {r.role}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{r.display_name}</div><div className="meta">role <code>{r.role}</code> · file specialists_configs/{r.role}.md · guidelines <a href={`#/guidelines/${r.guideline_hash}`}>{r.guideline_hash}</a></div></div></div>
+    <h3>Harness tools this role may use</h3>
+    <p>{r.tools.length ? r.tools.map((t: string) => <span key={t} className="state" style={{ marginRight: 6 }}>{t}</span>) : <span className="muted">none — only the CompanAI tools (publish artefact, read artefact, search knowledge, remember, request model change)</span>}</p>
+    {r.provider ? <p className="small muted">Preferred route: {r.provider}/{r.model}</p> : null}
+    <details className="disclosure" open><summary>Role doctrine (persona file)</summary><div><pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10 }}>{r.persona_md}</pre></div></details>
+    <details className="disclosure"><summary>Assembled system prompt for a role-level actor</summary><div><pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10, maxHeight: '50vh', overflow: 'auto' }}>{r.prompt}</pre></div></details>
+    <details className="disclosure"><summary>Personas with this role ({r.instances.length})</summary><div className="rows">{r.instances.map((i: Any) => <div key={i.id} className="rowitem" onClick={() => go(`persona/${i.id}`)}><div><div className="t">{i.display_name}</div><div className="d">{i.project_id}{i.tier ? ` · tier ${i.tier}` : ''}</div></div></div>)}</div></details>
+  </div>
+}
+
+function GuidelinesView({ hash, tick }: { hash?: string; tick: number }) {
+  const q = useAsync(() => call<Any>('guidelines.get', hash ? { hash } : {}), [hash, tick])
+  if (q.error) return <div className="error">{q.error}</div>
+  const g = q.data
+  if (!g) return <div className="muted">Loading…</div>
+  return <div>
+    <div className="crumbs"><span><a href="#/people">People</a></span><span>Guidelines {g.hash}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">Company guidelines</div><div className="meta">version {g.hash} · {g.files.length} files{g.captured_at ? ` · captured ${fmtDate(g.captured_at)}` : ''}</div></div>{g.current ? <span className="state approved">current</span> : <span className="state pending">superseded — current is <a href={`#/guidelines/${g.current_hash}`}>{g.current_hash}</a></span>}</div>
+    <p className="small muted">The hash identifies the exact set of files below as injected into every specialist's system prompt at that time. A persona created under an older hash keeps that reference until it is recreated; the running prompt always uses the current files.</p>
+    {g.files.map((f: Any) => <details key={f.name} className="disclosure" open={g.files.length <= 3}><summary>{f.name} <span className="faint">{f.hash}</span></summary><div><Markdown text={f.text} /></div></details>)}
+  </div>
+}

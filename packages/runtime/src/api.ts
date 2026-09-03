@@ -77,6 +77,9 @@ export class CompanaiApi {
     o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [] }))
     o('roles.list', () => core.specialists.listRoles())
     o('roles.reload', () => core.specialists.reload())
+    o('roles.get', p => { const r = core.specialists.role(s(p.role, 'role')); return { ...r, prompt: core.specialists.rolePrompt(r.role), guideline_hash: core.specialists.guidelineHash(), instances: core.specialists.listInstances({ role: r.role }).map(i => ({ id: i.id, display_name: i.display_name, project_id: i.project_id, tier: i.tier ?? null })) } })
+    o('guidelines.get', p => { const snap = core.specialists.guidelineSnapshot(opt(p.hash)); if (!snap) throw new ProcessError(`no guideline snapshot for hash ${opt(p.hash)}`, 'BAD_REQUEST'); return { ...snap, current_hash: core.specialists.guidelineHash() } })
+    o('personas.prompt', p => ({ id: s(p.id, 'id'), prompt: core.specialists.personaPrompt(s(p.id, 'id')) }))
     o('personas.list', p => core.specialists.listInstances({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.role) ? { role: opt(p.role)! } : {}) }))
     o('personas.create', p => core.specialists.createInstance({ role: s(p.role, 'role'), project_id: s(p.project_id, 'project_id'), character_id: s(p.character_id, 'character_id'), ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(num(p.seniority) !== undefined ? { seniority: num(p.seniority)! } : {}), ...(opt(p.character_md) ? { character_md: opt(p.character_md)! } : {}), ...(opt(p.provider) ? { provider: opt(p.provider)! } : {}), ...(opt(p.model) ? { model: opt(p.model)! } : {}) }))
     o('personas.get', p => core.store.personas.require(s(p.id, 'id')))
@@ -120,7 +123,8 @@ export class CompanaiApi {
       const steps = core.store.stepRuns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(st => st.actor === id).slice(0, 50)
       const votes = core.store.proposals.list({}, { orderBy: 'created_at DESC', limit: 200 }).flatMap(pp => (pp.jury?.votes ?? []).filter(v => v.instance_id === id).map(v => ({ proposal_id: pp.id, stage_id: pp.stage_id, vote: v.vote, rationale: v.rationale, created_at: pp.jury!.ran_at })))
       const turns = core.store.turns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(t => t.speaker === id).slice(0, 50)
-      return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps, votes, turns, spent_usd: core.store.ledger.list({}, 100000).filter(l => l.actor === id).reduce((acc, l) => acc + l.cost_usd, 0) }
+      const stageOf = (st: { stage_run_id: string }) => core.store.stageRuns.get(st.stage_run_id)?.stage_id ?? null
+      return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps: steps.map(st => ({ ...st, stage_id: stageOf(st), process_id: core.store.runs.get(st.run_id)?.process_id ?? null, artefact_titles: st.artefact_ids.map(aid => core.store.artefacts.get(aid)?.title ?? aid) })), votes, turns, spent_usd: core.store.ledger.list({}, 100000).filter(l => l.actor === id).reduce((acc, l) => acc + l.cost_usd, 0) }
     })
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
     o('budget.ledger', p => core.store.ledger.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}) }, num(p.limit) ?? 500))
@@ -191,7 +195,7 @@ export class CompanaiApi {
   }
 }
 
-const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.list|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

@@ -6,7 +6,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import YAML from 'yaml'
 import {
-  buildPersonaPrompt, guidelineHash, newId, parseActorRef, personaId, personaVersion, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
+  buildPersonaPrompt, guidelineHash, newId, shortHash, parseActorRef, personaId, personaVersion, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
 } from '@companai/domain'
 import type { CompanaiStore, KnowledgeItem, KnowledgeHit } from '@companai/store'
 import type { Embeddings } from './embeddings.ts'
@@ -84,6 +84,8 @@ export class Specialists {
       ? readdirSync(this.dirs.guidelinesDir).filter(f => f.endsWith('.md')).sort().map(f => ({ name: f, text: readFileSync(join(this.dirs.guidelinesDir, f), 'utf8') }))
       : []
     this.gHash = guidelineHash(this.guidelines)
+    // Snapshot every guideline version by hash so a persona's guideline_hash can always be opened later.
+    if (!this.store.kvGet(`guidelines:${this.gHash}`)) this.store.kvSet(`guidelines:${this.gHash}`, { hash: this.gHash, captured_at: Date.now(), files: this.guidelines.map(g => ({ name: g.name, hash: shortHash(g.text, 12), text: g.text })) })
     return { roles: [...this.roles.keys()], guidelines: this.guidelines.map(g => g.name) }
   }
 
@@ -94,6 +96,16 @@ export class Specialists {
     return r
   }
   guidelineFiles(): { name: string; text: string }[] { return this.guidelines }
+  /** The guideline set behind a hash (current or an earlier snapshot). */
+  guidelineSnapshot(hash?: string): { hash: string; captured_at?: number; files: { name: string; hash: string; text: string }[]; current: boolean } | undefined {
+    const h = hash ?? this.gHash
+    const snap = this.store.kvGet<{ hash: string; captured_at: number; files: { name: string; hash: string; text: string }[] }>(`guidelines:${h}`)
+    return snap ? { ...snap, current: h === this.gHash } : undefined
+  }
+  /** What a role-level actor sees as system prompt (no character, no situational context). */
+  rolePrompt(role: string): string { return buildPersonaPrompt({ role: this.role(role), guidelines: this.guidelines }) }
+  /** What a specific persona sees as system prompt (role + character + guidelines), before situational sections. */
+  personaPrompt(instanceId: string): string { const inst = this.store.personas.require(instanceId); return buildPersonaPrompt({ role: this.role(inst.role), guidelines: this.guidelines, instance: inst }) }
   guidelineHash(): string { return this.gHash }
 
   // -- projects / instances --------------------------------------------------------
