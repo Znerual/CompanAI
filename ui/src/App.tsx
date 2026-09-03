@@ -47,7 +47,10 @@ export function App() {
           <a href="/">Harness chat</a>
         </div>
       </header>
-      <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
+      {top === 'meeting' ? <div className="focus"><div className="ops focusops">
+        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button><a className="small muted" href="#/meetings">Leave the meeting view</a></div>
+        <Ops route={route} tick={tick} onEvent={onEvent} />
+      </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
         {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show inbox and projects"><span>Inbox · Projects</span></div>
           : <section className="left" ref={layout.leftRef} style={{ gridTemplateRows: layout.inboxCollapsed ? '30px 1fr' : layout.opsCollapsed ? '1fr 30px' : `${layout.inboxPx}px 6px 1fr` }}>
             {layout.inboxCollapsed ? <div className="hstrip" onClick={layout.expandInbox}>Inbox</div> : <Inbox tick={tick} full={layout.opsCollapsed} />}
@@ -59,7 +62,7 @@ export function App() {
           </section>}
         {!layout.leftCollapsed && !layout.calCollapsed ? <div className="vsplit" onMouseDown={layout.startLeftDrag} role="separator" aria-orientation="vertical" aria-label="Resize panes" /> : null}
         {layout.calCollapsed ? <div className="strip" onClick={layout.expandCal} title="Show the calendar"><span>Calendar</span></div> : <section className="right"><Calendar tick={tick} route={route} /></section>}
-      </div>
+      </div>}
     </div>
   )
 }
