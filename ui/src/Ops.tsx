@@ -17,7 +17,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (!top || top === 'projects') return <Projects tick={tick} />
   if (top === 'people') return <People tick={tick} />
   if (top === 'processes') return <ProcessLibrary tick={tick} />
-  if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} />
+  if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
@@ -335,8 +335,9 @@ function ProcessLibrary({ tick }: { tick: number }) {
 function label(s: string): string { return s.replace(/[-_]/g, ' ').replace(/^\w/, c => c.toUpperCase()) }
 function countItems(f: Folder): number { return f.items.length + [...f.children.values()].reduce((n, c) => n + countItems(c), 0) }
 
-function ProcessDefinition({ id, tick, stage }: { id: string; tick: number; stage?: { kind: 'stage' | 'gate'; id: string } }) {
-  const q = useAsync(() => call<Any>('processes.get', { id }), [id, tick])
+function ProcessDefinition({ id, tick, stage, version }: { id: string; tick: number; stage?: { kind: 'stage' | 'gate'; id: string }; version?: string }) {
+  const q = useAsync(() => call<Any>('processes.get', { id, ...(version ? { version } : {}) }), [id, version, tick])
+  const diff = useAsync(() => version || true ? call<Any>('processes.diff', { id, ...(version ? { to: version } : {}) }).catch(() => undefined) : Promise.resolve(undefined), [id, version, tick])
   const runs = useAsync(() => call<Any[]>('runs.list', { process_id: id }), [id, tick])
   const [sel, setSel] = useState<Selection | null>(stage ? { kind: stage.kind, id: stage.id } : null)
   const [showYaml, setShowYaml] = useState(false)
@@ -350,7 +351,8 @@ function ProcessDefinition({ id, tick, stage }: { id: string; tick: number; stag
   return <div>
     <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar"><button className="primary" onClick={() => go('projects', {})} title="Start a run of this process from Projects → Start a run">Start a run</button><button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
-    <p className="small muted">Version {p.version} · owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}{versions.data && versions.data.length > 1 ? ` · ${versions.data.length} versions` : ''}</p>
+    <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}</span></div>
+    <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
     <StageGraph process={p} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`) }} />
     {selection.kind === 'stage' ? <>
       <h2 style={{ margin: '12px 0 2px' }}>{s.display_name}</h2>
@@ -375,11 +377,13 @@ function ProcessDefinition({ id, tick, stage }: { id: string; tick: number; stag
       {s.gate.requires.length ? <table><thead><tr><th>Requirement</th><th>Kind</th><th>Effect</th></tr></thead><tbody>{s.gate.requires.map((r: Any) => <tr key={r.id}><td>{r.description}<div className="faint small">{r.id}{r.process_id ? ` · from ${r.process_id}${r.stage_id ? `/${r.stage_id}` : ''}` : ''}{r.query ? ` · query “${r.query}”` : ''}</div></td><td className="muted">{r.kind}</td><td>{r.abort_on_match ? <span className="state failed">aborts the run if matched</span> : r.blocking ? <span className="state pending">blocks the gate</span> : <span className="state">advisory</span>}</td></tr>)}</tbody></table> : <p className="small muted">Only the artefact check.</p>}
       {s.metadata.abstract_for_next_level ? <details className="disclosure"><summary>Abstract passed to the next stage (template)</summary><div className="small mono wrap">{s.metadata.abstract_for_next_level}</div></details> : null}
     </>}
-    <details className="disclosure" onToggle={e => setShowYaml((e.target as HTMLDetailsElement).open)}><summary>Definition source (YAML)</summary><div>{showYaml ? <pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10 }}>{yamlOf(versions.data, p.version)}</pre> : null}</div></details>
+    {diff.data && diff.data.from ? <details className="disclosure"><summary>Changes from version {diff.data.from} to {diff.data.to} ({(diff.data.lines as [string, string][]).filter(l => l[0] !== ' ').length} lines)</summary><div className="diff">{(diff.data.lines as [string, string][]).map((l, i) => l[0] === ' ' ? null : <div key={i} className={l[0] === '+' ? 'add' : 'del'}>{l[0]} {l[1]}</div>)}</div></details> : diff.data ? <p className="small faint">First version — nothing to compare.</p> : null}
+    <details className="disclosure" onToggle={e => setShowYaml((e.target as HTMLDetailsElement).open)}><summary>Definition source (YAML)</summary><div>{showYaml ? <YamlSource id={p.id} version={p.version} /> : null}</div></details>
   </div>
 }
 function gateExplain(t: string): string {
   return { none: 'No gate: the run advances automatically once the stage has produced its artefacts.', peer_review: 'Peer review: a colleague of a different role or person approves; low-risk, confident proposals may auto-approve.', budget_check: 'Budget check: the budget controller confirms the cost before the run continues.', management: 'Management gate: the jury votes, management decides. Always waits for a decision.', chairman: 'Chairman gate: the final scale, pivot or stop decision.' }[t] ?? t
 }
 function humanSeconds(s: number): string { return s >= 86400 ? `${Math.round(s / 86400)} day${s >= 172800 ? 's' : ''}` : s >= 3600 ? `${Math.round(s / 3600)} h` : `${s} s` }
-function yamlOf(versions: Any[] | undefined, version: string): string { return versions?.find(v => v.version === version)?.yaml ?? 'not available' }
+function YamlSource({ id, version }: { id: string; version: string }) { const q = useAsync(() => call<Any>('processes.yaml', { id, version }), [id, version]); return <pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10 }}>{q.data?.yaml ?? (q.error || 'Loading…')}</pre> }
+function cmpVer(a: string, b: string): number { const pa = a.split('.').map(Number), pb = b.split('.').map(Number); for (let i = 0; i < 3; i++) { const d = (pa[i] ?? 0) - (pb[i] ?? 0); if (d) return d } return 0 }

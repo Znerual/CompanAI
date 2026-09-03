@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { call } from './api.ts'
 import { go, projectColor, useAsync, type Route } from './App.tsx'
 
@@ -7,7 +7,8 @@ interface Timeline { from: number; to: number; now: number; projects: Any[]; lan
 const DAY = 86400_000
 
 /** Calendar: one line per run coloured by project, gates as squares (green/amber/red), meetings as circles. */
-export function Calendar({ tick, route }: { tick: number; route: Route }) {
+export function Calendar({ tick, route, onCollapse }: { tick: number; route: Route; onCollapse: () => void }) {
+  const [spanEdit, setSpanEdit] = useState<string | null>(null)
   // Window in ms; zoom keeps the point under the cursor fixed, pan moves the window.
   const [win, setWin] = useState<{ from: number; to: number }>(() => { const f = startOfDay(Date.now()) - 9 * DAY; return { from: f, to: f + 14 * DAY } })
   const from = win.from, to = win.to
@@ -31,6 +32,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const rows = [...lanes.map(l => ({ kind: 'run' as const, lane: l })), ...(loose.length ? [{ kind: 'meetings' as const, lane: null }] : [])]
   const height = H0 + Math.max(1, rows.length) * LH + PAD
   const x = (t: number) => LX + ((t - from) / (to - from)) * (W - LX - 10)
+  const timeAt = (e: React.MouseEvent<SVGElement>): number => { const svg = e.currentTarget.ownerSVGElement ?? (e.currentTarget as unknown as SVGSVGElement); const r = svg.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width * W; return from + Math.max(0, Math.min(1, (px - LX) / (W - LX - 10))) * (to - from) }
   const clampX = (t: number) => Math.max(LX, Math.min(W - 10, x(t)))
   const step = days > 120 ? 30 * DAY : days > 45 ? 7 * DAY : days > 3 ? DAY : days > 0.5 ? 6 * 3600_000 : 3600_000
   const ticks: number[] = []
@@ -42,19 +44,18 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
       <div className="row between" style={{ marginBottom: 6 }}>
         <div className="row"><h2>Calendar</h2>{focusProject ? <span className="small muted">project {projectName(focusProject)} · <a href="#/">all</a></span> : null}</div>
         <div className="toolbar">
-          <button className="quiet" onClick={() => pan(-0.5)} title="Pan earlier">Earlier</button>
           <button className="quiet" onClick={() => { const f = startOfDay(Date.now()) - (to - from) * 0.65; setWin({ from: f, to: f + (to - from) }) }}>Today</button>
-          <button className="quiet" onClick={() => pan(0.5)} title="Pan later">Later</button>
           <span className="sep" />
-          <button onClick={() => zoom(0.5)} title="Zoom in (Ctrl + wheel over the calendar)">+</button>
-          <button onClick={() => zoom(2)} title="Zoom out">−</button>
-          <span className="small muted">{days >= 2 ? `${Math.round(days)} days` : `${Math.round(days * 24)} hours`}</span>
-          <span className="sep" />
-          {[{ l: '1d', ms: DAY }, { l: '1w', ms: 7 * DAY }, { l: '2w', ms: 14 * DAY }, { l: '1m', ms: 30 * DAY }, { l: '3m', ms: 90 * DAY }].map(o => <button key={o.l} className="quiet" onClick={() => setSpan(o.ms)}>{o.l}</button>)}
+          <button className="iconbtn" onClick={() => zoom(2)} title="Zoom out">−</button>
+          <input className="spaninput" aria-label="Visible range in days" value={spanEdit ?? fmtSpan(days)} onFocus={() => setSpanEdit(fmtSpan(days))} onChange={e => setSpanEdit(e.target.value)} onBlur={() => { const v = parseFloat(spanEdit ?? ''); if (v > 0) setSpan(Math.min(365, Math.max(0.25, v)) * DAY); setSpanEdit(null) }} onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} /><span className="small muted">days</span>
+          <button className="iconbtn" onClick={() => zoom(0.5)} title="Zoom in (Ctrl + wheel over the calendar)">+</button>
           <span className="sep" />
           <button onClick={() => go('meeting/new', { at: String(Date.now()) })}>Schedule a meeting</button>
+          <button className="iconbtn" onClick={onCollapse} title="Collapse the calendar">⟩</button>
         </div>
       </div>
+      <div className="calwrap">
+      <button className="iconbtn" onClick={() => pan(-0.5)} title="Earlier" aria-label="Earlier">‹</button>
       <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time" onWheel={e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect(); const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10))); zoom(e.deltaY > 0 ? 1.25 : 0.8, fx) } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); pan(e.deltaX / 800) } }} style={{ touchAction: 'none' }}>
         <g className="grid axis">
           {ticks.map(t => <g key={t}><line x1={x(t)} y1={H0 - 6} x2={x(t)} y2={height - PAD} /><text x={x(t) + 3} y={14}>{fmtTick(t)}</text></g>)}
@@ -70,16 +71,18 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           return (
             <g key={l.run_id}>
               <text className="lanelabel" x={8} y={y + 4}><tspan style={{ fill: color }}>■ </tspan>{trunc(projectName(l.project_id), 12)} <tspan className="p">{trunc(l.process_id, 14)}</tspan></text>
-              <rect className="hit" x={LX} y={y - LH / 2} width={W - LX - 10} height={LH} onClick={e => { const t = from + ((e.nativeEvent.offsetX / (e.currentTarget.ownerSVGElement?.clientWidth ?? W)) * W - LX) / (W - LX - 10) * (to - from); go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), t)) }) }}><title>Click to schedule a meeting for this run</title></rect>
+              <rect className="hit" x={LX} y={y - LH / 2} width={W - LX - 10} height={LH} onClick={e => go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting for this run</title></rect>
               <line className={`run ${active ? '' : route.path[0] === 'run' ? 'dim' : ''}`} x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
               {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 5} y={y - 5} width={10} height={10} rx={1.5} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
               {(meetingsByLane.get(l.run_id) ?? []).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={color} />)}
             </g>
           )
         })}
-        {rows.length === 0 ? <text x={LX} y={H0 + 16} className="lanelabel" style={{ fill: 'var(--ink-3)' }}>No runs in this window. Start one from Projects, or click a row to schedule a meeting.</text> : null}
+        {rows.length === 0 ? <><rect className="hit" x={LX} y={H0 - 6} width={W - LX - 10} height={LH} onClick={e => go('meeting/new', { at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting at this time</title></rect><text x={LX} y={H0 + 16} className="lanelabel" style={{ fill: 'var(--ink-3)', pointerEvents: 'none' }}>No runs in this window. Start one from Projects, or click here to schedule a meeting.</text></> : null}
       </svg>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting there · Ctrl + wheel zooms, horizontal wheel pans</span></div>
+      <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
+      </div>
+      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting at that time · Ctrl + wheel zooms</span></div>
     </div>
   )
 }
@@ -87,5 +90,6 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
 function MeetingMark({ m, cx, cy, color }: { m: Any; cx: number; cy: number; color: string }) {
   return <g className={`meeting ${m.status}`} onClick={() => go(`meeting/${m.meeting_id}`)}><circle cx={cx} cy={cy - 11} r={5} stroke={color} /><title>{m.title} · {m.purpose} · {m.status}</title></g>
 }
+function fmtSpan(days: number): string { return days >= 1 ? String(Math.round(days * 10) / 10) : String(Math.round(days * 100) / 100) }
 function startOfDay(t: number): number { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime() }
 function trunc(s: string, n: number): string { return s.length > n ? s.slice(0, n - 1) + '…' : s }

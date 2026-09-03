@@ -38,7 +38,7 @@ export function RunDetail({ id, tick, onEvent, gateStage }: { id: string; tick: 
   return (
     <div>
       <div className="header" style={{ marginBottom: 6 }}>
-        <div><div className="title">{process.display_name}</div><div className="meta">{run.run_context.topic ? `“${String(run.run_context.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'}</div></div>
+        <div><div className="title">{process.display_name}</div><div className="meta">{run.run_context.topic ? `“${String(run.run_context.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}`} title="Open this process version">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="state pending" style={{ marginLeft: 6 }}>newer definition v{d.data.latest_version} exists</span> : null}</div></div>
         <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></div>
       </div>
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />

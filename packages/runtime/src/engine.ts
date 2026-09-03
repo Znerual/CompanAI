@@ -428,7 +428,7 @@ export class ProcessEngine {
     const decisions = this.store.decisions.list({ run_id: runId })
     const spend = this.core.store.ledger.sum({ run_id: runId })
     return {
-      run, process: proc, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
+      run, process: proc, latest_version: this.store.processes.get(run.process_id)?.version ?? run.process_version, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
       stage_runs: stageRuns, step_runs: stepRuns, artefacts, proposals, decisions,
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
       jobs: this.store.jobs.list({ kind: 'stage-execution' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.ref.run_id === runId),

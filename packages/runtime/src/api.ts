@@ -11,6 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
+import { compareSemver } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { ProcessError, type ProcessEngine } from './engine.ts'
@@ -33,7 +34,18 @@ export class CompanaiApi {
     o('state', () => core.snapshot())
     o('processes.list', () => engine.listProcesses())
     o('processes.get', p => engine.process(s(p.id, 'id'), opt(p.version)))
-    o('processes.versions', p => core.store.processes.versions(s(p.id, 'id')))
+    o('processes.versions', p => core.store.processes.versions(s(p.id, 'id')).map(v => ({ id: v.id, process_id: v.process_id, version: v.version, current: v.current, loaded_at: v.loaded_at, source_path: v.source_path ?? null })))
+    o('processes.yaml', p => { const v = core.store.processes.versions(s(p.id, 'id')).find(x => x.version === (opt(p.version) ?? core.store.processes.require(s(p.id, 'id')).version)); if (!v) throw new ProcessError('version not found', 'BAD_REQUEST'); return { version: v.version, yaml: v.yaml } })
+    o('processes.diff', p => {
+      const id = s(p.id, 'id')
+      const versions = core.store.processes.versions(id).sort((a, b) => compareSemver(a.version, b.version))
+      const to = opt(p.to) ?? versions[versions.length - 1]?.version
+      const toIdx = versions.findIndex(v => v.version === to)
+      const fromV = opt(p.from) ?? versions[toIdx - 1]?.version
+      const a = versions.find(v => v.version === fromV), b = versions.find(v => v.version === to)
+      if (!b) throw new ProcessError(`version ${to} of ${id} not found`, 'BAD_REQUEST')
+      return { from: a?.version ?? null, to: b.version, lines: lineDiff((a?.yaml ?? '').split('\n'), b.yaml.split('\n')) }
+    })
     o('processes.reload', () => engine.loadProcessDir())
     o('processes.register', p => engine.registerProcess(s(p.yaml, 'yaml'), opt(p.source) ?? 'api', opt(p.actor) ?? 'human'))
     o('runs.list', p => engine.listRuns({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }))
@@ -174,7 +186,7 @@ export class CompanaiApi {
   }
 }
 
-const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.list|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.list|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -227,6 +239,23 @@ function timeline(core: Companai, from?: number, to?: number) {
   const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' }).filter(m => (m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi)
     .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null }))
   return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }
+}
+
+/** Line diff (LCS) for process versions: [' ' | '+' | '-', text]. */
+function lineDiff(a: string[], b: string[]): [string, string][] {
+  const n = a.length, m = b.length
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0))
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i]![j] = a[i] === b[j] ? dp[i + 1]![j + 1]! + 1 : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!)
+  const out: [string, string][] = []
+  let i = 0, j = 0
+  while (i < n && j < m) {
+    if (a[i] === b[j]) { out.push([' ', a[i]!]); i++; j++ }
+    else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) { out.push(['-', a[i]!]); i++ }
+    else { out.push(['+', b[j]!]); j++ }
+  }
+  while (i < n) out.push(['-', a[i++]!])
+  while (j < m) out.push(['+', b[j++]!])
+  return out
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {

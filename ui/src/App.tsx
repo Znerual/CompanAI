@@ -27,6 +27,8 @@ export function App() {
   useEffect(() => subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral && !e.replay) setTick(t => t + 1) }, setConnected), [])
   useEffect(() => { call<Record<string, unknown>>('state').then(setState).catch(() => setState(null)) }, [tick])
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
+  const [panes, setPanes] = useState<{ inbox: boolean; ops: boolean; cal: boolean }>(() => { try { return { inbox: true, ops: true, cal: true, ...JSON.parse(localStorage.getItem('companai.panes') ?? '{}') } } catch { return { inbox: true, ops: true, cal: true } } })
+  const setPane = (k: 'inbox' | 'ops' | 'cal', v: boolean) => setPanes(p => { const n = { ...p, [k]: v }; if (!n.ops && !n.cal) n.ops = true; try { localStorage.setItem('companai.panes', JSON.stringify(n)) } catch { /* ignore */ } return n })
   const top = route.path[0] ?? ''
   const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
@@ -45,12 +47,15 @@ export function App() {
           <a href="/">Harness chat</a>
         </div>
       </header>
-      <div className="halves">
-        <section className="left">
-          <Inbox tick={tick} />
-          <div className="ops"><Ops route={route} tick={tick} onEvent={onEvent} /></div>
-        </section>
-        <section className="right"><Calendar tick={tick} route={route} /></section>
+      <div className={`halves ${!panes.cal ? 'cal-collapsed' : ''} ${!panes.ops ? 'ops-collapsed' : ''}`}>
+        {panes.ops ? <section className="left">
+          <Inbox tick={tick} open={panes.inbox} onToggle={() => setPane('inbox', !panes.inbox)} />
+          <div className="ops">
+            <div className="pane-head" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button><button className="iconbtn" title="Show the calendar full width" onClick={() => setPane('ops', false)}>⟩</button></div>
+            <Ops route={route} tick={tick} onEvent={onEvent} />
+          </div>
+        </section> : <div className="strip leftside" onClick={() => setPane('ops', true)} title="Show inbox and projects"><span>Inbox and projects</span></div>}
+        {panes.cal ? <section className="right"><Calendar tick={tick} route={route} onCollapse={() => setPane('cal', false)} /></section> : <div className="strip" onClick={() => setPane('cal', true)} title="Show the calendar"><span>Calendar</span></div>}
       </div>
     </div>
   )
