@@ -37,8 +37,20 @@ export class MemoryEngine {
     const participants = [...new Set([...steps.map(s => s.actor), ...(rec.decided_by.includes(':') ? [rec.decided_by] : [])])].filter(a => a.includes(':'))
     if (!participants.length) return undefined
     const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: p.stage_id }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
+    // Cheap, short, clean, approved stages are not worth a reflection; medium ones get a short one.
+    const cfg = this.core.config.memory
+    const cost = stageRuns.reduce((a, sr) => a + sr.cost_usd, 0)
+    const minutes = stageRuns.reduce((a, sr) => a + ((sr.ended_at ?? Date.now()) - sr.started_at), 0) / 60_000
+    const clean = steps.every(st => st.state === 'done') && (rec.outcome === 'approved' || rec.outcome === 'auto_approved')
+    const trivial = clean && steps.length <= 1 && cost < cfg.reflectMinCostUsd && minutes < 15
+    if (trivial) {
+      this.core.record('memory/reflection-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, reason: `trivial stage: ${steps.length} step, $${cost.toFixed(3)}, ${minutes.toFixed(1)} min, approved without errors`, participants }, { kind: 'run', id: run.id })
+      return undefined
+    }
+    const mode: 'short' | 'full' = clean && cost < cfg.reflectShortCostUsd && steps.length <= 2 ? 'short' : 'full'
     const jury = p.jury ? p.jury.votes.map(v => `- ${v.role}: ${v.vote} — ${v.rationale.slice(0, 200)}`).join('\n') : '(no jury)'
     const brief = [
+      mode === 'short' ? '**Short reflection:** this stage was small and went through cleanly. Three sentences at most, zero or one memory, publish one short note.' : '',
       `# Reflection on the gate after stage \`${p.stage_id}\` of ${p.process_id} (run ${run.id})`, '',
       `**Decision:** ${rec.outcome} by ${rec.decided_by} — ${rec.reason}`, '',
       '## What was done in the stage',
@@ -49,9 +61,9 @@ export class MemoryEngine {
     ].join('\n')
     const reflection = this.engine.createRun({
       process_id: 'reflection', initiator: 'system', ...(run.project_id ? { project_id: run.project_id } : {}),
-      run_context: { topic: brief, participants, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, proposal_id: p.id, decision_id: rec.id, outcome: rec.outcome, decided_by: rec.decided_by } },
+      run_context: { topic: brief, participants, mode, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, proposal_id: p.id, decision_id: rec.id, outcome: rec.outcome, decided_by: rec.decided_by } },
     })
-    this.core.record('memory/reflection-started', 'system', { reflection_run_id: reflection.id, source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, participants }, { kind: 'run', id: run.id })
+    this.core.record('memory/reflection-started', 'system', { reflection_run_id: reflection.id, source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, participants, mode, stage_cost_usd: cost }, { kind: 'run', id: run.id })
     return reflection
   }
 

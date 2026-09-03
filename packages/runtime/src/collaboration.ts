@@ -164,6 +164,8 @@ export class Collaboration {
       ...(input.to ? { to: input.to } : {}), ...(input.in_reply_to ? { in_reply_to: input.in_reply_to } : {}), ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.stage_id ? { stage_id: input.stage_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}),
     })
     this.core.record('message/sent', input.from, { message_id: msg.id, project_id: msg.project_id, channel_id: channel.id, channel: channel.name, to: msg.to ?? null, kind: msg.kind, text: msg.text, artefact_ids: msg.artefact_ids, in_reply_to: msg.in_reply_to ?? null, run_id: msg.run_id ?? null, step_run_id: msg.step_run_id ?? null, recipients: channel.members.filter(m => m !== input.from) }, { kind: 'project', id: input.project_id })
+    // The addressee of a request is scheduled to answer (or decline) — messages never wait for luck.
+    try { this.core.scheduler.onMessage(msg) } catch (error) { this.ctx.logger.warn('companai reply scheduling failed: %o', error) }
     return msg
   }
 

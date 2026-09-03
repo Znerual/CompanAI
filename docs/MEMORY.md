@@ -33,6 +33,11 @@ worked in the stage plus the decider. Each writes a reflection artefact and may:
 - `companai_propose_process_change` - when the definition itself was the problem: starts `process-change`
   (management drafts the new YAML version, the chairman gates, effect `apply_process_version` stores it).
 
+**Not every gate reflects.** A stage that was trivial — one step, approved without errors, under `memory.reflectMinCostUsd`
+(default $0.05) and under 15 minutes — is skipped with `memory/reflection-skipped`. A clean stage under
+`memory.reflectShortCostUsd` (default $0.50, ≤ 2 steps) gets a **short** reflection (three sentences, at most one
+memory, `mode: short` in the run). Everything else reflects in full.
+
 Reflection has a `none` gate, so it never triggers itself. A reflection after a company gate (e.g. a rejected
 topology change) can therefore still lead to a process change - that chain is intended.
 

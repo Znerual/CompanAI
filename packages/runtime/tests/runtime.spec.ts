@@ -49,6 +49,14 @@ const cooperative: Script = async (call, tools) => {
     const bumped = yaml.replace(/^version: (\d+)\.(\d+)\.(\d+)/m, (_x, a, b, c) => `version: ${a}.${b}.${Number(c) + 1}`)
     await callTool(tools, 'companai_propose_process_version', { yaml: bumped, summary: 'patch bump' })
   }
+  if (call.spec.label.startsWith('reply/')) {
+    if (call.prompt.includes('rewrite the whole pipeline')) return { structured: { action: 'decline', reason: 'out of scope for a message; file it as a step' } }
+    const id = /message (msg_\w+)/.exec(call.prompt)![1]!
+    const to = /^(.+?) wrote/.exec(call.prompt)![1]!
+    void to
+    await callTool(tools, 'companai_send_message', { to: 'scientific:collab-p:default', kind: 'answer', text: 'An A100 80GB, see the assessment.', in_reply_to: id })
+    return { structured: { action: 'reply' } }
+  }
   if (tools.has('companai_remember') && call.prompt.includes('Reflection on the gate')) {
     await callTool(tools, 'companai_remember', { title: `Lesson from ${call.spec.label.split('/').pop()}`, content: 'Name the metric before the experiment.', scope: 'personal', specificity: 'stage', significance: 0.7 })
   }
@@ -345,16 +353,33 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' }).channel_id).toBe('biz-eng')
     expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/changed']))
 
-    // reflection: every decided gate (also the company ones, not reflection itself) starts a reflection run whose participants store memories
+    // reflection: decided gates start a reflection run (participants store memories) — except trivial stages (one cheap step, approved cleanly), which are skipped and audited
     await until(() => core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' }).some(r => r.state === 'completed'), 'reflection run')
     const reflections = core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' })
-    expect(reflections.some(r => (r.run_context.source as { run_id: string }).run_id === change.id)).toBe(true)
+    expect(reflections.some(r => (r.run_context.source as { run_id: string; stage_id: string }).run_id === start.id && (r.run_context.source as { stage_id: string }).stage_id === 'plan')).toBe(true)
+    expect(reflections.some(r => (r.run_context.source as { run_id: string }).run_id === change.id)).toBe(false)
+    expect(core.store.audit.list({ type: 'memory/reflection-skipped' }).some(e => e.payload.source_run_id === change.id)).toBe(true)
     expect(reflections.some(r => (r.run_context.source as { process_id: string }).process_id === 'reflection')).toBe(false)
     await until(() => core.store.knowledge.list({ scopes: [{ scope: 'instance', owner: 'budget:collab-p:default' }] }).some(k => k.source === 'reflection'), 'reflection memory')
     const mem = core.store.knowledge.list({ scopes: [{ scope: 'instance', owner: 'budget:collab-p:default' }] }).find(k => k.source === 'reflection')!
     expect(mem.specificity).toBe('stage')
-    expect(mem.stage_id).toBe('assess')
-    expect(mem.process_id).toBe('topology-change')
+    expect(mem.stage_id).toBe('plan')
+    expect(mem.process_id).toBe('project-start')
+
+    // scheduling: a request schedules the addressee, who answers in the thread; the requester can wait for it
+    const req = collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'request', text: 'Which GPU did you assume?', run_id: run.id })
+    await until(() => core.store.messages.list({ project_id: 'collab-p' }).some(x => x.in_reply_to === req.id), 'scheduled reply')
+    const answer = core.store.messages.list({ project_id: 'collab-p' }).find(x => x.in_reply_to === req.id)!
+    expect(answer.from).toBe('engineering:collab-p:default')
+    expect(answer.kind).toBe('answer')
+    expect(events).toEqual(expect.arrayContaining(['schedule/reply-queued', 'message/answered']))
+    const decl = collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'request', text: 'Please rewrite the whole pipeline tonight.', run_id: run.id })
+    await until(() => core.store.messages.list({ project_id: 'collab-p' }).some(x => x.in_reply_to === decl.id), 'declined reply')
+    expect(core.store.messages.list({ project_id: 'collab-p' }).find(x => x.in_reply_to === decl.id)!.text).toMatch(/^Declined/)
+    expect(events).toContain('message/declined')
+    // info messages are not scheduled; they wait for the next task
+    collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'info', text: 'FYI' })
+    expect(core.store.jobs.list({ kind: 'message-reply' }).length).toBe(2)
 
     // memory review: the psychiatrist curates (keep / retire / nominate), management proposes, psychiatrist jury approves → global
     await core.specialists.remember('scientific:collab-p:default', { title: 'Old habit', content: 'obsolete', significance: 0.3 })

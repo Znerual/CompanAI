@@ -1,0 +1,151 @@
+/**
+ * Scheduler — who works when.
+ *
+ * - One persona does one thing at a time: steps and message replies of the same persona serialise on a per-actor
+ *   lock; different personas run in parallel (bounded by the harness agent pool and `agents.maxParallel`).
+ * - A `request` or `handoff` message (or any message the human addresses to someone) schedules the addressee: a
+ *   `message-reply` job runs a short one-shot agent for that persona with the thread, its memory and the project
+ *   context. The persona may **reply**, **decline** (with a reason the requester sees) or **defer** (answer in its
+ *   next step, where the message is in its inbox anyway). Every outcome is a message or an audit event.
+ * - Unanswered requests are re-scheduled after a restart.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { shortName, type Message } from '@companai/domain'
+import type { Job } from '@companai/store'
+import type { Companai } from './core.ts'
+import { KeyedMutex } from './mutex.ts'
+
+const REPLY_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['action'],
+  properties: {
+    action: { type: 'string', enum: ['reply', 'decline', 'defer'], description: 'reply = you answered with companai_send_message; decline = you will not do this (say why); defer = you will handle it in your next task.' },
+    reason: { type: 'string', description: 'For decline/defer: one sentence the requester will read.' },
+  },
+} as const
+
+export class Scheduler {
+  /** Per-persona lock: a persona never runs two things at once. */
+  readonly actorLock = new KeyedMutex()
+  private readonly scheduled = new Set<string>()
+  constructor(readonly ctx: Context, private readonly core: Companai) {}
+  private get store() { return this.core.store }
+
+  /** Does this message need the addressee to act? */
+  needsReply(m: Message): boolean {
+    if (!m.to || m.to === 'human' || !m.to.includes(':')) return false
+    return m.kind === 'request' || m.kind === 'handoff' || m.from === 'human'
+  }
+
+  /** Schedule the addressee of a message; idempotent per message. */
+  onMessage(m: Message): Job | undefined {
+    if (!this.core.config.collaboration.autoReply || !this.needsReply(m) || this.scheduled.has(m.id)) return undefined
+    if (this.store.messages.list({ project_id: m.project_id }).some(x => x.in_reply_to === m.id)) return undefined
+    this.scheduled.add(m.id)
+    const { job } = this.core.startJob('message-reply', `${shortName(m.to!)} answers ${shortName(m.from)}`, 'scheduler', { project_id: m.project_id, message_id: m.id, actor: m.to, from: m.from, run_id: m.run_id ?? null }, () => this.reply(m))
+    this.core.record('schedule/reply-queued', 'scheduler', { job_id: job.id, message_id: m.id, project_id: m.project_id, actor: m.to, from: m.from, kind: m.kind }, { kind: 'project', id: m.project_id })
+    return job
+  }
+
+  /** After a restart: requests nobody answered yet. */
+  resume(): number {
+    let n = 0
+    for (const m of this.store.messages.list({}, { orderBy: 'created_at ASC', limit: 2000 })) if (this.needsReply(m) && this.onMessage(m)) n++
+    return n
+  }
+
+  private async reply(m: Message): Promise<Record<string, unknown>> {
+    const core = this.core
+    const collab = core.collaboration
+    const actor = core.specialists.resolveActor(m.to!, m.project_id)
+    return this.actorLock.run(actor.actor, async () => {
+      const fresh = this.store.messages.get(m.id)
+      if (!fresh || this.store.messages.list({ project_id: m.project_id }).some(x => x.in_reply_to === m.id)) return { skipped: 'already answered' }
+      const thread = this.thread(fresh)
+      const recall = actor.instance ? core.specialists.renderRecall(await core.specialists.recall(actor.instance.id, fresh.text, core.config.memory.maxPerScope), core.config.memory.promptChars) : ''
+      const run = fresh.run_id ? this.store.runs.get(fresh.run_id) : undefined
+      const persona = core.specialists.prompt(actor, [
+        { title: 'Situation', text: `A colleague addressed you on project \`${fresh.project_id}\`${run ? ` (run ${run.id}, ${run.process_id} at ${run.current_stage_id ?? 'done'})` : ''}. You are not in a process step right now; this is a short exchange. Answer concretely from what you know and the artefacts you can read, or decline with a reason, or defer to your next task if it needs real work. Do not start large work here — a worker (companai_spawn_worker) is fine for one narrow lookup.` },
+        { title: 'Thread', text: thread },
+        ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+      ], '- Reply in at most five sentences; point at artefact ids. Answer with companai_send_message (in_reply_to = the message id), then finish with companai_submit.', { ...(run ? { process_id: run.process_id } : {}), ...(run?.current_stage_id ? { stage_id: run.current_stage_id } : {}) })
+      let answered = false
+      const tools: ToolDefinition[] = [
+        defineTool({
+          name: 'companai_send_message',
+          description: 'Send your answer to the colleague (or a message to anyone you can reach on the topology).',
+          parameters: { to: { type: 'string', required: true }, kind: { type: 'string', enum: ['info', 'finding', 'request', 'answer', 'handoff'], required: true }, text: { type: 'string', required: true }, artefact_ids: { type: 'array', items: { type: 'string' } }, in_reply_to: { type: 'string' } },
+          output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+          async execute(args) {
+            try {
+              const sent = collab.send({ project_id: fresh.project_id, from: actor.actor, to: args.to, kind: args.kind as never, text: args.text, artefact_ids: args.artefact_ids ?? [], in_reply_to: args.in_reply_to ?? fresh.id, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
+              if (args.to === fresh.from) answered = true
+              return `sent ${sent.id}`
+            } catch (error) { return error instanceof Error ? error.message : String(error) }
+          },
+        }),
+        defineTool({
+          name: 'companai_read_artefact',
+          description: 'Read an artefact by id in full.',
+          parameters: { artefact_id: { type: 'string', required: true } },
+          output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+          async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}] by ${a.created_by}\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
+        }),
+        defineTool({
+          name: 'companai_read_messages',
+          description: 'Your recent messages on this project.',
+          parameters: { limit: { type: 'integer' } },
+          output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+          async execute(args) { const list = collab.visible(fresh.project_id, actor.actor, { limit: args.limit ?? 20 }); collab.markRead(actor.actor, list, 'tool', { message_id: fresh.id }); return list.map(x => `- ${x.id} [${x.kind}] ${x.from}${x.to ? ` → ${x.to}` : ''}: ${x.text}`).join('\n') || 'none' },
+        }),
+      ]
+      const r = await core.runAgent(
+        { label: `reply/${fresh.project_id}/${actor.actor}/${fresh.id}`, persona, route: core.specialists.routeFor(actor, core.route()), allowTools: [], scopedTools: tools, outputSchema: REPLY_SCHEMA as never },
+        `${shortName(fresh.from)} wrote (${fresh.kind}, message ${fresh.id}):\n\n${fresh.text}${fresh.artefact_ids.length ? `\n\nArtefacts: ${fresh.artefact_ids.join(', ')}` : ''}\n\nDecide: reply now (send it, then submit action=reply), decline (submit action=decline with a reason), or defer to your next task (submit action=defer with a reason).`,
+        { actor: actor.actor, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) },
+        { timeoutMs: core.config.collaboration.replyTimeoutMs })
+      const s = (r.structured ?? {}) as { action?: string; reason?: string }
+      const action = answered ? 'reply' : s.action === 'decline' || s.action === 'defer' ? s.action : r.error ? 'failed' : 'reply'
+      if (action === 'decline' || action === 'defer') {
+        // The requester learns about it through a message in the same thread, never silently.
+        collab.send({ project_id: fresh.project_id, from: actor.actor, to: fresh.from, kind: 'answer', text: `${action === 'decline' ? 'Declined' : 'Deferred to my next task'}: ${s.reason ?? 'no reason given'}`, in_reply_to: fresh.id, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
+      } else if (action === 'reply' && !answered && r.text.trim()) {
+        collab.send({ project_id: fresh.project_id, from: actor.actor, to: fresh.from, kind: 'answer', text: r.text.trim().slice(0, 2000), in_reply_to: fresh.id, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
+      }
+      collab.markRead(actor.actor, [fresh], 'tool', { message_id: fresh.id, via_reply_job: true })
+      core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
+      return { action, reason: s.reason ?? null, session_id: r.sessionId }
+    })
+  }
+
+  private thread(m: Message): string {
+    const all = this.store.messages.list({ project_id: m.project_id }, { orderBy: 'created_at ASC' })
+    const chain: Message[] = []
+    let cur: Message | undefined = m
+    while (cur && chain.length < 8) { chain.unshift(cur); cur = cur.in_reply_to ? all.find(x => x.id === cur!.in_reply_to) : undefined }
+    const replies = all.filter(x => x.in_reply_to === m.id)
+    return [...chain, ...replies].map(x => `- ${x.id} [${x.kind}] ${shortName(x.from)}${x.to ? ` → ${shortName(x.to)}` : ''}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
+  }
+
+  /** Step tool: wait (bounded) for a reply to a message you sent. */
+  awaitReplyTool(): ToolDefinition {
+    const store = this.store
+    return defineTool({
+      name: 'companai_await_reply',
+      description: 'Wait for a colleague\'s answer to a message you sent (they are scheduled to answer, decline or defer). Bounded; use it when you cannot continue without the answer.',
+      parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 240' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) {
+        const deadline = Date.now() + (args.timeout_seconds ?? 240) * 1000
+        for (;;) {
+          const m = store.messages.get(args.message_id)
+          if (!m) return `message ${args.message_id} not found`
+          const replies = store.messages.list({ project_id: m.project_id }).filter(x => x.in_reply_to === m.id)
+          if (replies.length) return replies.map(x => `- ${x.id} [${x.kind}] ${x.from}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
+          if (Date.now() > deadline) return `no answer yet to ${m.id}; continue and check your messages in your next task`
+          await new Promise(r => setTimeout(r, 1500))
+        }
+      },
+    })
+  }
+}

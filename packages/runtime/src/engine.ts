@@ -239,7 +239,13 @@ export class ProcessEngine {
     }
   }
 
-  private async executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
+  /** One persona does one thing at a time: steps of the same persona (and its message replies) serialise on its lock. */
+  private executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
+    const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id).actor
+    return this.core.scheduler.actorLock.run(actor, () => this.executeStepNow(run, proc, stage, stageRun, step, priorInStage))
+  }
+
+  private async executeStepNow(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
@@ -301,7 +307,7 @@ export class ProcessEngine {
       : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
       : proc.id === 'process-change' ? memory.processChangeTools(run, actor)
       : proc.id === 'guideline-change' || proc.id === 'guideline-retire' ? this.core.guidelines.tools(run, actor) : []
-    const workspaceTools: ToolDefinition[] = projectId ? this.core.workspace.tools(run, actor) : []
+    const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
     return [
       ...companyTools,
       ...workspaceTools,
@@ -334,7 +340,7 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_send_message',
-        description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). Use it to share a finding, ask for input, or hand work over. The addressee sees it in their next task or when they read messages.',
+        description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). kind=request or handoff schedules the colleague to answer (they may decline); info/finding are read in their next task. Use companai_await_reply when you must wait for the answer.',
         parameters: {
           to: { type: 'string', required: true, description: 'Persona id of the colleague (e.g. engineering:proj:default) or "human".' },
           kind: { type: 'string', enum: ['info', 'finding', 'request', 'answer', 'handoff'], required: true },

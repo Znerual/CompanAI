@@ -60,6 +60,19 @@ name, any rejection closes it, disagreement (or author = reviewer) leaves it to 
 Events: `topology/change-requested`, `topology/proposed`, `jury/vote`, `decision/approved|rejected`,
 `process/effect-applied`, `topology/changed`.
 
+## 3b. Scheduling: who works when
+
+- One persona does one thing at a time: its steps and its message replies serialise on a per-persona lock
+  (`Scheduler.actorLock`); different personas run in parallel, bounded by `agents.maxParallel`.
+- A `request` or `handoff` message — or any message the human addresses to a persona — **schedules the addressee**:
+  a `message-reply` job runs a short one-shot agent for that persona with the thread, its memory and the project
+  context. It **replies** (`companai_send_message` in the thread), **declines** (the requester gets
+  "Declined: reason") or **defers** to its next step (the message is in its inbox anyway). Events:
+  `schedule/reply-queued`, `message/answered|declined|deferred`, `schedule/reply-failed`.
+- `info` and `finding` messages are not scheduled; they are read at the next step (inbox digest).
+- The requester may block on the answer with `companai_await_reply(message_id)` (bounded) or carry on and read
+  replies later. Unanswered requests are re-scheduled after a restart. Config `collaboration.autoReply`, `replyTimeoutMs`.
+
 ## 4. Task splitting: owners and short workers
 
 The step owner does the work. To avoid flooding its own context it may spawn **short, specialised workers**:
