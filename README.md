@@ -58,17 +58,17 @@ make test                    # typecheck + 20 tests: domain, store, engine/decis
 pnpm build                   # tsc + tsdown → packages/*/lib (for the installable bundle)
 ```
 
-## Install into any harness profile
+## Two ways to run
 
-```bash
-pnpm build
-export DSH_HOME=/path/to/home COMPANAI_ROOT=/abs/path/CompanAI
-dsh plugin --profile companai add @deepseek-ai/dsh-web-app          # once, for the console
-dsh plugin --profile companai add /abs/path/CompanAI/packages/bundle
-dsh --profile companai
-```
-Configure provider routes (`llm-pi-ai`) and `agent-default-model` in that profile's `cordis.patch.yml`
-(see `companai.dev.patch.yml` for a working example).
+| | `make start` (development) | `make start-installed` (installed profile) |
+|---|---|---|
+| Loads code from | `packages/*/src` via tsx, `companai.dev.patch.yml` overlay | `packages/*/lib` (built), profile `companai` in `dsh_home` |
+| After a code change | restart | `make build`, then restart |
+| Setup | none | `make install-plugin` **once** — creates the profile (dsh-base + web app), links `packages/bundle` into it, writes provider routes |
+
+`make install-plugin` links the bundle to this checkout (`link:`), so it never needs re-running for code changes; rerun it
+only when you want a fresh profile or changed `companai.dev.patch.yml` provider routes (or edit
+`dsh_home/profiles/companai/cordis.patch.yml` directly). The installed plugin appears in the harness Settings → Plugins page.
 
 ## Talk to it
 

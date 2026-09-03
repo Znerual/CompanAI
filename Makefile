@@ -14,7 +14,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness deps ui build test typecheck dump-config clean reset-data check-env
+.PHONY: start start-bg stop restart status logs setup harness deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
 
 ## start: run in the foreground (Ctrl-C stops)
 start: setup check-env
@@ -63,8 +63,29 @@ check-env:
 dump-config: deps
 	@bash scripts/dsh.sh --dump-config
 
-build: deps
+## build: compile packages to lib/ (+ console). Needed by the installed profile after every code change; `make start` (dev) does not need it.
+build: deps ui
 	@pnpm build
+
+## install-plugin: ONE-TIME. Create profile $(PROFILE) (dsh-base + web app), install packages/bundle into it, write provider routes.
+##   After code changes only `make build` + restart are needed — the profile links to this checkout.
+PROFILE ?= companai
+PROFILE_DIR := $(DSH_HOME)/profiles/$(PROFILE)
+install-plugin: harness build check-env
+	@mkdir -p $(PROFILE_DIR)
+	@if [ ! -f $(PROFILE_DIR)/package.json ]; then \
+	  printf '{\n  "name": "dsh-profile-$(PROFILE)",\n  "private": true,\n  "dependencies": {},\n  "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"], "patchReload": "live" } }\n}\n' > $(PROFILE_DIR)/package.json; fi
+	@python3 scripts/profile-patch.py $(PROFILE_DIR)/cordis.patch.yml
+	@cd $(HARNESS) && COMPANAI_ROOT=$(ROOT) pnpm dsh plugin --profile $(PROFILE) add $(ROOT)/packages/bundle
+	@echo ">> installed. Verify: make dump-config-installed   Run: make start-installed"
+
+dump-config-installed:
+	@cd $(HARNESS) && COMPANAI_ROOT=$(ROOT) pnpm dsh --profile $(PROFILE) --dump-config
+
+## start-installed: run the installed profile (uses built lib/, no tsx). Rebuild with `make build` after code changes.
+start-installed: check-env
+	@echo ">> dsh --profile $(PROFILE) on http://127.0.0.1:$(PORT)"
+	@cd $(HARNESS) && COMPANAI_ROOT=$(ROOT) NODE_OPTIONS= bash -c 'eval "$$(grep -E "^export LM_STUDIO_API_KEY=" $$HOME/.bashrc | tail -1)"; [ -f $(ROOT)/.env ] && set -a && . $(ROOT)/.env && set +a; exec pnpm dsh --profile $(PROFILE) -- --port $(PORT) $(if $(filter 0,$(OPEN)),--no-open,)' 2>&1 | tee $(LOG)
 
 test: deps
 	@pnpm typecheck && pnpm test

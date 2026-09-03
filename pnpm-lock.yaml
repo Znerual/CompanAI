@@ -33,10 +33,16 @@ importers:
         specifier: ^4.4.3
         version: 4.5.4
 
+  dsh_home/profiles/companai:
+    dependencies:
+      '@companai/dsh-bundle':
+        specifier: link:/home/ruzickal/Code/Privat/CompanAI/packages/bundle
+        version: link:../../../packages/bundle
+
   packages/bundle:
     dependencies:
       '@companai/runtime':
-        specifier: workspace:*
+        specifier: link:../runtime
         version: link:../runtime
 
   packages/domain:
@@ -51,10 +57,10 @@ importers:
   packages/runtime:
     dependencies:
       '@companai/domain':
-        specifier: workspace:*
+        specifier: link:../domain
         version: link:../domain
       '@companai/store':
-        specifier: workspace:*
+        specifier: link:../store
         version: link:../store
       yaml:
         specifier: ^2.8.0
@@ -66,7 +72,7 @@ importers:
   packages/store:
     dependencies:
       '@companai/domain':
-        specifier: workspace:*
+        specifier: link:../domain
         version: link:../domain
       zod:
         specifier: ^4.4.3

@@ -23,7 +23,7 @@
     "build": "tsc -b && tsdown"
   },
   "dependencies": {
-    "@companai/domain": "workspace:*",
+    "@companai/domain": "link:../domain",
     "zod": "^4.4.3"
   }
 }

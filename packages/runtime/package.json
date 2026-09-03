@@ -23,8 +23,8 @@
     "build": "tsc -b && tsdown"
   },
   "dependencies": {
-    "@companai/domain": "workspace:*",
-    "@companai/store": "workspace:*",
+    "@companai/domain": "link:../domain",
+    "@companai/store": "link:../store",
     "zod": "^4.4.3",
     "yaml": "^2.8.0"
   },
