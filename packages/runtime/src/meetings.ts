@@ -52,6 +52,8 @@ export class MeetingEngine {
   meeting(id: string): Meeting { return this.store.meetings.require(id) }
   list(filter: { status?: string } = {}): Meeting[] { return this.store.meetings.list(filter, { orderBy: 'created_at DESC' }) }
   turns(meetingId: string, sinceSeq = 0): MeetingTurn[] { return this.store.turns.list({ meeting_id: meetingId }, { orderBy: 'seq ASC' }).filter(t => t.seq > sinceSeq) }
+  /** The shared conversation: everything except direct messages. */
+  private publicTurns(meetingId: string): MeetingTurn[] { return this.turns(meetingId).filter(t => !t.private) }
   deltas(meetingId: string): GuidelineDelta[] { return this.store.deltas.list({ meeting_id: meetingId }) }
   private save(m: Meeting): Meeting { return this.store.meetings.put({ ...m, updated_at: Date.now() }) }
 
@@ -168,10 +170,15 @@ export class MeetingEngine {
     if (agents) return agents
     agents = new Map()
     this.live.set(m.id, agents)
+    for (const part of m.participants) agents.set(part.actor, await this.createParticipantAgent(m, part))
+    return agents
+  }
+
+  private async createParticipantAgent(m: Meeting, part: MeetingParticipant): Promise<PersonaAgent> {
     const deck = m.deck_artefact_id ? this.store.artefacts.get(m.deck_artefact_id)?.content ?? '' : ''
     const context = this.linkedContext(m)
     const n = m.settings.reply_sentences
-    for (const part of m.participants) {
+    {
       const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
       const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
       const roster = m.participants.filter(p => p.actor !== part.actor).map(p => `@${handle(p)} (${p.display_name}, ${p.role})`).join(', ')
@@ -189,9 +196,71 @@ export class MeetingEngine {
       const agent = await this.core.createPersistentAgent({
         label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: this.participantTools(m, actor.actor),
       }, { meeting_id: m.id, actor: actor.actor })
-      agents.set(part.actor, agent)
+      return agent
     }
-    return agents
+  }
+
+  /**
+   * Add a participant to a meeting. Live meetings get the newcomer's agent at once, briefed with the shared transcript so far;
+   * everyone else is told who joined. `ref` is a persona instance id or a bare role (resolved within the meeting's project).
+   */
+  async invite(meetingId: string, ref: string, actor = 'human'): Promise<Meeting> {
+    return this.locks.run(meetingId, async () => {
+      const m = this.meeting(meetingId)
+      if (['done', 'cancelled', 'closing'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+      const a = this.core.specialists.resolveActor(ref.trim(), m.project_id)
+      if (m.participants.some(p => p.actor === a.actor)) return m
+      const part: MeetingParticipant = { actor: a.actor, display_name: a.instance?.display_name ?? a.role.display_name, role: a.role.role }
+      let next = this.save({ ...m, participants: [...m.participants, part] })
+      if (m.status === 'live') {
+        const agents = await this.ensureAgents(next)
+        const agent = await this.createParticipantAgent(next, part)
+        agents.set(part.actor, agent)
+        const history = this.publicTurns(meetingId).filter(t => t.kind !== 'system').slice(-30)
+        if (history.length) agent.inject(`You joined this meeting late. What was said so far:\n${history.map(t => `- ${this.name(next, t.speaker)}: ${t.text.slice(0, 400)}`).join('\n')}`)
+        next = this.save({ ...next, participants: next.participants.map(p => p.actor === part.actor ? { ...p, agent_session_id: agent.sessionId } : p) })
+        for (const [id, ag] of agents) if (id !== part.actor) ag.inject(`[${part.display_name} (@${handle(part)}, ${part.role}) joined the meeting]`)
+        this.addTurn(next, 'system', 'facilitator', `${part.display_name} (@${handle(part)}) joined the meeting.`, this.currentRound(meetingId))
+      }
+      this.core.record('meeting/invited', actor, { meeting_id: meetingId, actor: part.actor, role: part.role, live: m.status === 'live' }, { kind: 'meeting', id: meetingId })
+      return next
+    })
+  }
+
+  /**
+   * Direct message: the human talks to one participant without the others hearing. The exchange is stored as private
+   * turns, never enters the shared transcript, prompts or minutes, but stays in that participant's own memory.
+   */
+  dm(meetingId: string, toActor: string, text: string, speaker = 'human'): { turn: MeetingTurn; done: Promise<MeetingTurn | undefined> } {
+    const m = this.meeting(meetingId)
+    if (m.status !== 'live') throw new ProcessError(`meeting ${meetingId} is ${m.status}; start it first`, 'BAD_STATE')
+    const part = m.participants.find(p => p.actor === toActor)
+    if (!part) throw new ProcessError(`${toActor} is not in this meeting`, 'BAD_REQUEST')
+    const round = this.currentRound(meetingId)
+    const turn = this.addTurn(m, 'user', speaker, text, round, [], undefined, part.actor, true)
+    const done = this.locks.run(meetingId, async () => {
+      const fresh = this.meeting(meetingId)
+      if (fresh.status !== 'live') return undefined
+      const agents = await this.ensureAgents(fresh)
+      const prompt = `Private message from the human, only you can see it (the other participants were not told): "${text}"\n\nAnswer them directly and briefly, at most ${fresh.settings.reply_sentences + 1} sentences. Do not mention this exchange to the others unless the human asks you to.`
+      return this.speak(fresh, agents, part, round, prompt, speaker, 'agent', true)
+    }).catch(error => {
+      this.ctx.logger.warn('companai meeting dm failed: %o', error)
+      const fresh = this.meeting(meetingId)
+      if (fresh.status === 'live') this.addTurn(fresh, 'system', 'facilitator', `Direct message failed: ${error instanceof Error ? error.message : String(error)}`, round, [], undefined, part.actor, true)
+      return undefined
+    })
+    return { turn, done }
+  }
+
+  /** Who is here, who else works on the project, and who else exists in the company — for inviting. */
+  people(meetingId: string): { present: MeetingParticipant[]; project: { actor: string; display_name: string; role: string; role_name: string }[]; company: { actor: string; display_name: string; role: string }[] } {
+    const m = this.meeting(meetingId)
+    const here = new Set(m.participants.map(p => p.actor))
+    const project = m.project_id ? this.core.specialists.listInstances({ project_id: m.project_id }).filter(i => !here.has(i.id)).map(i => ({ actor: i.id, display_name: i.display_name, role: i.role, role_name: this.core.specialists.role(i.role).display_name })) : []
+    const rolesHere = new Set([...m.participants.map(p => p.role), ...project.map(p => p.role)])
+    const company = this.core.specialists.listRoles().filter(r => !rolesHere.has(r.role)).map(r => ({ actor: r.role, display_name: r.display_name, role: r.role }))
+    return { present: m.participants, project, company }
   }
 
   private participantTools(m: Meeting, actor: string): ToolDefinition[] {
@@ -257,11 +326,11 @@ export class MeetingEngine {
     return last?.round ?? 0
   }
 
-  private addTurn(m: Meeting, kind: MeetingTurn['kind'], speaker: string, text: string, round: number, artefactIds: string[] = [], sessionId?: string, addressedTo?: string): MeetingTurn {
+  private addTurn(m: Meeting, kind: MeetingTurn['kind'], speaker: string, text: string, round: number, artefactIds: string[] = [], sessionId?: string, addressedTo?: string, isPrivate = false): MeetingTurn {
     const last = this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]
-    const turn: MeetingTurn = { id: newId('turn'), meeting_id: m.id, seq: (last?.seq ?? 0) + 1, kind, speaker, text, artefact_ids: artefactIds, round, created_at: Date.now(), ...(sessionId ? { agent_session_id: sessionId } : {}), ...(addressedTo ? { addressed_to: addressedTo } : {}) }
+    const turn: MeetingTurn = { id: newId('turn'), meeting_id: m.id, seq: (last?.seq ?? 0) + 1, kind, speaker, text, artefact_ids: artefactIds, round, private: isPrivate, created_at: Date.now(), ...(sessionId ? { agent_session_id: sessionId } : {}), ...(addressedTo ? { addressed_to: addressedTo } : {}) }
     this.store.turns.put(turn)
-    this.core.record('meeting/turn', speaker, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, addressed_to: addressedTo ?? null, artefact_ids: artefactIds }, { kind: 'meeting', id: m.id }, sessionId)
+    this.core.record('meeting/turn', speaker, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, addressed_to: addressedTo ?? null, private: isPrivate, artefact_ids: artefactIds }, { kind: 'meeting', id: m.id }, sessionId)
     return turn
   }
 
@@ -309,10 +378,10 @@ export class MeetingEngine {
     return produced
   }
 
-  private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent'): Promise<MeetingTurn> {
+  private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent', isPrivate = false): Promise<MeetingTurn> {
     const agent = agents.get(part.actor)!
     const turnId = newId('turn')
-    this.core.emitEphemeral('meeting/turn-start', part.actor, { meeting_id: m.id, turn_id: turnId, round, speaker: part.actor, display_name: part.display_name }, { kind: 'meeting', id: m.id })
+    this.core.emitEphemeral('meeting/turn-start', part.actor, { meeting_id: m.id, turn_id: turnId, round, speaker: part.actor, display_name: part.display_name, private: isPrivate }, { kind: 'meeting', id: m.id })
     let streamed = ''
     const result = await agent.send(prompt, {
       timeoutMs: this.core.config.agents.replyTimeoutMs,
@@ -321,14 +390,15 @@ export class MeetingEngine {
     let text = (result.text || streamed).trim()
     if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
     text = clampSentences(text, m.settings.reply_sentences + 1)
-    const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
-    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, tool_calls: result.toolCalls.map(t => t.name), error: result.error ?? null }, { kind: 'meeting', id: m.id }, result.sessionId)
+    const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, private: isPrivate, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
+    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), error: result.error ?? null }, { kind: 'meeting', id: m.id }, result.sessionId)
     return turn
   }
 
   private turnPrompt(m: Meeting, part: MeetingParticipant, userTurn: MeetingTurn, produced: MeetingTurn[]): string {
-    const lastMine = this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC' }).find(t => t.speaker === part.actor && t.kind !== 'worker')
-    const since = this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq ASC' }).filter(t => t.seq > (lastMine?.seq ?? 0) && t.seq < userTurn.seq && t.kind !== 'system')
+    const shared = this.publicTurns(m.id)
+    const lastMine = [...shared].reverse().find(t => t.speaker === part.actor && t.kind !== 'worker')
+    const since = shared.filter(t => t.seq > (lastMine?.seq ?? 0) && t.seq < userTurn.seq && t.kind !== 'system')
     const lines: string[] = []
     if (since.length) lines.push('Since you last spoke:', ...since.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
     if (produced.length) lines.push('Earlier in this round:', ...produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
@@ -348,7 +418,7 @@ export class MeetingEngine {
     const explicit = this.mentioned(m, userTurn.text)
     if (explicit.length) return explicit.slice(0, max)
     if (m.participants.length === 1) return m.participants
-    const recent = this.turns(m.id).slice(-8).map(t => `${this.name(m, t.speaker)}: ${t.text.slice(0, 200)}`).join('\n')
+    const recent = this.publicTurns(m.id).slice(-8).map(t => `${this.name(m, t.speaker)}: ${t.text.slice(0, 200)}`).join('\n')
     try {
       const { value } = await this.core.llm.json(this.core.route('utility'),
         `You facilitate a short business meeting. Pick the ${max === 1 ? 'one participant' : `1 to ${max} participants`} best placed to answer the human's latest message, given roles and what was said. Return {"speakers": [actor ids], "rationale": "..."}.`,
@@ -382,7 +452,7 @@ export class MeetingEngine {
       if (m.status === 'done') return { meeting: m, deltas: this.deltas(meetingId), ...(m.summary_artefact_id ? { summary_artefact_id: m.summary_artefact_id } : {}) }
       this.save({ ...m, status: 'closing' })
       await this.disposeAgents(meetingId)
-      const turns = this.turns(meetingId)
+      const turns = this.publicTurns(meetingId)
       const transcript = renderTranscript(turns)
       const deltas: GuidelineDelta[] = []
       const mk = (kind: DeltaKind, content: string, targets: string[] = []) => deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now() })

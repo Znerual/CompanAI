@@ -171,8 +171,26 @@ describe('meetings (scripted agents)', () => {
     expect(replies2[0]!.speaker).toBe('business:qwen-eval:default')
     expect(meetings.turns(meeting.id).length).toBeGreaterThan(turnsBefore)
 
+    // direct message: private turns, only the addressee answers, nothing leaks into the shared transcript
+    const publicBefore = meetings.turns(meeting.id).filter(t => !t.private).length
+    const dm = meetings.dm(meeting.id, 'business:qwen-eval:default', 'Between us: is the pricing defensible?')
+    expect(dm.turn.private).toBe(true)
+    const dmReply = await dm.done
+    expect(dmReply?.private).toBe(true)
+    expect(dmReply?.speaker).toBe('business:qwen-eval:default')
+    expect(meetings.turns(meeting.id).filter(t => !t.private).length).toBe(publicBefore)
+    // invite while live: participant added, agent created, others informed by a system turn
+    const invited = await meetings.invite(meeting.id, 'budget')
+    expect(invited.participants.map(p => p.actor)).toContain('budget:qwen-eval:default')
+    expect(invited.participants.find(p => p.actor === 'budget:qwen-eval:default')?.agent_session_id).toBeTruthy()
+    expect(meetings.turns(meeting.id).some(t => t.kind === 'system' && t.text.includes('joined the meeting'))).toBe(true)
+    const people = meetings.people(meeting.id)
+    expect(people.present).toHaveLength(3)
+    expect(people.company.some(p => p.role === 'budget')).toBe(false)
+
     const closed = await meetings.close(meeting.id)
     expect(closed.meeting.status).toBe('done')
+    expect(core.store.artefacts.require(closed.summary_artefact_id!).content).not.toContain('Between us')
     expect(closed.deltas.some(d => d.kind === 'guideline' && d.content.includes('negative case'))).toBe(true)
     expect(closed.deltas.some(d => d.kind === 'action')).toBe(true)
     expect(core.store.artefacts.require(closed.summary_artefact_id!).content).toContain('Transcript')
@@ -199,6 +217,7 @@ describe('meet now', () => {
     expect(meeting.status).toBe('live')
     expect(meeting.purpose).toBe('new_project')
     for (let i = 0; i < 200 && core.store.jobs.require(job.id).status === 'running' || core.store.jobs.require(job.id).status === 'queued'; i++) await new Promise(r => setTimeout(r, 20))
+    expect(core.store.jobs.require(job.id).error).toBeUndefined()
     expect(core.store.jobs.require(job.id).status).toBe('done')
     expect(meetings.meeting(meeting.id).status).toBe('live')
     expect(meetings.turns(meeting.id).filter(t => t.kind === 'worker').length).toBe(2)

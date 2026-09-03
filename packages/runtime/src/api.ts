@@ -98,6 +98,9 @@ export class CompanaiApi {
     o('meetings.schedule', p => meetings.schedule({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}), ...(num(p.scheduled_at) !== undefined ? { scheduled_at: num(p.scheduled_at)! } : {}), ...(p.settings ? { settings: p.settings as never } : {}), ...(p.prepare === false ? { prepare: false } : {}) }))
     o('meetings.prepare', p => { const { job } = meetings.prepare(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
     o('meetings.start', p => meetings.start(s(p.id, 'id'), opt(p.actor) ?? 'human'))
+    o('meetings.invite', p => meetings.invite(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? 'human'))
+    o('meetings.dm', p => { const { turn } = meetings.dm(s(p.id, 'id'), s(p.to, 'to'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn } })
+    o('meetings.people', p => meetings.people(s(p.id, 'id')))
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
     o('meetings.turns', p => meetings.turns(s(p.id, 'id'), num(p.since_seq) ?? 0))
     o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? 'human'))
@@ -195,7 +198,7 @@ export class CompanaiApi {
   }
 }
 
-const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

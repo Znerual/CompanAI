@@ -234,7 +234,7 @@ function defaultAgenda(purpose: string, processId: string, project: string): str
 }
 function toLocalInput(ts: number): string { const d = new Date(ts); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16) }
 
-interface LiveTurn { id: string; speaker: string; display_name?: string; text: string; streaming: boolean }
+interface LiveTurn { id: string; speaker: string; display_name?: string; text: string; streaming: boolean; private?: boolean }
 
 function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent: EventSink }) {
   const d = useAsync(() => call<Any>('meetings.get', { id }), [id, tick])
@@ -242,12 +242,15 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [thinking, setThinking] = useState<string[]>([])
+  // Direct-message mode: the actor selected in the people bar; null = the shared meeting channel.
+  const [dm, setDm] = useState<string | null>(null)
+  const people = useAsync(() => call<Any>('meetings.people', { id }), [id, tick])
   const act = useAction()
   const bottom = useRef<HTMLDivElement>(null)
-  useEffect(() => { setLive({}); setThinking([]) }, [id])
+  useEffect(() => { setLive({}); setThinking([]); setDm(null) }, [id])
   useEffect(() => onEvent(e => {
     if (e.ref_id !== id) return
-    if (e.type === 'meeting/turn-start') setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true } }))
+    if (e.type === 'meeting/turn-start') setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true, private: Boolean(e.payload.private) } }))
     else if (e.type === 'meeting/turn-delta') setLive(l => { const t = l[String(e.payload.turn_id)]; return t ? { ...l, [t.id]: { ...t, text: t.text + String(e.payload.delta) } } : l })
     else if (e.type === 'meeting/turn') setLive(l => { const { [String(e.payload.turn_id)]: _gone, ...rest } = l; return rest })
     else if (e.type === 'meeting/round') setThinking((e.payload.speakers as string[]) ?? [])
@@ -266,8 +269,14 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
     ...m.participants.map((p: Any) => ({ kind: 'person' as const, insert: `@${participantHandle(p)} `, label: p.display_name, detail: `@${participantHandle(p)} · ${p.role}` })),
     ...[...artefactTitles].map(([aid, title]) => ({ kind: 'artefact' as const, insert: `${aid} `, label: title, detail: aid })),
   ]
-  const send = async () => { if (!text.trim()) return; setBusy(true); try { await call('meetings.say', { id, text }); setText('') } catch (e) { act.run(() => Promise.reject(e)) } finally { setBusy(false) } }
-  return <div>
+  const send = async () => { if (!text.trim()) return; setBusy(true); try { await (dm ? call('meetings.dm', { id, to: dm, text }) : call('meetings.say', { id, text })); setText('') } catch (e) { act.run(() => Promise.reject(e)) } finally { setBusy(false) } }
+  const shown = dm ? turns.filter(t => t.private && (t.addressed_to === dm || t.speaker === dm)) : turns.filter(t => !t.private)
+  const shownLive = Object.values(live).filter(t => dm ? t.private && t.speaker === dm : !t.private)
+  const dmPartner = dm ? m.participants.find((p: Any) => p.actor === dm) : null
+  const canInvite = !['done', 'cancelled', 'closing'].includes(m.status)
+  const invite = (ref: string) => act.run(() => call('meetings.invite', { id, participant: ref }), () => { d.reload(); people.reload() })
+  const dmCount = (actor: string) => turns.filter(t => t.private && (t.addressed_to === actor || t.speaker === actor)).length
+  return <div className="room"><div className="roommain">
     <div className="crumbs"><span><a href="#/meetings">Meetings</a></span>{m.project_id ? <span><a href={`#/project/${m.project_id}`}>{m.project_id}</a></span> : null}<span>{m.title}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{m.title}</div><div className="meta">{m.purpose.replace('_', ' ')}{m.linked_run_id ? <> · <a href={`#/run/${m.linked_run_id}`}>linked run</a></> : null}{m.linked_proposal_id ? <> · <a href={`#/proposal/${m.linked_proposal_id}`}>proposal</a></> : null} · {m.participants.map((p: Any, i: number) => <span key={p.actor}>{i ? ' ' : ''}<a href={`#/persona/${p.actor}`} title={`${p.role} · open this person`}>@{p.display_name}</a></span>)}</div></div><div className="row"><State v={m.status} /><span className="small muted">{fmtUsd(m.cost_usd)}</span></div></div>
     <div className="toolbar" style={{ marginBottom: 8 }}>
@@ -278,16 +287,25 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
     {activeJobs.length ? <details className="disclosure workers"><summary><span className="pulse" />{activeJobs.length === 1 ? 'One background worker running' : `${activeJobs.length} background workers running`}</summary><div>{activeJobs.map(j => <div key={j.id} className="small" style={{ padding: '5px 0', borderBottom: '1px solid var(--rule-2)' }}><b>{name(j.requested_by)}</b> <span className="muted">{j.kind === 'meeting-prepare' ? 'is preparing' : 'delegated'} · started {fmtTime(j.created_at)}</span><div>{j.title}</div>{j.agent_session_id ? <a className="small" href={`/?session=${j.agent_session_id}`} target="_blank" rel="noreferrer">watch the worker session</a> : null}</div>)}</div></details> : null}
+    {dmPartner ? <div className="dmbar"><span>Direct message with <b>{dmPartner.display_name}</b>. The other participants do not see this.</span><button className="quiet" onClick={() => setDm(null)}>Back to the meeting</button></div> : null}
     <div className="chat">
-      {turns.map(t => <div key={t.id} className={`turn ${t.kind}`}><div className="who">{t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text wrap"><LinkedText text={t.text} artefacts={artefactTitles} />{t.artefact_ids?.length ? <div className="small muted">Artefacts: {t.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" title="Opens in a new tab so the meeting stays open">{artefactTitles.get(a) ?? short(a, 16)}</a></span>)}</div> : null}</div></div>)}
-      {Object.values(live).map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className={`text wrap ${t.streaming ? 'streaming' : ''}`}>{t.text}</div></div>)}
-      {thinking.length && !Object.keys(live).length ? <div className="turn system"><div className="who" /><div className="text">{thinking.map(name).join(', ')} preparing an answer</div></div> : null}
+      {dm && !shown.length ? <div className="turn system"><div className="who" /><div className="text">No messages yet. Whatever you write here goes only to {dmPartner?.display_name}.</div></div> : null}
+      {shown.map(t => <div key={t.id} className={`turn ${t.kind}`}><div className="who">{t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text wrap"><LinkedText text={t.text} artefacts={artefactTitles} />{t.artefact_ids?.length ? <div className="small muted">Artefacts: {t.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" title="Opens in a new tab so the meeting stays open">{artefactTitles.get(a) ?? short(a, 16)}</a></span>)}</div> : null}</div></div>)}
+      {shownLive.map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className={`text wrap ${t.streaming ? 'streaming' : ''}`}>{t.text}</div></div>)}
+      {!dm && thinking.length && !Object.keys(live).length ? <div className="turn system"><div className="who" /><div className="text">{thinking.map(name).join(', ')} preparing an answer</div></div> : null}
       <div ref={bottom} />
     </div>
-    {m.status === 'live' ? <div className="row" style={{ marginTop: 10 }}><MentionInput value={text} onChange={setText} onSubmit={() => void send()} disabled={busy} candidates={mentionCandidates} /><button className="primary" disabled={busy || !text.trim()} onClick={() => void send()}>Send</button></div> : <div className="muted small" style={{ marginTop: 8 }}>{m.status === 'done' ? 'This meeting is closed.' : m.status === 'cancelled' ? 'Cancelled.' : 'Start the meeting to begin the conversation.'}</div>}
+    {m.status === 'live' ? <div className="row" style={{ marginTop: 10 }}><MentionInput value={text} onChange={setText} onSubmit={() => void send()} disabled={busy} candidates={mentionCandidates} placeholder={dmPartner ? `Message ${dmPartner.display_name} privately` : undefined} /><button className="primary" disabled={busy || !text.trim()} onClick={() => void send()}>Send</button></div> : <div className="muted small" style={{ marginTop: 8 }}>{m.status === 'done' ? 'This meeting is closed.' : m.status === 'cancelled' ? 'Cancelled.' : 'Start the meeting to begin the conversation.'}</div>}
     {deltas.length ? <details className="disclosure" open={m.status === 'done'} style={{ marginTop: 12 }}><summary>Outcomes and proposed guideline changes ({deltas.length})</summary><div>{deltas.map(dl => <div key={dl.id} className="small" style={{ padding: '6px 0', borderBottom: '1px solid var(--rule-2)' }}><span className="state">{dl.kind}</span> <State v={dl.status} /> {dl.content}{dl.status === 'proposed' && ['guideline', 'adaptation'].includes(dl.kind) ? <div className="row" style={{ marginTop: 4 }}><button onClick={() => act.run(() => call('deltas.apply', { id: dl.id }), d.reload)}>Accept into guidelines</button><button className="quiet" onClick={() => act.run(() => call('deltas.reject', { id: dl.id }), d.reload)}>Reject</button></div> : null}</div>)}</div></details> : null}
     {artefacts.length ? <details className="disclosure"><summary>Briefs, deck, minutes and worker results ({artefacts.length})</summary><div>{artefacts.map(a => <details key={a.id} id={`art-${a.id}`} className="disclosure"><summary>{a.title} <span className="faint">{a.kind} · {a.created_by}</span></summary><div><ArtefactBody kind={a.kind} content={a.content} /></div></details>)}</div></details> : null}
   </div>
+  <aside className="people" aria-label="People">
+    <h4>In this meeting</h4>
+    <button className={`person ${dm === null ? 'sel' : ''}`} onClick={() => setDm(null)}><span className="pname">Everyone</span><span className="prole">shared channel</span></button>
+    {m.participants.map((p: Any) => <button key={p.actor} className={`person ${dm === p.actor ? 'sel' : ''}`} onClick={() => setDm(p.actor)} title={m.status === 'live' ? `Message ${p.display_name} privately` : p.display_name}><span className="pname">{p.display_name}</span><span className="prole">{p.role}{dmCount(p.actor) ? ` · ${dmCount(p.actor)} private` : ''}</span><a className="plink" href={`#/persona/${p.actor}`} onClick={e => e.stopPropagation()} title="Open this person">profile</a></button>)}
+    {people.data?.project?.length ? <><h4>In the project, not here</h4>{people.data.project.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role_name}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite</button> : null}</div>)}</> : null}
+    {people.data?.company?.length ? <><h4>Elsewhere in the company</h4>{people.data.company.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role}{m.project_id ? ' · joins the project' : ''}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite</button> : null}</div>)}</> : null}
+  </aside></div>
 }
 
 /** Mention handle as the server resolves it: the character id, or the role for the auto-created default character. */
@@ -307,7 +325,7 @@ function LinkedText({ text, artefacts }: { text: string; artefacts: Map<string, 
 interface MentionCandidate { kind: 'person' | 'artefact'; insert: string; label: string; detail: string }
 
 /** Chat input with @ completion: typing @ lists participants and artefacts; arrows move, Enter or Tab inserts, Escape closes. */
-function MentionInput({ value, onChange, onSubmit, disabled, candidates }: { value: string; onChange: (v: string) => void; onSubmit: () => void; disabled: boolean; candidates: MentionCandidate[] }) {
+function MentionInput({ value, onChange, onSubmit, disabled, candidates, placeholder }: { value: string; onChange: (v: string) => void; onSubmit: () => void; disabled: boolean; candidates: MentionCandidate[]; placeholder?: string }) {
   const ref = useRef<HTMLInputElement>(null)
   const [caret, setCaret] = useState(0)
   const [sel, setSel] = useState(0)
@@ -325,7 +343,7 @@ function MentionInput({ value, onChange, onSubmit, disabled, candidates }: { val
   }
   useEffect(() => { setSel(0); setClosed(false) }, [q])
   return <div className="mention">
-    <input ref={ref} autoFocus placeholder="Ask or say something. Type @ to address a participant or point at an artefact." value={value} disabled={disabled}
+    <input ref={ref} autoFocus placeholder={placeholder ?? 'Ask or say something. Type @ to address a participant or point at an artefact.'} value={value} disabled={disabled}
       onChange={e => { onChange(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length) }}
       onSelect={e => setCaret((e.target as HTMLInputElement).selectionStart ?? 0)}
       onKeyDown={e => {

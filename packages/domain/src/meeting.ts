@@ -65,6 +65,8 @@ export const MeetingTurn = z.object({
   agent_session_id: z.string().optional(),
   artefact_ids: z.array(z.string()).default([]),
   cost_usd: z.number().optional(),
+  /** Private turns are a direct message between the human and one participant; other participants never see them. */
+  private: z.boolean().default(false),
   /** Round groups the agent replies triggered by one user message. */
   round: z.number().int(),
   created_at: z.number(),
