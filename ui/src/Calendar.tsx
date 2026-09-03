@@ -20,7 +20,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const q = useAsync(() => call<Timeline>('timeline.list', { from, to }), [tick, from, to])
   const d = q.data
   const focusProject = route.path[0] === 'project' ? route.path[1] : undefined
-  const W = 900, LX = 150, H0 = 40, LH = 30, PAD = 12
+  const W = 900, LX = 150, H0 = 46, LH = 30, PAD = 12
   const lanes = (d?.lanes ?? []).filter(l => !focusProject || l.project_id === focusProject)
   const meetingsByLane = new Map<string, Any[]>()
   const loose: Any[] = []
@@ -37,7 +37,12 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const step = days > 120 ? 30 * DAY : days > 45 ? 7 * DAY : days > 3 ? DAY : days > 0.5 ? 6 * 3600_000 : 3600_000
   const ticks: number[] = []
   for (let t = Math.ceil(from / step) * step; t <= to; t += step) ticks.push(t)
-  const fmtTick = (t: number) => step >= DAY ? new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : new Date(t).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+  // Two-row axis: the context row (month, or weekday + day when zoomed below a day) is written only when it changes;
+  // the value row (day of month, or hour) is repeated at every tick and can therefore be set large.
+  const ctxKey = (t: number) => { const dt = new Date(t); return step >= DAY ? `${dt.getFullYear()}-${dt.getMonth()}` : `${dt.getFullYear()}-${dt.getMonth()}-${dt.getDate()}` }
+  const fmtCtx = (t: number) => { const dt = new Date(t); return step >= DAY ? dt.toLocaleDateString(undefined, { month: 'long', ...(dt.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) }) : dt.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }) }
+  const fmtVal = (t: number) => { const dt = new Date(t); return step >= DAY ? String(dt.getDate()) : dt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) }
+  const axis = ticks.map((t, i) => ({ t, val: fmtVal(t), ctx: i === 0 || ctxKey(t) !== ctxKey(ticks[i - 1]) ? fmtCtx(t) : null }))
   const projectName = (id: string | null) => d?.projects.find(p => p.id === id)?.display_name ?? id ?? 'no project'
   return (
     <div className="cal">
@@ -57,8 +62,8 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
       <button className="iconbtn" onClick={() => pan(-0.5)} title="Earlier" aria-label="Earlier">‹</button>
       <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time" onWheel={e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect(); const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10))); zoom(e.deltaY > 0 ? 1.25 : 0.8, fx) } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); pan(e.deltaX / 800) } }} style={{ touchAction: 'none' }}>
         <g className="grid axis">
-          {ticks.map(t => <g key={t}><line x1={x(t)} y1={H0 - 6} x2={x(t)} y2={height - PAD} /><text x={x(t) + 3} y={14}>{fmtTick(t)}</text></g>)}
-          {d ? <line className="today" x1={x(d.now)} y1={H0 - 14} x2={x(d.now)} y2={height - PAD} /> : null}
+          {axis.map(a => <g key={a.t}><line x1={x(a.t)} y1={H0 - 6} x2={x(a.t)} y2={height - PAD} />{a.ctx ? <text className="ctx" x={x(a.t) + 3} y={13}>{a.ctx}</text> : null}<text className="val" x={x(a.t) + 3} y={H0 - 10}>{a.val}</text></g>)}
+          {d ? <line className="today" x1={x(d.now)} y1={H0 - 6} x2={x(d.now)} y2={height - PAD} /> : null}
         </g>
         {rows.map((r, i) => {
           const y = H0 + i * LH + LH / 2

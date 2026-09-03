@@ -161,7 +161,8 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .cal svg { display: block; width: 100%; }
 .cal .grid line { stroke: var(--rule-2); }
 .cal .today { stroke: var(--ink); stroke-dasharray: 3 3; }
-.cal .axis text { fill: var(--ink-2); font-size: 11px; }
+.cal .axis text.ctx { fill: var(--ink-3); font-size: 11px; }
+.cal .axis text.val { fill: var(--ink); font-size: 15px; font-weight: 500; }
 .cal .lanelabel { fill: var(--ink); font-size: 12px; }
 .cal .lanelabel .p { fill: var(--ink-3); }
 .cal .run { stroke-width: 4; stroke-linecap: round; opacity: .9; }
