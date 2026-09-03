@@ -7,7 +7,7 @@ interface Timeline { from: number; to: number; now: number; projects: Any[]; lan
 const DAY = 86400_000
 
 /** Calendar: one line per run coloured by project, gates as squares (green/amber/red), meetings as circles. */
-export function Calendar({ tick, route, onCollapse }: { tick: number; route: Route; onCollapse: () => void }) {
+export function Calendar({ tick, route, onCollapse, onFull }: { tick: number; route: Route; onCollapse: () => void; onFull?: () => void }) {
   const [spanEdit, setSpanEdit] = useState<string | null>(null)
   // Window in ms; zoom keeps the point under the cursor fixed, pan moves the window.
   const [win, setWin] = useState<{ from: number; to: number }>(() => { const f = startOfDay(Date.now()) - 9 * DAY; return { from: f, to: f + 14 * DAY } })
@@ -51,7 +51,7 @@ export function Calendar({ tick, route, onCollapse }: { tick: number; route: Rou
           <button className="iconbtn" onClick={() => zoom(0.5)} title="Zoom in (Ctrl + wheel over the calendar)">+</button>
           <span className="sep" />
           <button onClick={() => go('meeting/new', { at: String(Date.now()) })}>Schedule a meeting</button>
-          <button className="iconbtn" onClick={onCollapse} title="Collapse the calendar">⟩</button>
+          <span className="pane-ctl">{onFull ? <button className="link" onClick={onFull}>Full width</button> : null}<button className="link" onClick={onCollapse}>Hide</button></span>
         </div>
       </div>
       <div className="calwrap">

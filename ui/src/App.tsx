@@ -27,8 +27,9 @@ export function App() {
   useEffect(() => subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral && !e.replay) setTick(t => t + 1) }, setConnected), [])
   useEffect(() => { call<Record<string, unknown>>('state').then(setState).catch(() => setState(null)) }, [tick])
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
-  const [panes, setPanes] = useState<{ inbox: boolean; ops: boolean; cal: boolean }>(() => { try { return { inbox: true, ops: true, cal: true, ...JSON.parse(localStorage.getItem('companai.panes') ?? '{}') } } catch { return { inbox: true, ops: true, cal: true } } })
-  const setPane = (k: 'inbox' | 'ops' | 'cal', v: boolean) => setPanes(p => { const n = { ...p, [k]: v }; if (!n.ops && !n.cal) n.ops = true; try { localStorage.setItem('companai.panes', JSON.stringify(n)) } catch { /* ignore */ } return n })
+  type Left = 'both' | 'inbox' | 'ops'
+  const [layout, setLayout] = useState<{ left: Left; ops: boolean; cal: boolean }>(() => { try { return { left: 'both', ops: true, cal: true, ...JSON.parse(localStorage.getItem('companai.layout') ?? '{}') } } catch { return { left: 'both', ops: true, cal: true } } })
+  const update = (patch: Partial<{ left: Left; ops: boolean; cal: boolean }>) => setLayout(l => { const n = { ...l, ...patch }; if (!n.ops && !n.cal) n.cal = true; try { localStorage.setItem('companai.layout', JSON.stringify(n)) } catch { /* ignore */ } return n })
   const top = route.path[0] ?? ''
   const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
@@ -43,19 +44,19 @@ export function App() {
         <div className="right">
           <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
           {state ? <span>spent ${Number(state.spent_usd ?? 0).toFixed(2)}</span> : null}
-          {models ? <span>{models.primary.provider} / {models.primary.model}</span> : null}
+          {models ? <span title="Default route; personas run on their own tier">{(state?.models as { tiers?: { name: string }[] })?.tiers?.map(t => t.name).join(' · ') ?? `${models.primary.provider}/${models.primary.model}`}</span> : null}
           <a href="/">Harness chat</a>
         </div>
       </header>
-      <div className={`halves ${!panes.cal ? 'cal-collapsed' : ''} ${!panes.ops ? 'ops-collapsed' : ''}`}>
-        {panes.ops ? <section className="left">
-          <Inbox tick={tick} open={panes.inbox} onToggle={() => setPane('inbox', !panes.inbox)} />
-          <div className="ops">
-            <div className="pane-head" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button><button className="iconbtn" title="Show the calendar full width" onClick={() => setPane('ops', false)}>⟩</button></div>
+      <div className={`halves ${!layout.cal ? 'cal-collapsed' : ''} ${!layout.ops ? 'ops-collapsed' : ''}`}>
+        {layout.ops ? <section className={`left ${layout.left}`}>
+          {layout.left === 'ops' ? <div className="hstrip" onClick={() => update({ left: 'both' })}>Inbox</div> : <Inbox tick={tick} full={layout.left === 'inbox'} onFull={() => update({ left: layout.left === 'inbox' ? 'both' : 'inbox' })} />}
+          {layout.left === 'inbox' ? <div className="hstrip" onClick={() => update({ left: 'both' })}>Projects and work</div> : <div className="ops">
+            <div className="pane-head" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button><span className="pane-ctl"><button className="link" onClick={() => update({ left: layout.left === 'ops' ? 'both' : 'ops' })}>{layout.left === 'ops' ? 'Show inbox' : 'Full height'}</button>{layout.cal ? <button className="link" onClick={() => update({ cal: false })}>Hide calendar</button> : <button className="link" onClick={() => update({ cal: true })}>Show calendar</button>}{layout.cal ? <button className="link" onClick={() => update({ ops: false })}>Hide this pane</button> : null}</span></div>
             <Ops route={route} tick={tick} onEvent={onEvent} />
-          </div>
-        </section> : <div className="strip leftside" onClick={() => setPane('ops', true)} title="Show inbox and projects"><span>Inbox and projects</span></div>}
-        {panes.cal ? <section className="right"><Calendar tick={tick} route={route} onCollapse={() => setPane('cal', false)} /></section> : <div className="strip" onClick={() => setPane('cal', true)} title="Show the calendar"><span>Calendar</span></div>}
+          </div>}
+        </section> : <div className="strip leftside" onClick={() => update({ ops: true })} title="Show inbox and projects"><span>Inbox · Projects</span></div>}
+        {layout.cal ? <section className="right"><Calendar tick={tick} route={route} onCollapse={() => update({ cal: false })} onFull={layout.ops ? () => update({ ops: false }) : undefined} /></section> : <div className="strip" onClick={() => update({ cal: true })} title="Show the calendar"><span>Calendar</span></div>}
       </div>
     </div>
   )

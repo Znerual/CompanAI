@@ -206,3 +206,26 @@ describe('meet now', () => {
     expect(meetings.meeting(meeting.id).deck_artefact_id).toBeDefined()
   })
 })
+
+describe('model tiers and staffing', () => {
+  it('staffs personas on a tier, demotes self-service, promotes via the next level', async () => {
+    const { services } = makeServices(cooperative, { json: (system) => system.includes('Assign a model tier') ? { tier: 'medium', rationale: 'analysis role' } : { speakers: [] } })
+    const { core } = services
+    core.models.tiers.splice(0, core.models.tiers.length, { name: 'small', provider: 'test', model: 'fake-small' }, { name: 'medium', provider: 'test', model: 'fake-model' }, { name: 'large', provider: 'test', model: 'fake-large' })
+    core.specialists.tiers = core.models.tiers
+    const inst = core.specialists.createInstance({ role: 'scientific', project_id: 'p', character_id: 'ada' })
+    expect(inst.tier).toBe('medium'); expect(inst.tier_source).toBe('default')
+    const staffed = await core.staffing.ensureStaffed(inst)
+    expect(staffed.tier_source).toBe('staffing')
+    expect(core.store.audit.list({ type: 'persona/staffed' }).length).toBe(1)
+    const down = core.staffing.request(inst.id, 'down', 'routine formatting', inst.id)
+    expect(down.status).toBe('applied'); expect(core.store.personas.require(inst.id).tier).toBe('small')
+    const up = core.staffing.request(inst.id, 'up', 'needs deep reasoning', inst.id)
+    expect(up.status).toBe('pending'); expect(up.decider).toBe('management'); expect(up.budget_view).toMatch(/Tier small → medium/)
+    expect(() => core.staffing.decide(up.id, 'approved', 'scientific:p:bob', 'no')).toThrow(/may not decide/)
+    const decided = core.staffing.decide(up.id, 'approved', 'management', 'justified')
+    expect(decided.status).toBe('approved'); expect(core.store.personas.require(inst.id).tier).toBe('medium')
+    expect(core.specialists.routeFor({ role: core.specialists.role('scientific'), instance: core.store.personas.require(inst.id) }, core.route()).model).toBe('fake-model')
+    expect(core.staffing.pending().length).toBe(0)
+  })
+})

@@ -39,6 +39,22 @@ management card, memory recall, meeting context). The hash of guidelines and per
 with a `project_id` resolve `agent_role` to the most senior instance of that role in the project, creating
 `<role>:<project>:default` when none exists. Gate `reviewers[]`/`jury[]` accept roles or instance ids.
 
+## Model tiers and staffing
+
+`models.tiers` (plugin config) is an ordered list small → large, e.g. `small` = local 20B, `medium` = local 27B,
+`large` = hosted frontier model. Every persona runs on a tier (`tier`, `tier_source`); its route is used for all its
+agent runs and shows up in participant snapshots, votes and the ledger.
+
+- **Staffing**: when a persona first works on a run, the budget controller (utility model) assigns a tier from the
+  role, the run brief and the remaining budget (`persona/staffed` audit event). Rule of thumb: coordination and review
+  roles small, makers medium, large only when the brief demands it.
+- **Demotion** is self-service: a worker calls `companai_request_model_change {direction: down}` and the change applies
+  from its next task (`persona/model-demoted`).
+- **Promotion** is a request: the budget controller attaches a cost view, and the next hierarchy level decides
+  (scientific/engineering/business → management → chairman). Pending requests are inbox items; the persona view shows
+  the request, the budget view and approve/reject. Humans may also set a tier directly (`models.set_tier`), audited.
+- Budget pre-flight for a stage uses the most expensive tier among the step actors.
+
 ## Memory
 
 | scope | who reads | written by |

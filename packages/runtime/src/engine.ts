@@ -137,7 +137,10 @@ export class ProcessEngine {
     try {
       // Budget bites first: pessimistic pre-flight for the whole worker batch.
       const promptChars = renderManagementCard(stage).length + (proc.global_context?.length ?? 0) + 4000
-      this.core.preflight(run.id, this.core.route(), Math.max(1, stage.steps.length), promptChars, stage.id)
+      // Pre-flight on the most expensive tier any step of this stage will run on.
+      const routes = (stage.steps.length ? stage.steps : [{ agent_role: stage.owner }]).map(st => this.core.specialists.routeFor(this.core.specialists.resolveActor((st as Step).agent_role ?? stage.owner, run.project_id), this.core.route()))
+      const dearest = routes.sort((a, b) => this.core.tokenPrice(b) - this.core.tokenPrice(a))[0] ?? this.core.route()
+      this.core.preflight(run.id, dearest, Math.max(1, stage.steps.length), promptChars, stage.id)
 
       const steps = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
       const groups = groupSteps(steps)
@@ -172,6 +175,7 @@ export class ProcessEngine {
 
   private async executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
+    if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
@@ -232,6 +236,17 @@ export class ProcessEngine {
           const art = core.publishArtefact({ process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           published.push(art.id)
           return { artefact_id: art.id, hash: art.content_hash }
+        },
+      }),
+      defineTool({
+        name: 'companai_request_model_change',
+        description: 'Change the model tier you run on. direction=down applies immediately (use when the task is routine and a smaller model suffices). direction=up files a promotion request that your manager decides, with the budget controller\'s cost view attached.',
+        parameters: { direction: { type: 'string', enum: ['up', 'down'], required: true }, reason: { type: 'string', required: true, description: 'Why this task needs more (or less) model capability.' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!actor.includes(':')) return 'model changes require a persona instance'
+          const r = core.staffing.request(actor, args.direction as 'up' | 'down', args.reason, actor, run.id)
+          return r.status === 'applied' ? `Demoted to tier ${r.to_tier}; it applies from your next task. ${r.budget_view}` : `Promotion to tier ${r.to_tier} requested (${r.id}); ${r.decider} decides. ${r.budget_view} Continue on the current model for now.`
         },
       }),
       defineTool({

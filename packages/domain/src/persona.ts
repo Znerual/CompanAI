@@ -36,6 +36,9 @@ export const PersonaInstance = z.object({
   guideline_hash: z.string(),
   provider: z.string().optional(),
   model: z.string().optional(),
+  /** Model tier name (see runtime config models.tiers) and how it was chosen. */
+  tier: z.string().optional(),
+  tier_source: z.enum(['default', 'staffing', 'human', 'promotion', 'demotion']).default('default'),
   /** Character-specific flavour appended to the role persona. */
   character_md: z.string().optional(),
   memory_count: z.number().int().default(0),

@@ -83,6 +83,11 @@ export class CompanaiApi {
     o('personas.peers', p => core.specialists.peers(s(p.id, 'id')))
     o('personas.recall', p => core.specialists.recall(s(p.id, 'id'), s(p.query, 'query'), num(p.top_k) ?? 5))
     o('personas.remember', p => core.specialists.remember(s(p.id, 'id'), { title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! } : {}), tags: Array.isArray(p.tags) ? (p.tags as string[]) : [] }))
+    o('models.tiers', () => ({ tiers: core.models.tiers, primary: core.models.primary, fallback: core.models.fallback ?? null, utility: core.models.utility ?? null, pending: core.staffing.pending() }))
+    o('models.set_tier', p => core.staffing.set(s(p.id, 'id'), s(p.tier, 'tier'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
+    o('models.request', p => core.staffing.request(s(p.id, 'id'), s(p.direction, 'direction') as 'up' | 'down', opt(p.reason) ?? '', opt(p.actor) ?? 'human', opt(p.run_id)))
+    o('models.decide', p => core.staffing.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.decided_by) ?? 'human', opt(p.reason) ?? ''))
+    o('models.requests', p => core.store.modelRequests.list({ ...(opt(p.instance_id) ? { instance_id: opt(p.instance_id)! } : {}), ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 100 }))
     o('personas.promote', p => core.specialists.promote(s(p.knowledge_id, 'knowledge_id'), opt(p.actor) ?? 'management'))
     o('meetings.list', p => meetings.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }))
     o('meetings.get', p => ({ meeting: meetings.meeting(s(p.id, 'id')), turns: meetings.turns(s(p.id, 'id')), deltas: meetings.deltas(s(p.id, 'id')), artefacts: core.store.artefacts.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at ASC' }).map(a => ({ ...a, content: a.content.slice(0, 20000) })), jobs: core.store.jobs.list({}, { orderBy: 'created_at DESC', limit: 100 }).filter(j => j.ref.meeting_id === s(p.id, 'id')) }))
@@ -115,7 +120,7 @@ export class CompanaiApi {
       const steps = core.store.stepRuns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(st => st.actor === id).slice(0, 50)
       const votes = core.store.proposals.list({}, { orderBy: 'created_at DESC', limit: 200 }).flatMap(pp => (pp.jury?.votes ?? []).filter(v => v.instance_id === id).map(v => ({ proposal_id: pp.id, stage_id: pp.stage_id, vote: v.vote, rationale: v.rationale, created_at: pp.jury!.ran_at })))
       const turns = core.store.turns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(t => t.speaker === id).slice(0, 50)
-      return { persona: core.store.personas.require(id), artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps, votes, turns, spent_usd: core.store.ledger.list({}, 100000).filter(l => l.actor === id).reduce((acc, l) => acc + l.cost_usd, 0) }
+      return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps, votes, turns, spent_usd: core.store.ledger.list({}, 100000).filter(l => l.actor === id).reduce((acc, l) => acc + l.cost_usd, 0) }
     })
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
     o('budget.ledger', p => core.store.ledger.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}) }, num(p.limit) ?? 500))
@@ -186,7 +191,7 @@ export class CompanaiApi {
   }
 }
 
-const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.list|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.list|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -220,6 +225,7 @@ function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, 
   for (const d of core.store.deltas.list({ status: 'proposed' }, { orderBy: 'created_at DESC', limit: 50 })) {
     if (d.kind === 'guideline' || d.kind === 'adaptation') items.push({ id: `delta:${d.id}`, kind: 'delta', title: `Accept or reject a proposed ${d.kind}`, detail: d.content.slice(0, 160), ref_kind: 'meeting', ref_id: d.meeting_id, created_at: d.created_at, priority: 4 })
   }
+  for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   for (const j of core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 10 })) items.push({ id: `job:${j.id}`, kind: 'error', title: `Failed: ${j.title}`, detail: j.error ?? '', ref_kind: (j.ref.run_id ? 'run' : j.ref.meeting_id ? 'meeting' : 'job'), ref_id: String(j.ref.run_id ?? j.ref.meeting_id ?? j.id), created_at: j.updated_at, priority: 4 })
   return items.sort((a, b) => a.priority - b.priority || (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.created_at - a.created_at)
 }

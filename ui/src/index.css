@@ -206,3 +206,13 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .versions a { padding: 1px 8px; border: 1px solid var(--rule); border-radius: 3px; color: var(--ink-2); font-size: 12px; }
 .versions a.cur { border-color: var(--ink); color: var(--ink); }
 .versions a.latest::after { content: ' · latest'; color: var(--ok); }
+
+.pane-ctl { display: inline-flex; gap: 12px; align-items: center; }
+button.link { border: 0; padding: 0; background: none; color: var(--ink-3); font-size: 12px; }
+button.link:hover { color: var(--accent); border: 0; text-decoration: underline; }
+.hstrip { padding: 7px 22px; border-bottom: 1px solid var(--rule); background: var(--paper-2); color: var(--ink-2); font-size: 12.5px; cursor: pointer; }
+.hstrip:hover { color: var(--ink); }
+.left.inbox { grid-template-rows: minmax(0, 1fr) auto; }
+.left.ops { grid-template-rows: auto minmax(0, 1fr); }
+.inbox.full { max-height: none; border-bottom: 0; overflow: auto; }
+.left .inbox { overflow: auto; }

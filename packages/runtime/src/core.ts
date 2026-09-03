@@ -16,6 +16,7 @@ import { createEmbeddings, type Embeddings } from './embeddings.ts'
 import { EventHub, type CompanaiEvent } from './events.ts'
 import { DirectLlm } from './llm.ts'
 import { Specialists } from './specialists.ts'
+import { Staffing } from './staffing.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
@@ -39,6 +40,7 @@ export class Companai extends Service {
   readonly runner: AgentRunner
   readonly embeddings: Embeddings
   readonly specialists: Specialists
+  readonly staffing: Staffing
   pricing: PricingTable
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
@@ -62,6 +64,8 @@ export class Companai extends Service {
     this.llm = new DirectLlm(ctx)
     this.embeddings = createEmbeddings(ctx, config.embeddings)
     this.specialists = new Specialists(this.store, this.embeddings, { specialistsDir: this.paths.specialistsDir, guidelinesDir: this.paths.guidelinesDir })
+    this.specialists.tiers = this.models.tiers
+    this.staffing = new Staffing(ctx, this)
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir })
     for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
@@ -173,6 +177,8 @@ export class Companai extends Service {
     this.emitEphemeral('budget/usage', attribution.actor ?? 'agent', { ...strip(attribution), provider: report.provider, model: report.model, ...u, cost_usd: cost, session_id: report.sessionId })
     return cost
   }
+  /** Input+output list price per 1k tokens for a route (0 when unpriced). */
+  tokenPrice(route: ModelRoute): number { const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
   runSpend(runId: string): number { return this.store.ledger.sum({ run_id: runId }).cost_usd }
   runCap(runId: string): number { return this.store.runs.get(runId)?.budget_cap_usd ?? this.config.budget.defaultRunCapUsd }
   /** Pessimistic pre-flight: throws BudgetExceededError when the worst-case stage cost cannot fit the remaining run budget. */

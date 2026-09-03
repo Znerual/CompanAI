@@ -47,6 +47,12 @@
           utility:
             provider: !!js process.env.COMPANAI_UTILITY_PROVIDER || process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
             model: !!js process.env.COMPANAI_UTILITY_MODEL || process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+          # Ordered small → large. Personas are staffed on a tier by the budget controller; workers may demote themselves,
+          # promotions are decided by the next hierarchy level.
+          tiers:
+            - { name: small, provider: lmstudio, model: gpt-oss-20b, description: fast local model for coordination, review and routine drafting }
+            - { name: medium, provider: lmstudio, model: qwen3.8-27b@q4_k_s, description: local workhorse for analysis, code and long documents }
+            - { name: large, provider: openrouter, model: deepseek/deepseek-v4-flash, description: hosted frontier-class model for hard reasoning; costs real money }
         embeddings:
           # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
           provider: !!js process.env.COMPANAI_EMBEDDINGS_PROVIDER || 'openai-compatible'

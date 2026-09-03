@@ -10,7 +10,7 @@ import {
 } from '@companai/domain'
 import type { CompanaiStore, KnowledgeItem, KnowledgeHit } from '@companai/store'
 import type { Embeddings } from './embeddings.ts'
-import type { ModelRoute } from './config.ts'
+import type { ModelRoute, ModelTier } from './config.ts'
 
 /** Harness global tool names (dsh-base): web_search, web_fetch, read, write, edit, glob, grep, bash, str_replace_editor, todo_write, skill. */
 const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
@@ -53,8 +53,19 @@ export class Specialists {
   private guidelines: { name: string; text: string }[] = []
   private gHash = ''
 
+  /** Ordered model tiers (small → large); set by the core after config resolution. */
+  tiers: ModelTier[] = []
+
   constructor(private readonly store: CompanaiStore, private readonly embeddings: Embeddings, private readonly dirs: { specialistsDir: string; guidelinesDir: string }) {
     this.reload()
+  }
+
+  tier(name: string | undefined): ModelTier | undefined { return this.tiers.find(t => t.name === name) }
+  /** Default tier for a role when nobody decided: managers and controllers small, makers medium (middle of the list). */
+  defaultTierFor(role: string): ModelTier | undefined {
+    if (!this.tiers.length) return undefined
+    const mid = this.tiers[Math.floor((this.tiers.length - 1) / 2)]!
+    return ['management', 'budget', 'chairman'].includes(role) ? this.tiers[0]! : mid
   }
 
   /** Re-read role files + guidelines (called after meeting deltas are applied). */
@@ -94,20 +105,30 @@ export class Specialists {
     return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, process_ids: [], created_by: 'system', created_at: Date.now() })
   }
 
-  createInstance(input: { role: string; project_id: string; character_id: string; display_name?: string; seniority?: number; character_md?: string; provider?: string; model?: string; created_by?: string }): PersonaInstance {
+  createInstance(input: { role: string; project_id: string; character_id: string; display_name?: string; seniority?: number; character_md?: string; provider?: string; model?: string; tier?: string; tier_source?: PersonaInstance['tier_source']; created_by?: string }): PersonaInstance {
     const role = this.role(input.role)
     this.ensureProject(input.project_id)
     const id = personaId(input.role, input.project_id, input.character_id)
     if (this.store.personas.has(id)) throw new Error(`Persona ${id} already exists (character_id must be unique per role × project)`)
     const text = buildPersonaPrompt({ role, guidelines: this.guidelines })
+    const tier = input.tier ? this.tier(input.tier) : (!input.model ? this.defaultTierFor(input.role) : undefined)
+    if (input.tier && !tier) throw new Error(`Unknown model tier ${input.tier}. Known: ${this.tiers.map(t => t.name).join(', ')}`)
     return this.store.personas.put({
       id, role: input.role, project_id: input.project_id, character_id: input.character_id,
       display_name: input.display_name ?? input.character_id, seniority: input.seniority ?? 1,
       persona_version: personaVersion(input.role, text, this.gHash, input.model), guideline_hash: this.gHash,
-      ...(input.provider ? { provider: input.provider } : {}), ...(input.model ? { model: input.model } : {}),
+      ...(tier ? { provider: tier.provider, model: tier.model, tier: tier.name } : {}), ...(input.provider ? { provider: input.provider } : {}), ...(input.model ? { model: input.model } : {}),
+      tier_source: input.tier_source ?? (input.tier || input.model ? 'human' : 'default'),
       ...(input.character_md ? { character_md: input.character_md } : {}),
       memory_count: 0, created_by: input.created_by ?? 'human', created_at: Date.now(),
     })
+  }
+
+  /** Move a persona to a tier; every later agent run of this persona uses it. */
+  setTier(instanceId: string, tierName: string, source: PersonaInstance['tier_source']): PersonaInstance {
+    const tier = this.tier(tierName)
+    if (!tier) throw new Error(`Unknown model tier ${tierName}. Known: ${this.tiers.map(t => t.name).join(', ')}`)
+    return this.store.personas.update(instanceId, p => ({ ...p, tier: tier.name, provider: tier.provider, model: tier.model, tier_source: source }))
   }
 
   getInstance(id: string): PersonaInstance | undefined { return this.store.personas.get(id) }

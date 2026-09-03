@@ -11,7 +11,7 @@ import {
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
 import { JsonRepo } from './repo.ts'
-import { Job, KnowledgeItem, LedgerEntry, ProcessRecord } from './types.ts'
+import { Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord } from './types.ts'
 
 export interface StoreOptions { path: string }
 
@@ -28,6 +28,7 @@ export class CompanaiStore {
   readonly turns: JsonRepo<MeetingTurn>
   readonly deltas: JsonRepo<GuidelineDelta>
   readonly jobs: JsonRepo<Job>
+  readonly modelRequests: JsonRepo<ModelChangeRequest>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
   private auditHead = ''
@@ -50,6 +51,7 @@ export class CompanaiStore {
     this.turns = new JsonRepo(this.db, { table: 'meeting_turns', schema: MeetingTurn, indexes: { meeting_id: r => r.meeting_id, seq: r => r.seq, round: r => r.round } })
     this.deltas = new JsonRepo(this.db, { table: 'guideline_deltas', schema: GuidelineDelta, indexes: { meeting_id: r => r.meeting_id, status: r => r.status, kind: r => r.kind } })
     this.jobs = new JsonRepo(this.db, { table: 'jobs', schema: Job, indexes: { status: r => r.status, kind: r => r.kind, created_at: r => r.created_at } })
+    this.modelRequests = new JsonRepo(this.db, { table: 'model_requests', schema: ModelChangeRequest, indexes: { instance_id: r => r.instance_id, status: r => r.status, project_id: r => r.project_id, decider: r => r.decider ?? null } })
     this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
       ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);

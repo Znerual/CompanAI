@@ -73,3 +73,25 @@ export const ProcessRecord = z.object({
   loaded_at: z.number(),
 })
 export type ProcessRecord = z.infer<typeof ProcessRecord>
+
+export const ModelChangeRequest = z.object({
+  id: z.string(),
+  instance_id: z.string(),
+  role: z.string(),
+  project_id: z.string(),
+  direction: z.enum(['up', 'down']),
+  from_tier: z.string(),
+  to_tier: z.string(),
+  reason: z.string(),
+  requested_by: z.string(),
+  /** Who must decide (next hierarchy level); empty for self-service demotions. */
+  decider: z.string().optional(),
+  budget_view: z.string().optional(),
+  status: z.enum(['applied', 'pending', 'approved', 'rejected']),
+  decided_by: z.string().optional(),
+  decision_reason: z.string().optional(),
+  run_id: z.string().optional(),
+  created_at: z.number(),
+  updated_at: z.number(),
+})
+export type ModelChangeRequest = z.infer<typeof ModelChangeRequest>

@@ -2,6 +2,7 @@
 import z from '@deepseek-ai/schemastery'
 
 export interface ModelRoute { provider: string; model: string }
+export interface ModelTier extends ModelRoute { name: string; description?: string }
 
 export interface Config {
   /** Root for the SQLite db, artefact files and logs. */
@@ -18,6 +19,8 @@ export interface Config {
     fallback: ModelRoute
     /** Cheap route for facilitator / summaries / classification. */
     utility: ModelRoute
+    /** Ordered small → large. Personas are staffed on a tier; promotion/demotion moves along this list. */
+    tiers: ModelTier[]
   }
   embeddings: { provider: 'openai-compatible' | 'lexical'; baseURL?: string; apiKeyEnv?: string; model?: string }
   budget: { defaultRunCapUsd: number; globalCapUsd?: number }
@@ -43,6 +46,7 @@ export const Config: z<Config> = z.object({
     primary: route,
     fallback: route,
     utility: route,
+    tiers: z.array(z.object({ name: z.string().required(), provider: z.string().required(), model: z.string().required(), description: z.string() })).default([]),
   }).default({} as never),
   embeddings: z.object({
     provider: z.union(['openai-compatible', 'lexical']).default('lexical'),
@@ -57,11 +61,12 @@ export const Config: z<Config> = z.object({
   workspaceDir: z.string().default(''),
 })
 
-export interface ResolvedModels { primary: ModelRoute; fallback?: ModelRoute; utility?: ModelRoute }
+export interface ResolvedModels { primary: ModelRoute; fallback?: ModelRoute; utility?: ModelRoute; tiers: ModelTier[] }
 
 /** Drop empty routes; the primary route is mandatory. */
 export function resolveModels(models: Config['models']): ResolvedModels {
   const has = (r: ModelRoute | undefined): r is ModelRoute => Boolean(r && r.provider && r.model)
   if (!has(models.primary)) throw new Error('companai config: models.primary.provider and models.primary.model are required')
-  return { primary: models.primary, ...(has(models.fallback) ? { fallback: models.fallback } : {}), ...(has(models.utility) ? { utility: models.utility } : {}) }
+  const tiers = models.tiers.length ? models.tiers : [{ name: 'default', provider: models.primary.provider, model: models.primary.model }]
+  return { primary: models.primary, ...(has(models.fallback) ? { fallback: models.fallback } : {}), ...(has(models.utility) ? { utility: models.utility } : {}), tiers }
 }
