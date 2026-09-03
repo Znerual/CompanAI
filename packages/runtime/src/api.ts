@@ -74,7 +74,8 @@ export class CompanaiApi {
     o('personas.promote', p => core.specialists.promote(s(p.knowledge_id, 'knowledge_id'), opt(p.actor) ?? 'management'))
     o('meetings.list', p => meetings.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }))
     o('meetings.get', p => ({ meeting: meetings.meeting(s(p.id, 'id')), turns: meetings.turns(s(p.id, 'id')), deltas: meetings.deltas(s(p.id, 'id')), artefacts: core.store.artefacts.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at ASC' }).map(a => ({ ...a, content: a.content.slice(0, 20000) })), jobs: core.store.jobs.list({}, { orderBy: 'created_at DESC', limit: 100 }).filter(j => j.ref.meeting_id === s(p.id, 'id')) }))
-    o('meetings.schedule', p => meetings.schedule({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(p.settings ? { settings: p.settings as never } : {}), ...(p.prepare === false ? { prepare: false } : {}) }))
+    o('meetings.meet_now', p => meetings.meetNow({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}) }))
+    o('meetings.schedule', p => meetings.schedule({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}), ...(num(p.scheduled_at) !== undefined ? { scheduled_at: num(p.scheduled_at)! } : {}), ...(p.settings ? { settings: p.settings as never } : {}), ...(p.prepare === false ? { prepare: false } : {}) }))
     o('meetings.prepare', p => { const { job } = meetings.prepare(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
     o('meetings.start', p => meetings.start(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
@@ -88,6 +89,22 @@ export class CompanaiApi {
     o('jobs.get', p => core.store.jobs.require(s(p.id, 'id')))
     o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500 }))
     o('audit.verify', () => core.store.audit.verify())
+    // -- console composites ------------------------------------------------------------------
+    o('inbox.list', () => inbox(core, engine, decisions, meetings))
+    o('timeline.list', p => timeline(core, num(p.from), num(p.to)))
+    o('projects.overview', p => {
+      const id = s(p.id, 'id')
+      const runs = engine.listRuns({ project_id: id })
+      return { project: core.store.projects.get(id) ?? { id, display_name: id }, runs, personas: core.specialists.listInstances({ project_id: id }), meetings: meetings.list().filter(m => m.project_id === id), pending: decisions.pending().filter(pp => runs.some(r => r.id === pp.run_id)), artefacts: core.store.artefacts.list({ project_id: id }, { orderBy: 'created_at DESC', limit: 50 }).map(a => ({ id: a.id, title: a.title, kind: a.kind, stage_id: a.stage_id, run_id: a.run_id, created_by: a.created_by, created_at: a.created_at })), spent_usd: runs.reduce((acc, r) => acc + core.runSpend(r.id), 0) }
+    })
+    o('personas.activity', p => {
+      const id = s(p.id, 'id')
+      const artefacts = core.store.artefacts.list({ created_by: id }, { orderBy: 'created_at DESC', limit: 50 })
+      const steps = core.store.stepRuns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(st => st.actor === id).slice(0, 50)
+      const votes = core.store.proposals.list({}, { orderBy: 'created_at DESC', limit: 200 }).flatMap(pp => (pp.jury?.votes ?? []).filter(v => v.instance_id === id).map(v => ({ proposal_id: pp.id, stage_id: pp.stage_id, vote: v.vote, rationale: v.rationale, created_at: pp.jury!.ran_at })))
+      const turns = core.store.turns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(t => t.speaker === id).slice(0, 50)
+      return { persona: core.store.personas.require(id), artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps, votes, turns, spent_usd: core.store.ledger.list({}, 100000).filter(l => l.actor === id).reduce((acc, l) => acc + l.cost_usd, 0) }
+    })
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
     o('budget.ledger', p => core.store.ledger.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}) }, num(p.limit) ?? 500))
   }
@@ -112,6 +129,8 @@ export class CompanaiApi {
     if (!fn) return json(res, 404, { ok: false, error: { code: 'UNKNOWN_OP', message: `unknown op ${op}`, ops: [...this.ops.keys()] } })
     try {
       const params: Params = req.method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams.entries())
+      // Every mutating console action is audited as a user action (in addition to the domain events it causes).
+      if (!READ_OPS.test(op)) this.core.record('user/action', typeof params.actor === 'string' ? params.actor : typeof params.decided_by === 'string' ? params.decided_by : 'human', { op, params: truncateParams(params) }, refOf(params))
       const value = await fn(params)
       return json(res, 200, { ok: true, value: value ?? null })
     } catch (error) {
@@ -153,6 +172,61 @@ export class CompanaiApi {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' })
     res.end(readFileSync(index, 'utf8').replace(/<head(?:\s[^>]*)?>/i, open => `${open}<base href="/companai/">`))
   }
+}
+
+const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.list|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|meetings\.(list|get|turns)|proposals\.(pending|get|list)|processes\.(list|get|versions)|runs\.(list|get)|deltas\.list)/
+
+function truncateParams(p: Params): Params {
+  return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
+}
+function refOf(p: Params): { kind: string; id: string } | undefined {
+  for (const [k, kind] of [['run_id', 'run'], ['linked_run_id', 'run'], ['proposal_id', 'proposal'], ['meeting_id', 'meeting'], ['id', 'object']] as const) {
+    const v = p[k]
+    if (typeof v === 'string' && v) return { kind: kind === 'object' ? (v.startsWith('run_') ? 'run' : v.startsWith('prop_') ? 'proposal' : v.startsWith('mtg_') ? 'meeting' : 'object') : kind, id: v }
+  }
+  return undefined
+}
+
+/** Tasks that need the human: derived from live state, never stored. */
+function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
+  const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number }[] = []
+  for (const p of decisions.pending()) {
+    const run = core.store.runs.get(p.run_id)
+    items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id}${p.jury ? ` · jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : ' · jury not run'}`, ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1, ...(run?.project_id ? { project_id: run.project_id } : {}) })
+  }
+  for (const r of engine.listRuns()) {
+    if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Resume or stop ${r.process_id}` : `Steer ${r.process_id} (${r.current_stage_id})`, detail: r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.count({ run_id: r.id, stage_id: r.current_stage_id }) > 0) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    const oq = (r.run_context.open_questions as string[] | undefined) ?? []
+    if (oq.length && r.state !== 'completed') items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} from the agents on ${r.process_id}`, detail: oq[oq.length - 1]!, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
+  }
+  for (const m of meetings.list()) {
+    if (m.status === 'ready') items.push({ id: `start:${m.id}`, kind: 'meeting', title: `Start the meeting “${m.title}”`, detail: `${m.participants.map(p => p.display_name).join(', ')} prepared briefs`, ref_kind: 'meeting', ref_id: m.id, created_at: m.updated_at, priority: 2, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.scheduled_at ? { due_at: m.scheduled_at } : {}) })
+    else if (m.status === 'live') { const last = meetings.turns(m.id).slice(-1)[0]; if (last && last.kind !== 'user') items.push({ id: `reply:${m.id}`, kind: 'meeting', title: `Your turn in “${m.title}”`, detail: `${m.participants.find(p => p.actor === last.speaker)?.display_name ?? last.speaker}: ${last.text.slice(0, 140)}`, ref_kind: 'meeting', ref_id: m.id, created_at: last.created_at, priority: 1, ...(m.project_id ? { project_id: m.project_id } : {}) }) }
+    else if (m.status === 'scheduled' && m.scheduled_at && m.scheduled_at < Date.now() + 3600_000) items.push({ id: `upcoming:${m.id}`, kind: 'meeting', title: `Upcoming: “${m.title}”`, detail: new Date(m.scheduled_at).toLocaleString(), ref_kind: 'meeting', ref_id: m.id, created_at: m.created_at, due_at: m.scheduled_at, priority: 3, ...(m.project_id ? { project_id: m.project_id } : {}) })
+  }
+  for (const d of core.store.deltas.list({ status: 'proposed' }, { orderBy: 'created_at DESC', limit: 50 })) {
+    if (d.kind === 'guideline' || d.kind === 'adaptation') items.push({ id: `delta:${d.id}`, kind: 'delta', title: `Accept or reject a proposed ${d.kind}`, detail: d.content.slice(0, 160), ref_kind: 'meeting', ref_id: d.meeting_id, created_at: d.created_at, priority: 4 })
+  }
+  for (const j of core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 10 })) items.push({ id: `job:${j.id}`, kind: 'error', title: `Failed: ${j.title}`, detail: j.error ?? '', ref_kind: (j.ref.run_id ? 'run' : j.ref.meeting_id ? 'meeting' : 'job'), ref_id: String(j.ref.run_id ?? j.ref.meeting_id ?? j.id), created_at: j.updated_at, priority: 4 })
+  return items.sort((a, b) => a.priority - b.priority || (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.created_at - a.created_at)
+}
+
+/** Calendar data: one lane per run (coloured by project in the UI), gate points, meeting points. */
+function timeline(core: Companai, from?: number, to?: number) {
+  const lo = from ?? Date.now() - 14 * 86400_000
+  const hi = to ?? Date.now() + 14 * 86400_000
+  const runs = core.store.runs.list({}, { orderBy: 'created_at ASC' }).filter(r => r.created_at <= hi && (r.state !== 'completed' || r.updated_at >= lo))
+  const proposals = core.store.proposals.list({}, { orderBy: 'created_at ASC', limit: 2000 })
+  const stageRuns = core.store.stageRuns.list({}, { orderBy: 'created_at ASC', limit: 5000 })
+  const lanes = runs.map(r => ({
+    run_id: r.id, process_id: r.process_id, project_id: r.project_id ?? null, state: r.state, start: r.created_at, end: r.state === 'completed' || r.state === 'aborted' ? r.updated_at : null, current_stage_id: r.current_stage_id ?? null,
+    stages: stageRuns.filter(sr => sr.run_id === r.id).map(sr => ({ stage_id: sr.stage_id, start: sr.started_at, end: sr.ended_at ?? null, state: sr.state })),
+    gates: proposals.filter(p => p.run_id === r.id).map(p => ({ proposal_id: p.id, stage_id: p.stage_id, gate_type: p.gate_type, at: p.created_at, deadline_at: p.deadline_at, status: p.status, decided_at: p.status === 'pending' ? null : p.updated_at })),
+  }))
+  const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' }).filter(m => (m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi)
+    .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null }))
+  return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {

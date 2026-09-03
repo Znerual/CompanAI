@@ -102,7 +102,7 @@ export function registerCompanaiTools(ctx: Context, core: Companai, engine: Proc
     name: 'companai_meeting',
     description: 'Meetings with specialists. action=schedule (agenda, participants comma list of roles/persona ids, run_id?) | start (meeting_id) | say (meeting_id, text: speak as the human; replies stream in) | transcript (meeting_id) | close (meeting_id) — produces minutes + guideline deltas.',
     parameters: {
-      action: { type: 'string', enum: ['schedule', 'start', 'say', 'transcript', 'close', 'list'], required: true },
+      action: { type: 'string', enum: ['schedule', 'meet_now', 'start', 'say', 'transcript', 'close', 'list'], required: true },
       meeting_id: { type: 'string' }, agenda: { type: 'string' }, participants: { type: 'string' }, run_id: { type: 'string' }, text: { type: 'string' },
     },
     output: text,
@@ -113,6 +113,7 @@ export function registerCompanaiTools(ctx: Context, core: Companai, engine: Proc
           const { meeting, job } = meetings.schedule({ agenda_md: args.agenda ?? 'Untitled', participants: (args.participants ?? 'management').split(','), created_by: 'human:chat', ...(args.run_id ? { linked_run_id: args.run_id } : {}) })
           return `Scheduled ${meeting.id} "${meeting.title}" (${meeting.template}); participants ${meeting.participants.map(p => p.actor).join(', ')}. Briefs are being prepared${job ? ` (job ${job.id})` : ''}; then companai_meeting start.`
         }
+        case 'meet_now': { const { meeting } = await meetings.meetNow({ agenda_md: args.agenda ?? 'Untitled', participants: (args.participants ?? 'management').split(','), created_by: 'human:chat', ...(args.run_id ? { linked_run_id: args.run_id } : {}) }); return `Meeting ${meeting.id} is live now; briefs are being prepared in the background. Use companai_meeting say.` }
         case 'start': { const m = await meetings.start(args.meeting_id!, 'human:chat'); return `Meeting ${m.id} is live with ${m.participants.map(p => `@${p.display_name}`).join(', ')}.` }
         case 'say': {
           const { done } = meetings.say(args.meeting_id!, args.text ?? '', 'human')

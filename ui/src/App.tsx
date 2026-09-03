@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { call, subscribe, type CompanaiEvent } from './api.ts'
-import { RunsView } from './RunsView.tsx'
-import { GatesView } from './GatesView.tsx'
-import { MeetingsView } from './MeetingsView.tsx'
-import { PersonasView } from './PersonasView.tsx'
-import { AuditView } from './AuditView.tsx'
+import { Inbox } from './Inbox.tsx'
+import { Calendar } from './Calendar.tsx'
+import { Ops } from './Ops.tsx'
 
-export type Tab = 'runs' | 'gates' | 'meetings' | 'personas' | 'audit'
-const TABS: { id: Tab; label: string }[] = [{ id: 'runs', label: 'Processes' }, { id: 'gates', label: 'Decisions' }, { id: 'meetings', label: 'Meetings' }, { id: 'personas', label: 'People' }, { id: 'audit', label: 'Audit' }]
-
-function parseHash(): { tab: Tab; id?: string } {
-  const [tab, id] = location.hash.replace(/^#\/?/, '').split('/')
-  return { tab: (TABS.some(t => t.id === tab) ? tab : 'runs') as Tab, ...(id ? { id } : {}) }
-}
-
+export type Route = { path: string[]; query: Record<string, string> }
 export type EventSink = (handler: (e: CompanaiEvent) => void) => () => void
+
+function parseHash(): Route {
+  const raw = location.hash.replace(/^#\/?/, '')
+  const [p, q] = raw.split('?')
+  return { path: (p ?? '').split('/').filter(Boolean), query: Object.fromEntries(new URLSearchParams(q ?? '').entries()) }
+}
+export function go(path: string, query: Record<string, string | undefined> = {}): void {
+  const qs = Object.entries(query).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&')
+  location.hash = `#/${path}${qs ? `?${qs}` : ''}`
+}
 
 export function App() {
   const [route, setRoute] = useState(parseHash())
@@ -22,41 +23,34 @@ export function App() {
   const [state, setState] = useState<Record<string, unknown> | null>(null)
   const [tick, setTick] = useState(0)
   const handlers = useRef(new Set<(e: CompanaiEvent) => void>())
-
-  useEffect(() => {
-    const onHash = () => setRoute(parseHash())
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
-  }, [])
-
-  useEffect(() => subscribe(e => {
-    for (const h of handlers.current) h(e)
-    if (!e.ephemeral && !e.replay) setTick(t => t + 1)
-  }, setConnected), [])
-
+  useEffect(() => { const f = () => setRoute(parseHash()); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
+  useEffect(() => subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral && !e.replay) setTick(t => t + 1) }, setConnected), [])
   useEffect(() => { call<Record<string, unknown>>('state').then(setState).catch(() => setState(null)) }, [tick])
-
-  const onEvent: EventSink = useCallback(handler => { handlers.current.add(handler); return () => { handlers.current.delete(handler) } }, [])
-  const navigate = useCallback((tab: Tab, id?: string) => { location.hash = `#/${tab}${id ? `/${id}` : ''}` }, [])
-
-  const view = route.tab === 'runs' ? <RunsView selectedId={route.id} navigate={navigate} tick={tick} onEvent={onEvent} />
-    : route.tab === 'gates' ? <GatesView selectedId={route.id} navigate={navigate} tick={tick} onEvent={onEvent} />
-    : route.tab === 'meetings' ? <MeetingsView selectedId={route.id} navigate={navigate} tick={tick} onEvent={onEvent} />
-    : route.tab === 'personas' ? <PersonasView tick={tick} />
-    : <AuditView tick={tick} onEvent={onEvent} />
-
+  const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
+  const top = route.path[0] ?? ''
+  const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
-    <div className="app">
-      <nav className="nav">
-        <h1>CompanAI<small>process governance</small></h1>
-        {TABS.map(t => <a key={t.id} href={`#/${t.id}`} className={route.tab === t.id ? 'active' : ''}>{t.label}{t.id === 'gates' && state && Number(state.pending_proposals) > 0 ? <span className="state pending">{String(state.pending_proposals)}</span> : null}</a>)}
-        <div className="status">
-          <div><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'Live updates on' : 'Reconnecting'}</div>
-          {state ? <div>Spent ${Number(state.spent_usd ?? 0).toFixed(2)}<br />{String(state.live_agents)} agents active<br />{(state.models as { primary: { provider: string; model: string } }).primary.provider} / {(state.models as { primary: { model: string } }).primary.model}</div> : null}
-          <div style={{ marginTop: 8 }}><a href="/" style={{ padding: 0 }}>Harness chat</a></div>
+    <div className="shell">
+      <header className="topbar">
+        <span className="brand">CompanAI</span>
+        <a href="#/" className={top === '' || top === 'projects' ? 'active' : ''}>Projects</a>
+        <a href="#/people" className={top === 'people' || top === 'persona' ? 'active' : ''}>People</a>
+        <a href="#/meetings" className={top === 'meetings' || top === 'meeting' ? 'active' : ''}>Meetings</a>
+        <a href="#/audit" className={top === 'audit' ? 'active' : ''}>Audit</a>
+        <div className="right">
+          <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
+          {state ? <span>spent ${Number(state.spent_usd ?? 0).toFixed(2)}</span> : null}
+          {models ? <span>{models.primary.provider} / {models.primary.model}</span> : null}
+          <a href="/">Harness chat</a>
         </div>
-      </nav>
-      <main className="main">{view}</main>
+      </header>
+      <div className="halves">
+        <section className="left">
+          <Inbox tick={tick} />
+          <div className="ops"><Ops route={route} tick={tick} onEvent={onEvent} /></div>
+        </section>
+        <section className="right"><Calendar tick={tick} route={route} /></section>
+      </div>
     </div>
   )
 }
@@ -81,8 +75,14 @@ export function State({ v }: { v: string }) { return <span className={`state ${v
 export function useAction(): { run: (fn: () => Promise<unknown>, after?: () => void) => Promise<void>; busy: boolean; error: string; clear: () => void } {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  return {
-    busy, error, clear: () => setError(''),
-    run: async (fn, after) => { setBusy(true); setError(''); try { await fn(); after?.() } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) } },
-  }
+  return { busy, error, clear: () => setError(''), run: async (fn, after) => { setBusy(true); setError(''); try { await fn(); after?.() } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setBusy(false) } } }
+}
+
+/** Stable colour per project id. */
+export function projectColor(id: string | null | undefined): string {
+  if (!id) return '#8a919c'
+  const palette = ['#2c5282', '#2f7d4f', '#8a4fbf', '#b7791f', '#c2410c', '#0e7490', '#9d174d', '#4d7c0f']
+  let h = 0
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0
+  return palette[h % palette.length]!
 }

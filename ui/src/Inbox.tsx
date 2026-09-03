@@ -1,0 +1,43 @@
+import { call } from './api.ts'
+import { go, useAsync } from './App.tsx'
+
+type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number }
+
+export function Inbox({ tick }: { tick: number }) {
+  const q = useAsync(() => call<Task[]>('inbox.list'), [tick])
+  const items = q.data ?? []
+  const open = (t: Task) => {
+    if (t.ref_kind === 'proposal') go(`proposal/${t.ref_id}`)
+    else if (t.ref_kind === 'run') go(`run/${t.ref_id}`)
+    else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
+    else go('audit')
+  }
+  return (
+    <div className="inbox">
+      <h2>Inbox <span className="count">{items.length ? `${items.length} item${items.length === 1 ? '' : 's'} need you` : 'nothing needs you right now'}</span></h2>
+      {items.slice(0, 12).map(t => (
+        <div key={t.id} className="task" onClick={() => open(t)}>
+          <span className={`pri p${t.priority}`} title={`priority ${t.priority}`} />
+          <div><div className="t">{t.title}</div><div className="d">{t.detail}</div></div>
+          <div className="when">{t.due_at ? due(t.due_at) : ago(t.created_at)}</div>
+        </div>
+      ))}
+      {items.length > 12 ? <div className="faint small" style={{ paddingTop: 6 }}>{items.length - 12} more in the project views</div> : null}
+    </div>
+  )
+}
+
+export function ago(ts: number): string {
+  const s = Math.max(0, (Date.now() - ts) / 1000)
+  if (s < 60) return 'just now'
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`
+  return `${Math.floor(s / 86400)} d ago`
+}
+export function due(ts: number): string {
+  const s = (ts - Date.now()) / 1000
+  if (s < 0) return 'overdue'
+  if (s < 3600) return `due in ${Math.ceil(s / 60)} min`
+  if (s < 86400) return `due in ${Math.ceil(s / 3600)} h`
+  return `due ${new Date(ts).toLocaleDateString()}`
+}

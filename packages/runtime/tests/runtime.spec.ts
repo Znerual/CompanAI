@@ -188,3 +188,21 @@ async function waitJob(services: ReturnType<typeof makeServices>['services'], id
   }
   throw new Error('job did not finish')
 }
+
+describe('meet now', () => {
+  it('starts live immediately and injects briefs prepared in the background', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({ speakers: ['scientific:qwen-eval:default'] }), text: () => 'Next?' })
+    const { meetings, core } = services
+    const injected: string[] = []
+    core.createPersistentAgent = (async (spec) => ({ sessionId: `ses_${spec.label}`, agent: {} as never, route: spec.route, async send() { return { sessionId: 's', text: 'Yes.', usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls: [], retries: 0, turnEnd: 'completed', route: spec.route, startSeq: 0, endSeq: 1 } }, inject(t: string) { injected.push(t) }, cancel() {}, async dispose() {} })) as never
+    const { meeting, job } = await meetings.meetNow({ agenda_md: 'Plan a new project for document QA', participants: ['scientific', 'budget'], project_id: 'qwen-eval', purpose: 'new_project' })
+    expect(meeting.status).toBe('live')
+    expect(meeting.purpose).toBe('new_project')
+    for (let i = 0; i < 200 && core.store.jobs.require(job.id).status === 'running' || core.store.jobs.require(job.id).status === 'queued'; i++) await new Promise(r => setTimeout(r, 20))
+    expect(core.store.jobs.require(job.id).status).toBe('done')
+    expect(meetings.meeting(meeting.id).status).toBe('live')
+    expect(meetings.turns(meeting.id).filter(t => t.kind === 'worker').length).toBe(2)
+    expect(injected.some(t => t.startsWith('[brief from'))).toBe(true)
+    expect(meetings.meeting(meeting.id).deck_artefact_id).toBeDefined()
+  })
+})

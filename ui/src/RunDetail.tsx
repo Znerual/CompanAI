@@ -1,0 +1,96 @@
+import { useEffect, useState } from 'react'
+import { call, fmtUsd, short } from './api.ts'
+import { State, go, useAction, useAsync, type EventSink } from './App.tsx'
+import { ArtefactBody, Markdown } from './Markdown.tsx'
+import { StageGraph, type Selection } from './StageGraph.tsx'
+import { GateDetail } from './GateDetail.tsx'
+
+type Any = Record<string, any>
+
+/** One run: graph first, then only the selected stage or gate — everything else behind a click. */
+export function RunDetail({ id, tick, onEvent, gateStage }: { id: string; tick: number; onEvent: EventSink; gateStage?: string }) {
+  const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
+  const [live, setLive] = useState<string[]>([])
+  const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : null)
+  const [steer, setSteer] = useState('')
+  const act = useAction()
+  useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : null) }, [id, gateStage])
+  useEffect(() => onEvent(e => {
+    if (e.ref_id !== id) return
+    if (e.type === 'process/step-delta') setLive(l => appendDelta(l, e.actor, String(e.payload.delta)))
+    else if (e.type === 'process/step-started') setLive(l => [...l, `${e.actor} started ${e.payload.step_id}`])
+    else if (e.type === 'agent/retry' || e.type === 'agent/error') setLive(l => [...l, `${e.type}: ${String(e.payload.detail)}`])
+    else if (!e.ephemeral) setLive(l => [...l, e.type])
+  }), [id, onEvent])
+  if (d.error) return <div className="error">{d.error}</div>
+  if (!d.data) return <div className="muted">Loading…</div>
+  const { run, process, stage, management_card, requirements, stage_runs, step_runs, artefacts, proposals, budget, jobs } = d.data
+  const selection: Selection = sel ?? (run.state === 'waiting_gate' && run.current_stage_id ? { kind: 'gate', id: run.current_stage_id } : { kind: 'stage', id: run.current_stage_id ?? process.stages[process.stages.length - 1].id })
+  const selStage: Any = process.stages.find((s: Any) => s.id === selection.id)
+  const selProposal = [...proposals].reverse().find((p: Any) => p.stage_id === selection.id)
+  const activeJob = jobs.find((j: Any) => j.status === 'running' || j.status === 'queued')
+  const pct = Math.min(100, (budget.spent_usd / (budget.cap_usd || 1)) * 100)
+  const refresh = () => d.reload()
+  const stageArtefacts = artefacts.filter((a: Any) => a.stage_id === selection.id)
+  const stageStepRuns = step_runs.filter((s: Any) => stage_runs.some((sr: Any) => sr.id === s.stage_run_id && sr.stage_id === selection.id))
+  const isCurrent = selection.id === run.current_stage_id
+  const summary = isCurrent ? (run.state === 'waiting_gate' ? 'Waiting for the gate decision.' : run.state === 'executing' ? 'Specialist agents are working on this stage.' : run.state === 'running' ? (stageArtefacts.length ? 'Artefacts are ready; propose the gate when satisfied.' : 'Ready to execute.') : run.last_error ?? run.state) : run.completed_stages.includes(selection.id) ? 'Completed.' : 'Not started yet.'
+  return (
+    <div>
+      <div className="header" style={{ marginBottom: 6 }}>
+        <div><div className="title">{process.display_name}</div><div className="meta">{run.run_context.topic ? `“${String(run.run_context.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'}</div></div>
+        <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></div>
+      </div>
+      <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
+      {run.last_error ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
+      <div className="toolbar" style={{ margin: '4px 0 10px' }}>
+        <button className="primary" disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>{activeJob ? 'Agents working…' : 'Execute stage'}</button>
+        <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose gate</button>
+        <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
+        <button disabled={act.busy || !['interrupted', 'failed', 'blocked_budget'].includes(run.state)} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>Resume</button>
+        {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
+        <button className="quiet" onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
+        <input style={{ flex: 1, minWidth: 200 }} placeholder="Steer the agents (Enter to send)" value={steer} onChange={e => setSteer(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && steer) act.run(() => call('runs.steer', { id, instruction: steer }), () => { setSteer(''); refresh() }) }} />
+      </div>
+      {act.error ? <div className="error">{act.error}</div> : null}
+      {activeJob || live.length ? <details className="disclosure" open={Boolean(activeJob)}><summary>{activeJob ? 'Agents working — live activity' : 'Activity log'}</summary><div className="log">{live.slice(-80).map((l, i) => <div key={i}>{l}</div>)}</div></details> : null}
+
+      {selection.kind === 'gate' ? (selProposal ? <><h2 style={{ margin: '14px 0 4px' }}>Gate after {selStage.display_name}</h2><GateDetail proposal={selProposal} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
+        <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>
+        <p className="muted">{selStage.metadata.description} <span className="faint">— {summary}</span></p>
+        <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
+        <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
+        <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts artefacts={stageArtefacts} /></div></details>
+        <details className="disclosure"><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} /></div></details>
+        {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} runId={id} onTick={refresh} /></div></details> : null}
+        {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
+        {(run.run_context.open_questions as string[] | undefined)?.length ? <details className="disclosure"><summary>Questions from the agents ({(run.run_context.open_questions as string[]).length})</summary><div><ul className="small" style={{ paddingLeft: 18 }}>{(run.run_context.open_questions as string[]).map((q, i) => <li key={i}>{q}</li>)}</ul></div></details> : null}
+        {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
+        <details className="disclosure"><summary>Decisions on this run ({d.data.decisions.length})</summary><div className="small">{d.data.decisions.map((x: Any) => <div key={x.id} style={{ padding: '4px 0' }}><State v={x.outcome} /> {x.stage_id} by {x.decided_by}: {x.reason} <span className="mono faint">{x.hash.slice(0, 10)}</span></div>)}</div></details>
+      </>}
+    </div>
+  )
+}
+
+function cardFallback(stage: Any): string {
+  const md = stage.metadata
+  return [`# ${stage.display_name}`, '', md.description, md.purpose ? `\n**Purpose:** ${md.purpose}` : '', md.comments ? `\n> ${md.comments}` : '', md.key_questions.length ? `\n**Key questions**\n${md.key_questions.map((q: string, i: number) => `${i + 1}. ${q}`).join('\n')}` : '', md.expected_artefacts.length ? `\n**Expected artefacts:** ${md.expected_artefacts.join(', ')}` : ''].join('\n')
+}
+function appendDelta(log: string[], actor: string, delta: string): string[] {
+  const last = log[log.length - 1]; const prefix = `${actor}: `
+  if (last && last.startsWith(prefix) && last.length < 600) return [...log.slice(0, -1), last + delta]
+  return [...log, prefix + delta]
+}
+export function Artefacts({ artefacts }: { artefacts: Any[] }) {
+  const [open, setOpen] = useState<string>('')
+  if (!artefacts.length) return <div className="muted small">None yet — executing the stage makes the agents publish here.</div>
+  return <div>{artefacts.map(a => <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}><summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</span></span></summary><div><ArtefactBody kind={a.kind} content={a.content} /><div className="faint mono" style={{ marginTop: 6 }}>{a.id} · hash {a.content_hash}</div></div></details>)}</div>
+}
+function Steps({ stepRuns }: { stepRuns: Any[] }) {
+  if (!stepRuns.length) return <div className="muted small">This stage has not been executed yet.</div>
+  return <table><tbody>{[...stepRuns].reverse().map(s => <tr key={s.id}><td style={{ width: 130 }}>{s.step_id}<br /><State v={s.state} /></td><td style={{ width: 200 }} className="muted">{s.actor}<br />{s.agent_session_id ? <a href={`/?session=${s.agent_session_id}`} target="_blank" rel="noreferrer">session {short(s.agent_session_id)}</a> : null}<br />{fmtUsd(s.cost_usd)}</td><td>{s.error ? <div className="error">{s.error}</div> : null}<div className="wrap">{s.summary}</div></td></tr>)}</tbody></table>
+}
+function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
+  const act = useAction()
+  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'failed' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.abort_on_match ? ', aborts on match' : ''}) {r.evidence}</span>{['checklist', 'manual', 'web_search'].includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>Mark done</button> : null}</div>)}</div>
+}

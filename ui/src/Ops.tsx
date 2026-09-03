@@ -1,0 +1,284 @@
+import { useEffect, useRef, useState } from 'react'
+import { call, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
+import { State, go, projectColor, useAction, useAsync, type EventSink, type Route } from './App.tsx'
+import { ArtefactBody } from './Markdown.tsx'
+import { RunDetail } from './RunDetail.tsx'
+import { GateDetail } from './GateDetail.tsx'
+import { ago } from './Inbox.tsx'
+
+type Any = Record<string, any>
+interface P { route: Route; tick: number; onEvent: EventSink }
+
+/** Operational panel: one level at a time, breadcrumbs to go back up. */
+export function Ops({ route, tick, onEvent }: P) {
+  const [top, id, sub, subId] = route.path
+  if (!top || top === 'projects') return <Projects tick={tick} />
+  if (top === 'people') return <People tick={tick} />
+  if (top === 'meetings') return <Meetings tick={tick} />
+  if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
+  if (top === 'project' && id) return <Project id={id} tick={tick} />
+  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} /></>
+  if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
+  if (top === 'persona' && id) return <Persona id={id} tick={tick} />
+  if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
+  if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
+  return <div className="empty">Nothing here. <a href="#/">Back to projects</a></div>
+}
+
+function Crumbs({ runId, tick, extra }: { runId?: string; tick: number; extra?: { label: string }[] }) {
+  const run = useAsync(() => runId ? call<Any>('runs.get', { id: runId }) : Promise.resolve(undefined), [runId, tick])
+  const r = run.data?.run
+  return <div className="crumbs"><span><a href="#/">Projects</a></span>{r?.project_id ? <span><a href={`#/project/${r.project_id}`}>{r.project_id}</a></span> : null}{r ? <span><a href={`#/run/${r.id}`}>{run.data?.process.display_name}</a></span> : null}{extra?.map((e, i) => <span key={i}>{e.label}</span>)}</div>
+}
+
+// ---- home: projects -------------------------------------------------------------------
+function Projects({ tick }: { tick: number }) {
+  const projects = useAsync(() => call<Any[]>('projects.list'), [tick])
+  const runs = useAsync(() => call<Any[]>('runs.list'), [tick])
+  const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
+  const [filter, setFilter] = useState('')
+  const [showNew, setShowNew] = useState(false)
+  const all = runs.data ?? []
+  const orphanRuns = all.filter(r => !r.project_id)
+  const list = (projects.data ?? []).filter(p => !filter || p.id.includes(filter) || p.display_name.toLowerCase().includes(filter.toLowerCase()))
+  return <div>
+    <div className="row between"><h2>Projects</h2><div className="row"><button onClick={() => go('meeting/new', { purpose: 'new_project' })}>Plan a new project in a meeting</button><button className="primary" onClick={() => setShowNew(s => !s)}>{showNew ? 'Cancel' : 'Start a run'}</button></div></div>
+    {showNew && processes.data ? <StartRun processes={processes.data} projects={projects.data ?? []} onDone={id => { setShowNew(false); go(`run/${id}`) }} /> : null}
+    <div className="filter"><input placeholder="Filter projects" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+    <div className="rows">
+      {list.map(p => { const pr = all.filter(r => r.project_id === p.id); const active = pr.filter(r => !['completed', 'aborted'].includes(r.state)); return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}</div><div className="d">{active.length} active run{active.length === 1 ? '' : 's'} · {pr.length} total{p.description ? ` · ${p.description}` : ''}</div></div><div className="small muted">{active.map(r => r.current_stage_id).filter(Boolean).slice(0, 2).join(', ')}</div></div> })}
+      {orphanRuns.length ? <div className="rowitem" onClick={() => go('project/-')}><div><div className="t"><span className="swatch" style={{ background: projectColor(null) }} />Runs without a project</div><div className="d">{orphanRuns.length} run{orphanRuns.length === 1 ? '' : 's'}</div></div></div> : null}
+      {list.length === 0 && !orphanRuns.length ? <div className="empty">No projects yet. Start a run with a project name, or plan one in a meeting.</div> : null}
+    </div>
+    <details className="disclosure" style={{ marginTop: 16 }}><summary>Process definitions ({processes.data?.length ?? 0})</summary><div>{(processes.data ?? []).map(p => <div key={p.id} className="small" style={{ marginBottom: 6 }}><b>{p.display_name}</b> <span className="faint">{p.id} v{p.version}</span><div className="muted">{p.stages.map((s: Any) => s.display_name).join(' → ')}</div><button className="quiet" onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes to this process</button></div>)}</div></details>
+  </div>
+}
+
+function StartRun({ processes, projects, onDone }: { processes: Any[]; projects: Any[]; onDone: (id: string) => void }) {
+  const [pid, setPid] = useState(processes[0]?.id ?? '')
+  const [brief, setBrief] = useState('')
+  const [project, setProject] = useState(projects[0]?.id ?? '')
+  const [cap, setCap] = useState('10')
+  const act = useAction()
+  return <div className="form" style={{ margin: '10px 0 16px' }}>
+    <label>Process<select value={pid} onChange={e => setPid(e.target.value)}>{processes.map(p => <option key={p.id} value={p.id}>{p.display_name}</option>)}</select></label>
+    <label>Brief — what should the specialists work on?<textarea value={brief} onChange={e => setBrief(e.target.value)} /></label>
+    <div className="row"><label style={{ flex: 1 }}>Project<input list="projects" value={project} onChange={e => setProject(e.target.value)} placeholder="new or existing project id" /><datalist id="projects">{projects.map(p => <option key={p.id} value={p.id} />)}</datalist></label><label style={{ width: 120 }}>Budget cap (USD)<input value={cap} onChange={e => setCap(e.target.value)} /></label></div>
+    <div className="row"><button className="primary" disabled={act.busy || !pid} onClick={() => act.run(async () => { const r = await call<Any>('runs.create', { process_id: pid, brief, ...(project ? { project_id: project.trim().toLowerCase().replace(/\s+/g, '-') } : {}), budget_cap_usd: Number(cap) || 10 }); onDone(r.id) })}>Start run</button>{act.error ? <span className="error">{act.error}</span> : null}</div>
+  </div>
+}
+
+function Project({ id, tick }: { id: string; tick: number }) {
+  const isOrphans = id === '-'
+  const q = useAsync(() => isOrphans ? call<Any[]>('runs.list').then(rs => ({ project: { id: '-', display_name: 'Runs without a project' }, runs: rs.filter((r: Any) => !r.project_id), personas: [], meetings: [], pending: [], artefacts: [], spent_usd: 0 })) : call<Any>('projects.overview', { id }), [id, tick])
+  const d = q.data
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!d) return <div className="muted">Loading…</div>
+  const active = d.runs.filter((r: Any) => !['completed', 'aborted'].includes(r.state))
+  const past = d.runs.filter((r: Any) => ['completed', 'aborted'].includes(r.state))
+  return <div>
+    <div className="crumbs"><span><a href="#/">Projects</a></span><span>{d.project.display_name}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title"><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}</div><div className="meta">{d.project.description ?? ''}{d.runs.length} run{d.runs.length === 1 ? '' : 's'} · {d.personas.length} personas · spent {fmtUsd(d.spent_usd)}</div></div><div className="toolbar"><button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></div></div>
+    {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}
+    <h3>Active runs</h3>
+    <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.run_context.topic ? ` · ${String(r.run_context.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
+    {past.length ? <details className="disclosure"><summary>Finished runs ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
+    {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
+    {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
+    {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`run/${a.run_id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}
+  </div>
+}
+
+// ---- proposal ------------------------------------------------------------------------
+function Proposal({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('proposals.get', { id }), [id, tick])
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!q.data) return <div className="muted">Loading…</div>
+  const p = q.data
+  return <div><Crumbs runId={p.run_id} tick={tick} extra={[{ label: `gate after ${p.stage_id}` }]} /><div className="header" style={{ marginBottom: 8 }}><div><div className="title">Gate after {p.payload.stage_display}</div><div className="meta">{p.process_id} · <a href={`#/run/${p.run_id}/gate/${p.stage_id}`}>open in the run</a></div></div><State v={p.status} /></div><GateDetail proposal={p} reload={q.reload} onDecided={rid => go(`run/${rid}`)} /></div>
+}
+
+// ---- people --------------------------------------------------------------------------
+function People({ tick }: { tick: number }) {
+  const personas = useAsync(() => call<Any[]>('personas.list'), [tick])
+  const roles = useAsync(() => call<Any[]>('roles.list'), [tick])
+  const projects = useAsync(() => call<Any[]>('projects.list'), [tick])
+  const [filter, setFilter] = useState('')
+  const [showNew, setShowNew] = useState(false)
+  const list = (personas.data ?? []).filter(p => !filter || [p.id, p.display_name, p.role, p.project_id].some(v => String(v).toLowerCase().includes(filter.toLowerCase())))
+  return <div>
+    <div className="row between"><h2>People</h2><button className="primary" onClick={() => setShowNew(s => !s)}>{showNew ? 'Cancel' : 'Add a persona'}</button></div>
+    {showNew ? <NewPersona roles={roles.data ?? []} projects={projects.data ?? []} onDone={() => setShowNew(false)} /> : null}
+    <div className="filter"><input placeholder="Filter by name, role or project" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+    <div className="rows">{list.map(p => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name} <span className="faint">{p.role}</span></div><div className="d"><span className="swatch" style={{ background: projectColor(p.project_id) }} />{p.project_id} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}{list.length === 0 ? <div className="empty">No personas yet. They are created automatically when a project run needs a role, or add one here.</div> : null}</div>
+    <details className="disclosure" style={{ marginTop: 16 }}><summary>Roles ({roles.data?.length ?? 0})</summary><div>{(roles.data ?? []).map(r => <details key={r.role} className="disclosure"><summary>{r.display_name} <span className="faint">{r.tools.join(', ') || 'no harness tools'}</span></summary><div><pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 8 }}>{r.persona_md}</pre></div></details>)}<button className="quiet" onClick={() => call('roles.reload')}>Reload role files and guidelines</button></div></details>
+  </div>
+}
+
+function NewPersona({ roles, projects, onDone }: { roles: Any[]; projects: Any[]; onDone: () => void }) {
+  const [f, setF] = useState({ role: 'scientific', project_id: projects[0]?.id ?? '', character_id: '', display_name: '', seniority: '2', character_md: '' })
+  const act = useAction()
+  return <div className="form" style={{ margin: '10px 0 16px' }}>
+    <div className="row"><label style={{ flex: 1 }}>Role<select value={f.role} onChange={e => setF({ ...f, role: e.target.value })}>{roles.map(r => <option key={r.role} value={r.role}>{r.display_name}</option>)}</select></label><label style={{ flex: 1 }}>Project<input list="projects2" value={f.project_id} onChange={e => setF({ ...f, project_id: e.target.value })} /><datalist id="projects2">{projects.map(p => <option key={p.id} value={p.id} />)}</datalist></label></div>
+    <div className="row"><label style={{ flex: 1 }}>Handle (used as @mention)<input value={f.character_id} onChange={e => setF({ ...f, character_id: e.target.value })} placeholder="dr-aris" /></label><label style={{ flex: 1 }}>Display name<input value={f.display_name} onChange={e => setF({ ...f, display_name: e.target.value })} /></label><label style={{ width: 110 }}>Seniority 1–5<input value={f.seniority} onChange={e => setF({ ...f, seniority: e.target.value })} /></label></div>
+    <label>Character notes (optional)<textarea value={f.character_md} onChange={e => setF({ ...f, character_md: e.target.value })} /></label>
+    <div className="row"><button className="primary" disabled={act.busy || !f.project_id || !f.character_id} onClick={() => act.run(() => call('personas.create', { ...f, seniority: Number(f.seniority) || 1 }), onDone)}>Add persona</button>{act.error ? <span className="error">{act.error}</span> : null}</div>
+  </div>
+}
+
+function Persona({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('personas.activity', { id }), [id, tick])
+  const [query, setQuery] = useState('')
+  const [recall, setRecall] = useState<Any | null>(null)
+  const [mem, setMem] = useState({ title: '', content: '' })
+  const act = useAction()
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!q.data) return <div className="muted">Loading…</div>
+  const { persona: p, artefacts, steps, votes, turns, spent_usd } = q.data
+  return <div>
+    <div className="crumbs"><span><a href="#/people">People</a></span><span>{p.display_name}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.role} · <a href={`#/project/${p.project_id}`}>{p.project_id}</a> · seniority {p.seniority} · persona v{p.persona_version} · guidelines {p.guideline_hash}{p.model ? ` · ${p.provider}/${p.model}` : ''}</div></div><span className="small muted">spent {fmtUsd(spent_usd)}</span></div>
+    <p className="small muted">{artefacts.length} artefacts · {steps.length} steps · {votes.length} votes · {turns.length} meeting turns · {p.memory_count} memories</p>
+    <details className="disclosure"><summary>Memory</summary><div>
+      <div className="row"><input placeholder="What does this persona remember about…" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && query) act.run(async () => setRecall(await call('personas.recall', { id, query }))) }} /><button disabled={!query} onClick={() => act.run(async () => setRecall(await call('personas.recall', { id, query })))}>Recall</button></div>
+      {recall ? <div className="small" style={{ marginTop: 8 }}>{(['instance', 'project', 'shared', 'global'] as const).map(k => recall[k].length ? <div key={k}><h3>{k}</h3>{recall[k].map((h: Any) => <div key={h.item.id} style={{ marginBottom: 6 }}><b>{h.item.title}</b> <span className="faint">{h.score.toFixed(2)}</span><div>{h.item.content.slice(0, 300)}</div>{k !== 'shared' ? <button className="quiet" onClick={() => act.run(() => call('personas.promote', { knowledge_id: h.item.id }))}>Promote to the role's shared pool</button> : null}</div>)}</div> : null)}</div> : null}
+      <div className="form" style={{ marginTop: 10 }}><input placeholder="Title" value={mem.title} onChange={e => setMem({ ...mem, title: e.target.value })} /><textarea placeholder="Something this persona should remember" value={mem.content} onChange={e => setMem({ ...mem, content: e.target.value })} /><div><button disabled={!mem.title || !mem.content} onClick={() => act.run(() => call('personas.remember', { id, ...mem }), () => setMem({ title: '', content: '' }))}>Remember</button></div></div>
+    </div></details>
+    <details className="disclosure"><summary>Artefacts ({artefacts.length})</summary><div className="rows">{artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`run/${a.run_id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {fmtDate(a.created_at)}</div></div></div>)}</div></details>
+    <details className="disclosure"><summary>Jury votes ({votes.length})</summary><div>{votes.map((v: Any, i: number) => <div key={i} className="small" style={{ marginBottom: 6 }}><State v={v.vote} /> <a href={`#/proposal/${v.proposal_id}`}>{v.stage_id}</a>: {v.rationale}</div>)}</div></details>
+    <details className="disclosure"><summary>Work ({steps.length} steps)</summary><div>{steps.map((s: Any) => <div key={s.id} className="small" style={{ marginBottom: 6 }}><State v={s.state} /> <a href={`#/run/${s.run_id}`}>{s.step_id}</a> · {fmtUsd(s.cost_usd)}<div className="muted">{s.summary}</div></div>)}</div></details>
+    <details className="disclosure"><summary>Meeting turns ({turns.length})</summary><div>{turns.map((t: Any) => <div key={t.id} className="small" style={{ marginBottom: 6 }}><a href={`#/meeting/${t.meeting_id}`}>{fmtDate(t.created_at)}</a>: {t.text}</div>)}</div></details>
+  </div>
+}
+
+// ---- meetings ------------------------------------------------------------------------
+function Meetings({ tick }: { tick: number }) {
+  const q = useAsync(() => call<Any[]>('meetings.list'), [tick])
+  const [filter, setFilter] = useState('')
+  const list = (q.data ?? []).filter(m => !filter || [m.title, m.purpose, m.project_id, m.status].some(v => String(v ?? '').toLowerCase().includes(filter.toLowerCase())))
+  return <div>
+    <div className="row between"><h2>Meetings</h2><div className="row"><button onClick={() => go('meeting/new')}>Schedule</button><button className="primary" onClick={() => go('meeting/new', { now: '1' })}>Meet now</button></div></div>
+    <div className="filter"><input placeholder="Filter by title, purpose, project or status" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+    <div className="rows">{list.map(m => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(m.project_id) }} />{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')} · {m.scheduled_at ? fmtDate(m.scheduled_at) : ago(m.created_at)}</div></div><State v={m.status} /></div>)}{list.length === 0 ? <div className="empty">No meetings yet.</div> : null}</div>
+  </div>
+}
+
+function ScheduleMeeting({ query }: { query: Record<string, string> }) {
+  const roles = useAsync(() => call<Any[]>('roles.list'), [])
+  const personas = useAsync(() => call<Any[]>('personas.list'), [])
+  const projects = useAsync(() => call<Any[]>('projects.list'), [])
+  const processes = useAsync(() => call<Any[]>('processes.list'), [])
+  const [purpose, setPurpose] = useState(query.purpose ?? (query.proposal ? 'gate' : query.run ? 'status' : 'general'))
+  const [project, setProject] = useState(query.project ?? '')
+  const [processId, setProcessId] = useState(query.process ?? '')
+  const [agenda, setAgenda] = useState('')
+  const [when, setWhen] = useState(query.at ? toLocalInput(Number(query.at)) : '')
+  const [parts, setParts] = useState<string[]>(query.purpose === 'new_project' ? ['management', 'business', 'budget'] : query.purpose === 'process_change' ? ['management', 'scientific', 'engineering'] : ['scientific', 'business'])
+  const act = useAction()
+  useEffect(() => { if (!agenda) setAgenda(defaultAgenda(purpose, processId, project)) }, [purpose, processId, project]) // eslint-disable-line react-hooks/exhaustive-deps
+  const toggle = (a: string) => setParts(p => p.includes(a) ? p.filter(x => x !== a) : [...p, a])
+  const payload = () => ({ agenda_md: agenda, participants: parts, purpose, ...(project ? { project_id: project } : {}), ...(query.run ? { linked_run_id: query.run } : {}), ...(query.proposal ? { linked_proposal_id: query.proposal } : {}), ...(processId ? { linked_process_id: processId } : {}), ...(when ? { scheduled_at: new Date(when).getTime() } : {}) })
+  const projectPersonas = (personas.data ?? []).filter(p => !project || p.project_id === project)
+  return <div>
+    <div className="crumbs"><span><a href="#/meetings">Meetings</a></span><span>New meeting</span></div>
+    <h2>New meeting</h2>
+    <div className="form" style={{ marginTop: 10 }}>
+      <label>Purpose<select value={purpose} onChange={e => setPurpose(e.target.value)}><option value="general">General discussion</option><option value="status">Status review of a run</option><option value="gate">Gate decision</option><option value="process_change">Change a process definition</option><option value="new_project">Plan a new project</option></select></label>
+      <div className="row">
+        <label style={{ flex: 1 }}>Project<input list="projects3" value={project} onChange={e => setProject(e.target.value)} placeholder={purpose === 'new_project' ? 'new project id' : 'optional'} /><datalist id="projects3">{(projects.data ?? []).map(p => <option key={p.id} value={p.id} />)}</datalist></label>
+        {purpose === 'process_change' ? <label style={{ flex: 1 }}>Process<select value={processId} onChange={e => setProcessId(e.target.value)}><option value="">choose</option>{(processes.data ?? []).map(p => <option key={p.id} value={p.id}>{p.display_name} v{p.version}</option>)}</select></label> : null}
+        <label style={{ width: 230 }}>When (empty = now)<input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} /></label>
+      </div>
+      {query.run ? <div className="small muted">Linked to run {query.run}{query.proposal ? ` and proposal ${query.proposal}` : ''} — the participants receive its state and artefacts.</div> : null}
+      <label>Invite roles<div className="chips">{(roles.data ?? []).filter(r => !['chairman', 'general'].includes(r.role)).map(r => <button key={r.role} className={parts.includes(r.role) ? 'on' : ''} onClick={() => toggle(r.role)}>{r.display_name}</button>)}</div></label>
+      {projectPersonas.length ? <label>Or specific people<div className="chips">{projectPersonas.map(p => <button key={p.id} className={parts.includes(p.id) ? 'on' : ''} onClick={() => toggle(p.id)}>{p.display_name} <span className="faint">{p.role}</span></button>)}</div></label> : null}
+      <label>Agenda<textarea style={{ minHeight: 120 }} value={agenda} onChange={e => setAgenda(e.target.value)} /></label>
+      <div className="row">
+        <button className="primary" disabled={act.busy || !agenda || !parts.length} onClick={() => act.run(async () => { const r = await call<Any>('meetings.meet_now', payload()); go(`meeting/${r.meeting.id}`) })}>Meet now</button>
+        <button disabled={act.busy || !agenda || !parts.length} onClick={() => act.run(async () => { const r = await call<Any>('meetings.schedule', payload()); go(`meeting/${r.meeting.id}`) })}>Schedule{when ? ` for ${new Date(when).toLocaleString()}` : ''}</button>
+        <span className="faint small">Meet now starts immediately; the participants prepare briefs while you talk.</span>
+      </div>
+      {act.error ? <div className="error">{act.error}</div> : null}
+    </div>
+  </div>
+}
+
+function defaultAgenda(purpose: string, processId: string, project: string): string {
+  switch (purpose) {
+    case 'status': return 'Status review: where does the run stand, what blocks the next gate, what do you need from me?'
+    case 'gate': return 'Gate decision: walk through the key questions of the management card, name the evidence, and recommend approve, amend or reject.'
+    case 'process_change': return `Process change${processId ? ` for ${processId}` : ''}: which stage, gate or step should change, why, and what is the risk of the change? End with a concrete list of edits.`
+    case 'new_project': return `New project${project ? ` "${project}"` : ''}: goal, which process to run, the brief for the first stage, budget cap, and who should staff it.`
+    default: return ''
+  }
+}
+function toLocalInput(ts: number): string { const d = new Date(ts); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16) }
+
+interface LiveTurn { id: string; speaker: string; display_name?: string; text: string; streaming: boolean }
+
+function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent: EventSink }) {
+  const d = useAsync(() => call<Any>('meetings.get', { id }), [id, tick])
+  const [live, setLive] = useState<Record<string, LiveTurn>>({})
+  const [text, setText] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [thinking, setThinking] = useState<string[]>([])
+  const act = useAction()
+  const bottom = useRef<HTMLDivElement>(null)
+  useEffect(() => { setLive({}); setThinking([]) }, [id])
+  useEffect(() => onEvent(e => {
+    if (e.ref_id !== id) return
+    if (e.type === 'meeting/turn-start') setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true } }))
+    else if (e.type === 'meeting/turn-delta') setLive(l => { const t = l[String(e.payload.turn_id)]; return t ? { ...l, [t.id]: { ...t, text: t.text + String(e.payload.delta) } } : l })
+    else if (e.type === 'meeting/turn') setLive(l => { const { [String(e.payload.turn_id)]: _gone, ...rest } = l; return rest })
+    else if (e.type === 'meeting/round') setThinking((e.payload.speakers as string[]) ?? [])
+    else if (e.type === 'meeting/round-done') setThinking([])
+  }), [id, onEvent])
+  useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }) }, [d.data, live])
+  if (d.error) return <div className="error">{d.error}</div>
+  if (!d.data) return <div className="muted">Loading…</div>
+  const { meeting: m, turns, deltas, artefacts, jobs } = d.data as { meeting: Any; turns: Any[]; deltas: Any[]; artefacts: Any[]; jobs: Any[] }
+  const name = (actor: string) => m.participants.find((p: Any) => p.actor === actor)?.display_name ?? actor
+  const activeJobs = jobs.filter(j => j.status === 'running' || j.status === 'queued')
+  const send = async () => { if (!text.trim()) return; setBusy(true); try { await call('meetings.say', { id, text }); setText('') } catch (e) { act.run(() => Promise.reject(e)) } finally { setBusy(false) } }
+  return <div>
+    <div className="crumbs"><span><a href="#/meetings">Meetings</a></span>{m.project_id ? <span><a href={`#/project/${m.project_id}`}>{m.project_id}</a></span> : null}<span>{m.title}</span></div>
+    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{m.title}</div><div className="meta">{m.purpose.replace('_', ' ')}{m.linked_run_id ? <> · <a href={`#/run/${m.linked_run_id}`}>linked run</a></> : null}{m.linked_proposal_id ? <> · <a href={`#/proposal/${m.linked_proposal_id}`}>proposal</a></> : null} · {m.participants.map((p: Any) => `@${p.display_name}`).join(' ')}{activeJobs.length ? ` · ${activeJobs.length} preparing in background` : ''}</div></div><div className="row"><State v={m.status} /><span className="small muted">{fmtUsd(m.cost_usd)}</span></div></div>
+    <div className="toolbar" style={{ marginBottom: 8 }}>
+      {m.status === 'scheduled' ? <button disabled={act.busy} onClick={() => act.run(() => call('meetings.prepare', { id }), d.reload)}>Prepare briefs</button> : null}
+      {['ready', 'scheduled'].includes(m.status) ? <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('meetings.start', { id }), d.reload)}>Start</button> : null}
+      {m.status === 'live' ? <button className="danger" disabled={act.busy} onClick={() => act.run(() => call('meetings.close', { id }), d.reload)}>Close and write minutes</button> : null}
+      {!['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('meetings.cancel', { id }), d.reload)}>Cancel meeting</button> : null}
+    </div>
+    {act.error ? <div className="error">{act.error}</div> : null}
+    <div className="chat">
+      {turns.map(t => <div key={t.id} className={`turn ${t.kind}`}><div className="who">{t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text wrap">{t.text}{t.artefact_ids?.length ? <div className="small muted">Artefacts: {t.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href="#artefacts" onClick={e => { e.preventDefault(); document.getElementById(`art-${a}`)?.scrollIntoView() }}>{short(a, 16)}</a></span>)}</div> : null}</div></div>)}
+      {Object.values(live).map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className={`text wrap ${t.streaming ? 'streaming' : ''}`}>{t.text}</div></div>)}
+      {thinking.length && !Object.keys(live).length ? <div className="turn system"><div className="who" /><div className="text">{thinking.map(name).join(', ')} preparing an answer</div></div> : null}
+      <div ref={bottom} />
+    </div>
+    {m.status === 'live' ? <div className="row" style={{ marginTop: 10 }}><input autoFocus placeholder="Ask or say something. Use @handle to address one participant." value={text} onChange={e => setText(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void send() }} disabled={busy} /><button className="primary" disabled={busy || !text.trim()} onClick={() => void send()}>Send</button></div> : <div className="muted small" style={{ marginTop: 8 }}>{m.status === 'done' ? 'This meeting is closed.' : m.status === 'cancelled' ? 'Cancelled.' : 'Start the meeting to begin the conversation.'}</div>}
+    {deltas.length ? <details className="disclosure" open={m.status === 'done'} style={{ marginTop: 12 }}><summary>Outcomes and proposed guideline changes ({deltas.length})</summary><div>{deltas.map(dl => <div key={dl.id} className="small" style={{ padding: '6px 0', borderBottom: '1px solid var(--rule-2)' }}><span className="state">{dl.kind}</span> <State v={dl.status} /> {dl.content}{dl.status === 'proposed' && ['guideline', 'adaptation'].includes(dl.kind) ? <div className="row" style={{ marginTop: 4 }}><button onClick={() => act.run(() => call('deltas.apply', { id: dl.id }), d.reload)}>Accept into guidelines</button><button className="quiet" onClick={() => act.run(() => call('deltas.reject', { id: dl.id }), d.reload)}>Reject</button></div> : null}</div>)}</div></details> : null}
+    {artefacts.length ? <details className="disclosure"><summary>Briefs, deck, minutes and worker results ({artefacts.length})</summary><div>{artefacts.map(a => <details key={a.id} id={`art-${a.id}`} className="disclosure"><summary>{a.title} <span className="faint">{a.kind} · {a.created_by}</span></summary><div><ArtefactBody kind={a.kind} content={a.content} /></div></details>)}</div></details> : null}
+  </div>
+}
+
+// ---- audit ---------------------------------------------------------------------------
+function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
+  const audit = useAsync(() => call<Any[]>('audit.list', { limit: 400 }), [tick])
+  const budget = useAsync(() => call<Any>('budget.summary'), [tick])
+  const [verify, setVerify] = useState<{ audit?: Any; decisions?: Any }>({})
+  const [filter, setFilter] = useState('')
+  const [liveN, setLiveN] = useState(0)
+  useEffect(() => onEvent(e => { if (e.ephemeral) setLiveN(n => n + 1) }), [onEvent])
+  const rows = (audit.data ?? []).filter(e => !filter || e.type.includes(filter) || String(e.ref_id ?? '').includes(filter) || e.actor.includes(filter))
+  return <div>
+    <div className="row between"><h2>Audit</h2><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
+    {verify.audit ? <p className={`small ${verify.audit.ok && verify.decisions?.ok ? 'muted' : 'error'}`}>Audit chain: {verify.audit.ok ? `${verify.audit.count} events intact` : verify.audit.error} · head {short(verify.audit.head, 16)}. Decision chain: {verify.decisions?.ok ? `${verify.decisions.count} records intact` : verify.decisions?.error}.</p> : null}
+    {budget.data ? <p className="small muted">Spent {fmtUsd(budget.data.total_usd)} in total · default run cap {fmtUsd(budget.data.default_run_cap_usd)} · providers {Object.entries(budget.data.providers as Record<string, Any>).map(([k, v]) => `${k} ${v.healthy ? 'healthy' : 'unhealthy'}`).join(', ')} · {liveN} live events this session</p> : null}
+    <div className="filter"><input placeholder="Filter by event type, id or actor (e.g. user/action, decision, run_…)" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+    <div className="log">{rows.slice().reverse().map(e => <div key={e.seq}><span className="muted">#{e.seq} {fmtDate(e.ts)}</span> <b>{e.type}</b> <span className="muted">{e.actor}</span> {e.ref_id ? <a href={e.ref_kind === 'run' ? `#/run/${e.ref_id}` : e.ref_kind === 'proposal' ? `#/proposal/${e.ref_id}` : e.ref_kind === 'meeting' ? `#/meeting/${e.ref_id}` : undefined}>{e.ref_id}</a> : null}<div className="faint" style={{ paddingLeft: 12 }}>{summarize(e.payload)}</div></div>)}</div>
+  </div>
+}
+function summarize(p: Any): string {
+  return Object.entries(p).filter(([k]) => !['management_card', 'artefact_pack', 'abstract', 'process_overview'].includes(k)).map(([k, v]) => `${k}=${typeof v === 'string' ? v.slice(0, 90) : JSON.stringify(v)?.slice(0, 90)}`).join('  ')
+}

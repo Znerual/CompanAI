@@ -9,8 +9,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import {
-  TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, renderManagementCard, renderTranscript,
-  type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingTurn,
+  TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, renderManagementCard, renderTranscript, serializeProcessYaml,
+  type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingPurpose, type MeetingTurn,
 } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { PersonaAgent } from './agents.ts'
@@ -55,7 +55,7 @@ export class MeetingEngine {
   deltas(meetingId: string): GuidelineDelta[] { return this.store.deltas.list({ meeting_id: meetingId }) }
   private save(m: Meeting): Meeting { return this.store.meetings.put({ ...m, updated_at: Date.now() }) }
 
-  schedule(input: { title?: string; agenda_md: string; participants: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; project_id?: string; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
+  schedule(input: { title?: string; agenda_md: string; participants: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; linked_process_id?: string; project_id?: string; purpose?: MeetingPurpose; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
     if (!input.participants.length) throw new ProcessError('a meeting needs at least one participant', 'BAD_REQUEST')
     const run = input.linked_run_id ? this.engine.run(input.linked_run_id) : undefined
     const projectId = input.project_id ?? run?.project_id
@@ -66,23 +66,33 @@ export class MeetingEngine {
     const now = Date.now()
     const cfg = this.core.config.meeting
     const meeting: Meeting = {
-      id: newId('mtg'), title: input.title ?? input.agenda_md.split('\n')[0]!.replace(/^#+\s*/, '').slice(0, 80), agenda_md: input.agenda_md, template: detectTemplate(input.agenda_md), status: 'scheduled',
+      id: newId('mtg'), title: input.title ?? input.agenda_md.split('\n')[0]!.replace(/^#+\s*/, '').slice(0, 80), agenda_md: input.agenda_md, purpose: input.purpose ?? (input.linked_proposal_id ? 'gate' : run ? 'status' : 'general'), template: detectTemplate(input.agenda_md), status: 'scheduled',
       participants, created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
       cost_usd: 0, created_at: now, updated_at: now,
       ...(input.scheduled_at ? { scheduled_at: input.scheduled_at } : {}), ...(run ? { linked_run_id: run.id, linked_process_id: run.process_id, ...(run.current_stage_id ? { linked_stage_id: run.current_stage_id } : {}) } : {}),
       ...(input.linked_proposal_id ? { linked_proposal_id: input.linked_proposal_id } : {}), ...(projectId ? { project_id: projectId } : {}),
+      ...(!run && input.linked_process_id ? { linked_process_id: input.linked_process_id } : {}),
     }
     this.store.meetings.put(meeting)
-    this.core.record('meeting/scheduled', meeting.created_by, { meeting_id: meeting.id, title: meeting.title, template: meeting.template, participants: participants.map(p => p.actor), linked_run_id: meeting.linked_run_id ?? null }, { kind: 'meeting', id: meeting.id })
+    this.core.record('meeting/scheduled', meeting.created_by, { meeting_id: meeting.id, title: meeting.title, purpose: meeting.purpose, template: meeting.template, participants: participants.map(p => p.actor), linked_run_id: meeting.linked_run_id ?? null }, { kind: 'meeting', id: meeting.id })
     const job = input.prepare === false ? undefined : this.prepare(meeting.id, meeting.created_by).job
     return { meeting, ...(job ? { job } : {}) }
+  }
+
+  /** Start talking immediately; participants prepare briefs in the background and post them as they land. */
+  async meetNow(input: Parameters<MeetingEngine['schedule']>[0]): Promise<{ meeting: Meeting; job: Job }> {
+    const { meeting } = this.schedule({ ...input, prepare: false })
+    const live = await this.start(meeting.id, input.created_by ?? 'human')
+    const { job } = this.prepare(live.id, input.created_by ?? 'human')
+    return { meeting: this.meeting(live.id), job }
   }
 
   /** Every participant prepares a brief (one-shot agent); the deck is assembled from agenda + template + briefs. */
   prepare(meetingId: string, requestedBy = 'human'): { job: Job; done: Promise<Job> } {
     const m = this.meeting(meetingId)
-    if (!['scheduled', 'ready'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
-    this.save({ ...m, status: 'preparing' })
+    if (!['scheduled', 'ready', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+    const wasLive = m.status === 'live'
+    if (!wasLive) this.save({ ...m, status: 'preparing' })
     return this.core.startJob('meeting-prepare', `Prepare ${m.title}`, requestedBy, { meeting_id: meetingId }, async () => {
       const context = this.linkedContext(m)
       const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
@@ -93,6 +103,13 @@ export class MeetingEngine {
         const s = r.structured as { brief_md?: string; questions?: string[] } | undefined
         const briefMd = s?.brief_md ?? r.text ?? `(no brief: ${r.error ?? 'empty'})`
         const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Briefing — ${part.display_name}`, content: `# Briefing — ${part.display_name} (${actor.actor})\n\n${briefMd}${s?.questions?.length ? `\n\n## Questions\n${s.questions.map(q => `- ${q}`).join('\n')}` : ''}`, created_by: actor.actor, meeting_id: m.id, agent_session_id: r.sessionId, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+        if (wasLive) {
+          const fresh = this.meeting(meetingId)
+          if (fresh.status === 'live') {
+            this.addTurn(fresh, 'worker', actor.actor, `Brief ready: ${briefMd.slice(0, 300).replace(/\s+/g, ' ')}${briefMd.length > 300 ? '…' : ''}`, this.currentRound(m.id), [art.id], r.sessionId)
+            for (const [id, ag] of this.live.get(m.id) ?? []) ag.inject(`[brief from ${id === actor.actor ? 'you' : part.display_name}] ${briefMd.slice(0, 1500)}`)
+          }
+        }
         return { part, briefMd, questions: s?.questions ?? [], artefactId: art.id, sessionId: r.sessionId }
       })
       const sections = TEMPLATE_SECTIONS[m.template]
@@ -102,7 +119,7 @@ export class MeetingEngine {
         '## Structure', ...sections.map((s, i) => `${i + 1}. **${s}**`), ''].join('\n')
       const deckArt = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Deck — ${m.title}`, content: deck, created_by: 'facilitator', meeting_id: m.id, lineage: briefs.map(b => b.artefactId), ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
       const fresh = this.meeting(meetingId)
-      this.save({ ...fresh, status: 'ready', deck_artefact_id: deckArt.id, participants: fresh.participants.map(p => ({ ...p, brief_artefact_id: briefs.find(b => b.part.actor === p.actor)?.artefactId as never })), cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
+      this.save({ ...fresh, status: fresh.status === 'live' ? 'live' : 'ready', deck_artefact_id: deckArt.id, participants: fresh.participants.map(p => ({ ...p, brief_artefact_id: briefs.find(b => b.part.actor === p.actor)?.artefactId as never })), cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
       this.core.record('meeting/ready', 'system', { meeting_id: m.id, deck_artefact_id: deckArt.id, briefs: briefs.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId })) }, { kind: 'meeting', id: m.id })
       return { deck_artefact_id: deckArt.id, brief_artefact_ids: briefs.map(b => b.artefactId) }
     })
@@ -110,6 +127,13 @@ export class MeetingEngine {
 
   private linkedContext(m: Meeting): string {
     const parts: string[] = []
+    if (m.purpose === 'process_change') {
+      const proc = m.linked_process_id ? this.store.processes.get(m.linked_process_id) : undefined
+      parts.push('Purpose of this meeting: decide changes to the process definition below. Proposed changes must name the stage/gate/step and the exact field; the minutes become a new process version.')
+      if (proc) parts.push(`### Current process definition (${proc.id} v${proc.version})\n\`\`\`yaml\n${serializeProcessYaml(proc).slice(0, 12000)}\n\`\`\``)
+    } else if (m.purpose === 'new_project') {
+      parts.push('Purpose of this meeting: define a new project — its goal, the process to run, the brief for the first stage, budget cap and the personas to staff it. End with a concrete proposal the human can approve.', `### Available processes\n${this.store.processes.list().map(p => `- ${p.id} v${p.version}: ${p.display_name} — ${p.mission ?? ''}`).join('\n')}`)
+    }
     if (m.linked_run_id && this.store.runs.has(m.linked_run_id)) {
       const d = this.engine.runDetail(m.linked_run_id)
       parts.push(`Linked run ${d.run.id} (${d.process.display_name} v${d.process.version}) — state ${d.run.state}, stage ${d.run.current_stage_id ?? 'completed'}.`)
