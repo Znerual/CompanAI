@@ -44,6 +44,11 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   engine.decisions = decisions
   decisions.engine = engine
   const meetings = new MeetingEngine(ctx, core, engine)
+  core.collaboration.engine = engine
+  core.memory.engine = engine
+  engine.registerEffect('apply_topology', core.collaboration.applyTopologyEffect)
+  engine.registerEffect('promote_memories', core.memory.promoteMemoriesEffect)
+  engine.registerEffect('apply_process_version', core.memory.applyProcessVersionEffect)
   const services = { core, engine, decisions, meetings }
   ctx.provide('companaiServices', services)
   return services
@@ -61,6 +66,8 @@ export function apply(ctx: Context, config: Config): void {
   // SLA scanner + stale-job sweeper.
   ctx.inject(['timer'], timerCtx => {
     timerCtx.interval(() => { decisions.tick().catch(e => ctx.logger.warn('companai sla tick failed: %o', e)) }, Math.max(10, config.slaTickSeconds) * 1000)
+    // Memory reviews run only when the company is idle (no stage executing, no live meeting).
+    timerCtx.interval(() => { core.memory.scheduleIfIdle().catch(e => ctx.logger.warn('companai memory review tick failed: %o', e)) }, Math.max(30, config.slaTickSeconds) * 1000)
   })
   for (const job of core.store.jobs.list({ status: ['queued', 'running'] })) core.store.jobs.put({ ...job, status: 'failed', error: 'interrupted by restart', updated_at: Date.now() })
   for (const m of core.store.meetings.list({ status: 'live' })) core.store.meetings.put({ ...m, status: 'ready', updated_at: Date.now() })

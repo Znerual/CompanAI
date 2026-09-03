@@ -1,0 +1,54 @@
+id: project-start
+version: 1.0.0
+display_name: Project start — staff the team and set how it talks
+kind: company
+auto_execute: true
+mission: Give a new project a fitting team and a lean message topology before real work begins.
+description: >
+  Runs automatically when a project gets its first run. Management assesses which roles the project's processes need,
+  staffs the personas (model tiers are decided by the budget controller) and proposes the message topology. The
+  chairman gates it. Project runs wait in `waiting_project_start` until the gate passes.
+stages:
+  - id: staff_team
+    display_name: Staff the team
+    owner: management
+    metadata:
+      description: Decide which roles the project needs, instantiate the personas and record why.
+      expected_artefacts: [team plan]
+      checklist:
+        - every stage owner and step role of the project's processes has a persona
+        - the team is as small as the processes allow
+    steps:
+      - id: team_plan
+        name: Team plan
+        description: >
+          Read the run brief (which process the project starts with, its stages and roles). Use companai_staff_team to
+          instantiate the personas the processes need — add a role only when a stage or step requires it. Publish a
+          short team plan (who, why, expected load).
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: none
+  - id: design_topology
+    display_name: Design the message topology
+    owner: management
+    metadata:
+      description: Propose who may message whom — pair channels for hand-overs, one working group, report lines, one broadcast that includes the human.
+      expected_artefacts: [topology proposal]
+      checklist:
+        - every specialist has a report line to management
+        - one channel includes the human
+        - no channel exists without a hand-over or reporting need
+    steps:
+      - id: topology
+        name: Topology proposal
+        description: >
+          Design the channels for the team you staffed and submit them with companai_propose_topology (this is the
+          proposal the chairman decides on). Publish a markdown rationale as artefact. Keep it minimal.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: chairman
+      reviewers: [chairman]
+      decided_by: jury
+      sla_seconds: 86400
+      escalation: escalate
+    on_approve: apply_topology

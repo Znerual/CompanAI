@@ -6,7 +6,7 @@ import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { Markdown } from './Markdown.tsx'
 import { GateDetail } from './GateDetail.tsx'
-import { Collaboration } from './Collaboration.tsx'
+import { Collaboration, Memories } from './Collaboration.tsx'
 import { ago } from './Inbox.tsx'
 
 type Any = Record<string, any>
@@ -93,6 +93,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
     {past.length ? <details className="disclosure"><summary>Finished runs ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
     {!isOrphans ? <Collaboration projectId={id} tick={tick} /> : null}
+    {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
     {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
     {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}
   </div>
@@ -161,7 +162,8 @@ function Persona({ id, tick }: { id: string; tick: number }) {
       {act.error ? <div className="error" style={{ marginTop: 6 }}>{act.error}</div> : null}
       {(model_requests as Any[]).length ? <div style={{ marginTop: 8 }}>{(model_requests as Any[]).map((r: Any) => <div key={r.id} className="small" style={{ padding: '6px 0', borderTop: '1px solid var(--rule-2)' }}><State v={r.status} /> {r.direction === 'up' ? 'promotion' : 'demotion'} {r.from_tier} → {r.to_tier} by {r.requested_by}: {r.reason}<div className="faint">{r.budget_view}</div>{r.status === 'pending' ? <div className="row" style={{ marginTop: 4 }}><span className="muted">Waits for {r.decider}.</span><button className="primary" onClick={() => act.run(() => call('models.decide', { id: r.id, outcome: 'approved', decided_by: r.decider, reason: 'approved in console' }), q.reload)}>Approve as {r.decider}</button><button onClick={() => act.run(() => call('models.decide', { id: r.id, outcome: 'rejected', decided_by: r.decider, reason: 'rejected in console' }), q.reload)}>Reject</button></div> : r.decided_by ? <div className="faint">{r.decided_by}: {r.decision_reason}</div> : null}</div>)}</div> : null}
     </div>
-    <details className="disclosure"><summary>Memory</summary><div>
+    <Memories owner={id} tick={tick} />
+    <details className="disclosure"><summary>Memory search and notes</summary><div>
       <div className="row"><input placeholder="What does this persona remember about…" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && query) act.run(async () => setRecall(await call('personas.recall', { id, query }))) }} /><button disabled={!query} onClick={() => act.run(async () => setRecall(await call('personas.recall', { id, query })))}>Recall</button></div>
       {recall ? <div className="small" style={{ marginTop: 8 }}>{(['instance', 'project', 'shared', 'global'] as const).map(k => recall[k].length ? <div key={k}><h3>{k}</h3>{recall[k].map((h: Any) => <div key={h.item.id} style={{ marginBottom: 6 }}><b>{h.item.title}</b> <span className="faint">{h.score.toFixed(2)}</span><div>{h.item.content.slice(0, 300)}</div>{k !== 'shared' ? <button className="quiet" onClick={() => act.run(() => call('personas.promote', { knowledge_id: h.item.id }))}>Promote to the role's shared pool</button> : null}</div>)}</div> : null)}</div> : null}
       <div className="form" style={{ marginTop: 10 }}><input placeholder="Title" value={mem.title} onChange={e => setMem({ ...mem, title: e.target.value })} /><textarea placeholder="Something this persona should remember" value={mem.content} onChange={e => setMem({ ...mem, content: e.target.value })} /><div><button disabled={!mem.title || !mem.content} onClick={() => act.run(() => call('personas.remember', { id, ...mem }), () => setMem({ title: '', content: '' }))}>Remember</button></div></div>

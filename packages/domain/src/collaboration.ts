@@ -2,9 +2,9 @@
  * Collaboration — how the personas of a project talk to each other.
  *
  * A project has one active message topology: a set of channels, each with members. A persona may message another
- * only when both share a channel; anything else is blocked and audited. The topology is proposed by the management
- * persona when the project starts and changes only through a change request that the management and the budget
- * persona both approve (the human may override either way). Every message, request, vote and worker is a record here
+ * only when both share a channel; anything else is blocked and audited. The topology is proposed in the `project-start`
+ * company process (management proposes, the chairman gates) and changed through the `topology-change` process
+ * (management + budget jury gate; the human may override). Every message, request, vote and worker is a record here
  * and an audit event, so the whole collaboration is reconstructible.
  */
 import { z } from 'zod'
@@ -30,9 +30,11 @@ export const Topology = z.object({
   version: z.number().int().min(1),
   channels: z.array(Channel),
   rationale: z.string().default(''),
-  /** management persona, change request id, or human. */
+  /** Persona that proposed it (project-start / topology-change run) or human. */
   created_by: z.string(),
-  source: z.enum(['proposed', 'fallback', 'change_request', 'human']),
+  source: z.preprocess(v => (v === 'proposed' || v === 'fallback' || v === 'change_request' ? 'legacy' : v), z.enum(['project_start', 'topology_change', 'human', 'legacy'])),
+  /** Run of the company process that produced this version. */
+  run_id: z.string().optional(),
   active: z.boolean(),
   created_at: z.number(),
 })
@@ -61,30 +63,6 @@ export const Message = z.object({
 })
 export type Message = z.infer<typeof Message>
 
-export const Vote = z.object({ outcome: z.enum(['approved', 'rejected']), reason: z.string(), by: z.string(), at: z.number() })
-export type Vote = z.infer<typeof Vote>
-
-export const TopologyChangeRequest = z.object({
-  id: z.string(),
-  project_id: z.string(),
-  base_version: z.number().int(),
-  requested_by: z.string(),
-  rationale: z.string(),
-  channels: z.array(Channel),
-  status: z.enum(['pending', 'approved', 'rejected', 'applied']),
-  /** One vote per gate role (management, budget). */
-  votes: z.record(z.string(), Vote).default({}),
-  decided_by: z.string().optional(),
-  decision_reason: z.string().optional(),
-  applied_version: z.number().int().optional(),
-  run_id: z.string().optional(),
-  created_at: z.number(),
-  updated_at: z.number(),
-})
-export type TopologyChangeRequest = z.infer<typeof TopologyChangeRequest>
-
-/** Roles whose approval a topology change needs. */
-export const TOPOLOGY_GATE_ROLES = ['management', 'budget'] as const
 
 export function channelsFor(t: Topology, actor: string): Channel[] { return t.channels.filter(c => c.members.includes(actor)) }
 

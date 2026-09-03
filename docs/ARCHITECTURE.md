@@ -123,7 +123,25 @@ approve (utility model votes with their persona prompts); the human can override
 same-persona **workers** (`companai_spawn_worker` / `companai_await_worker`) for narrow sub-tasks. See
 `COLLABORATION.md`.
 
-## 12. Testing
+## 12. Company processes (`processes/company/*.yaml`)
+
+The company runs itself through ordinary process definitions with `kind: company` and `auto_execute: true`: stages
+execute without a click, gates are proposed automatically, `decided_by: jury` lets the reviewer personas settle a
+gate themselves (unanimous), and `on_approve` names an effect the engine runs (`apply_topology`, `promote_memories`,
+`apply_process_version`; registered in `createCompanai`). `for_each: participants` fans a step out to the actors in
+`run_context.participants`.
+
+| process | trigger | gate | effect |
+|---------|---------|------|--------|
+| `project-start` | first run of a project (`waiting_project_start`) | chairman (jury) | `apply_topology`, release waiting runs |
+| `reflection` | every gate decision except its own and memory-review's | none | memories via tools |
+| `memory-review` | idle timer when a cohort is due, or the human | psychiatrist (jury) | `promote_memories` |
+| `topology-change` | worker tool, management, human | management + budget (jury) | `apply_topology` |
+| `process-change` | a reflection, or the human | chairman (jury) | `apply_process_version` |
+
+See `COLLABORATION.md` and `MEMORY.md`.
+
+## 13. Testing
 
 `pnpm test` — `packages/domain/tests` (DSL, policy, jury, hashing, embeddings), `packages/store/tests` (repos,
 chains, vector search, ledger), `packages/runtime/tests` (a full five-gate walk, requirement blocking, budget block,

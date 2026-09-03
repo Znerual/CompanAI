@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, GuidelineDelta, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology, TopologyChangeRequest,
+  Artefact, DecisionRecord, GuidelineDelta, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
@@ -31,7 +31,6 @@ export class CompanaiStore {
   readonly modelRequests: JsonRepo<ModelChangeRequest>
   readonly topologies: JsonRepo<Topology>
   readonly messages: JsonRepo<Message>
-  readonly topologyRequests: JsonRepo<TopologyChangeRequest>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
   private auditHead = ''
@@ -57,7 +56,6 @@ export class CompanaiStore {
     this.modelRequests = new JsonRepo(this.db, { table: 'model_requests', schema: ModelChangeRequest, indexes: { instance_id: r => r.instance_id, status: r => r.status, project_id: r => r.project_id, decider: r => r.decider ?? null } })
     this.topologies = new JsonRepo(this.db, { table: 'topologies', schema: Topology, indexes: { project_id: r => r.project_id, version: r => r.version, active: r => r.active ? 1 : 0 } })
     this.messages = new JsonRepo(this.db, { table: 'messages', schema: Message, indexes: { project_id: r => r.project_id, channel_id: r => r.channel_id, from_actor: r => r.from, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
-    this.topologyRequests = new JsonRepo(this.db, { table: 'topology_requests', schema: TopologyChangeRequest, indexes: { project_id: r => r.project_id, status: r => r.status, created_at: r => r.created_at } })
     this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
       ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
@@ -173,6 +171,12 @@ export class CompanaiStore {
       const row = this.db.prepare('SELECT data FROM knowledge WHERE id = ?').get(id) as { data: string } | undefined
       return row ? KnowledgeItem.parse(JSON.parse(row.data)) : undefined
     },
+    /** Update the record without touching its embedding (status, significance, review marks). */
+    save: (item: KnowledgeItem): KnowledgeItem => {
+      const parsed = KnowledgeItem.parse({ ...item, updated_at: Date.now() })
+      this.db.prepare('UPDATE knowledge SET data = ?, scope = ?, owner = ?, project_id = ?, process_id = ?, kind = ? WHERE id = ?').run(JSON.stringify(parsed), parsed.scope, parsed.owner ?? null, parsed.project_id ?? null, parsed.process_id ?? null, parsed.kind, parsed.id)
+      return parsed
+    },
     delete: (id: string): boolean => this.db.prepare('DELETE FROM knowledge WHERE id = ?').run(id).changes > 0,
     count: (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM knowledge').get() as { n: number }).n,
     list: (filter: KnowledgeFilter = {}, limit = 200): KnowledgeItem[] => {
@@ -222,6 +226,9 @@ export interface KnowledgeFilter {
   project_id?: string
   process_id?: string
   kind?: string
+  /** Default: active only. */
+  status?: 'active' | 'retired' | 'any'
+  created_by?: string
 }
 export interface KnowledgeHit { item: KnowledgeItem; score: number }
 
@@ -235,6 +242,9 @@ function knowledgeWhere(filter: KnowledgeFilter): { sql: string; params: string[
   if (filter.project_id) { clauses.push('project_id = ?'); params.push(filter.project_id) }
   if (filter.process_id) { clauses.push('process_id = ?'); params.push(filter.process_id) }
   if (filter.kind) { clauses.push('kind = ?'); params.push(filter.kind) }
+  if (filter.created_by) { clauses.push("json_extract(data, '$.created_by') = ?"); params.push(filter.created_by) }
+  const status = filter.status ?? 'active'
+  if (status !== 'any') { clauses.push("COALESCE(json_extract(data, '$.status'), 'active') = ?"); params.push(status) }
   return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params }
 }
 

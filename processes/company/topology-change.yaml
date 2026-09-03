@@ -1,0 +1,33 @@
+id: topology-change
+version: 1.0.0
+display_name: Change the message topology
+kind: company
+auto_execute: true
+mission: Let workers and managers change who may talk to whom, with management and budget agreeing.
+description: >
+  Started by a worker (companai_request_topology_change), by management or by the human, with the requested channel
+  list and a rationale. The budget controller assesses cost and fit and submits the final channel set; the gate is a
+  jury of management and budget (unanimous). Approval activates the new topology version.
+stages:
+  - id: assess
+    display_name: Assess the requested change
+    owner: budget
+    metadata:
+      description: Cost view (more channels = more context per step) and organisational fit of the requested channels.
+      expected_artefacts: [assessment]
+      checklist:
+        - the requested link is needed by the work
+        - reporting lines and the human broadcast stay intact
+    steps:
+      - id: assessment
+        name: Assessment
+        description: >
+          Read the request in the brief (rationale, current and requested channels). Publish a short assessment and
+          submit the channel set you recommend with companai_propose_topology (you may trim the request).
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: peer_review
+      reviewers: [management, budget]
+      decided_by: jury
+      sla_seconds: 86400
+    on_approve: apply_topology

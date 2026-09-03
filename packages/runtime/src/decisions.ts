@@ -80,7 +80,31 @@ export class DecisionChain {
     } catch (error) {
       this.ctx.logger.warn('companai: resolveGate failed for %s: %o', p.id, error)
     }
+    // Reflection: everyone who worked towards this gate (and the decider) looks back; runs in the background.
+    if (this.core.config.memory.reflect) { try { this.core.memory.reflectOnGate(p, rec) } catch (error) { this.ctx.logger.warn('companai: reflection start failed for %s: %o', p.id, error) } }
     return rec
+  }
+
+  /**
+   * Jury-decided gate (`gate.decided_by: jury`): the reviewers vote; unanimous approve → approved in the name of an
+   * authorized reviewer, any reject → rejected, otherwise the proposal stays pending for the human (inbox).
+   */
+  async juryDecide(proposalId: string): Promise<DecisionRecord | undefined> {
+    const p = this.proposal(proposalId)
+    if (p.status !== 'pending') return undefined
+    const gate = p.payload.gate as Stage['gate']
+    const reviewers = gate.reviewers.length ? gate.reviewers : gate.jury
+    if (!reviewers.length) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'gate has no reviewers' }, { kind: 'proposal', id: p.id }); return undefined }
+    const jury = await this.runJury(proposalId, reviewers, 'system')
+    if (this.proposal(proposalId).status !== 'pending') return undefined
+    const votes = jury.votes
+    const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate))
+    const summary = votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 160)}`).join(' | ')
+    if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
+    if (votes.length && votes.every(v => v.vote === 'approve')) return this.decide(proposalId, 'approved', decider, `jury unanimous: ${summary}`)
+    if (votes.some(v => v.vote === 'reject')) return this.decide(proposalId, 'rejected', decider, `jury rejected: ${summary}`)
+    this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'jury not unanimous; waits for the human', votes: summary }, { kind: 'proposal', id: p.id })
+    return undefined
   }
 
   // -- jury -----------------------------------------------------------------------------------

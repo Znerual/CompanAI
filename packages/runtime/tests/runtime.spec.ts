@@ -1,16 +1,53 @@
 import { describe, expect, it } from 'vitest'
 import { callTool, makeServices, type Script } from './harness.ts'
 
-/** Step agents publish one markdown artefact and submit; jury votes approve. */
+/** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
+function channelsFromPrompt(prompt: string) {
+  return prompt.split('\n').filter(l => /^- [\w-]+ \| /.test(l)).map(l => { const [id, name, kind, members, purpose] = l.slice(2).split('|').map(x => x.trim()); return { id, name, kind, members: members!.split(',').map(x => x.trim()).filter(Boolean), purpose: purpose ?? '' } })
+}
+
+/** Step agents publish one markdown artefact and submit; jury votes approve; company-process tools are driven from the brief. */
 const cooperative: Script = async (call, tools) => {
-  if (call.spec.label.startsWith('jury/')) return { structured: { vote: call.spec.label.includes('budget') ? 'approve' : 'approve', rationale: `looks fine (${call.spec.label})`, confidence: 0.8, missing: [] } }
+  if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: `looks fine (${call.spec.label})`, confidence: 0.8, missing: [] } }
   if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: ['Is the kill criterion falsifiable?'] } }
   if (call.spec.label.startsWith('ask/')) return { text: 'One point: the threshold is falsifiable because it names a number. Other facets: budget, timeline.' }
+  if (tools.has('companai_staff_team') && call.prompt.includes('Project start')) await callTool(tools, 'companai_staff_team', { roles: ['scientific', 'engineering', 'business', 'budget'], rationale: 'roles of the first process' })
+  if (tools.has('companai_propose_topology') && (call.prompt.includes('Suggested starting topology') || call.prompt.includes('Requested channels'))) {
+    const channels = channelsFromPrompt(call.prompt)
+    if (channels.length) await callTool(tools, 'companai_propose_topology', { channels, rationale: 'as suggested' })
+  }
+  if (tools.has('companai_list_memories')) {
+    const listing = String(await callTool(tools, 'companai_list_memories', {}))
+    const ids = [...listing.matchAll(/^- (know_\w+) \[/gm)].map(m => m[1]!)
+    if (ids[0]) await callTool(tools, 'companai_memory_action', { action: 'keep', memory_id: ids[0], significance: 0.9, reason: 'still true' })
+    if (ids[1]) await callTool(tools, 'companai_memory_action', { action: 'retire', memory_id: ids[1], reason: 'obsolete' })
+    if (ids[0]) await callTool(tools, 'companai_nominate_global_memory', { memory_id: ids[0], rationale: 'holds everywhere' })
+  }
+  if (tools.has('companai_propose_process_version')) {
+    const m = /companai_read_process\("([\w-]+)"\)/.exec(call.prompt)
+    const yaml = String(await callTool(tools, 'companai_read_process', { process_id: m![1] }))
+    const bumped = yaml.replace(/^version: (\d+)\.(\d+)\.(\d+)/m, (_x, a, b, c) => `version: ${a}.${b}.${Number(c) + 1}`)
+    await callTool(tools, 'companai_propose_process_version', { yaml: bumped, summary: 'patch bump' })
+  }
+  if (tools.has('companai_remember') && call.prompt.includes('Reflection on the gate')) {
+    await callTool(tools, 'companai_remember', { title: `Lesson from ${call.spec.label.split('/').pop()}`, content: 'Name the metric before the experiment.', scope: 'personal', specificity: 'stage', significance: 0.7 })
+  }
   if (tools.has('companai_publish_artefact')) {
-    const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\nEvidence for ${call.spec.label}. qwen benchmark shows 12% lift on MMLU.` }) as { artefact_id: string }
+    const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\nEvidence for ${call.spec.label}. qwen benchmark shows 12% lift.` }) as { artefact_id: string }
     return { structured: { summary: `Did ${call.spec.label}`, artefact_ids: [r.artefact_id], open_questions: [] } }
   }
   return { text: 'ok' }
+}
+
+/** Poll until `cond` holds (background company processes run asynchronously). */
+async function until(cond: () => boolean, what = 'condition', ms = 8000): Promise<void> {
+  const t0 = Date.now()
+  while (!cond()) { if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`); await new Promise(r => setTimeout(r, 15)) }
+}
+/** A project's first run waits for project-start; drive it and return the released run. */
+async function projectReady(services: ReturnType<typeof makeServices>['services'], runId: string) {
+  await until(() => services.engine.run(runId).state !== 'waiting_project_start', `project start for ${runId}`)
+  return services.engine.run(runId)
 }
 
 describe('process engine end-to-end (scripted agents)', () => {
@@ -19,7 +56,8 @@ describe('process engine end-to-end (scripted agents)', () => {
     const { engine, decisions, core } = services
     expect(engine.listProcesses().map(p => p.id)).toEqual(expect.arrayContaining(['qwen-eval-followup', 'research-to-product', 'project-initiation', 'experiment-series', 'publication', 'deliverable']))
 
-    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human:alice', project_id: 'qwen-eval', run_context: { topic: 'Evaluate Qwen 3.5 for document QA' } })
+    const run = await projectReady(services, engine.createRun({ process_id: 'research-to-product', initiator: 'human:alice', project_id: 'qwen-eval', run_context: { topic: 'Evaluate Qwen 3.5 for document QA' } }).id)
+    expect(core.collaboration.topology('qwen-eval')?.source).toBe('project_start')
     expect(run.state).toBe('running')
     expect(run.current_stage_id).toBe('ideation')
 
@@ -70,13 +108,13 @@ describe('process engine end-to-end (scripted agents)', () => {
   it('blocks a gate on unsatisfied requirements until the prior artefact exists', async () => {
     const { services } = makeServices(cooperative)
     const { engine } = services
-    const run = engine.createRun({ process_id: 'qwen-eval-followup', initiator: 'human' })
+    const run = await projectReady(services, engine.createRun({ process_id: 'qwen-eval-followup', initiator: 'human' }).id)
     await engine.executeStageNow(run.id)
     await expect(engine.proposeGate(run.id)).rejects.toThrow(/blocked.*prior-evidence-spec/)
     const reqs = engine.evaluateRequirements(engine.currentStage(engine.run(run.id))!, engine.run(run.id))
     expect(reqs.find(r => r.id === 'prior-evidence-spec')!.satisfied).toBe(false)
     // produce the prior artefact via the discovery process in the same project
-    const prior = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'qwen-eval' })
+    const prior = await projectReady(services, engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'qwen-eval' }).id)
     for (const approver of ['chairman', 'engineering']) {
       await engine.executeStageNow(prior.id)
       const p = await engine.proposeGate(prior.id)
@@ -226,76 +264,88 @@ describe('meet now', () => {
   })
 })
 
-describe('collaboration: topology, messages, change gate, workers', () => {
-  it('management proposes a topology at project start; messages follow it; the two-role gate changes it; workers report back', async () => {
-    const votes: string[] = []
-    const { services, ctx } = makeServices(cooperative, {
-      json: (system, user) => {
-        if (system.includes('Design the message topology')) return { channels: [
-          { name: 'sci ↔ eng', kind: 'pair', members: ['scientific:collab-p:default', 'engineering:collab-p:default'], purpose: 'hand-over of evidence to implementation' },
-          { name: 'reports', kind: 'group', members: ['scientific:collab-p:default', 'engineering:collab-p:default', 'management:collab-p:default'], purpose: 'status' },
-        ], rationale: 'evidence flows from science to engineering; management hears everything' }
-        if (system.includes('gate topology changes')) { const role = system.includes('for cost') ? 'budget' : 'management'; votes.push(role); return { outcome: 'approved', reason: `${role} agrees` } }
-        if (user.includes('Rationale: too noisy')) return { outcome: 'rejected', reason: 'no' }
-        return { speakers: [] }
-      },
-    })
+describe('company processes: project start, messaging, topology change, reflection, memory review, process change', () => {
+  it('runs the company on itself with gated, audited processes', async () => {
+    const { services, ctx } = makeServices(cooperative, { json: () => ({ speakers: [] }) })
     const { engine, core } = services
     const collab = core.collaboration
     const events: string[] = []
     ctx.on('companai/event', e => events.push(e.type))
 
-    const run = engine.createRun({ process_id: 'research-to-product', project_id: 'collab-p', run_context: { topic: 'collab test' } })
-    const t1 = await collab.ensureTopology('collab-p')
+    // project start: the first project run waits; project-start staffs the team, proposes the topology, the chairman jury approves
+    const created = engine.createRun({ process_id: 'research-to-product', project_id: 'collab-p', run_context: { topic: 'collab test' } })
+    expect(created.state).toBe('waiting_project_start')
+    const run = await projectReady(services, created.id)
+    expect(run.state).toBe('running')
+    const start = core.store.runs.list({ process_id: 'project-start', project_id: 'collab-p' })[0]!
+    expect(engine.run(start.id).state).toBe('completed')
+    const t1 = collab.topology('collab-p')!
     expect(t1.version).toBe(1)
-    expect(t1.source).toBe('proposed')
-    // invariants added on top of the proposal: everyone reports to management, one channel includes the human
-    expect(t1.channels.some(c => c.members.includes('human'))).toBe(true)
-    expect(t1.channels.some(c => c.members.includes('business:collab-p:default') && c.members.includes('management:collab-p:default'))).toBe(true)
-    expect(events).toContain('topology/initialized')
-    expect(core.specialists.listInstances({ project_id: 'collab-p' }).map(i => i.role).sort()).toEqual(expect.arrayContaining(['scientific', 'engineering', 'business', 'management']))
+    expect(t1.source).toBe('project_start')
+    expect(t1.run_id).toBe(start.id)
+    expect(events).toEqual(expect.arrayContaining(['project/start-scheduled', 'project/staffed', 'topology/proposed', 'jury/vote', 'decision/approved', 'process/effect-applied', 'topology/initialized', 'process/released']))
+    const decision = core.store.decisions.list({ run_id: start.id }).find(d => d.stage_id === 'design_topology')!
+    expect(decision.decided_by).toBe('chairman:collab-p:default')
+    expect(core.specialists.listInstances({ project_id: 'collab-p' }).map(i => i.role).sort()).toEqual(expect.arrayContaining(['scientific', 'engineering', 'business', 'budget', 'management', 'chairman']))
 
-    // allowed: scientific → engineering via the pair; blocked: business → engineering (business only has its report line to management)
+    // messaging follows the topology: working group reaches peers; an outsider is blocked
     const m = collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'finding', text: 'p95 is 4.1s on the 27B model', run_id: run.id })
-    expect(m.channel_id).toBe(t1.channels.find(c => c.name === 'sci ↔ eng')!.id)
-    expect(() => collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' })).toThrow(/no shared channel/)
+    expect(m.channel_id).toBe('working-group')
+    expect(() => collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'research:collab-p:default', text: 'hi' })).toThrow(/no shared channel/)
     expect(events).toContain('message/blocked')
-    // inbox digest delivers and marks read (audited)
     const digest = collab.inboxDigest('collab-p', 'engineering:collab-p:default', { run_id: run.id })
     expect(digest).toContain('p95 is 4.1s')
     expect(collab.visible('collab-p', 'engineering:collab-p:default', { unreadOnly: true })).toHaveLength(0)
     expect(events).toContain('message/delivered')
-    // the step prompt carries the digest and the reachable colleagues
-    // (run the first stage: scripted agents publish; the prompt is what we check)
-    const calls: string[] = []
-    const orig = core.runAgent.bind(core)
-    core.runAgent = async (spec, prompt, attribution, hooks) => { calls.push(prompt); return orig(spec, prompt, attribution, hooks) }
-    await engine.executeStageNow(run.id)
-    expect(calls.some(p => p.includes('Colleagues you can message'))).toBe(true)
 
-    // change request: business wants a pair to engineering; management + budget approve → v2 applied
-    const { request, done } = collab.requestChange({ project_id: 'collab-p', requested_by: 'business:collab-p:default', rationale: 'need direct line for market constraints', channels: [...t1.channels, { id: 'biz-eng', name: 'biz ↔ eng', kind: 'pair', members: ['business:collab-p:default', 'engineering:collab-p:default'], purpose: 'market constraints', cross_project: false }] })
-    expect(request.status).toBe('pending')
-    const settled = await done
-    expect(settled.status).toBe('applied')
-    expect(votes.sort()).toEqual(['budget', 'management'])
-    expect(collab.topology('collab-p')!.version).toBe(2)
+    // topology change: a worker requests a pair; budget assesses and submits; management + budget jury approve → v2
+    const change = collab.requestChange({ project_id: 'collab-p', requested_by: 'business:collab-p:default', rationale: 'need a direct line for market constraints', channels: [...t1.channels, { id: 'biz-eng', name: 'biz ↔ eng', kind: 'pair', members: ['business:collab-p:default', 'engineering:collab-p:default'], purpose: 'market constraints', cross_project: false }] })
+    expect(change.process_id).toBe('topology-change')
+    await until(() => engine.run(change.id).state === 'completed', 'topology change')
+    const t2 = collab.topology('collab-p')!
+    expect(t2.version).toBe(2)
+    expect(t2.source).toBe('topology_change')
     expect(collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' }).channel_id).toBe('biz-eng')
-    expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/vote', 'topology/change-approved', 'topology/changed']))
-    // human override rejects a pending request before the agents vote
-    const r2 = collab.requestChange({ project_id: 'collab-p', requested_by: 'engineering:collab-p:default', rationale: 'too noisy', channels: t1.channels })
-    const dec = collab.decide(r2.request.id, 'rejected', 'human', 'keep v2')
-    expect(dec.status).toBe('rejected')
-    await r2.done
-    expect(collab.topology('collab-p')!.version).toBe(2)
+    expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/changed']))
 
-    // worker: spawned by the step owner, runs as a one-shot agent, result stored on the job, audited
-    const stepRun = core.store.stepRuns.list({ run_id: run.id })[0]!
-    const job = collab.spawnWorker({ actor: stepRun.actor, run: engine.run(run.id), stage_id: stepRun.step_id, step_id: stepRun.step_id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: run.process_id, process_version: run.process_version, title: 'extract table', brief: 'pull the numbers', expected: 'a summary', allowTools: [] })
+    // reflection: every decided gate (also the company ones, not reflection itself) starts a reflection run whose participants store memories
+    await until(() => core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' }).some(r => r.state === 'completed'), 'reflection run')
+    const reflections = core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' })
+    expect(reflections.some(r => (r.run_context.source as { run_id: string }).run_id === change.id)).toBe(true)
+    expect(reflections.some(r => (r.run_context.source as { process_id: string }).process_id === 'reflection')).toBe(false)
+    await until(() => core.store.knowledge.list({ scopes: [{ scope: 'instance', owner: 'budget:collab-p:default' }] }).some(k => k.source === 'reflection'), 'reflection memory')
+    const mem = core.store.knowledge.list({ scopes: [{ scope: 'instance', owner: 'budget:collab-p:default' }] }).find(k => k.source === 'reflection')!
+    expect(mem.specificity).toBe('stage')
+    expect(mem.stage_id).toBe('assess')
+    expect(mem.process_id).toBe('topology-change')
+
+    // memory review: the psychiatrist curates (keep / retire / nominate), management proposes, psychiatrist jury approves → global
+    await core.specialists.remember('scientific:collab-p:default', { title: 'Old habit', content: 'obsolete', significance: 0.3 })
+    const review = core.memory.startReview('collab-p', 'human', ['test'])
+    await until(() => engine.run(review.id).state === 'completed', 'memory review', 10000)
+    expect(core.store.knowledge.list({ scopes: [{ scope: 'global' }] }).length).toBeGreaterThan(0)
+    expect(core.store.knowledge.list({ status: 'retired' }).length).toBeGreaterThan(0)
+    expect(events).toEqual(expect.arrayContaining(['memory/review-started', 'memory/kept', 'memory/retired', 'memory/nominated-global', 'memory/promoted-global', 'memory/review-completed']))
+    // recall: global memory is always shown and flagged; retired never
+    const recall = await core.specialists.recall('engineering:collab-p:default', 'anything', 5, { process_id: 'research-to-product', stage_id: 'ideation' })
+    expect(recall.global.length).toBeGreaterThan(0)
+    expect(core.specialists.renderRecall(recall)).toContain('IMPORTANT')
+
+    // process change: from a reflection's proposal, management drafts, chairman jury approves → new version stored
+    const before = engine.process('research-to-product').version
+    const pc = core.memory.proposeProcessChange({ process_id: 'research-to-product', requested_by: 'scientific:collab-p:default', rationale: 'ideation needs a kill criterion', change: 'bump', project_id: 'collab-p' })
+    await until(() => engine.run(pc.id).state === 'completed', 'process change', 10000)
+    expect(engine.process('research-to-product').version).not.toBe(before)
+    expect(events).toContain('process/definition-changed')
+
+    // workers: spawned by a step owner, result on the job, audited
+    const stepRun = core.store.stepRuns.list({ run_id: change.id })[0]!
+    const job = collab.spawnWorker({ actor: stepRun.actor, run: engine.run(change.id), stage_id: stepRun.step_id, step_id: stepRun.step_id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: change.process_id, process_version: change.process_version, title: 'extract table', brief: 'pull the numbers', expected: 'a summary', allowTools: [] })
     const finished = await collab.awaitWorker(job.id, 10_000)
     expect(finished.status).toBe('done')
-    expect(String(finished.result?.summary)).toContain('Did worker/')
     expect(events).toEqual(expect.arrayContaining(['worker/spawned', 'worker/done']))
+    // let background reflections settle before verifying the chain
+    await until(() => !core.store.jobs.list({ status: 'running' }).length && !core.store.jobs.list({ status: 'queued' }).length, 'background jobs', 15000)
     expect(core.store.audit.verify().ok).toBe(true)
   })
 })

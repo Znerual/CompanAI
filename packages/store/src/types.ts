@@ -19,6 +19,19 @@ export const KnowledgeItem = z.object({
   source_artefact_id: z.string().optional(),
   created_by: z.string(),
   tags: z.array(z.string()).default([]),
+  /** 0..1 — how much this memory should weigh in a prompt; global memories need ≥ 0.9. */
+  significance: z.number().min(0).max(1).default(0.5),
+  /** `stage`: only injected in that stage of that process; `process`: in that process; `general`: whenever relevant. */
+  specificity: z.enum(['stage', 'process', 'general']).default('general'),
+  status: z.enum(['active', 'retired']).default('active'),
+  /** reflection at a gate, the persona's own tool, the psychiatrist's review, a promotion, or the human. */
+  source: z.enum(['tool', 'reflection', 'psychiatrist', 'promotion', 'human', 'legacy']).default('legacy'),
+  /** Where this memory came from: run/proposal/reflection or review job. */
+  origin: z.record(z.string(), z.unknown()).default({}),
+  last_reviewed_at: z.number().optional(),
+  review_count: z.number().int().default(0),
+  retired_reason: z.string().optional(),
+  updated_at: z.number().optional(),
   created_at: z.number(),
 })
 export type KnowledgeItem = z.infer<typeof KnowledgeItem>

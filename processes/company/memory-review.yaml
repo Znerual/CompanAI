@@ -1,0 +1,52 @@
+id: memory-review
+version: 1.0.0
+display_name: Memory review with the psychiatrist
+kind: company
+auto_execute: true
+mission: Keep every persona's memory lean, current and prioritised; promote the rare company-wide lesson.
+description: >
+  Scheduled when the company is idle and a project cohort has personas with many or old memories. The psychiatrist
+  reviews the cohort's memories together (keep, update, re-scope, merge, retire) and collects global candidates;
+  management then proposes the promotions and the psychiatrist gates them as juror.
+stages:
+  - id: curate
+    display_name: Curate the cohort's memories
+    owner: psychiatrist
+    metadata:
+      description: Review all memories of the cohort together and apply keep / update / rescope / merge / retire decisions.
+      expected_artefacts: [review report]
+      checklist:
+        - every memory older than the stale threshold was looked at
+        - duplicates merged, obsolete retired, scopes corrected
+    steps:
+      - id: review
+        name: Review memories
+        description: >
+          Call companai_list_memories to see the cohort's memories (personal, role, project) with their age and use.
+          Decide per memory with companai_memory_action. Nominate at most three global candidates with
+          companai_nominate_global_memory. Publish a review report (markdown) listing every decision with its reason.
+        expected_artefact_kinds: [markdown]
+        timeout_seconds: 900
+    gate:
+      type: none
+  - id: promote
+    display_name: Promote global lessons
+    owner: management
+    metadata:
+      description: Management restates the global candidates as company lessons; the psychiatrist gates the promotion.
+      expected_artefacts: [promotion proposal]
+      checklist:
+        - each candidate is general, evidenced and actionable
+    steps:
+      - id: proposal
+        name: Promotion proposal
+        description: >
+          Read the global candidates in the brief. Publish a markdown proposal that restates each as one company-wide
+          lesson (or drops it with a reason). Candidates you keep are promoted when the gate passes.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: peer_review
+      reviewers: [psychiatrist]
+      decided_by: jury
+      require_artefact: true
+    on_approve: promote_memories

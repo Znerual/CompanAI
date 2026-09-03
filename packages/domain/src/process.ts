@@ -15,7 +15,7 @@ export type Escalation = z.infer<typeof Escalation>
 export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual'])
 export type RequirementKind = z.infer<typeof RequirementKind>
 
-export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'research', 'general'] as const
+export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general'] as const
 export const RoleName = z.enum(ROLE_NAMES)
 export type RoleName = z.infer<typeof RoleName>
 
@@ -52,6 +52,8 @@ export const StageGate = z.object({
   require_artefact: z.boolean().default(true),
   confidence_threshold: z.number().min(0).max(1).default(0.85),
   requires: z.array(GateRequirement).default([]),
+  /** `jury`: the reviewers vote as a jury and settle the gate themselves when unanimous (disagreement goes to the human). */
+  decided_by: z.enum(['human', 'jury']).default('human'),
 })
 export type StageGate = z.infer<typeof StageGate>
 
@@ -88,6 +90,8 @@ export const Step = z.object({
   expected_artefact_kinds: z.array(z.string()).default([]),
   /** Steps sharing a `parallel_group` run concurrently; others run in order. */
   parallel_group: z.string().optional(),
+  /** `participants`: one instance of this step per actor in `run_context.participants`, run in parallel. */
+  for_each: z.enum(['participants']).optional(),
 })
 export type Step = z.infer<typeof Step>
 
@@ -98,6 +102,8 @@ export const Stage = z.object({
   metadata: StageMetadata,
   gate: StageGate.default(() => StageGate.parse({})),
   steps: z.array(Step).default([]),
+  /** Named side effect the engine runs when this stage's gate is approved (e.g. `apply_topology`, `promote_memories`). */
+  on_approve: z.string().optional(),
   entry_criteria: z.string().optional(),
   exit_criteria: z.string().optional(),
 }).superRefine((stage, ctx) => {
@@ -123,6 +129,10 @@ export const Process = z.object({
   depends_on: z.array(kebab).default([]),
   /** Folder path in the process library, e.g. `dissemination/publications`. Defaults to the YAML file's folder. */
   category: z.string().optional(),
+  /** `company`: a process the company runs on itself (project start, reflection, memory review, topology/process change). */
+  kind: z.enum(['project', 'company']).default('project'),
+  /** Stages execute and gates are proposed without a human click (company processes). */
+  auto_execute: z.boolean().default(false),
   stages: z.array(Stage).min(1, 'Process must have at least one stage'),
 }).superRefine((proc, ctx) => {
   const ids = proc.stages.map(s => s.id)

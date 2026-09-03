@@ -78,8 +78,55 @@ export class ProcessEngine {
     return proc
   }
 
+  /** One `project-start` run per project; it staffs the team and proposes the topology the chairman gates. */
+  ensureProjectStart(projectId: string, forProcess?: Process): ProcessRun {
+    const existing = this.store.runs.list({ process_id: 'project-start', project_id: projectId }).find(r => !['completed', 'aborted'].includes(r.state))
+    if (existing) return existing
+    const suggested = this.core.collaboration.suggestedChannels(projectId, forProcess)
+    const brief = [
+      `# Project start for \`${projectId}\``, '',
+      forProcess ? `The project begins with process **${forProcess.display_name}** (\`${forProcess.id}\`):\n${forProcess.stages.map(st => `- stage \`${st.id}\` owned by ${st.owner}${st.steps.length ? `; step roles: ${[...new Set(st.steps.map(x => x.agent_role ?? st.owner))].join(', ')}` : ''}`).join('\n')}` : 'No process is known yet.',
+      '', `Roles available in the company: ${this.core.specialists.listRoles().map(r => `${r.role} (${r.display_name})`).join(', ')}.`,
+      '', '## Suggested starting topology (edit freely)', ...suggested.map(c => `- ${c.id} | ${c.name} | ${c.kind} | ${c.members.join(', ')} | ${c.purpose}`),
+    ].join('\n')
+    const run = this.createRun({ process_id: 'project-start', initiator: 'system', project_id: projectId, run_context: { topic: brief, project_id: projectId, for_process: forProcess?.id ?? null } })
+    this.core.record('project/start-scheduled', 'system', { run_id: run.id, project_id: projectId, for_process: forProcess?.id ?? null }, { kind: 'project', id: projectId })
+    return run
+  }
+
+  /** Called when a project's first topology becomes active: waiting runs may execute. */
+  releaseWaitingRuns(projectId: string, reason: string): ProcessRun[] {
+    const out: ProcessRun[] = []
+    for (const r of this.store.runs.list({ project_id: projectId, state: 'waiting_project_start' })) {
+      out.push(this.save({ ...r, state: 'running' }))
+      this.core.record('process/released', 'system', { run_id: r.id, project_id: projectId, reason }, { kind: 'run', id: r.id })
+    }
+    return out
+  }
+
+  /** Company processes run without a human click: execute the current stage in the background. */
+  private autoExecute(runId: string): void {
+    try { this.executeStage(runId, 'system') } catch (error) { this.core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) }
+  }
+
+  /** After a stage of an auto-executing process finished: propose the gate; a `none` gate advances at once and the next stage starts. */
+  private async autoAdvance(runId: string): Promise<void> {
+    try {
+      const run0 = this.run(runId)
+      await this.proposeGate(runId, { proposer: run0.initiator ?? 'system' })
+      const run = this.run(runId)
+      if (run.state === 'running' && run.current_stage_id) this.autoExecute(runId)
+    } catch (error) {
+      this.core.record('process/auto-advance-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId })
+    }
+  }
+
   process(id: string, version?: string): Process { return this.store.processes.require(id, version) }
   listProcesses(): Process[] { return this.store.processes.list() }
+
+  // -- gate effects (registered by createCompanai) -------------------------------------------
+  private readonly effects = new Map<string, (run: ProcessRun, decidedBy: string) => void>()
+  registerEffect(name: string, fn: (run: ProcessRun, decidedBy: string) => void): void { this.effects.set(name, fn) }
 
   // -- runs ------------------------------------------------------------------------------
   createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number }): ProcessRun {
@@ -95,8 +142,18 @@ export class ProcessEngine {
     }
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
-    // Project start: instantiate the team the process needs and let management propose how they talk (idempotent, background).
-    if (projectId) void this.core.collaboration.ensureTopology(projectId, proc, run).catch(error => this.ctx.logger.warn('companai topology init failed: %o', error))
+    // Project processes wait until the project has a message topology, which the `project-start` company process produces.
+    if (proc.kind === 'project' && projectId && !this.core.collaboration.topology(projectId)) {
+      const startable = this.store.processes.list().some(x => x.id === 'project-start')
+      if (startable) {
+        const waiting = this.save({ ...run, state: 'waiting_project_start' })
+        this.core.record('process/waiting-project-start', 'system', { run_id: run.id, project_id: projectId }, { kind: 'run', id: run.id })
+        this.ensureProjectStart(projectId, proc)
+        return waiting
+      }
+      this.ctx.logger.warn('companai: process project-start is not defined; %s runs without a topology', run.id)
+    }
+    if (proc.auto_execute) this.autoExecute(run.id)
     return run
   }
 
@@ -137,7 +194,6 @@ export class ProcessEngine {
     })
 
     try {
-      if (run.project_id) await this.core.collaboration.ensureTopology(run.project_id, proc, run)
       // Budget bites first: pessimistic pre-flight for the whole worker batch.
       const promptChars = renderManagementCard(stage).length + (proc.global_context?.length ?? 0) + 4000
       // Pre-flight on the most expensive tier any step of this stage will run on.
@@ -145,7 +201,13 @@ export class ProcessEngine {
       const dearest = routes.sort((a, b) => this.core.tokenPrice(b) - this.core.tokenPrice(a))[0] ?? this.core.route()
       this.core.preflight(run.id, dearest, Math.max(1, stage.steps.length), promptChars, stage.id)
 
-      const steps = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
+      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
+      // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
+      const participants = (run.run_context.participants as string[] | undefined) ?? []
+      const steps = declared.flatMap(st => st.for_each === 'participants'
+        ? participants.map(a => ({ ...st, id: `${st.id}@${a}`, agent_role: a as never, parallel_group: st.parallel_group ?? `foreach-${st.id}` }))
+        : [st])
+      if (declared.some(st => st.for_each) && !participants.length) throw new ProcessError(`stage ${stage.id} fans out over participants but run_context.participants is empty`, 'BAD_REQUEST')
       const groups = groupSteps(steps)
       const produced: string[] = []
       let cost = 0
@@ -163,6 +225,7 @@ export class ProcessEngine {
         this.core.record(failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed }, { kind: 'run', id: run.id })
         return sr
       })
+      if (proc.auto_execute && finished.state === 'done') void this.autoAdvance(runId)
       return finished
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -184,7 +247,7 @@ export class ProcessEngine {
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
     const tools = this.stepTools(run, proc, stage, step, actor.actor, published, stepRun)
-    const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${stage.metadata.description} ${step.name} ${step.description ?? ''}`)) : ''
+    const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${stage.metadata.description} ${step.name} ${step.description ?? ''}`, this.core.config.memory.maxPerScope, { process_id: proc.id, stage_id: stage.id }), this.core.config.memory.promptChars) : ''
     const priorArtefacts = this.store.artefacts.list({ run_id: run.id }, { orderBy: 'created_at ASC' })
     const persona = this.core.specialists.prompt(actor, [
       { title: 'Process', text: renderProcessOverview(proc) },
@@ -226,9 +289,15 @@ export class ProcessEngine {
     const core = this.core
     const participants = this.participantSnapshots(run, actor)
     const collab = this.core.collaboration
+    const memory = this.core.memory
     const projectId = run.project_id
     const stepRunId = stepRun?.id ?? 'meeting-worker'
+    const companyTools: ToolDefinition[] = proc.id === 'project-start' || proc.id === 'topology-change' ? collab.topologyTools(run, actor)
+      : proc.id === 'reflection' ? memory.reflectionTools(run, actor)
+      : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
+      : proc.id === 'process-change' ? memory.processChangeTools(run, actor) : []
     return [
+      ...companyTools,
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
@@ -321,8 +390,8 @@ export class ProcessEngine {
         async execute(args) {
           if (!projectId) return 'this run has no project, so there is no topology'
           try {
-            const { request } = collab.requestChange({ project_id: projectId, requested_by: actor, rationale: args.rationale, channels: (args.channels as never[]), run_id: run.id })
-            return `topology change ${request.id} filed; management and budget vote, you will see the new channels in your next task if approved. Continue with the channels you have.`
+            const change = collab.requestChange({ project_id: projectId, requested_by: actor, rationale: args.rationale, channels: (args.channels as never[]) })
+            return `topology-change run ${change.id} started; budget assesses, management and budget decide. You will see the new channels in your next task if approved. Continue with the channels you have.`
           } catch (error) { return error instanceof Error ? error.message : String(error) }
         },
       }),
@@ -348,12 +417,17 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_remember',
-        description: 'Store a durable note in your private memory (recalled in future work on this project).',
-        parameters: { title: { type: 'string', required: true }, content: { type: 'string', required: true }, tags: { type: 'array', items: { type: 'string' } } },
+        description: 'Store a durable note in your private memory. specificity=stage → recalled only in this stage of this process; process → in this process; general → whenever relevant. Keep memories few and sharp; the psychiatrist prunes them later.',
+        parameters: { title: { type: 'string', required: true }, content: { type: 'string', required: true }, tags: { type: 'array', items: { type: 'string' } }, significance: { type: 'number', description: '0..1, default 0.5' }, specificity: { type: 'string', enum: ['stage', 'process', 'general'], description: 'default general' }, scope: { type: 'string', enum: ['personal', 'role', 'project'], description: 'default personal; role = every persona of your role; project = everyone on this project' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
           if (!actor.includes(':')) return 'memory requires a persona instance (role-level actors have no private memory)'
-          const item = await core.specialists.remember(actor, { title: args.title, content: args.content, tags: args.tags ?? [], run_id: run.id, process_id: proc.id, stage_id: stage.id })
+          // Memories written during a reflection are about the source stage, not about the reflection process itself.
+          const src = (run.run_context.source as { process_id?: string; stage_id?: string; run_id?: string } | undefined) ?? {}
+          const about = proc.id === 'reflection' ? { process_id: src.process_id ?? proc.id, stage_id: src.stage_id ?? stage.id, run_id: src.run_id ?? run.id } : { process_id: proc.id, stage_id: stage.id, run_id: run.id }
+          const scope = args.scope === 'role' ? 'shared' : args.scope === 'project' ? 'project' : 'instance'
+          const item = await core.specialists.remember(actor, { title: args.title, content: args.content, tags: args.tags ?? [], ...about, scope, ...(args.significance !== undefined ? { significance: args.significance } : {}), specificity: (args.specificity as never) ?? 'general', source: proc.id === 'reflection' ? 'reflection' : 'tool', origin: { run_id: run.id, stage_id: stage.id, step_id: step.id, ...(proc.id === 'reflection' ? { reflection_of: src } : {}) } })
+          core.record('memory/created', actor, { memory_id: item.id, scope: item.scope, specificity: item.specificity, significance: item.significance, title: item.title, source: item.source, run_id: run.id, about }, { kind: 'persona', id: actor })
           return `remembered ${item.id}`
         },
       }),
@@ -415,7 +489,7 @@ export class ProcessEngine {
       if (run.waiting_proposal_id) throw new ProcessError(`Run ${runId} already waits on proposal ${run.waiting_proposal_id}`, 'ALREADY_WAITING')
       const proc = this.process(run.process_id, run.process_version)
       const stage = getStage(proc, run.current_stage_id!)
-      const stageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id)
+      const stageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
       if (stage.gate.type === 'none') {
         this.advance(run, proc, stage, 'no gate', stageArtefacts)
         return undefined
@@ -447,7 +521,9 @@ export class ProcessEngine {
       const proposal = this.decisions.propose({ run, proc, stage, payload, confidence: input.confidence ?? 0.9, risk: inferRisk(stage.gate.type), proposer })
       if (proposal.status === 'pending') {
         this.save({ ...run, state: 'waiting_gate', waiting_proposal_id: proposal.id })
-        this.core.record('process/waiting-gate', proposer, { run_id: run.id, stage_id: stage.id, proposal_id: proposal.id, gate: stage.gate.type, deadline_at: proposal.deadline_at }, { kind: 'run', id: run.id })
+        this.core.record('process/waiting-gate', proposer, { run_id: run.id, stage_id: stage.id, proposal_id: proposal.id, gate: stage.gate.type, decided_by: stage.gate.decided_by, deadline_at: proposal.deadline_at }, { kind: 'run', id: run.id })
+        // Jury-decided gates settle themselves once the reviewers have voted (after this lock is released).
+        if (stage.gate.decided_by === 'jury') setTimeout(() => { this.decisions.juryDecide(proposal.id).catch(error => this.ctx.logger.warn('companai jury decision failed for %s: %o', proposal.id, error)) }, 0)
       }
       return this.store.proposals.require(proposal.id)
     })
@@ -460,8 +536,25 @@ export class ProcessEngine {
     const stage = getStage(proc, run.current_stage_id!)
     if (run.waiting_proposal_id && run.waiting_proposal_id !== proposalId) throw new ProcessError(`Run ${runId} waits on ${run.waiting_proposal_id}, not ${proposalId}`, 'PROPOSAL_MISMATCH')
     run = this.save({ ...run, waiting_proposal_id: undefined as never })
-    const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id)
-    if (approved) return this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
+    const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
+    if (approved) {
+      let advanced = this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
+      if (stage.on_approve) {
+        const fx = this.effects.get(stage.on_approve)
+        try {
+          if (!fx) throw new ProcessError(`no effect handler registered for ${stage.on_approve}`, 'BAD_STATE')
+          fx(this.run(runId), decidedBy)
+          this.core.record('process/effect-applied', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, proposal_id: proposalId }, { kind: 'run', id: run.id })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          advanced = this.save({ ...this.run(runId), state: 'failed', last_error: `effect ${stage.on_approve} failed: ${message}` })
+          this.core.record('process/effect-failed', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, error: message }, { kind: 'run', id: run.id })
+          return advanced
+        }
+      }
+      if (proc.auto_execute && advanced.state === 'running' && advanced.current_stage_id) setTimeout(() => this.autoExecute(runId), 0)
+      return advanced
+    }
     run = this.save({ ...run, state: 'failed', last_error: `gate rejected by ${decidedBy}: ${reason}` })
     this.core.record('process/gate-rejected', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason }, { kind: 'run', id: run.id })
     return run

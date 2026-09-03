@@ -1,7 +1,7 @@
 /** Process runs — the live execution of a Process, stage by stage. */
 import { z } from 'zod'
 
-export const RunState = z.enum(['running', 'executing', 'waiting_gate', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
+export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
 
 export const ProcessRun = z.object({

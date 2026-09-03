@@ -282,3 +282,11 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .msg .who { color: var(--ink-2); font-size: 12.5px; }
 .disclosure.inline { display: inline-block; }
 .disclosure.inline > summary { font-size: 12.5px; color: var(--accent); cursor: pointer; }
+
+/* Memories */
+.memrow { display: grid; grid-template-columns: 46px 1fr auto; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--rule-2); font-size: 13px; align-items: start; }
+.memrow .sig { height: 6px; margin-top: 7px; background: var(--rule-2); border-radius: 3px; overflow: hidden; }
+.memrow .sig i { display: block; height: 100%; background: var(--accent); }
+.memrow.retired { opacity: .55; }
+.memrow .d { color: var(--ink-2); }
+.state.waiting_project_start { background: var(--warn-soft); color: var(--warn); }

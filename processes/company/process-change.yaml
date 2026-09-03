@@ -1,0 +1,33 @@
+id: process-change
+version: 1.0.0
+display_name: Change a process definition
+kind: company
+auto_execute: true
+mission: Let the company improve its own processes when a reflection finds the definition at fault.
+description: >
+  Started from a reflection (companai_propose_process_change) or by the human. Management drafts the next version of
+  the process YAML; the chairman gates it. Approval stores the new version; running instances keep their version.
+stages:
+  - id: draft
+    display_name: Draft the new version
+    owner: management
+    metadata:
+      description: Turn the change rationale into a concrete new process version.
+      expected_artefacts: [change memo]
+      checklist:
+        - version bumped, change limited to what the rationale asks
+        - every stage still has a management card and a gate
+    steps:
+      - id: new_version
+        name: New process version
+        description: >
+          The brief names the process and the requested change. Read the current YAML with companai_read_process,
+          write the complete new YAML with a bumped version and submit it with companai_propose_process_version
+          (it validates). Publish a markdown memo: what changed and why.
+        expected_artefact_kinds: [markdown]
+        timeout_seconds: 900
+    gate:
+      type: chairman
+      reviewers: [chairman]
+      decided_by: jury
+    on_approve: apply_process_version

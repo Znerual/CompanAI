@@ -94,6 +94,11 @@
 - **Why:** LLM agents flood each other with context if allowed to talk freely; a topology keeps communication explicit, cheap and reconstructible, and gives the manager and the financial expert a lever over the cost of coordination.
 - **Consequences:** `packages/domain/src/collaboration.ts`, `packages/runtime/src/collaboration.ts`, five step tools, Collaboration panel on the project page, `docs/COLLABORATION.md`.
 
+### D-015 - The company runs on its own processes; memory through reflection and the psychiatrist
+- **Decision (2026-09-03):** project start (staffing + topology, chairman gate), topology change (management + budget jury), gate reflection (per participant, `none` gate), memory review (psychiatrist curates; promotions gated by the psychiatrist as jury) and process change (chairman gate) are **process definitions** (`processes/company/*.yaml`, `kind: company`, `auto_execute`), not engine code. New DSL: `decided_by: jury`, `on_approve` effects, `for_each: participants`. Reflection runs after every gate except those of `reflection` and `memory-review`; a reflection may start `process-change`. Memories carry scope, specificity (stage/process/general), significance, status (retired = archived), dates outside prompts. New roles: chairman (CEO), psychiatrist.
+- **Why:** the same visibility, gates and audit apply to how the company organises itself as to project work; reflections make lessons explicit; the psychiatrist keeps prompts lean.
+- **Consequences:** supersedes the hard-coded topology proposal and change-request records of D-014; `packages/runtime/src/memory.ts`, `collaboration.ts` reworked; `docs/MEMORY.md`.
+
 ## 3  Resolved open questions (OQ-001 … OQ-011 + sprint-2 Q1 … Q8)
 
 All human answers below are **implemented or architecturally reserved**; no blocker.
@@ -213,3 +218,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-03 14:00 | Human + AI | Resolved OQ-001…011 + Q1…Q8 (see §3); decided: OQ-002 JSONL, OQ-009 skip-harness-for-now |
 | 2026-09-03 15:00 | Muse Spark | **Docs complete** — SPEC + PROCESSES + SPECIALISTS + README updated, harness defer noted |
 | 2026-09-03 17:30 | Claude | D-014 collaboration: topology + messaging + two-role change gate + step workers (`collaboration.ts`, tests 23 passed) |
+| 2026-09-03 22:30 | Claude | D-015 company processes (project-start, reflection, memory-review, topology-change, process-change), memory model, chairman + psychiatrist roles |

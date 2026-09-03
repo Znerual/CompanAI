@@ -18,6 +18,7 @@ import { DirectLlm } from './llm.ts'
 import { Specialists } from './specialists.ts'
 import { Staffing } from './staffing.ts'
 import { Collaboration } from './collaboration.ts'
+import { MemoryEngine } from './memory.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
@@ -43,6 +44,7 @@ export class Companai extends Service {
   readonly specialists: Specialists
   readonly staffing: Staffing
   readonly collaboration: Collaboration
+  readonly memory: MemoryEngine
   pricing: PricingTable
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
@@ -69,6 +71,7 @@ export class Companai extends Service {
     this.specialists.tiers = this.models.tiers
     this.staffing = new Staffing(ctx, this)
     this.collaboration = new Collaboration(ctx, this)
+    this.memory = new MemoryEngine(ctx, this)
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir })
     for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')

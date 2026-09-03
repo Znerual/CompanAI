@@ -184,28 +184,43 @@ export class Specialists {
   }
 
   // -- memory ---------------------------------------------------------------------
-  async remember(instanceId: string, input: { title: string; content: string; kind?: string; tags?: string[]; scope?: 'instance' | 'project'; source_artefact_id?: string; run_id?: string; process_id?: string; stage_id?: string }): Promise<KnowledgeItem> {
+  async remember(instanceId: string, input: { title: string; content: string; kind?: string; tags?: string[]; scope?: 'instance' | 'project' | 'shared'; source_artefact_id?: string; run_id?: string; process_id?: string; stage_id?: string; significance?: number; specificity?: 'stage' | 'process' | 'general'; source?: KnowledgeItem['source']; origin?: Record<string, unknown>; created_by?: string }): Promise<KnowledgeItem> {
     const inst = this.store.personas.require(instanceId)
     const scope = input.scope ?? 'instance'
+    const specificity = input.specificity ?? (input.stage_id ? 'stage' : input.process_id ? 'process' : 'general')
     const item: KnowledgeItem = {
       id: newId('know'), title: input.title, content: input.content, kind: input.kind ?? 'finding', scope,
-      ...(scope === 'instance' ? { owner: instanceId } : {}), project_id: inst.project_id,
-      ...(input.process_id ? { process_id: input.process_id } : {}), ...(input.stage_id ? { stage_id: input.stage_id } : {}), ...(input.run_id ? { run_id: input.run_id } : {}),
+      ...(scope === 'instance' ? { owner: instanceId } : scope === 'shared' ? { owner: inst.role } : {}), project_id: inst.project_id,
+      ...(input.process_id ? { process_id: input.process_id } : {}), ...(specificity === 'stage' && input.stage_id ? { stage_id: input.stage_id } : {}), ...(input.run_id ? { run_id: input.run_id } : {}),
       ...(input.source_artefact_id ? { source_artefact_id: input.source_artefact_id } : {}),
-      created_by: instanceId, tags: input.tags ?? [], created_at: Date.now(),
+      created_by: input.created_by ?? instanceId, tags: input.tags ?? [], created_at: Date.now(),
+      significance: Math.max(0, Math.min(1, input.significance ?? 0.5)), specificity, status: 'active', source: input.source ?? 'tool', origin: input.origin ?? {}, review_count: 0,
     }
     this.store.knowledge.put(item, await this.embeddings.embed(`${item.title}\n${item.content}`))
     this.store.personas.update(instanceId, p => ({ ...p, memory_count: p.memory_count + 1 }))
     return item
   }
 
-  async recall(instanceId: string, query: string, topK = 5): Promise<RecallResult> {
+  /**
+   * Memories for a task. Stage-specific memories are injected only in their stage, process-specific ones only in their
+   * process; ranking is relevance × significance. Global memories are few and important: all active ones are returned
+   * regardless of the query (capped), so the prompt can flag them as important.
+   */
+  async recall(instanceId: string, query: string, topK = 5, ctx: { process_id?: string; stage_id?: string } = {}): Promise<RecallResult> {
     const inst = this.store.personas.require(instanceId)
     const q = await this.embeddings.embed(query)
-    const instance = this.store.knowledge.search(q, { scopes: [{ scope: 'instance', owner: instanceId }] }, topK)
-    const project = this.store.knowledge.search(q, { scopes: [{ scope: 'project' }], project_id: inst.project_id }, topK)
-    const shared = this.store.knowledge.search(q, { scopes: [{ scope: 'shared', owner: inst.role }] }, topK)
-    const global = this.store.knowledge.search(q, { scopes: [{ scope: 'global' }] }, topK)
+    const fits = (h: KnowledgeHit) => {
+      const it = h.item
+      if (it.specificity === 'stage') return Boolean(ctx.stage_id) && it.stage_id === ctx.stage_id && (!it.process_id || it.process_id === ctx.process_id)
+      if (it.specificity === 'process') return Boolean(ctx.process_id) && it.process_id === ctx.process_id
+      return true
+    }
+    const rank = (hits: KnowledgeHit[]) => hits.filter(fits).map(h => ({ ...h, score: h.score * (0.5 + h.item.significance) })).sort((a, b) => b.score - a.score).slice(0, topK)
+    const wide = topK * 4
+    const instance = rank(this.store.knowledge.search(q, { scopes: [{ scope: 'instance', owner: instanceId }] }, wide))
+    const project = rank(this.store.knowledge.search(q, { scopes: [{ scope: 'project' }], project_id: inst.project_id }, wide))
+    const shared = rank(this.store.knowledge.search(q, { scopes: [{ scope: 'shared', owner: inst.role }] }, wide))
+    const global = this.store.knowledge.list({ scopes: [{ scope: 'global' }] }, 50).filter(it => fits({ item: it, score: 1 })).sort((a, b) => b.significance - a.significance).slice(0, 8).map(item => ({ item, score: 1 }))
     return { instance, project, shared, global }
   }
 
@@ -219,10 +234,12 @@ export class Specialists {
     return item
   }
 
+  /** Compact prompt text: global memories first and marked as important; dates stay out of the prompt. */
   renderRecall(r: RecallResult, maxChars = 3000): string {
     const lines: string[] = []
-    const push = (label: string, hits: KnowledgeHit[]) => { for (const h of hits) if (h.score > 0.05) lines.push(`- [${label}] **${h.item.title}** (score ${h.score.toFixed(2)}): ${h.item.content.slice(0, 300).replace(/\s+/g, ' ')}`) }
-    push('mine', r.instance); push('project', r.project); push('shared', r.shared); push('global', r.global)
+    if (r.global.length) lines.push('IMPORTANT — company-wide lessons (apply always):', ...r.global.map(h => `- !! **${h.item.title}**: ${h.item.content.slice(0, 400).replace(/\s+/g, ' ')}`), '')
+    const push = (label: string, hits: KnowledgeHit[]) => { for (const h of hits) if (h.score > 0.05) lines.push(`- [${label}${h.item.significance >= 0.8 ? ', important' : ''}] **${h.item.title}**: ${h.item.content.slice(0, 300).replace(/\s+/g, ' ')}`) }
+    push('mine', r.instance); push('project', r.project); push('role', r.shared)
     if (!lines.length) return ''
     return lines.join('\n').slice(0, maxChars)
   }

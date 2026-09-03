@@ -1,0 +1,36 @@
+id: reflection
+version: 1.0.0
+display_name: Gate reflection
+kind: company
+auto_execute: true
+mission: After a gate decision, everyone involved looks back and keeps only the lessons worth keeping.
+description: >
+  Started automatically after every gate decision (except gates of this process and of memory-review). Each
+  participant of the decided stage, and the decider, reflects on what went well and what did not, then may store
+  0–3 memories (personal, role or project scope; stage-, process-specific or general). A reflection may also nominate
+  a memory as a global candidate (the psychiatrist gates promotions) or propose a change to the process itself.
+stages:
+  - id: reflect
+    display_name: Reflect on the gate
+    owner: management
+    metadata:
+      description: Individual look-back of every participant on the stage that just passed a gate.
+      expected_artefacts: [reflection note]
+      checklist:
+        - what went well and what did not, concretely
+        - memories only for lessons that will change future work
+    steps:
+      - id: look_back
+        name: Look back
+        for_each: participants
+        description: >
+          You worked on the stage described in the brief and it has just been decided. Write a short reflection
+          (what went well, what went wrong, what you would do differently) and publish it as a markdown artefact.
+          Then store at most three memories with companai_remember — pick scope (personal, role, project) and
+          specificity (stage, process, general) deliberately; most reflections need zero or one memory. If a lesson
+          holds for the whole company, nominate it with companai_nominate_global_memory. If the process definition
+          itself caused the problem, call companai_propose_process_change.
+        expected_artefact_kinds: [markdown]
+        timeout_seconds: 300
+    gate:
+      type: none

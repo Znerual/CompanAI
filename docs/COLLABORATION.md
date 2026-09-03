@@ -19,13 +19,14 @@ A topology is a versioned set of channels for one project (`Topology`, `packages
 Members are persona instance ids (`role:project:character`) or `human`. A member from another project is allowed
 (`cross_project: true`) but is the exception, for similar projects whose knowledge should flow in.
 
-**Initialisation.** When the first run of a project is created (`ProcessEngine.createRun`), the collaboration engine
-instantiates every persona the process needs (stage owners, step roles, management), then asks the **management
-persona** (utility model, persona prompt) for channels and a rationale. Two invariants are enforced on top of the
-proposal: every specialist has a report line to management, and one channel includes the human. If the model is
-unavailable the deterministic **hub-and-spoke** fallback is used. Result: topology v1, event `topology/initialized`
-(members, channels, rationale, source `proposed`/`fallback`). Stage execution waits for the topology, so no step
-runs without one.
+**Initialisation is a process.** When a project gets its first run, that run enters `waiting_project_start` and the
+company process **`project-start`** (`processes/company/project-start.yaml`) runs on its own: stage `staff_team`
+(management instantiates the personas the project's processes need with `companai_staff_team`), stage
+`design_topology` (management submits channels with `companai_propose_topology`; two invariants are completed
+automatically - a report line per specialist and one channel with the human), gate `chairman` decided by the
+chairman as jury, effect `apply_topology`. Topology v1 becomes active (`topology/initialized`, source
+`project_start`, `run_id` of the start run) and the waiting runs are released (`process/released`). The brief of the
+start run contains a deterministic hub-and-spoke suggestion management may edit.
 
 ## 2. Messaging
 
@@ -45,18 +46,19 @@ message, and the human can trace who knew what when.
 The human takes part through the console (project page → Collaboration): message anyone reachable from the human's
 channels, filter the log per channel, follow artefact links.
 
-## 3. Changing the topology
+## 3. Changing the topology is a process
 
-Anyone may file a `TopologyChangeRequest` with the complete new channel list and a rationale: a worker from inside
-a step, the manager, or the human. The request is gated by **two roles**: the **management** persona (organisational
-fit: does the link serve the process, keep reporting lines, avoid noise) and the **budget** persona (cost: more
-channels mean more context per step and more spend). Each votes with its own persona prompt via the utility model;
-both approvals apply the request as a new topology version (`source: change_request`), one rejection closes it. The
-requester's own gate role abstains in favour, so the other role decides. The **human may override** any pending
-request from the inbox or the project page, and may also set a topology directly (`source: human`).
+`topology-change` (`processes/company/topology-change.yaml`) is started by a worker from inside a step
+(`companai_request_topology_change`), by management, or by the human (project page), with the requested channel list
+and a rationale. Stage `assess` (owner **budget**): cost view (more channels = more context per step) and fit; budget
+submits the channel set it recommends with `companai_propose_topology`. Gate `peer_review` with reviewers
+**management + budget**, `decided_by: jury`: both vote as jurors, unanimous approval settles the gate in a reviewer's
+name, any rejection closes it, disagreement (or author = reviewer) leaves it to the human in the inbox. Effect
+`apply_topology` activates the new version (`source: topology_change`). The human can also set a topology directly
+(`source: human`).
 
-Events: `topology/change-requested`, `topology/vote` (per role), `topology/change-approved` /
-`topology/change-rejected`, `topology/changed`.
+Events: `topology/change-requested`, `topology/proposed`, `jury/vote`, `decision/approved|rejected`,
+`process/effect-applied`, `topology/changed`.
 
 ## 4. Task splitting: owners and short workers
 
@@ -74,10 +76,11 @@ whole steps: the process definition still says who owns what.
 
 | record | table | events |
 |--------|-------|--------|
-| `Topology` | `topologies` | `topology/initialized`, `topology/changed` |
+| `Topology` | `topologies` | `topology/initialized`, `topology/changed` (with the producing run) |
 | `Message` | `messages` | `message/sent`, `message/blocked`, `message/delivered` |
-| `TopologyChangeRequest` | `topology_requests` | `topology/change-requested`, `topology/vote`, `topology/change-approved`, `topology/change-rejected` |
+| runs of `project-start` / `topology-change` | `runs` | `project/start-scheduled`, `project/staffed`, `topology/proposed`, `topology/change-requested`, `process/effect-applied` |
 | worker `Job` (`kind: step-worker`) | `jobs` | `worker/spawned`, `worker/done`, `worker/failed` |
 
-API: `collab.topology`, `collab.init`, `collab.set`, `collab.messages`, `collab.send`, `collab.request_change`,
-`collab.decide`, `collab.requests`, `collab.workers`. Pending change requests appear in the inbox.
+API: `collab.topology` (active version, history, the project-start and topology-change runs), `collab.start_project`,
+`collab.set`, `collab.messages`, `collab.send`, `collab.request_change` (starts the process), `collab.workers`. Gates
+waiting for the human appear in the inbox like any other proposal.
