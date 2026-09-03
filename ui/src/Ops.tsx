@@ -8,6 +8,7 @@ import { Markdown } from './Markdown.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Collaboration, Memories } from './Collaboration.tsx'
 import { GuidelineLibrary, GuidelineView, WorkspacePanel } from './Guidelines.tsx'
+import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
 
 type Any = Record<string, any>
@@ -22,6 +23,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
+  if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
   if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />

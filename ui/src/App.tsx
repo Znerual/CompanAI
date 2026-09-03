@@ -39,6 +39,7 @@ export function App() {
         <a href="#/processes" className={top === 'processes' || top === 'process' ? 'active' : ''}>Processes</a>
         <a href="#/people" className={top === 'people' || top === 'persona' ? 'active' : ''}>People</a>
         <a href="#/meetings" className={top === 'meetings' || top === 'meeting' ? 'active' : ''}>Meetings</a>
+        <a href="#/communication" className={top === 'communication' ? 'active' : ''}>Communication</a>
         <a href="#/audit" className={top === 'audit' ? 'active' : ''}>Audit</a>
         <div className="right">
           <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
@@ -47,8 +48,8 @@ export function App() {
           <a href="/">Harness chat</a>
         </div>
       </header>
-      {top === 'meeting' ? <div className="focus"><div className="ops focusops">
-        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button><a className="small muted" href="#/meetings">Leave the meeting view</a></div>
+      {top === 'meeting' || top === 'communication' ? <div className="focus"><div className="ops focusops">
+        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Back to the console</a>}</div>
         <Ops route={route} tick={tick} onEvent={onEvent} />
       </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
         {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show inbox and projects"><span>Inbox · Projects</span></div>
