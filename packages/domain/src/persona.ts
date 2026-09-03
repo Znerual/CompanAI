@@ -7,6 +7,8 @@ export const Project = z.object({
   display_name: z.string(),
   description: z.string().optional(),
   process_ids: z.array(z.string()).default([]),
+  /** Absolute path of the project folder (`<projectsDir>/<id>--<slug>`), set when the project is created. */
+  root_dir: z.string().optional(),
   created_by: z.string().default('human'),
   created_at: z.number(),
 })

@@ -1,15 +1,14 @@
-# Guidelines — Versioned Company Doctrine
+# Guidelines — versioned company doctrine
 
-Each markdown file here is injected into every specialist prompt (section "Company guidelines (binding)").
-Edit a file and call `roles.reload` (console: Personas → "Reload role files & guidelines") — meeting closes that apply a
-guideline/adaptation delta refresh automatically and append to `meeting_deltas.md`.
+Each `*.md` here is a **guideline**: YAML front matter (`id`, `version`, `title`, `roles`, `processes`, `stages`) and
+a markdown body. At startup the files seed the guideline store (one record per id and version); later versions come
+out of the `guideline-change` company process (management gate), retirements out of `guideline-retire` (chairman
+gate). Editing a file and restarting creates a new version only if the `version` is higher than the stored one.
 
-Files:
-- `mission.md` — why we exist
-- `chain_of_command.md` — who decides what
-- `budget_policy.md` — cost guardrails
-- `meeting_protocol.md` — how meetings work
-- `meeting_deltas.md` — accepted guideline/adaptation deltas from meetings (append-only, created on first accept)
+A guideline reaches a prompt when it **applies** (empty `roles`/`processes`/`stages` = all) or when a process or stage
+references it by id (`guidelines: [project-folder-structure]` in the YAML). Every guideline costs tokens on every
+call: keep them short, scope them tightly.
 
-Add more: `brand_voice.md`, `safety.md`, … — specialists pick them up automatically. Keep each file short: every
-guideline costs prompt tokens on every agent call.
+Ids in this folder: mission, chain-of-command, budget-policy, meeting-protocol, project-folder-structure,
+version-control, persona-initialization, project-management, collaboration-messaging, memory-hygiene,
+artefact-standards, meeting-deltas (accepted deltas from meetings, appended by the engine).

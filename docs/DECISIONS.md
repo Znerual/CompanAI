@@ -99,6 +99,11 @@
 - **Why:** the same visibility, gates and audit apply to how the company organises itself as to project work; reflections make lessons explicit; the psychiatrist keeps prompts lean.
 - **Consequences:** supersedes the hard-coded topology proposal and change-request records of D-014; `packages/runtime/src/memory.ts`, `collaboration.ts` reworked; `docs/MEMORY.md`.
 
+### D-016 - Guidelines as versioned records; project folders per guideline; gated writes
+- **Decision (2026-09-03):** company doctrine lives in versioned **guideline records** (id, semver, scope by roles/processes/stages), seeded from `guidelines/*.md` front matter and changed only through `guideline-change` (management jury) and `guideline-retire` (chairman jury). Process/stage YAML references guidelines by id; prompts receive only what applies or is referenced. Every project gets a folder `<projectsDir>/<id>--<slug>` whose layout is the `project-folder-structure` guideline; `project-start` v2 sets it up (engineering), gate 1 (management) checks layout + git, the plan stage writes the PM documents (management, budget, business in parallel), gate 2 (chairman) checks them and applies the topology. Step agents work with the harness file tools in their personal workspace; writes outside the project folder are held for management's approval and audited, not refused.
+- **Why:** patterns and expected behaviour must be readable, versioned and changeable by the company itself; long-term storage of data/code/results needs one predictable place under version control.
+- **Consequences:** `guideline.ts`, `guidelines.ts`, `workspace.ts`, requirement kinds `workspace|git|file`, new guidelines (project-folder-structure, version-control, persona-initialization, project-management, collaboration-messaging, memory-hygiene, artefact-standards), `docs/GUIDELINES.md`, `docs/WORKSPACE.md`.
+
 ## 3  Resolved open questions (OQ-001 … OQ-011 + sprint-2 Q1 … Q8)
 
 All human answers below are **implemented or architecturally reserved**; no blocker.
@@ -219,3 +224,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-03 15:00 | Muse Spark | **Docs complete** — SPEC + PROCESSES + SPECIALISTS + README updated, harness defer noted |
 | 2026-09-03 17:30 | Claude | D-014 collaboration: topology + messaging + two-role change gate + step workers (`collaboration.ts`, tests 23 passed) |
 | 2026-09-03 22:30 | Claude | D-015 company processes (project-start, reflection, memory-review, topology-change, process-change), memory model, chairman + psychiatrist roles |
+| 2026-09-03 23:30 | Claude | D-016 guidelines system, project folders + write gate, project-start v2 |

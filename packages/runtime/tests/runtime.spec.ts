@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
 
 /** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
@@ -12,6 +14,14 @@ const cooperative: Script = async (call, tools) => {
   if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: ['Is the kill criterion falsifiable?'] } }
   if (call.spec.label.startsWith('ask/')) return { text: 'One point: the threshold is falsifiable because it names a number. Other facets: budget, timeline.' }
   if (tools.has('companai_staff_team') && call.prompt.includes('Project start')) await callTool(tools, 'companai_staff_team', { roles: ['scientific', 'engineering', 'business', 'budget'], rationale: 'roles of the first process' })
+  if (tools.has('companai_init_workspace')) await callTool(tools, 'companai_init_workspace', {})
+  // PM documents of the project-start plan stage: written straight into the project folder (real agents use the file tools)
+  const root = /Project root: `([^`]+)`/.exec(call.spec.persona + call.prompt)?.[1]
+  if (root && call.prompt.includes('PM/') && call.spec.label.includes('/plan/')) {
+    mkdirSync(join(root, 'PM'), { recursive: true })
+    for (const f of ['project-charter.md', 'financial-plan.md', 'market-analysis.md', 'risk-register.md']) if (!existsSync(join(root, 'PM', f))) writeFileSync(join(root, 'PM', f), `# ${f}\n\nwritten by ${call.spec.label}\n`)
+    if (tools.has('companai_commit')) await callTool(tools, 'companai_commit', { message: `PM docs by ${call.spec.label.split('/').pop()}` })
+  }
   if (tools.has('companai_propose_topology') && (call.prompt.includes('Suggested starting topology') || call.prompt.includes('Requested channels'))) {
     const channels = channelsFromPrompt(call.prompt)
     if (channels.length) await callTool(tools, 'companai_propose_topology', { channels, rationale: 'as suggested' })
@@ -22,6 +32,16 @@ const cooperative: Script = async (call, tools) => {
     if (ids[0]) await callTool(tools, 'companai_memory_action', { action: 'keep', memory_id: ids[0], significance: 0.9, reason: 'still true' })
     if (ids[1]) await callTool(tools, 'companai_memory_action', { action: 'retire', memory_id: ids[1], reason: 'obsolete' })
     if (ids[0]) await callTool(tools, 'companai_nominate_global_memory', { memory_id: ids[0], rationale: 'holds everywhere' })
+  }
+  if (tools.has('companai_propose_guideline') && call.prompt.includes('# Guideline')) {
+    const upd = /update: `([\w-]+)` \(current v(\d+)\.(\d+)\.(\d+)\)/.exec(call.prompt)
+    const id = upd?.[1] ?? 'data-handling'
+    const version = upd ? `${upd[2]}.${upd[3]}.${Number(upd[4]) + 1}` : '1.0.0'
+    await callTool(tools, 'companai_propose_guideline', { guideline_id: id, version, title: 'Data handling', body_md: '# Data handling\n\n- record provenance', roles: ['scientific', 'engineering'], change_summary: 'test' })
+  }
+  if (tools.has('companai_propose_guideline_retirement') && call.prompt.includes('# Retire guideline')) {
+    const id = /Retire guideline `([\w-]+)`/.exec(call.prompt)![1]!
+    await callTool(tools, 'companai_propose_guideline_retirement', { guideline_id: id, replacement: 'artefact-standards' })
   }
   if (tools.has('companai_propose_process_version')) {
     const m = /companai_read_process\("([\w-]+)"\)/.exec(call.prompt)
@@ -284,9 +304,26 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(t1.source).toBe('project_start')
     expect(t1.run_id).toBe(start.id)
     expect(events).toEqual(expect.arrayContaining(['project/start-scheduled', 'project/staffed', 'topology/proposed', 'jury/vote', 'decision/approved', 'process/effect-applied', 'topology/initialized', 'process/released']))
-    const decision = core.store.decisions.list({ run_id: start.id }).find(d => d.stage_id === 'design_topology')!
+    const decision = core.store.decisions.list({ run_id: start.id }).find(d => d.stage_id === 'plan')!
     expect(decision.decided_by).toBe('chairman:collab-p:default')
     expect(core.specialists.listInstances({ project_id: 'collab-p' }).map(i => i.role).sort()).toEqual(expect.arrayContaining(['scientific', 'engineering', 'business', 'budget', 'management', 'chairman']))
+    // workspace: layout per the guideline, git initialised and committed at the gates, PM documents present, artefacts mirrored
+    const ws = core.workspace.check('collab-p')
+    expect(ws.ok).toBe(true)
+    expect(ws.guideline?.id).toBe('project-folder-structure')
+    expect(ws.git.initialised).toBe(true)
+    expect(ws.git.commits).toBeGreaterThan(1)
+    expect(core.workspace.filesExist('collab-p', ['PM/project-charter.md', 'PM/financial-plan.md', 'PM/market-analysis.md', 'PM/risk-register.md']).ok).toBe(true)
+    expect(existsSync(join(ws.root, 'Personas', 'scientific--default'))).toBe(true)
+    expect(core.store.artefacts.list({ project_id: 'collab-p' }).length).toBeGreaterThan(0)
+    expect(existsSync(join(ws.root, 'Results', 'artefacts'))).toBe(true)
+    expect(events).toEqual(expect.arrayContaining(['workspace/initialized', 'workspace/committed']))
+    expect(core.store.audit.list({ type: 'guideline/created' }).length).toBeGreaterThan(5)
+    // guidelines: seeded from files, selected per role/process; the staffing step saw the persona-initialization guideline
+    expect(core.guidelines.current('project-folder-structure')?.version).toBe('1.0.0')
+    expect(core.guidelines.select({ role: 'management', process_id: 'project-start' }).map(g => g.guideline_id)).toEqual(expect.arrayContaining(['persona-initialization', 'project-management', 'mission']))
+    expect(core.guidelines.select({ role: 'scientific', process_id: 'research-to-product' }).map(g => g.guideline_id)).not.toContain('persona-initialization')
+    expect(core.guidelines.references('project-folder-structure').some(r => r.process_id === 'project-start')).toBe(true)
 
     // messaging follows the topology: working group reaches peers; an outsider is blocked
     const m = collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'finding', text: 'p95 is 4.1s on the 27B model', run_id: run.id })
@@ -337,6 +374,20 @@ describe('company processes: project start, messaging, topology change, reflecti
     await until(() => engine.run(pc.id).state === 'completed', 'process change', 10000)
     expect(engine.process('research-to-product').version).not.toBe(before)
     expect(events).toContain('process/definition-changed')
+
+    // guideline change: research drafts, management jury approves → new version current, old kept; retirement via the chairman
+    const gc = core.guidelines.requestChange({ requested_by: 'scientific:collab-p:default', rationale: 'data handling rules', change: 'create data-handling guideline' })
+    await until(() => engine.run(gc.id).state === 'completed', 'guideline change', 10000)
+    expect(core.guidelines.current('data-handling')?.version).toBe('1.0.0')
+    const gu = core.guidelines.requestChange({ guideline_id: 'data-handling', requested_by: 'human', rationale: 'tighten', change: 'add licence rule' })
+    await until(() => engine.run(gu.id).state === 'completed', 'guideline update', 10000)
+    expect(core.guidelines.current('data-handling')?.version).toBe('1.0.1')
+    expect(core.guidelines.versions('data-handling')).toHaveLength(2)
+    expect(core.guidelines.select({ role: 'scientific' }).some(g => g.guideline_id === 'data-handling')).toBe(true)
+    const gr = core.guidelines.requestRetire({ guideline_id: 'data-handling', requested_by: 'human', reason: 'folded into artefact-standards' })
+    await until(() => engine.run(gr.id).state === 'completed', 'guideline retire', 10000)
+    expect(core.guidelines.current('data-handling')).toBeUndefined()
+    expect(events).toEqual(expect.arrayContaining(['guideline/proposed', 'guideline/updated', 'guideline/retired']))
 
     // workers: spawned by a step owner, result on the job, audited
     const stepRun = core.store.stepRuns.list({ run_id: change.id })[0]!

@@ -31,6 +31,8 @@ export interface Config {
   slaTickSeconds: number
   /** Directory the step agents use as cwd (sandbox for bash/edit tools). */
   workspaceDir: string
+  /** Root for project folders (`<projectsDir>/<project-id>--<slug>`); default `<dataDir>/projects`. */
+  projectsDir: string
 }
 
 // Schemastery materializes absent nested objects as {}, so routes are all-optional strings; empty = absent (normalized in core).
@@ -61,6 +63,7 @@ export const Config: z<Config> = z.object({
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192) }).default({} as never),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),
+  projectsDir: z.string().default(''),
 })
 
 export interface ResolvedModels { primary: ModelRoute; fallback?: ModelRoute; utility?: ModelRoute; tiers: ModelTier[] }

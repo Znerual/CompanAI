@@ -1,0 +1,34 @@
+# Project folders: long-term storage, working directories, code
+
+Artefacts are outcomes. Everything else a project produces — data, code, experiments, visualisations, videos,
+project management — lives in the **project folder**: `<projectsDir>/<project-id>--<slug>/` (config `projectsDir`,
+default `<dataDir>/projects`). The layout is a guideline (`project-folder-structure`), not code: the engine reads
+the required paths from the guideline's table and checks them at the gate.
+
+## Lifecycle
+
+1. `project-start` stage `setup_workspace` (owner engineering): `companai_init_workspace` creates the required
+   layout, README, .gitignore, `Data/README.md`, `Results/artefacts/`, one `Personas/<role>--<character>/` per team
+   member, and `git init` with a first commit; the agent adapts README and extra folders, commits.
+2. **Gate 1** (management jury): requirements `workspace` (layout per guideline version) and `git` (initialised, ≥ 1
+   commit). Effect `commit_workspace` commits.
+3. Stage `plan`: management writes `PM/project-charter.md` and proposes the topology; budget writes
+   `PM/financial-plan.md`; business writes `PM/market-analysis.md` and `PM/risk-register.md` — in parallel.
+4. **Gate 2** (chairman jury): requirement `file` (the four PM documents) and `git`; effect `apply_topology`.
+
+## Working in the folder
+
+Every step agent of a project run gets the harness file tools (`read`, `write`, `edit`, `bash`, `glob`, `grep`) with
+its **personal workspace** as cwd (`Personas/<role>--<character>/`; the project root before it exists). Every step
+prompt names the project root and the layout rules. `companai_check_workspace` and `companai_commit` are available in
+every project step. Published artefacts are mirrored into `Results/artefacts/<id>--<slug>.<ext>`; gates commit.
+
+## The write gate
+
+A `write`/`edit` whose path — or a `bash` command whose absolute paths — lies outside the project folder is **held**,
+not refused silently: a `WriteRequest` is recorded (`workspace/write-held`), the tool call is denied with the request
+id, and management decides (`companai_decide_write` in a management step, or the console / inbox). An approved path
+prefix is allowed from then on; rejections stay in the record. Everything is audited.
+
+Console: project page → "Project folder" (layout check against the guideline version, git state, tree, held writes
+with approve/reject, create layout / commit). API: `workspace.check|init|commit|decide_write`.

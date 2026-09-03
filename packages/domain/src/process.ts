@@ -12,7 +12,7 @@ export type GateType = z.infer<typeof GateType>
 export const Escalation = z.enum(['escalate', 'auto_approve', 'auto_reject'])
 export type Escalation = z.infer<typeof Escalation>
 
-export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual'])
+export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual', 'workspace', 'git', 'file'])
 export type RequirementKind = z.infer<typeof RequirementKind>
 
 export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general'] as const
@@ -40,6 +40,9 @@ export const GateRequirement = z.object({
   allow_human_override: z.boolean().default(true),
   /** Scope of artefact lookup: `project` (default — same project cohort), `run` (this run only), `global`. */
   scope: z.enum(['project', 'run', 'global']).default('project'),
+  /** `file` requirement: project-relative paths that must exist. `workspace`: the guideline id that defines the layout (default project-folder-structure). */
+  paths: z.array(z.string()).default([]),
+  guideline_id: z.string().optional(),
 })
 export type GateRequirement = z.infer<typeof GateRequirement>
 
@@ -104,6 +107,8 @@ export const Stage = z.object({
   steps: z.array(Step).default([]),
   /** Named side effect the engine runs when this stage's gate is approved (e.g. `apply_topology`, `promote_memories`). */
   on_approve: z.string().optional(),
+  /** Guideline ids injected into every step prompt of this stage (in addition to those that apply by role/process). */
+  guidelines: z.array(z.string()).default([]),
   entry_criteria: z.string().optional(),
   exit_criteria: z.string().optional(),
 }).superRefine((stage, ctx) => {
@@ -133,6 +138,8 @@ export const Process = z.object({
   kind: z.enum(['project', 'company']).default('project'),
   /** Stages execute and gates are proposed without a human click (company processes). */
   auto_execute: z.boolean().default(false),
+  /** Guideline ids every step of this process must follow (injected into prompts, shown in the process view). */
+  guidelines: z.array(z.string()).default([]),
   stages: z.array(Stage).min(1, 'Process must have at least one stage'),
 }).superRefine((proc, ctx) => {
   const ids = proc.stages.map(s => s.id)

@@ -13,7 +13,7 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import { PERSONA_SECTION } from '@deepseek-ai/dsh-system-prompt'
-import { ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext, type ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ModelRoute } from './config.ts'
 
 export const SUBMIT_TOOL = 'companai_submit'
@@ -32,6 +32,8 @@ export interface AgentSpec {
   allowTools?: string[]
   /** Extra tools registered on the agent's own scope (survive the restriction). */
   scopedTools?: ToolDefinition[]
+  /** Tool guard on the agent scope (e.g. the workspace write gate). */
+  guard?: ToolGuard
   /** Structured result contract; the agent finishes by calling `companai_submit`. */
   outputSchema?: ObjectJsonSchema
   cwd?: string
@@ -100,6 +102,7 @@ export class AgentRunner {
       setup: (agentCtx: Context) => {
         agentCtx.systemPrompt.section({ name: PERSONA_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA'), text: spec.persona })
         agentCtx.tools.restrict({ allow })
+        if (spec.guard) agentCtx.tools.guard(spec.guard)
         for (const tool of spec.scopedTools ?? []) agentCtx.tools.register(tool)
         if (spec.outputSchema) capture = attachStructured(agentCtx, spec.outputSchema)
         agentCtx.on('session/event', (_session, event) => {

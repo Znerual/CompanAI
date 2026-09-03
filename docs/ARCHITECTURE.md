@@ -141,7 +141,16 @@ gate themselves (unanimous), and `on_approve` names an effect the engine runs (`
 
 See `COLLABORATION.md` and `MEMORY.md`.
 
-## 13. Testing
+## 13. Guidelines and project folders (`guidelines.ts`, `workspace.ts`)
+
+Guidelines are versioned records (seeded from `guidelines/*.md` front matter, changed by the `guideline-change` /
+`guideline-retire` processes) selected per prompt by role, process, stage and explicit `guidelines:` references in
+the process YAML. The project folder (`<projectsDir>/<id>--<slug>`) follows the `project-folder-structure` guideline;
+requirement kinds `workspace`, `git` and `file` check it at gates; step agents get the harness file tools with their
+persona workspace as cwd and a tool guard that holds writes outside the folder for management's approval. See
+`GUIDELINES.md` and `WORKSPACE.md`.
+
+## 14. Testing
 
 `pnpm test` — `packages/domain/tests` (DSL, policy, jury, hashing, embeddings), `packages/store/tests` (repos,
 chains, vector search, ledger), `packages/runtime/tests` (a full five-gate walk, requirement blocking, budget block,

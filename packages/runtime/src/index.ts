@@ -49,6 +49,14 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   engine.registerEffect('apply_topology', core.collaboration.applyTopologyEffect)
   engine.registerEffect('promote_memories', core.memory.promoteMemoriesEffect)
   engine.registerEffect('apply_process_version', core.memory.applyProcessVersionEffect)
+  core.guidelines.engine = engine
+  engine.registerEffect('apply_guideline', core.guidelines.applyGuidelineEffect)
+  engine.registerEffect('retire_guideline', core.guidelines.retireGuidelineEffect)
+  engine.registerEffect('commit_workspace', core.workspace.commitEffect)
+  // Seed/upgrade guidelines from the repo folder, then rebuild role prompts with the versioned set.
+  const seeded = core.guidelines.loadDir(core.paths.guidelinesDir)
+  core.specialists.reload()
+  if (seeded.loaded.length) ctx.logger.info('companai: guidelines loaded %s', seeded.loaded.join(', '))
   const services = { core, engine, decisions, meetings }
   ctx.provide('companaiServices', services)
   return services

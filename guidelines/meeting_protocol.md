@@ -1,3 +1,11 @@
+---
+id: meeting-protocol
+version: 1.0.0
+title: Meeting protocol
+roles: []
+processes: []
+stages: []
+---
 # Meeting Protocol
 
 How to run an effective CompanAI meeting:

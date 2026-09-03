@@ -290,3 +290,10 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .memrow.retired { opacity: .55; }
 .memrow .d { color: var(--ink-2); }
 .state.waiting_project_start { background: var(--warn-soft); color: var(--warn); }
+
+/* Guidelines and workspace */
+.diff { font-size: 12.5px; background: #fff; border: 1px solid var(--rule-2); padding: 8px 10px; overflow: auto; }
+.diff .add { background: var(--ok-soft); } .diff .del { background: var(--bad-soft); }
+.tree { font-size: 12px; color: var(--ink-2); background: #fff; border: 1px solid var(--rule-2); padding: 8px 10px; max-height: 320px; overflow: auto; }
+.row a.sel { text-decoration: underline; }
+.doc { max-width: 78ch; }

@@ -1,3 +1,11 @@
+---
+id: chain-of-command
+version: 1.0.0
+title: Chain of command
+roles: []
+processes: []
+stages: []
+---
 # Chain of Command
 
 1. **Chairman (human)** — owns `publication` gate, ultimate `scale/pivot/kill` decision. Decisions are hash-chained in the audit log.

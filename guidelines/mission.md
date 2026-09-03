@@ -1,3 +1,11 @@
+---
+id: mission
+version: 1.0.0
+title: Mission — why CompanAI exists
+roles: []
+processes: []
+stages: []
+---
 # Mission — Why CompanAI Exists
 
 We build a *process-native* company OS where AI specialists do the work but humans own the decisions.

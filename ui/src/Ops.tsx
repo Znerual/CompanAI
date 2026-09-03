@@ -7,6 +7,7 @@ import { StageGraph, type Selection } from './StageGraph.tsx'
 import { Markdown } from './Markdown.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Collaboration, Memories } from './Collaboration.tsx'
+import { GuidelineLibrary, GuidelineView, WorkspacePanel } from './Guidelines.tsx'
 import { ago } from './Inbox.tsx'
 
 type Any = Record<string, any>
@@ -28,6 +29,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />
   if (top === 'artefact' && id) return <ArtefactView id={id} tick={tick} />
   if (top === 'guidelines') return <GuidelinesView hash={id} tick={tick} />
+  if (top === 'guideline' && id) return <GuidelineView id={id} tick={tick} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
   return <div className="empty">Nothing here. <a href="#/">Back to projects</a></div>
@@ -92,6 +94,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
     <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.run_context.topic ? ` · ${String(r.run_context.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
     {past.length ? <details className="disclosure"><summary>Finished runs ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
+    {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} /> : null}
     {!isOrphans ? <Collaboration projectId={id} tick={tick} /> : null}
     {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
     {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
@@ -427,6 +430,7 @@ function ProcessLibrary({ tick }: { tick: number }) {
     <div className="filter"><input placeholder="Filter processes" value={filter} onChange={e => setFilter(e.target.value)} /></div>
     {renderFolder(tree, 0)}
     {list.length === 0 ? <div className="empty">No process definitions match.</div> : null}
+    <GuidelineLibrary tick={tick} />
   </div>
 }
 function label(s: string): string { return s.replace(/[-_]/g, ' ').replace(/^\w/, c => c.toUpperCase()) }

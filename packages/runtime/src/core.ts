@@ -19,6 +19,8 @@ import { Specialists } from './specialists.ts'
 import { Staffing } from './staffing.ts'
 import { Collaboration } from './collaboration.ts'
 import { MemoryEngine } from './memory.ts'
+import { GuidelineEngine } from './guidelines.ts'
+import { Workspace } from './workspace.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
@@ -28,7 +30,7 @@ export interface Attribution {
   run_id?: string; stage_id?: string; stage_run_id?: string; step_run_id?: string; meeting_id?: string; proposal_id?: string; actor?: string
 }
 
-export interface ResolvedPaths { rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
+export interface ResolvedPaths { projectsDir: string; rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
 
 export class BudgetExceededError extends Error {
   constructor(message: string, readonly details: Record<string, unknown>) { super(message); this.name = 'BudgetExceededError' }
@@ -45,6 +47,8 @@ export class Companai extends Service {
   readonly staffing: Staffing
   readonly collaboration: Collaboration
   readonly memory: MemoryEngine
+  readonly guidelines: GuidelineEngine
+  readonly workspace: Workspace
   pricing: PricingTable
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
@@ -59,7 +63,9 @@ export class Companai extends Service {
       rootDir, dataDir, dbPath: join(dataDir, 'companai.sqlite'), artefactsDir: join(dataDir, 'artefacts'),
       processesDir: abs(config.processesDir), guidelinesDir: abs(config.guidelinesDir), specialistsDir: abs(config.specialistsDir),
       pricingPath: abs(config.pricingPath), uiDist: abs(config.uiDist), workspaceDir: config.workspaceDir ? abs(config.workspaceDir) : join(dataDir, 'workspace'),
+      projectsDir: config.projectsDir ? abs(config.projectsDir) : join(dataDir, 'projects'),
     }
+    mkdirSync(this.paths.projectsDir, { recursive: true })
     mkdirSync(this.paths.artefactsDir, { recursive: true })
     mkdirSync(this.paths.workspaceDir, { recursive: true })
     this.store = new CompanaiStore({ path: this.paths.dbPath })
@@ -72,6 +78,9 @@ export class Companai extends Service {
     this.staffing = new Staffing(ctx, this)
     this.collaboration = new Collaboration(ctx, this)
     this.memory = new MemoryEngine(ctx, this)
+    this.guidelines = new GuidelineEngine(ctx, this)
+    this.workspace = new Workspace(ctx, this)
+    this.specialists.guidelineSource = this.guidelines
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir })
     for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
@@ -217,6 +226,8 @@ export class Companai extends Service {
       ...(input.agent_session_id ? { agent_session_id: input.agent_session_id } : {}), ...(input.cost_usd !== undefined ? { cost_usd: input.cost_usd } : {}),
     }
     this.store.artefacts.put(art)
+    // Mirror into the project folder (Results/artefacts) so the long-term storage carries every outcome.
+    try { const mirrored = this.workspace.mirrorArtefact(art); if (mirrored) art.tags = art.tags } catch (error) { this.ctx.logger.debug('companai artefact mirror failed: %s', String(error)) }
     this.record('artefact/published', input.created_by, { artefact_id: id, kind: art.kind, title: art.title, hash: art.content_hash, process_id: art.process_id, stage_id: art.stage_id, run_id: art.run_id, meeting_id: art.meeting_id, chars: art.content.length }, { kind: 'artefact', id }, input.agent_session_id)
     return art
   }

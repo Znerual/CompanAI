@@ -1,19 +1,20 @@
 id: project-start
-version: 1.0.0
-display_name: Project start — staff the team and set how it talks
+version: 2.0.0
+display_name: Project start — team, workspace, plan and topology
 kind: company
 auto_execute: true
-mission: Give a new project a fitting team and a lean message topology before real work begins.
+guidelines: [project-folder-structure, version-control, persona-initialization, project-management]
+mission: Give a new project a fitting team, a correctly initialised project folder under version control, its first project-management documents and a lean message topology before real work begins.
 description: >
-  Runs automatically when a project gets its first run. Management assesses which roles the project's processes need,
-  staffs the personas (model tiers are decided by the budget controller) and proposes the message topology. The
-  chairman gates it. Project runs wait in `waiting_project_start` until the gate passes.
+  Runs automatically when a project gets its first run. Project runs wait in `waiting_project_start` until the
+  chairman's gate passes. Gate 1 (management) checks the folder layout against the project-folder-structure guideline
+  and that git is initialised; gate 2 (chairman) checks the PM documents and decides the topology.
 stages:
   - id: staff_team
     display_name: Staff the team
     owner: management
     metadata:
-      description: Decide which roles the project needs, instantiate the personas and record why.
+      description: Decide which roles the project needs, instantiate the personas and record why (guideline persona-initialization).
       expected_artefacts: [team plan]
       checklist:
         - every stage owner and step role of the project's processes has a persona
@@ -22,33 +23,84 @@ stages:
       - id: team_plan
         name: Team plan
         description: >
-          Read the run brief (which process the project starts with, its stages and roles). Use companai_staff_team to
-          instantiate the personas the processes need — add a role only when a stage or step requires it. Publish a
-          short team plan (who, why, expected load).
+          Read the run brief (which process the project starts with, its stages and roles) and the persona-initialization
+          guideline. Use companai_staff_team to instantiate the personas the processes need. Publish a short team plan
+          (who, why, expected load).
         expected_artefact_kinds: [markdown]
     gate:
       type: none
-  - id: design_topology
-    display_name: Design the message topology
+  - id: setup_workspace
+    display_name: Set up the project folder and version control
+    owner: engineering
+    metadata:
+      description: Create the project folder per the project-folder-structure guideline, a README, .gitignore, personal workspaces, and initialise git.
+      expected_artefacts: [workspace report]
+      checklist:
+        - all required folders exist
+        - git initialised with a first commit
+        - README explains the layout and any project-specific folders
+    steps:
+      - id: layout
+        name: Folder layout and git
+        description: >
+          Call companai_init_workspace to create the required layout (it is idempotent and initialises git), then adapt:
+          write README.md (project, team, layout, extra folders), .gitignore, Data/README.md, and one folder under
+          Personas/ per team member. Commit. Run companai_check_workspace and fix what it reports. Publish a workspace
+          report listing the layout and the commit hash.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      reviewers: [management]
+      decided_by: jury
+      requires:
+        - id: layout
+          kind: workspace
+          description: The project folder follows the project-folder-structure guideline (all required paths exist).
+          guideline_id: project-folder-structure
+        - id: git
+          kind: git
+          description: The project folder is a git repository with at least one commit.
+    on_approve: commit_workspace
+  - id: plan
+    display_name: Project management and message topology
     owner: management
     metadata:
-      description: Propose who may message whom — pair channels for hand-overs, one working group, report lines, one broadcast that includes the human.
-      expected_artefacts: [topology proposal]
+      description: First PM documents (charter, financial plan, market analysis, risk register) in PM/ and the message topology proposal.
+      expected_artefacts: [project charter, financial plan, market analysis, risk register, topology proposal]
       checklist:
-        - every specialist has a report line to management
-        - one channel includes the human
-        - no channel exists without a hand-over or reporting need
+        - every PM document exists in PM/ and is published as an artefact
+        - every specialist has a report line to management; one channel includes the human
     steps:
-      - id: topology
-        name: Topology proposal
+      - id: charter
+        name: Project charter and topology
         description: >
-          Design the channels for the team you staffed and submit them with companai_propose_topology (this is the
-          proposal the chairman decides on). Publish a markdown rationale as artefact. Keep it minimal.
+          Write PM/project-charter.md (goal, scope, success and kill criteria, stakeholders, timeline) and publish it.
+          Design the channels for the team and submit them with companai_propose_topology; publish the rationale.
         expected_artefact_kinds: [markdown]
+        parallel_group: pm
+      - id: financial_plan
+        name: Financial plan
+        agent_role: budget
+        description: Write PM/financial-plan.md per the project-management guideline and publish it as an artefact.
+        expected_artefact_kinds: [markdown]
+        parallel_group: pm
+      - id: market_analysis
+        name: Market analysis and risk register
+        agent_role: business
+        description: Write PM/market-analysis.md and PM/risk-register.md per the project-management guideline and publish both as artefacts.
+        expected_artefact_kinds: [markdown]
+        parallel_group: pm
     gate:
       type: chairman
       reviewers: [chairman]
       decided_by: jury
       sla_seconds: 86400
-      escalation: escalate
+      requires:
+        - id: pm-docs
+          kind: file
+          description: The four PM documents exist in PM/.
+          paths: [PM/project-charter.md, PM/financial-plan.md, PM/market-analysis.md, PM/risk-register.md]
+        - id: git
+          kind: git
+          description: Work is committed.
     on_approve: apply_topology

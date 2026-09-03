@@ -6,12 +6,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, GuidelineDelta, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
+  Artefact, DecisionRecord, Guideline, GuidelineDelta, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
 import { JsonRepo } from './repo.ts'
-import { Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord } from './types.ts'
+import { Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord, WriteRequest } from './types.ts'
 
 export interface StoreOptions { path: string }
 
@@ -31,6 +31,8 @@ export class CompanaiStore {
   readonly modelRequests: JsonRepo<ModelChangeRequest>
   readonly topologies: JsonRepo<Topology>
   readonly messages: JsonRepo<Message>
+  readonly guidelines: JsonRepo<Guideline>
+  readonly writeRequests: JsonRepo<WriteRequest>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
   private auditHead = ''
@@ -56,6 +58,8 @@ export class CompanaiStore {
     this.modelRequests = new JsonRepo(this.db, { table: 'model_requests', schema: ModelChangeRequest, indexes: { instance_id: r => r.instance_id, status: r => r.status, project_id: r => r.project_id, decider: r => r.decider ?? null } })
     this.topologies = new JsonRepo(this.db, { table: 'topologies', schema: Topology, indexes: { project_id: r => r.project_id, version: r => r.version, active: r => r.active ? 1 : 0 } })
     this.messages = new JsonRepo(this.db, { table: 'messages', schema: Message, indexes: { project_id: r => r.project_id, channel_id: r => r.channel_id, from_actor: r => r.from, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
+    this.guidelines = new JsonRepo(this.db, { table: 'guidelines', schema: Guideline, indexes: { guideline_id: r => r.guideline_id, version: r => r.version, current: r => r.current ? 1 : 0, status: r => r.status } })
+    this.writeRequests = new JsonRepo(this.db, { table: 'write_requests', schema: WriteRequest, indexes: { project_id: r => r.project_id, status: r => r.status, actor: r => r.actor } })
     this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
       ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);

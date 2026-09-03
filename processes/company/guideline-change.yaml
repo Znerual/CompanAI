@@ -1,0 +1,33 @@
+id: guideline-change
+version: 1.0.0
+display_name: Create or update a guideline
+kind: company
+auto_execute: true
+mission: Keep company doctrine explicit, versioned and gated instead of hard-coded.
+description: >
+  Started by anyone with a rationale (and, for updates, the guideline id). The research assistant drafts the new
+  version (full text, where it applies, change summary) with companai_propose_guideline; management gates it as a
+  jury. Approval stores the version and makes it current.
+stages:
+  - id: draft
+    display_name: Draft the guideline version
+    owner: research
+    metadata:
+      description: Turn the request into a complete guideline text with a version, scope and change summary.
+      expected_artefacts: [guideline draft]
+      checklist:
+        - short, imperative, scoped as narrowly as possible (roles, processes, stages)
+        - version bumped; change summary says what changed and why
+    steps:
+      - id: draft
+        name: Draft
+        description: >
+          Read the request in the brief. For an update, read the current text with companai_read_guideline. Submit the
+          complete new version with companai_propose_guideline. Publish a markdown memo with the draft and the rationale.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      reviewers: [management]
+      decided_by: jury
+      sla_seconds: 86400
+    on_approve: apply_guideline

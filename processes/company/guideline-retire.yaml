@@ -1,0 +1,29 @@
+id: guideline-retire
+version: 1.0.0
+display_name: Retire a guideline
+kind: company
+auto_execute: true
+mission: Remove doctrine that no longer serves the company, with the chairman's consent.
+description: >
+  Started with the guideline id and a reason. Management assesses what depends on the guideline (processes that
+  reference it, roles it applies to) and submits the retirement with companai_propose_guideline_retirement; the
+  chairman gates it as a jury. Approval retires every version; the history stays.
+stages:
+  - id: assess
+    display_name: Assess the retirement
+    owner: management
+    metadata:
+      description: What references the guideline, what replaces it, what breaks.
+      expected_artefacts: [retirement memo]
+      checklist:
+        - every process referencing the guideline is listed with the replacement
+    steps:
+      - id: memo
+        name: Retirement memo
+        description: Read the guideline (companai_read_guideline), list references and the replacement, submit with companai_propose_guideline_retirement, publish the memo.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: chairman
+      reviewers: [chairman]
+      decided_by: jury
+    on_approve: retire_guideline

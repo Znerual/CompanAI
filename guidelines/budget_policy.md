@@ -1,3 +1,11 @@
+---
+id: budget-policy
+version: 1.1.0
+title: Budget policy
+roles: []
+processes: []
+stages: []
+---
 # Budget Policy
 
 - Budget cap default USD 10 per process run (governor default). Override per run (`runs.set_budget`) or globally in the plugin config (`budget.defaultRunCapUsd`, `budget.globalCapUsd`).

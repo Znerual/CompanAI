@@ -253,13 +253,17 @@ export class ProcessEngine {
       { title: 'Process', text: renderProcessOverview(proc) },
       { title: 'Current stage (management card)', text: renderManagementCard(stage) },
       ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
-    ])
+      ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\`. Your cwd is your personal workspace (or the root before it exists). Working files, data, code and results live there per the project-folder-structure guideline; writes outside the project folder are held for management.` }] : []),
+    ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
+    const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
+    const fileTools = run.project_id ? ['read', 'write', 'edit', 'bash', 'glob', 'grep'] : []
+    const guard = run.project_id ? this.core.workspace.guardFor({ project_id: run.project_id, actor: actor.actor, cwd: cwd!, run_id: run.id, step_run_id: stepRun.id }) : undefined
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
     const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox)
     const route = this.core.specialists.routeFor(actor, this.core.route())
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, allowTools: [...actor.role.tools, ...step.allowed_tools], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never },
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
       { timeoutMs: step.timeout_seconds * 1000, onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
     )
@@ -295,9 +299,12 @@ export class ProcessEngine {
     const companyTools: ToolDefinition[] = proc.id === 'project-start' || proc.id === 'topology-change' ? collab.topologyTools(run, actor)
       : proc.id === 'reflection' ? memory.reflectionTools(run, actor)
       : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
-      : proc.id === 'process-change' ? memory.processChangeTools(run, actor) : []
+      : proc.id === 'process-change' ? memory.processChangeTools(run, actor)
+      : proc.id === 'guideline-change' || proc.id === 'guideline-retire' ? this.core.guidelines.tools(run, actor) : []
+    const workspaceTools: ToolDefinition[] = projectId ? this.core.workspace.tools(run, actor) : []
     return [
       ...companyTools,
+      ...workspaceTools,
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
@@ -469,6 +476,24 @@ export class ProcessEngine {
         case 'checklist': return { ...base, satisfied: Boolean((run.run_context.checklist_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'run_context.checklist_done' }
         case 'manual': return { ...base, satisfied: Boolean((run.run_context.manual_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'run_context.manual_done' }
         case 'web_search': return { ...base, satisfied: Boolean((run.run_context.web_search_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'web search results are recorded by a step; tick via run_context.web_search_done' }
+        case 'workspace': {
+          const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
+          if (!projectId) return { ...base, satisfied: false, evidence: 'run has no project' }
+          const c = this.core.workspace.check(projectId, req.guideline_id)
+          return { ...base, satisfied: c.ok, evidence: c.ok ? `layout complete per ${c.guideline ? `${c.guideline.id} v${c.guideline.version}` : 'built-in list'} at ${c.root}` : `missing at ${c.root}: ${c.missing.join(', ')}` }
+        }
+        case 'git': {
+          const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
+          if (!projectId) return { ...base, satisfied: false, evidence: 'run has no project' }
+          const g = this.core.workspace.git(this.core.workspace.rootFor(projectId))
+          return { ...base, satisfied: g.initialised && g.commits > 0 && !g.error, evidence: g.initialised ? `${g.commits} commit(s)${g.head ? ` at ${g.head}` : ''}${g.dirty ? ', uncommitted changes' : ''}${g.error ? `; ${g.error}` : ''}` : 'git not initialised' }
+        }
+        case 'file': {
+          const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
+          if (!projectId) return { ...base, satisfied: false, evidence: 'run has no project' }
+          const f = this.core.workspace.filesExist(projectId, req.paths)
+          return { ...base, satisfied: f.ok, evidence: f.ok ? `all ${req.paths.length} file(s) present` : `missing: ${f.missing.join(', ')}` }
+        }
       }
     } catch (error) {
       return { ...base, satisfied: false, evidence: `evaluation failed: ${String(error)}` }

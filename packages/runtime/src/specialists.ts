@@ -6,7 +6,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import YAML from 'yaml'
 import {
-  buildPersonaPrompt, guidelineHash, newId, shortHash, parseActorRef, personaId, personaVersion, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
+  buildPersonaPrompt, guidelineHash, newId, shortHash, parseActorRef, personaId, personaVersion, type Guideline, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
 } from '@companai/domain'
 import type { CompanaiStore, KnowledgeItem, KnowledgeHit } from '@companai/store'
 import type { Embeddings } from './embeddings.ts'
@@ -48,10 +48,19 @@ function parseRoleFile(role: string, text: string): RoleSpec {
 
 export interface RecallResult { instance: KnowledgeHit[]; project: KnowledgeHit[]; shared: KnowledgeHit[]; global: KnowledgeHit[] }
 
+/** Where prompts get their guidelines from (the GuidelineEngine); legacy file reading is the fallback. */
+export interface GuidelineSource {
+  select(ctx: { role?: string; process_id?: string; stage_id?: string; explicit?: string[] }): Guideline[]
+  render(gs: Guideline[]): { name: string; text: string }[]
+  active(): Guideline[]
+  hash(): string
+}
+
 export class Specialists {
   private roles = new Map<string, RoleSpec>()
   private guidelines: { name: string; text: string }[] = []
   private gHash = ''
+  guidelineSource?: GuidelineSource
 
   /** Ordered model tiers (small → large); set by the core after config resolution. */
   tiers: ModelTier[] = []
@@ -80,10 +89,15 @@ export class Specialists {
     for (const role of Object.keys(DEFAULT_ROLE_TOOLS)) {
       if (!this.roles.has(role)) this.roles.set(role, { role, display_name: DISPLAY_NAMES[role] ?? role, persona_md: `You are the ${DISPLAY_NAMES[role] ?? role}. Be rigorous, auditable and concise.`, tools: DEFAULT_ROLE_TOOLS[role] ?? [] })
     }
-    this.guidelines = existsSync(this.dirs.guidelinesDir)
-      ? readdirSync(this.dirs.guidelinesDir).filter(f => f.endsWith('.md')).sort().map(f => ({ name: f, text: readFileSync(join(this.dirs.guidelinesDir, f), 'utf8') }))
-      : []
-    this.gHash = guidelineHash(this.guidelines)
+    if (this.guidelineSource) {
+      this.guidelines = this.guidelineSource.render(this.guidelineSource.active())
+      this.gHash = this.guidelineSource.hash()
+    } else {
+      this.guidelines = existsSync(this.dirs.guidelinesDir)
+        ? readdirSync(this.dirs.guidelinesDir).filter(f => f.endsWith('.md') && f.toLowerCase() !== 'readme.md').sort().map(f => ({ name: f, text: readFileSync(join(this.dirs.guidelinesDir, f), 'utf8') }))
+        : []
+      this.gHash = guidelineHash(this.guidelines)
+    }
     // Snapshot every guideline version by hash so a persona's guideline_hash can always be opened later.
     if (!this.store.kvGet(`guidelines:${this.gHash}`)) this.store.kvSet(`guidelines:${this.gHash}`, { hash: this.gHash, captured_at: Date.now(), files: this.guidelines.map(g => ({ name: g.name, hash: shortHash(g.text, 12), text: g.text })) })
     return { roles: [...this.roles.keys()], guidelines: this.guidelines.map(g => g.name) }
@@ -103,9 +117,13 @@ export class Specialists {
     return snap ? { ...snap, current: h === this.gHash } : undefined
   }
   /** What a role-level actor sees as system prompt (no character, no situational context). */
-  rolePrompt(role: string): string { return buildPersonaPrompt({ role: this.role(role), guidelines: this.guidelines }) }
+  /** Guidelines for a prompt: those applying to the role/process/stage plus explicitly referenced ids. */
+  guidelinesFor(ctx: { role?: string; process_id?: string; stage_id?: string; explicit?: string[] }): { name: string; text: string }[] {
+    return this.guidelineSource ? this.guidelineSource.render(this.guidelineSource.select(ctx)) : this.guidelines
+  }
+  rolePrompt(role: string): string { return buildPersonaPrompt({ role: this.role(role), guidelines: this.guidelinesFor({ role }) }) }
   /** What a specific persona sees as system prompt (role + character + guidelines), before situational sections. */
-  personaPrompt(instanceId: string): string { const inst = this.store.personas.require(instanceId); return buildPersonaPrompt({ role: this.role(inst.role), guidelines: this.guidelines, instance: inst }) }
+  personaPrompt(instanceId: string): string { const inst = this.store.personas.require(instanceId); return buildPersonaPrompt({ role: this.role(inst.role), guidelines: this.guidelinesFor({ role: inst.role }), instance: inst }) }
   guidelineHash(): string { return this.gHash }
 
   // -- projects / instances --------------------------------------------------------
@@ -122,7 +140,7 @@ export class Specialists {
     this.ensureProject(input.project_id)
     const id = personaId(input.role, input.project_id, input.character_id)
     if (this.store.personas.has(id)) throw new Error(`Persona ${id} already exists (character_id must be unique per role × project)`)
-    const text = buildPersonaPrompt({ role, guidelines: this.guidelines })
+    const text = buildPersonaPrompt({ role, guidelines: this.guidelinesFor({ role: role.role }) })
     const tier = input.tier ? this.tier(input.tier) : (!input.model ? this.defaultTierFor(input.role) : undefined)
     if (input.tier && !tier) throw new Error(`Unknown model tier ${input.tier}. Known: ${this.tiers.map(t => t.name).join(', ')}`)
     return this.store.personas.put({
@@ -179,8 +197,8 @@ export class Specialists {
   }
 
   /** Full system persona for an actor plus situational sections. */
-  prompt(actor: { role: RoleSpec; instance?: PersonaInstance }, extra: PromptParts['extra'] = [], brevity?: string): string {
-    return buildPersonaPrompt({ role: actor.role, guidelines: this.guidelines, ...(actor.instance ? { instance: actor.instance } : {}), extra, ...(brevity ? { brevity } : {}) })
+  prompt(actor: { role: RoleSpec; instance?: PersonaInstance }, extra: PromptParts['extra'] = [], brevity?: string, ctx: { process_id?: string; stage_id?: string; explicit?: string[] } = {}): string {
+    return buildPersonaPrompt({ role: actor.role, guidelines: this.guidelinesFor({ role: actor.role.role, ...ctx }), ...(actor.instance ? { instance: actor.instance } : {}), extra, ...(brevity ? { brevity } : {}) })
   }
 
   // -- memory ---------------------------------------------------------------------

@@ -108,3 +108,21 @@ export const ModelChangeRequest = z.object({
   updated_at: z.number(),
 })
 export type ModelChangeRequest = z.infer<typeof ModelChangeRequest>
+
+/** A write outside the project folder that waits for management. */
+export const WriteRequest = z.object({
+  id: z.string(),
+  project_id: z.string(),
+  actor: z.string(),
+  tool: z.string(),
+  path: z.string(),
+  reason: z.string().default(''),
+  run_id: z.string().optional(),
+  step_run_id: z.string().optional(),
+  status: z.enum(['pending', 'approved', 'rejected']),
+  decided_by: z.string().optional(),
+  decision_reason: z.string().optional(),
+  created_at: z.number(),
+  updated_at: z.number(),
+})
+export type WriteRequest = z.infer<typeof WriteRequest>
