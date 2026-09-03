@@ -17,7 +17,7 @@ describe('process engine end-to-end (scripted agents)', () => {
   it('walks research-to-product through all gates with audit chain intact', async () => {
     const { services, calls } = makeServices(cooperative)
     const { engine, decisions, core } = services
-    expect(engine.listProcesses().map(p => p.id).sort()).toEqual(['qwen-eval-followup', 'research-to-product'])
+    expect(engine.listProcesses().map(p => p.id)).toEqual(expect.arrayContaining(['qwen-eval-followup', 'research-to-product', 'project-initiation', 'experiment-series', 'publication', 'deliverable']))
 
     const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human:alice', project_id: 'qwen-eval', run_context: { topic: 'Evaluate Qwen 3.5 for document QA' } })
     expect(run.state).toBe('running')

@@ -121,6 +121,8 @@ export const Process = z.object({
   global_context: z.string().optional(),
   project_id: kebab.optional(),
   depends_on: z.array(kebab).default([]),
+  /** Folder path in the process library, e.g. `dissemination/publications`. Defaults to the YAML file's folder. */
+  category: z.string().optional(),
   stages: z.array(Stage).min(1, 'Process must have at least one stage'),
 }).superRefine((proc, ctx) => {
   const ids = proc.stages.map(s => s.id)

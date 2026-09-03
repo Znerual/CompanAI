@@ -1,0 +1,121 @@
+id: publication
+version: 1.0.0
+display_name: Publish a paper
+mission: Publish results that are novel, cleared for intellectual property, and placed in the right venue.
+owners: [scientific]
+tags: [dissemination, publications, ipr]
+description: |
+  Before writing, we check intellectual property and novelty, map what is already out there, and choose the
+  venue. Management approves that plan. Then the manuscript is written, peer reviewed internally and submitted.
+global_context: |
+  Nothing leaves the institute without an IPR check. We do not publish what we could patent first, and we do not
+  claim novelty we have not verified.
+stages:
+  - id: clearance
+    display_name: IPR, novelty and venue
+    owner: business
+    metadata:
+      description: Check patentability and IPR constraints, verify novelty against the literature, and shortlist venues with deadlines.
+      purpose: Avoid the two expensive mistakes — publishing something we should have protected, or claiming novelty that does not exist.
+      comments: |
+        The IPR memo needs an explicit clearance from legal (manual requirement). If the novelty review finds
+        substantially the same result already published, the gate aborts the publication.
+      key_questions:
+        - Is anything in the results patentable or covered by a partner agreement?
+        - Has substantially the same result been published?
+        - Which venue fits the contribution, and when is its deadline?
+      expected_artefacts:
+        - "markdown: IPR and clearance memo"
+        - "table: Related work and novelty assessment"
+        - "table: Venue shortlist with deadlines"
+      checklist:
+        - Legal clearance recorded
+        - Each related work rated overlap low / medium / high
+      budget_hint: moderate — web research
+    gate:
+      type: management
+      reviewers: [management]
+      jury: [business, scientific]
+      sla_seconds: 172800
+      escalation: escalate
+      requires:
+        - id: legal-clearance
+          kind: manual
+          description: Legal has cleared the results for publication
+          blocking: true
+        - id: novelty-conflict
+          kind: manual
+          description: The novelty review found substantially the same result already published — publication is abandoned
+          blocking: false
+          abort_on_match: true
+    steps:
+      - id: ipr
+        name: IPR and clearance memo
+        agent_role: business
+        parallel_group: checks
+        expected_artefact_kinds: [markdown]
+      - id: novelty
+        name: Related work and novelty assessment
+        agent_role: scientific
+        parallel_group: checks
+        expected_artefact_kinds: [table]
+      - id: venue
+        name: Venue shortlist
+        agent_role: scientific
+        expected_artefact_kinds: [table]
+
+  - id: manuscript
+    display_name: Manuscript
+    owner: scientific
+    metadata:
+      description: Write the manuscript for the chosen venue, with figures and a reproducibility statement.
+      purpose: A submission-ready draft that an internal reviewer can read as the venue's reviewer would.
+      key_questions:
+        - Does every claim in the abstract have a table or figure behind it?
+        - Are the limitations stated honestly?
+      expected_artefacts:
+        - "markdown: Manuscript draft"
+        - "markdown: Reproducibility statement"
+      budget_hint: moderate
+    gate:
+      type: peer_review
+      reviewers: [scientific, engineering]
+      sla_seconds: 172800
+      escalation: escalate
+    steps:
+      - id: draft
+        name: Manuscript draft
+        agent_role: scientific
+        expected_artefact_kinds: [markdown]
+      - id: repro-statement
+        name: Reproducibility statement
+        agent_role: engineering
+        expected_artefact_kinds: [markdown]
+
+  - id: submission
+    display_name: Internal review and submission
+    owner: management
+    metadata:
+      description: Address internal review comments, confirm author list and acknowledgements, submit.
+      purpose: Final control before the work leaves the institute.
+      key_questions:
+        - Are all reviewer comments answered or explicitly rejected with a reason?
+        - Author list and funding acknowledgements correct?
+      expected_artefacts:
+        - "markdown: Response to internal review"
+        - "markdown: Submission record"
+      budget_hint: small
+    gate:
+      type: management
+      reviewers: [management]
+      sla_seconds: 86400
+      escalation: escalate
+    steps:
+      - id: response
+        name: Response to internal review
+        agent_role: scientific
+        expected_artefact_kinds: [markdown]
+      - id: submit
+        name: Submission record
+        agent_role: management
+        expected_artefact_kinds: [markdown]

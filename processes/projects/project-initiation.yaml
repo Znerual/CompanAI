@@ -1,0 +1,135 @@
+id: project-initiation
+version: 1.0.0
+display_name: Start a new project
+mission: Decide, on evidence, whether a project idea deserves the institute's time and money before anyone commits to it.
+owners: [management]
+tags: [projects, strategy]
+description: |
+  From an idea to a funded, staffed project. The first stage runs four analyses in parallel — research
+  feasibility, business case, market, state of the art — and the first gate asks two questions only: does this
+  align with our strategy, and do the analyses suggest it can be fruitful? Only then is the project planned,
+  budgeted, staffed and kicked off.
+global_context: |
+  We take on few projects and finish them. A project passes the initiation gate only if it advances the
+  institute's strategy and the evidence says it can work. Kill early, kill cheap.
+stages:
+  - id: discovery
+    display_name: Discovery analyses
+    owner: scientific
+    metadata:
+      description: Four independent analyses of the idea, run in parallel, each ending in a short memo with an explicit verdict.
+      purpose: Give management a complete, comparable evidence base before any money is committed.
+      comments: |
+        Read the four verdicts first, then the memos. Disagreement between analyses is information, not a defect.
+        If the SOTA review finds the problem already solved, stop here — that is the cheapest possible outcome.
+      key_questions:
+        - Is the problem real and specific enough to be falsified?
+        - Does anyone pay for the outcome, and how large is that market?
+        - What does the state of the art already deliver, and where exactly is the gap?
+        - Can we do this with the people and infrastructure we have?
+      expected_artefacts:
+        - "markdown: Research feasibility memo"
+        - "markdown: Business case memo"
+        - "markdown: Market analysis memo"
+        - "table: State-of-the-art review with gap statement"
+      risks:
+        - Confirmation bias when the idea comes from a senior person
+        - Market numbers copied from vendor decks without a source
+      checklist:
+        - Every memo ends with a one-line verdict (go / no-go / unclear) and the single strongest counter-argument
+        - Every quantitative claim names its source
+      budget_hint: moderate — four agents, web research, no experiments
+      abstract_for_next_level: "Discovery for {process} completed: {reason}. Verdicts and memos attached; management gate decides on strategy fit and fruitfulness."
+    gate:
+      type: management
+      reviewers: [management]
+      jury: [scientific, business, budget]
+      sla_seconds: 172800
+      escalation: escalate
+      requires:
+        - id: strategy-fit
+          kind: manual
+          description: Management confirms the idea aligns with the institute's strategy (guidelines/mission.md)
+          blocking: true
+    steps:
+      - id: research-feasibility
+        name: Research feasibility memo
+        description: Can the scientific question be answered with our methods and infrastructure? What would the first experiment be?
+        agent_role: scientific
+        parallel_group: analyses
+        expected_artefact_kinds: [markdown]
+      - id: business-case
+        name: Business case memo
+        description: Who benefits, what does it cost us, what funding or revenue could it unlock, break-even assumptions.
+        agent_role: business
+        parallel_group: analyses
+        expected_artefact_kinds: [markdown]
+      - id: market-analysis
+        name: Market analysis memo
+        description: Market size, customer segments, competing offers, regulatory constraints; cite sources.
+        agent_role: business
+        parallel_group: analyses
+        expected_artefact_kinds: [markdown]
+      - id: sota-review
+        name: State-of-the-art literature review
+        description: The 5-10 most relevant works with one-line takeaways, and a precise statement of the gap we would fill.
+        agent_role: scientific
+        parallel_group: analyses
+        expected_artefact_kinds: [table]
+
+  - id: planning
+    display_name: Project plan and staffing
+    owner: management
+    metadata:
+      description: Turn the approved idea into a plan — goals, first experiment series, budget cap, personas to staff, milestones.
+      purpose: Make the commitment explicit and bounded before work starts.
+      comments: |
+        The plan must name the first experiment series and its kill criterion. A plan without a kill criterion is not approved.
+      key_questions:
+        - Is the budget cap realistic for the first experiment series?
+        - Who owns each role, and are they already overloaded?
+        - What result would make us stop after the first series?
+      expected_artefacts:
+        - "markdown: Project plan"
+        - "table: Budget and milestones"
+      checklist:
+        - Kill criterion for the first series written in one sentence
+        - Budget cap per stage stated
+      budget_hint: small — synthesis of the discovery memos
+    gate:
+      type: chairman
+      reviewers: [chairman]
+      sla_seconds: 259200
+      escalation: escalate
+    steps:
+      - id: plan
+        name: Write the project plan
+        description: Goals, scope, first experiment series, milestones, roles, budget cap, kill criterion.
+        agent_role: management
+        expected_artefact_kinds: [markdown]
+      - id: budget
+        name: Budget and milestone table
+        description: Per-stage budget and calendar milestones for the first six months.
+        agent_role: budget
+        expected_artefact_kinds: [table]
+
+  - id: kickoff
+    display_name: Kick-off
+    owner: management
+    metadata:
+      description: Create the project cohort — personas, shared memory, first experiment-series run — and record the baseline.
+      purpose: Every project starts from the same, auditable baseline.
+      key_questions:
+        - Are the personas created and briefed?
+        - Is the first experiment series scheduled?
+      expected_artefacts:
+        - "markdown: Kick-off record"
+      budget_hint: tiny
+    gate:
+      type: none
+    steps:
+      - id: kickoff-record
+        name: Kick-off record
+        description: Summarise decisions, staffing and the first scheduled run; this becomes the project's first shared memory.
+        agent_role: management
+        expected_artefact_kinds: [markdown]

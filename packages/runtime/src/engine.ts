@@ -3,8 +3,8 @@
  * Stage execution: every step is a real specialist agent run; artefacts are the only output that counts.
  * Gates: assembled management card + artefact pack + requirements → DecisionChain.
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
@@ -45,11 +45,16 @@ export class ProcessEngine {
     const loaded: string[] = []
     const errors: { file: string; error: string }[] = []
     if (!existsSync(dir)) return { loaded, errors }
-    for (const f of readdirSync(dir).filter(f => /\.ya?ml$/.test(f) && !f.startsWith('template')).sort()) {
-      const path = join(dir, f)
+    const files: string[] = []
+    const walk = (d: string) => { for (const f of readdirSync(d).sort()) { const path = join(d, f); if (statSync(path).isDirectory()) walk(path); else if (/\.ya?ml$/.test(f) && !f.startsWith('template')) files.push(path) } }
+    walk(dir)
+    for (const path of files) {
+      const f = relative(dir, path)
       try {
         const yaml = readFileSync(path, 'utf8')
         const proc = parseProcessYaml(yaml)
+        // Folder on disk doubles as the library folder unless the YAML names one.
+        if (!proc.category) { const folder = relative(dir, dirname(path)).split('\\').join('/'); if (folder && folder !== '.') proc.category = folder }
         const existing = this.store.processes.get(proc.id, proc.version)
         if (!existing || JSON.stringify(existing) !== JSON.stringify(proc)) {
           this.store.processes.put(proc, path, yaml)

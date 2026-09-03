@@ -1,0 +1,98 @@
+id: deliverable
+version: 1.0.0
+display_name: Produce a deliverable
+mission: Deliver contractually owed documents on time, complete against their description of work, and reviewed for quality.
+owners: [management]
+tags: [dissemination, deliverables, contracts]
+description: |
+  Scope the deliverable against the contract, draft it, run quality and compliance review, and release it with
+  a record of what was delivered to whom.
+global_context: |
+  A deliverable is a promise to a funder. Completeness against the description of work beats elegance.
+stages:
+  - id: scoping
+    display_name: Scope against the contract
+    owner: management
+    metadata:
+      description: Extract the description of work, acceptance criteria and deadline; map available results to each required section.
+      purpose: Know exactly what is owed before writing.
+      key_questions:
+        - Which required sections have no results yet?
+        - Is the deadline achievable with the remaining budget?
+      expected_artefacts:
+        - "table: Section-by-section coverage map"
+      budget_hint: small
+    gate:
+      type: peer_review
+      reviewers: [business]
+      sla_seconds: 86400
+      escalation: auto_approve
+    steps:
+      - id: coverage
+        name: Coverage map
+        agent_role: management
+        expected_artefact_kinds: [table]
+
+  - id: drafting
+    display_name: Drafting
+    owner: scientific
+    metadata:
+      description: Write the deliverable following the coverage map and the funder's template.
+      purpose: A complete draft, every required section present.
+      key_questions:
+        - Is every section of the coverage map filled?
+      expected_artefacts:
+        - "markdown: Deliverable draft"
+      budget_hint: moderate
+    gate:
+      type: peer_review
+      reviewers: [engineering, business]
+      sla_seconds: 172800
+      escalation: escalate
+    steps:
+      - id: draft
+        name: Deliverable draft
+        agent_role: scientific
+        expected_artefact_kinds: [markdown]
+
+  - id: review
+    display_name: Quality and compliance review
+    owner: business
+    metadata:
+      description: Check completeness against the contract, consistency of numbers, confidentiality markings and formatting.
+      purpose: Catch what the funder's reviewer would reject.
+      key_questions:
+        - Does anything contradict earlier deliverables or publications?
+        - Are confidentiality and dissemination levels correct?
+      expected_artefacts:
+        - "markdown: Review report with resolved findings"
+      budget_hint: small
+    gate:
+      type: management
+      reviewers: [management]
+      sla_seconds: 86400
+      escalation: escalate
+    steps:
+      - id: qa
+        name: Review report
+        agent_role: business
+        expected_artefact_kinds: [markdown]
+
+  - id: release
+    display_name: Release
+    owner: management
+    metadata:
+      description: Submit to the funder and record what was delivered, when, and by whom.
+      purpose: The delivery record is the institute's proof of fulfilment.
+      key_questions:
+        - Is the delivery record complete?
+      expected_artefacts:
+        - "markdown: Delivery record"
+      budget_hint: tiny
+    gate:
+      type: none
+    steps:
+      - id: record
+        name: Delivery record
+        agent_role: management
+        expected_artefact_kinds: [markdown]

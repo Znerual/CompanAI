@@ -8,10 +8,14 @@ const DAY = 86400_000
 
 /** Calendar: one line per run coloured by project, gates as squares (green/amber/red), meetings as circles. */
 export function Calendar({ tick, route }: { tick: number; route: Route }) {
-  const [days, setDays] = useState(14)
-  const [offset, setOffset] = useState(0)
-  const from = useMemo(() => startOfDay(Date.now()) - Math.floor(days * 0.65) * DAY + offset * DAY, [days, offset])
-  const to = from + days * DAY
+  // Window in ms; zoom keeps the point under the cursor fixed, pan moves the window.
+  const [win, setWin] = useState<{ from: number; to: number }>(() => { const f = startOfDay(Date.now()) - 9 * DAY; return { from: f, to: f + 14 * DAY } })
+  const from = win.from, to = win.to
+  const days = (to - from) / DAY
+  const zoom = (factor: number, anchor = 0.65) => setWin(w => { const span = Math.min(365 * DAY, Math.max(6 * 3600_000, (w.to - w.from) * factor)); const pivot = w.from + (w.to - w.from) * anchor; return { from: pivot - span * anchor, to: pivot + span * (1 - anchor) } })
+  const pan = (fraction: number) => setWin(w => { const d = (w.to - w.from) * fraction; return { from: w.from + d, to: w.to + d } })
+  const setSpan = (ms: number) => setWin(w => { const pivot = w.from + (w.to - w.from) * 0.65; return { from: pivot - ms * 0.65, to: pivot + ms * 0.35 } })
+  useMemo(() => undefined, [])
   const q = useAsync(() => call<Timeline>('timeline.list', { from, to }), [tick, from, to])
   const d = q.data
   const focusProject = route.path[0] === 'project' ? route.path[1] : undefined
@@ -28,26 +32,32 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const height = H0 + Math.max(1, rows.length) * LH + PAD
   const x = (t: number) => LX + ((t - from) / (to - from)) * (W - LX - 10)
   const clampX = (t: number) => Math.max(LX, Math.min(W - 10, x(t)))
+  const step = days > 120 ? 30 * DAY : days > 45 ? 7 * DAY : days > 3 ? DAY : days > 0.5 ? 6 * 3600_000 : 3600_000
   const ticks: number[] = []
-  for (let t = from; t <= to; t += DAY) ticks.push(t)
+  for (let t = Math.ceil(from / step) * step; t <= to; t += step) ticks.push(t)
+  const fmtTick = (t: number) => step >= DAY ? new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : new Date(t).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' })
   const projectName = (id: string | null) => d?.projects.find(p => p.id === id)?.display_name ?? id ?? 'no project'
   return (
     <div className="cal">
       <div className="row between" style={{ marginBottom: 6 }}>
         <div className="row"><h2>Calendar</h2>{focusProject ? <span className="small muted">project {projectName(focusProject)} · <a href="#/">all</a></span> : null}</div>
         <div className="toolbar">
-          <button className="quiet" onClick={() => setOffset(o => o - Math.ceil(days / 2))}>Earlier</button>
-          <button className="quiet" onClick={() => setOffset(0)}>Today</button>
-          <button className="quiet" onClick={() => setOffset(o => o + Math.ceil(days / 2))}>Later</button>
+          <button className="quiet" onClick={() => pan(-0.5)} title="Pan earlier">Earlier</button>
+          <button className="quiet" onClick={() => { const f = startOfDay(Date.now()) - (to - from) * 0.65; setWin({ from: f, to: f + (to - from) }) }}>Today</button>
+          <button className="quiet" onClick={() => pan(0.5)} title="Pan later">Later</button>
           <span className="sep" />
-          {[7, 14, 30, 90].map(n => <button key={n} className={days === n ? 'primary' : ''} onClick={() => { setDays(n); setOffset(0) }}>{n}d</button>)}
+          <button onClick={() => zoom(0.5)} title="Zoom in (Ctrl + wheel over the calendar)">+</button>
+          <button onClick={() => zoom(2)} title="Zoom out">−</button>
+          <span className="small muted">{days >= 2 ? `${Math.round(days)} days` : `${Math.round(days * 24)} hours`}</span>
+          <span className="sep" />
+          {[{ l: '1d', ms: DAY }, { l: '1w', ms: 7 * DAY }, { l: '2w', ms: 14 * DAY }, { l: '1m', ms: 30 * DAY }, { l: '3m', ms: 90 * DAY }].map(o => <button key={o.l} className="quiet" onClick={() => setSpan(o.ms)}>{o.l}</button>)}
           <span className="sep" />
           <button onClick={() => go('meeting/new', { at: String(Date.now()) })}>Schedule a meeting</button>
         </div>
       </div>
-      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time">
+      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time" onWheel={e => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); const rect = e.currentTarget.getBoundingClientRect(); const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10))); zoom(e.deltaY > 0 ? 1.25 : 0.8, fx) } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); pan(e.deltaX / 800) } }} style={{ touchAction: 'none' }}>
         <g className="grid axis">
-          {ticks.map((t, i) => (days <= 14 || i % Math.ceil(days / 14) === 0) ? <g key={t}><line x1={x(t)} y1={H0 - 6} x2={x(t)} y2={height - PAD} /><text x={x(t) + 3} y={14}>{new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</text></g> : null)}
+          {ticks.map(t => <g key={t}><line x1={x(t)} y1={H0 - 6} x2={x(t)} y2={height - PAD} /><text x={x(t) + 3} y={14}>{fmtTick(t)}</text></g>)}
           {d ? <line className="today" x1={x(d.now)} y1={H0 - 14} x2={x(d.now)} y2={height - PAD} /> : null}
         </g>
         {rows.map((r, i) => {
@@ -69,7 +79,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
         })}
         {rows.length === 0 ? <text x={LX} y={H0 + 16} className="lanelabel" style={{ fill: 'var(--ink-3)' }}>No runs in this window. Start one from Projects, or click a row to schedule a meeting.</text> : null}
       </svg>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting there</span></div>
+      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting there · Ctrl + wheel zooms, horizontal wheel pans</span></div>
     </div>
   )
 }

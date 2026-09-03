@@ -33,7 +33,8 @@ export function App() {
     <div className="shell">
       <header className="topbar">
         <span className="brand">CompanAI</span>
-        <a href="#/" className={top === '' || top === 'projects' ? 'active' : ''}>Projects</a>
+        <a href="#/" className={top === '' || top === 'projects' || top === 'project' || top === 'run' || top === 'proposal' ? 'active' : ''}>Projects</a>
+        <a href="#/processes" className={top === 'processes' || top === 'process' ? 'active' : ''}>Processes</a>
         <a href="#/people" className={top === 'people' || top === 'persona' ? 'active' : ''}>People</a>
         <a href="#/meetings" className={top === 'meetings' || top === 'meeting' ? 'active' : ''}>Meetings</a>
         <a href="#/audit" className={top === 'audit' ? 'active' : ''}>Audit</a>

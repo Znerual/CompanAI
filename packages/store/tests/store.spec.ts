@@ -9,8 +9,8 @@ const root = resolve(import.meta.dirname, '../../..')
 describe('CompanaiStore', () => {
   it('stores versioned processes, runs, proposals and chained decisions', () => {
     const s = CompanaiStore.memory()
-    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/research-to-product.yaml'), 'utf8'))
-    s.processes.put(proc, 'processes/research-to-product.yaml')
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/examples/research-to-product.yaml'), 'utf8'))
+    s.processes.put(proc, 'processes/examples/research-to-product.yaml')
     expect(s.processes.list().map(p => p.id)).toEqual(['research-to-product'])
     s.processes.put({ ...proc, version: '1.1.0' })
     expect(s.processes.require('research-to-product').version).toBe('1.1.0')

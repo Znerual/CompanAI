@@ -12,7 +12,7 @@ const root = resolve(import.meta.dirname, '../../..')
 
 describe('process DSL', () => {
   it('parses the canonical research-to-product process', () => {
-    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/research-to-product.yaml'), 'utf8'))
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/examples/research-to-product.yaml'), 'utf8'))
     expect(proc.id).toBe('research-to-product')
     expect(proc.stages.map(s => s.id)).toEqual(['ideation', 'validation', 'prototyping', 'exploitation', 'publication'])
     for (const s of proc.stages) {
@@ -25,7 +25,7 @@ describe('process DSL', () => {
     expect(nextStageId(proc, 'ideation')).toBe('validation')
   })
   it('parses the linked follow-up process with gate requirements', () => {
-    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/qwen-eval-followup.yaml'), 'utf8'))
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/examples/qwen-eval-followup.yaml'), 'utf8'))
     const req = proc.stages[0]!.gate.requires
     expect(req.map(r => r.id)).toEqual(['prior-evidence-spec', 'prior-knowledge-search'])
     expect(req[0]!.blocking).toBe(true)
@@ -69,7 +69,7 @@ describe('decision policy + jury', () => {
   it('computes deltas and abstracts', () => {
     const d = deltaDiff({ a: 1, b: 2 }, { a: 1, b: 3, c: 4 })
     expect(d.map(x => x.op).sort()).toEqual(['add', 'replace'])
-    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/research-to-product.yaml'), 'utf8'))
+    const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/examples/research-to-product.yaml'), 'utf8'))
     expect(renderAbstract(proc, proc.stages[0]!, 'go', ['Canvas'], false)).toContain('Ideation')
   })
 })

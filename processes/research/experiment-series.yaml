@@ -1,0 +1,133 @@
+id: experiment-series
+version: 1.0.0
+display_name: Run an experiment series
+mission: Answer one research question with pre-registered success criteria, a pilot before the full run, and an honest write-up.
+owners: [scientific]
+tags: [research, experiments]
+description: |
+  A hypothesis becomes an experiment design with baselines and thresholds, is piloted cheaply, then run in
+  full only if the pilot justifies the budget, and ends in an analysis that says plainly whether the hypothesis
+  survived.
+global_context: |
+  Pre-register thresholds before running. Negative results are results. Never move a threshold after seeing data.
+stages:
+  - id: design
+    display_name: Hypothesis and experiment design
+    owner: scientific
+    metadata:
+      description: State the hypothesis, the metrics, the baselines and the numeric success thresholds.
+      purpose: Make the experiment falsifiable before any compute is spent.
+      comments: |
+        Reject designs whose thresholds read "significant improvement". Numbers, or it is not a design.
+      key_questions:
+        - What number, on which metric, makes the hypothesis fail?
+        - Which baselines are strong enough that beating them means something?
+        - How large a sample gives the power we need?
+      expected_artefacts:
+        - "markdown: Experiment design"
+        - "table: Metrics, baselines, thresholds"
+      checklist:
+        - Every metric has a numeric threshold
+        - At least two baselines named
+        - Failure case described
+      budget_hint: small
+    gate:
+      type: peer_review
+      reviewers: [scientific, engineering]
+      sla_seconds: 86400
+      escalation: escalate
+    steps:
+      - id: design-doc
+        name: Experiment design
+        agent_role: scientific
+        expected_artefact_kinds: [markdown]
+      - id: metrics-table
+        name: Metrics, baselines and thresholds
+        agent_role: scientific
+        expected_artefact_kinds: [table]
+
+  - id: pilot
+    display_name: Pilot run
+    owner: engineering
+    metadata:
+      description: Implement the pipeline and run it at small scale to shake out bugs and estimate the full-run cost.
+      purpose: Spend one tenth of the budget to learn whether the other nine tenths are worth it.
+      key_questions:
+        - Does the pipeline produce the metrics exactly as designed?
+        - What will the full run cost in compute and time?
+      expected_artefacts:
+        - "markdown: Pilot report"
+        - "table: Pilot results and full-run cost estimate"
+      checklist:
+        - Full-run cost estimated from measured pilot cost
+      budget_hint: moderate — code plus a small run
+    gate:
+      type: budget_check
+      reviewers: [budget]
+      jury: [budget, scientific]
+      sla_seconds: 86400
+      escalation: escalate
+    steps:
+      - id: implement
+        name: Implement the pipeline
+        agent_role: engineering
+        expected_artefact_kinds: [markdown]
+      - id: pilot-run
+        name: Pilot run and cost estimate
+        agent_role: engineering
+        expected_artefact_kinds: [table]
+
+  - id: full-run
+    display_name: Full run
+    owner: engineering
+    metadata:
+      description: Run the complete experiment as designed; record everything needed to reproduce it.
+      purpose: Produce the data the hypothesis will be judged on.
+      key_questions:
+        - Were the pre-registered thresholds left untouched?
+        - Is the run reproducible from the artefacts alone?
+      expected_artefacts:
+        - "table: Full results"
+        - "markdown: Reproduction notes"
+      budget_hint: heavy
+    gate:
+      type: peer_review
+      reviewers: [scientific]
+      sla_seconds: 86400
+      escalation: escalate
+    steps:
+      - id: run
+        name: Execute the full run
+        agent_role: engineering
+        expected_artefact_kinds: [table]
+      - id: repro
+        name: Reproduction notes
+        agent_role: engineering
+        expected_artefact_kinds: [markdown]
+
+  - id: analysis
+    display_name: Analysis and write-up
+    owner: scientific
+    metadata:
+      description: Compare results with the pre-registered thresholds and write the conclusion, including what was learned if the hypothesis failed.
+      purpose: Convert data into a decision-ready statement for the project.
+      comments: |
+        The write-up states the verdict in the first paragraph. Management decides what follows — a publication, a deliverable, another series, or stopping.
+      key_questions:
+        - Did the hypothesis survive, on the pre-registered thresholds?
+        - What is the next best action and its cost?
+      expected_artefacts:
+        - "markdown: Analysis and conclusion"
+        - "mermaid: Results overview chart"
+      budget_hint: small
+    gate:
+      type: management
+      reviewers: [management]
+      jury: [scientific, business, budget]
+      sla_seconds: 172800
+      escalation: escalate
+    steps:
+      - id: analyse
+        name: Analysis against thresholds
+        agent_role: scientific
+        expected_artefact_kinds: [markdown, mermaid]

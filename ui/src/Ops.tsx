@@ -3,6 +3,8 @@ import { call, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
 import { State, go, projectColor, useAction, useAsync, type EventSink, type Route } from './App.tsx'
 import { ArtefactBody } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
+import { StageGraph, type Selection } from './StageGraph.tsx'
+import { Markdown } from './Markdown.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { ago } from './Inbox.tsx'
 
@@ -14,6 +16,8 @@ export function Ops({ route, tick, onEvent }: P) {
   const [top, id, sub, subId] = route.path
   if (!top || top === 'projects') return <Projects tick={tick} />
   if (top === 'people') return <People tick={tick} />
+  if (top === 'processes') return <ProcessLibrary tick={tick} />
+  if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
@@ -50,7 +54,7 @@ function Projects({ tick }: { tick: number }) {
       {orphanRuns.length ? <div className="rowitem" onClick={() => go('project/-')}><div><div className="t"><span className="swatch" style={{ background: projectColor(null) }} />Runs without a project</div><div className="d">{orphanRuns.length} run{orphanRuns.length === 1 ? '' : 's'}</div></div></div> : null}
       {list.length === 0 && !orphanRuns.length ? <div className="empty">No projects yet. Start a run with a project name, or plan one in a meeting.</div> : null}
     </div>
-    <details className="disclosure" style={{ marginTop: 16 }}><summary>Process definitions ({processes.data?.length ?? 0})</summary><div>{(processes.data ?? []).map(p => <div key={p.id} className="small" style={{ marginBottom: 6 }}><b>{p.display_name}</b> <span className="faint">{p.id} v{p.version}</span><div className="muted">{p.stages.map((s: Any) => s.display_name).join(' → ')}</div><button className="quiet" onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes to this process</button></div>)}</div></details>
+    <p className="small muted" style={{ marginTop: 16 }}>{processes.data?.length ?? 0} process definitions in the <a href="#/processes">process library</a>.</p>
   </div>
 }
 
@@ -61,7 +65,7 @@ function StartRun({ processes, projects, onDone }: { processes: Any[]; projects:
   const [cap, setCap] = useState('10')
   const act = useAction()
   return <div className="form" style={{ margin: '10px 0 16px' }}>
-    <label>Process<select value={pid} onChange={e => setPid(e.target.value)}>{processes.map(p => <option key={p.id} value={p.id}>{p.display_name}</option>)}</select></label>
+    <label>Process<select value={pid} onChange={e => setPid(e.target.value)}>{groupByCategory(processes).map(g => <optgroup key={g.category} label={g.category}>{g.items.map(p => <option key={p.id} value={p.id}>{p.display_name}</option>)}</optgroup>)}</select></label>
     <label>Brief — what should the specialists work on?<textarea value={brief} onChange={e => setBrief(e.target.value)} /></label>
     <div className="row"><label style={{ flex: 1 }}>Project<input list="projects" value={project} onChange={e => setProject(e.target.value)} placeholder="new or existing project id" /><datalist id="projects">{projects.map(p => <option key={p.id} value={p.id} />)}</datalist></label><label style={{ width: 120 }}>Budget cap (USD)<input value={cap} onChange={e => setCap(e.target.value)} /></label></div>
     <div className="row"><button className="primary" disabled={act.busy || !pid} onClick={() => act.run(async () => { const r = await call<Any>('runs.create', { process_id: pid, brief, ...(project ? { project_id: project.trim().toLowerCase().replace(/\s+/g, '-') } : {}), budget_cap_usd: Number(cap) || 10 }); onDone(r.id) })}>Start run</button>{act.error ? <span className="error">{act.error}</span> : null}</div>
@@ -282,3 +286,100 @@ function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
 function summarize(p: Any): string {
   return Object.entries(p).filter(([k]) => !['management_card', 'artefact_pack', 'abstract', 'process_overview'].includes(k)).map(([k, v]) => `${k}=${typeof v === 'string' ? v.slice(0, 90) : JSON.stringify(v)?.slice(0, 90)}`).join('  ')
 }
+
+
+// ---- process library ------------------------------------------------------------------
+export function groupByCategory(processes: Any[]): { category: string; items: Any[] }[] {
+  const map = new Map<string, Any[]>()
+  for (const p of processes) { const c = p.category ?? 'uncategorised'; map.set(c, [...(map.get(c) ?? []), p]) }
+  return [...map.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([category, items]) => ({ category, items: items.sort((a, b) => a.display_name.localeCompare(b.display_name)) }))
+}
+
+interface Folder { name: string; path: string; children: Map<string, Folder>; items: Any[] }
+
+function buildTree(processes: Any[]): Folder {
+  const root: Folder = { name: '', path: '', children: new Map(), items: [] }
+  for (const p of processes) {
+    const parts = (p.category ?? '').split('/').filter(Boolean)
+    let node = root
+    for (const part of parts) { if (!node.children.has(part)) node.children.set(part, { name: part, path: node.path ? `${node.path}/${part}` : part, children: new Map(), items: [] }); node = node.children.get(part)! }
+    node.items.push(p)
+  }
+  return root
+}
+
+function ProcessLibrary({ tick }: { tick: number }) {
+  const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
+  const [filter, setFilter] = useState('')
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+  const list = (processes.data ?? []).filter(p => !filter || [p.id, p.display_name, p.category, p.mission, ...(p.tags ?? [])].some(v => String(v ?? '').toLowerCase().includes(filter.toLowerCase())))
+  const tree = buildTree(list)
+  const isOpen = (path: string) => open[path] ?? (Boolean(filter) || path.split('/').length <= 1)
+  const renderFolder = (f: Folder, depth: number) => (
+    <div key={f.path} style={{ marginLeft: depth ? 14 : 0 }}>
+      {f.path ? <div className="rowitem" style={{ gridTemplateColumns: '1fr', padding: '7px 0' }} onClick={() => setOpen(o => ({ ...o, [f.path]: !isOpen(f.path) }))}><div className="t">{isOpen(f.path) ? '▾' : '▸'} {label(f.name)} <span className="faint">{countItems(f)}</span></div></div> : null}
+      {isOpen(f.path) || !f.path ? <>
+        {[...f.children.values()].sort((a, b) => a.name.localeCompare(b.name)).map(c => renderFolder(c, f.path ? depth + 1 : depth))}
+        {f.items.map(p => <div key={p.id} className="rowitem" style={{ marginLeft: f.path ? 14 : 0 }} onClick={() => go(`process/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.mission ?? p.description?.split('\n')[0]}</div></div><div className="small muted">{p.stages.length} stages · {p.stages.filter((s: Any) => s.gate.type !== 'none').length} gates · v{p.version}</div></div>)}
+      </> : null}
+    </div>
+  )
+  return <div>
+    <div className="row between"><h2>Process library</h2><button onClick={() => go('meeting/new', { purpose: 'process_change' })}>Propose a process change in a meeting</button></div>
+    <p className="small muted">Folders mirror <code>processes/</code> on disk (or the <code>category</code> field). Click a process to see its stages, gates and requirements.</p>
+    <div className="filter"><input placeholder="Filter processes" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+    {renderFolder(tree, 0)}
+    {list.length === 0 ? <div className="empty">No process definitions match.</div> : null}
+  </div>
+}
+function label(s: string): string { return s.replace(/[-_]/g, ' ').replace(/^\w/, c => c.toUpperCase()) }
+function countItems(f: Folder): number { return f.items.length + [...f.children.values()].reduce((n, c) => n + countItems(c), 0) }
+
+function ProcessDefinition({ id, tick, stage }: { id: string; tick: number; stage?: { kind: 'stage' | 'gate'; id: string } }) {
+  const q = useAsync(() => call<Any>('processes.get', { id }), [id, tick])
+  const runs = useAsync(() => call<Any[]>('runs.list', { process_id: id }), [id, tick])
+  const [sel, setSel] = useState<Selection | null>(stage ? { kind: stage.kind, id: stage.id } : null)
+  const [showYaml, setShowYaml] = useState(false)
+  const versions = useAsync(() => call<Any[]>('processes.versions', { id }), [id, tick])
+  if (q.error) return <div className="error">{q.error}</div>
+  const p = q.data
+  if (!p) return <div className="muted">Loading…</div>
+  const selection: Selection = sel ?? { kind: 'stage', id: p.stages[0].id }
+  const s: Any = p.stages.find((x: Any) => x.id === selection.id) ?? p.stages[0]
+  const active = (runs.data ?? []).filter(r => !['completed', 'aborted'].includes(r.state))
+  return <div>
+    <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
+    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar"><button className="primary" onClick={() => go('projects', {})} title="Start a run of this process from Projects → Start a run">Start a run</button><button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
+    <p className="small muted">Version {p.version} · owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}{versions.data && versions.data.length > 1 ? ` · ${versions.data.length} versions` : ''}</p>
+    <StageGraph process={p} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`) }} />
+    {selection.kind === 'stage' ? <>
+      <h2 style={{ margin: '12px 0 2px' }}>{s.display_name}</h2>
+      <p className="muted">{s.metadata.description}</p>
+      <p className="small muted">Owner {s.owner} · {s.steps.length} step{s.steps.length === 1 ? '' : 's'}{s.steps.some((st: Any) => st.parallel_group) ? ' (some in parallel)' : ''} · budget {s.metadata.budget_hint ?? 'not stated'}</p>
+      {s.metadata.purpose ? <p><b>Why this stage exists.</b> {s.metadata.purpose}</p> : null}
+      {s.metadata.comments ? <blockquote className="markdown" style={{ margin: '6px 0' }}><Markdown text={s.metadata.comments} /></blockquote> : null}
+      <details className="disclosure" open><summary>Steps ({s.steps.length})</summary><div><table><thead><tr><th>Step</th><th>Who</th><th>What</th><th>Must publish</th></tr></thead><tbody>{s.steps.map((st: Any) => <tr key={st.id}><td>{st.name}{st.parallel_group ? <div className="faint small">parallel: {st.parallel_group}</div> : null}</td><td className="muted">{st.agent_role ?? s.owner}</td><td className="muted">{st.description ?? ''}</td><td className="muted">{st.expected_artefact_kinds.join(', ') || 'any artefact'}</td></tr>)}</tbody></table></div></details>
+      <details className="disclosure"><summary>Key questions for the gate ({s.metadata.key_questions.length})</summary><div><ol style={{ paddingLeft: 20 }}>{s.metadata.key_questions.map((k: string, i: number) => <li key={i}>{k}</li>)}</ol></div></details>
+      <details className="disclosure"><summary>Expected artefacts and checklist</summary><div><ul style={{ paddingLeft: 20 }}>{s.metadata.expected_artefacts.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>{s.metadata.checklist.length ? <><h3>Checklist before proposing the gate</h3><ul style={{ paddingLeft: 20 }}>{s.metadata.checklist.map((c: string, i: number) => <li key={i}>{c}</li>)}</ul></> : null}</div></details>
+      {s.metadata.risks.length || s.metadata.links.length ? <details className="disclosure"><summary>Risks and links</summary><div>{s.metadata.risks.length ? <ul style={{ paddingLeft: 20 }}>{s.metadata.risks.map((r: string, i: number) => <li key={i}>{r}</li>)}</ul> : null}{s.metadata.links.map((l: string, i: number) => <div key={i} className="small"><a href={l} target="_blank" rel="noreferrer">{l}</a></div>)}</div></details> : null}
+    </> : <>
+      <h2 style={{ margin: '12px 0 2px' }}>Gate after {s.display_name}</h2>
+      <p className="muted">{gateExplain(s.gate.type)}</p>
+      <div className="facts" style={{ maxWidth: 560 }}><dl>
+        <dt>Reviewers</dt><dd>{s.gate.reviewers.join(', ') || 'escalation ladder'}</dd>
+        <dt>Jury</dt><dd>{s.gate.jury.join(', ') || (s.gate.type === 'management' ? 'budget, scientific, engineering, business' : 'none')}</dd>
+        <dt>Deadline</dt><dd>{humanSeconds(s.gate.sla_seconds)} → {s.gate.escalation.replace('_', ' ')}</dd>
+        <dt>Evidence</dt><dd>{s.gate.require_artefact ? 'at least one artefact from the stage' : 'no artefact required'} · confidence threshold {s.gate.confidence_threshold}</dd>
+      </dl></div>
+      <h3>Requirements ({s.gate.requires.length})</h3>
+      {s.gate.requires.length ? <table><thead><tr><th>Requirement</th><th>Kind</th><th>Effect</th></tr></thead><tbody>{s.gate.requires.map((r: Any) => <tr key={r.id}><td>{r.description}<div className="faint small">{r.id}{r.process_id ? ` · from ${r.process_id}${r.stage_id ? `/${r.stage_id}` : ''}` : ''}{r.query ? ` · query “${r.query}”` : ''}</div></td><td className="muted">{r.kind}</td><td>{r.abort_on_match ? <span className="state failed">aborts the run if matched</span> : r.blocking ? <span className="state pending">blocks the gate</span> : <span className="state">advisory</span>}</td></tr>)}</tbody></table> : <p className="small muted">Only the artefact check.</p>}
+      {s.metadata.abstract_for_next_level ? <details className="disclosure"><summary>Abstract passed to the next stage (template)</summary><div className="small mono wrap">{s.metadata.abstract_for_next_level}</div></details> : null}
+    </>}
+    <details className="disclosure" onToggle={e => setShowYaml((e.target as HTMLDetailsElement).open)}><summary>Definition source (YAML)</summary><div>{showYaml ? <pre className="small wrap" style={{ background: 'var(--paper-2)', padding: 10 }}>{yamlOf(versions.data, p.version)}</pre> : null}</div></details>
+  </div>
+}
+function gateExplain(t: string): string {
+  return { none: 'No gate: the run advances automatically once the stage has produced its artefacts.', peer_review: 'Peer review: a colleague of a different role or person approves; low-risk, confident proposals may auto-approve.', budget_check: 'Budget check: the budget controller confirms the cost before the run continues.', management: 'Management gate: the jury votes, management decides. Always waits for a decision.', chairman: 'Chairman gate: the final scale, pivot or stop decision.' }[t] ?? t
+}
+function humanSeconds(s: number): string { return s >= 86400 ? `${Math.round(s / 86400)} day${s >= 172800 ? 's' : ''}` : s >= 3600 ? `${Math.round(s / 3600)} h` : `${s} s` }
+function yamlOf(versions: Any[] | undefined, version: string): string { return versions?.find(v => v.version === version)?.yaml ?? 'not available' }

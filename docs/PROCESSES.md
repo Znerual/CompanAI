@@ -2,6 +2,20 @@
 
 Every company procedure is a YAML file in `processes/`. The engine is strict: it validates with zod (`@companai/domain`) and fails loud on missing metadata (see `D-003`). Files are loaded at start-up and on `processes.reload`; every `(id, version)` is kept, the latest is current.
 
+## Library folders
+
+`processes/` is loaded recursively. The folder path becomes the process's library folder in the console
+(`processes/dissemination/publication.yaml` → folder *dissemination*), unless the YAML sets `category: a/b`.
+Shipped definitions:
+
+| Folder | Process | Stages → gates |
+|---|---|---|
+| `projects/` | `project-initiation` — start a new project | discovery analyses (research, business, market, SOTA in parallel) → management gate on strategy fit + fruitfulness → plan and staffing → chairman → kick-off |
+| `research/` | `experiment-series` — run an experiment series | design → peer review → pilot → budget check → full run → peer review → analysis → management |
+| `dissemination/` | `publication` — publish a paper | IPR/novelty/venue (legal clearance required, novelty conflict aborts) → management → manuscript → peer review → submission → management |
+| `dissemination/` | `deliverable` — produce a deliverable | scope against contract → drafting → quality and compliance review → release |
+| `examples/` | `research-to-product`, `qwen-eval-followup` | demo pipelines exercising every gate type and cross-process requirements |
+
 ## Minimal template
 
 See `processes/template.yaml` — copy it:
@@ -143,8 +157,8 @@ create run → execute steps → propose gate → (jury?) → approve/reject/ame
 
 ## Examples
 
-- `processes/research-to-product.yaml` — 5-stage pipeline (ideation→validation→prototyping→exploitation→publication) with rich metadata, `project_id` optional, no cross edges.
-- `processes/qwen-eval-followup.yaml:1` — linked follow-up (`project_id: qwen-eval`, `depends_on: ["research-to-product"]`, `prior-review` stage with blocking `artefact: research-to-product/validation` + advisory `knowledge: "qwen benchmark"`), validates Q3 + Q8.
+- `processes/examples/research-to-product.yaml` — 5-stage pipeline (ideation→validation→prototyping→exploitation→publication) with rich metadata, `project_id` optional, no cross edges.
+- `processes/examples/qwen-eval-followup.yaml:1` — linked follow-up (`project_id: qwen-eval`, `depends_on: ["research-to-product"]`, `prior-review` stage with blocking `artefact: research-to-product/validation` + advisory `knowledge: "qwen benchmark"`), validates Q3 + Q8.
 
 See `docs/SPEC.md` for the rationale (primary artefact links, vector search secondary).
 
