@@ -25,8 +25,8 @@ start: setup check-env
 start-bg: setup check-env stop
 	@mkdir -p $(DSH_HOME)
 	@nohup setsid bash scripts/dsh.sh -- --no-open --port $(PORT) > $(LOG) 2>&1 < /dev/null & echo $$! > $(PIDFILE)
-	@for i in $$(seq 1 120); do grep -q "dsh web: http" $(LOG) 2>/dev/null && break; grep -qiE "plugin tree failed|host preparation failed|ELIFECYCLE" $(LOG) 2>/dev/null && { echo "BOOT FAILED:"; grep -v '^\s*at ' $(LOG) | tail -30; exit 1; }; sleep 1; done
-	@grep -o "http://127.0.0.1:$(PORT)/?token=[A-Za-z0-9_-]*" $(LOG) | head -1 | sed 's|^|>> open: |; s|$$|  (console: /companai/)|'
+	@for i in $$(seq 1 120); do grep -aq "dsh web: http" $(LOG) 2>/dev/null && break; grep -aqiE "plugin tree failed|host preparation failed|ELIFECYCLE" $(LOG) 2>/dev/null && { echo "BOOT FAILED:"; grep -av '^\s*at ' $(LOG) | tail -30; exit 1; }; sleep 1; done
+	@grep -ao "http://127.0.0.1:$(PORT)/?token=[A-Za-z0-9_-]*" $(LOG) | head -1 | sed 's|^|>> open: |; s|$$|  (console: /companai/)|'
 
 stop:
 	@if [ -f $(PIDFILE) ]; then kill $$(cat $(PIDFILE)) 2>/dev/null && echo ">> stopped" || true; rm -f $(PIDFILE); fi
@@ -35,7 +35,7 @@ stop:
 restart: stop start-bg
 
 status:
-	@if [ -f $(PIDFILE) ] && kill -0 $$(cat $(PIDFILE)) 2>/dev/null; then echo "running (pid $$(cat $(PIDFILE)))"; grep -o "http://127.0.0.1:[0-9]*/?token=[A-Za-z0-9_-]*" $(LOG) | head -1; else echo "not running"; fi
+	@if [ -f $(PIDFILE) ] && kill -0 $$(cat $(PIDFILE)) 2>/dev/null; then echo "running (pid $$(cat $(PIDFILE)))"; grep -ao "http://127.0.0.1:[0-9]*/?token=[A-Za-z0-9_-]*" $(LOG) | head -1; else echo "not running"; fi
 
 logs:
 	@tail -f $(LOG)
