@@ -24,8 +24,14 @@
           - { id: deepseek/deepseek-v4-flash, name: DeepSeek V4 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
           - { id: anthropic/claude-sonnet-4.6, name: Claude Sonnet 4.6 (OpenRouter), contextWindow: 200000, maxTokens: 16384 }
 # Tools for the personas. The web-app bundle moves bash and web tools into its chat presets and disables the host-plane
-# rows; CompanAI agents are host-plane sessions, so they are switched back on here. Reads are unconfined by the file
+# rows (file, search, bash, web); CompanAI agents are host-plane sessions, so they are switched back on here. Reads are unconfined by the file
 # sandbox (writes outside a project folder are held for management by CompanAI's own guard); bash is confined the same way.
+- id: tool-fs
+  disabled: false
+- id: tool-fs-search
+  disabled: false
+- id: tool-str-replace-editor
+  disabled: false
 - id: tool-bash
   disabled: false
 - id: tool-web
