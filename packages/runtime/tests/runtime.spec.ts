@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
+import { normalizeQuestions } from '../src/engine.ts'
 
 /** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
 function channelsFromPrompt(prompt: string) {
@@ -56,6 +57,11 @@ const cooperative: Script = async (call, tools) => {
     void to
     await callTool(tools, 'companai_send_message', { to: 'scientific:collab-p:default', kind: 'answer', text: 'An A100 80GB, see the assessment.', in_reply_to: id })
     return { structured: { action: 'reply' } }
+  }
+  if (tools.has('companai_answer_question')) {
+    const ids = [...call.prompt.matchAll(/`(q_\w+)`/g)].map(m => m[1]!)
+    if (call.spec.label.includes('/management')) { if (ids[0]) await callTool(tools, 'companai_answer_question', { question_id: ids[0], answer: 'The charter says: internal PDFs only.' }) }
+    else if (ids[1]) await callTool(tools, 'companai_needs_human', { question_id: ids[1], why: 'customer intent, nobody here knows' })
   }
   if (tools.has('companai_remember') && call.prompt.includes('Reflection on the gate')) {
     await callTool(tools, 'companai_remember', { title: `Lesson from ${call.spec.label.split('/').pop()}`, content: 'Name the metric before the experiment.', scope: 'personal', specificity: 'stage', significance: 0.7 })
@@ -423,6 +429,40 @@ describe('company processes: project start, messaging, topology change, reflecti
     // let background reflections settle before verifying the chain
     await until(() => !core.store.jobs.list({ status: 'running' }).length && !core.store.jobs.list({ status: 'queued' }).length, 'background jobs', 15000)
     expect(core.store.audit.verify().ok).toBe(true)
+  })
+})
+
+describe('autonomy and human questions', () => {
+  it('runs a project process end to end without a human click; questions are triaged before they reach the human', async () => {
+    let asked = false
+    const script: Script = async (call, tools) => {
+      if (call.spec.label.endsWith('/ideation/frame_problem') && !asked) {
+        asked = true
+        const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Canvas', content: '# Canvas' }) as { artefact_id: string }
+        return { structured: { summary: 'canvas', artefact_ids: [r.artefact_id], open_questions: ['Which document classes matter most?', 'What does a wrong answer cost the customer today?'] } }
+      }
+      return cooperative(call, tools)
+    }
+    const { services } = makeServices(script, { json: () => ({ speakers: [] }) }, { autonomy: true })
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', project_id: 'auto-p', run_context: { topic: 'autonomy test' } })
+    await until(() => engine.run(run.id).state === 'completed', 'autonomous run', 30000)
+    expect(engine.run(run.id).completed_stages.length).toBe(engine.process('research-to-product').stages.length)
+    // no human decided anything: every gate settled by its jury (or auto policy)
+    expect(core.store.decisions.list({ run_id: run.id }).every(d => d.decided_by !== 'human')).toBe(true)
+    // the two questions went through triage: management answered one, the other was escalated to the human
+    await until(() => core.store.runs.list({ process_id: 'human-question', project_id: 'auto-p' }).some(r => r.state === 'completed'), 'triage', 15000)
+    const qs = normalizeQuestions(engine.run(run.id).run_context.open_questions)
+    expect(qs).toHaveLength(2)
+    expect(qs.filter(q => q.answer && q.answered_by?.startsWith('management:'))).toHaveLength(1)
+    expect(qs.filter(q => !q.answer && q.escalated_at)).toHaveLength(1)
+    expect(core.store.audit.list({ type: 'process/questions-escalated' }).length).toBe(1)
+    // the answer reached the asker as a message and later prompts carry it
+    expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'answer' && m.text.includes('internal PDFs only'))).toBe(true)
+    // the human answers the escalated one from the inbox
+    const open = qs.find(q => !q.answer)!
+    engine.answerQuestion(run.id, open.id, 'About 20 minutes of an engineer per wrong answer.', 'human')
+    expect(normalizeQuestions(engine.run(run.id).run_context.open_questions).every(q => q.answer)).toBe(true)
   })
 })
 

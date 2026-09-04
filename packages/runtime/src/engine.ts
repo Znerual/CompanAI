@@ -26,7 +26,7 @@ const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
   properties: {
     summary: { type: 'string', description: '2-4 sentences: what you did, what you found, what remains uncertain.' },
     artefact_ids: { type: 'array', items: { type: 'string' }, description: 'Ids returned by companai_publish_artefact for every artefact you published.' },
-    open_questions: { type: 'array', items: { type: 'string' }, description: 'Questions you need the HUMAN to answer before later work (clarifications, missing facts, decisions). They land in the human inbox; the answer comes back in your next task. Do not use this for questions to colleagues — message them.' },
+    open_questions: { type: 'array', items: { type: 'string' }, description: 'Only questions nobody in the company can answer (a human fact or decision). Ask colleagues with companai_send_message instead. These go through a triage by management and the scientific lead before they reach the human; state your assumption and continue.' },
   },
 } as unknown as ObjectJsonSchema
 
@@ -94,12 +94,16 @@ export class ProcessEngine {
     return run
   }
 
-  /** Called when a project's first topology becomes active: waiting runs may execute. */
+  /** Company processes always run on their own; project processes do unless `autonomy` is switched off. */
+  private autonomous(proc: Process): boolean { return proc.auto_execute || this.core.config.autonomy }
+
+  /** Called when a project's first topology becomes active: waiting runs start. */
   releaseWaitingRuns(projectId: string, reason: string): ProcessRun[] {
     const out: ProcessRun[] = []
     for (const r of this.store.runs.list({ project_id: projectId, state: 'waiting_project_start' })) {
       out.push(this.save({ ...r, state: 'running' }))
       this.core.record('process/released', 'system', { run_id: r.id, project_id: projectId, reason }, { kind: 'run', id: r.id })
+      if (this.autonomous(this.process(r.process_id, r.process_version))) setTimeout(() => this.autoExecute(r.id), 0)
     }
     return out
   }
@@ -153,7 +157,7 @@ export class ProcessEngine {
       }
       this.ctx.logger.warn('companai: process project-start is not defined; %s runs without a topology', run.id)
     }
-    if (proc.auto_execute) this.autoExecute(run.id)
+    if (this.autonomous(proc)) this.autoExecute(run.id)
     return run
   }
 
@@ -225,7 +229,7 @@ export class ProcessEngine {
         this.core.record(failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed }, { kind: 'run', id: run.id })
         return sr
       })
-      if (proc.auto_execute && finished.state === 'done') void this.autoAdvance(runId)
+      if (this.autonomous(proc) && finished.state === 'done') void this.autoAdvance(runId)
       return finished
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -294,6 +298,7 @@ export class ProcessEngine {
       const asked = structured.open_questions.map(q => ({ id: newId('job').replace('job_', 'q_'), text: q, stage_id: stage.id, step_id: step.id, actor: actor.actor, asked_at: Date.now() }))
       this.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, open_questions: [...normalizeQuestions(r.run_context.open_questions), ...asked] } }))
       this.core.record('process/questions-asked', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, questions: asked.map(q => ({ id: q.id, text: q.text })) }, { kind: 'run', id: run.id })
+      if (proc.id !== 'human-question') { try { this.triageQuestions(run, asked, actor.actor) } catch (error) { this.ctx.logger.warn('companai: question triage failed: %o', error) } }
     }
     this.core.record(error ? 'process/step-failed' : 'process/step-done', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, artefact_ids: artefactIds, cost_usd: spent, tokens: result.usage, tool_calls: result.toolCalls.length, turn_end: result.turnEnd, error: error ?? null, summary: done.summary }, { kind: 'run', id: run.id }, result.sessionId)
     return done
@@ -311,7 +316,8 @@ export class ProcessEngine {
       : proc.id === 'reflection' ? memory.reflectionTools(run, actor)
       : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
       : proc.id === 'process-change' ? memory.processChangeTools(run, actor)
-      : proc.id === 'guideline-change' || proc.id === 'guideline-retire' ? this.core.guidelines.tools(run, actor) : []
+      : proc.id === 'guideline-change' || proc.id === 'guideline-retire' ? this.core.guidelines.tools(run, actor)
+      : proc.id === 'human-question' ? this.triageTools(run, actor) : []
     const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
     return [
       ...companyTools,
@@ -512,7 +518,58 @@ export class ProcessEngine {
     }
   }
 
-  /** The human answers a question an agent asked; the answer is binding for later steps and is also messaged to the asker. */
+  /** Open questions go through the `human-question` company process before they reach the human. */
+  private triageQuestions(run: ProcessRun, asked: OpenQuestion[], askedBy: string): ProcessRun | undefined {
+    if (!this.store.processes.list().some(p => p.id === 'human-question')) return undefined
+    const brief = [`# Questions from ${askedBy} in ${run.process_id} / ${asked[0]!.stage_id} / ${asked[0]!.step_id} (run ${run.id})`, '',
+      'Answer inside the company where possible (companai_answer_question); mark the rest for the human (companai_needs_human).', '',
+      ...asked.map(q => `- \`${q.id}\` ${q.text}`), '',
+      run.run_context.topic ? `## Run brief\n${String(run.run_context.topic).slice(0, 1500)}` : ''].join('\n')
+    const triage = this.createRun({ process_id: 'human-question', initiator: askedBy, ...(run.project_id ? { project_id: run.project_id } : {}), run_context: { topic: brief, source_run_id: run.id, question_ids: asked.map(q => q.id), participants: [] } })
+    this.core.record('process/question-triage-started', 'system', { triage_run_id: triage.id, source_run_id: run.id, question_ids: asked.map(q => q.id) }, { kind: 'run', id: run.id })
+    return triage
+  }
+
+  /** Tools of the human-question triage stage. */
+  private triageTools(triage: ProcessRun, actor: string): ToolDefinition[] {
+    const self = this
+    const sourceId = triage.run_context.source_run_id as string
+    const ids = new Set((triage.run_context.question_ids as string[] | undefined) ?? [])
+    return [
+      defineTool({
+        name: 'companai_answer_question',
+        description: 'Answer one of the questions on the company\'s behalf (cite the artefact, document or message it rests on). The asker is notified; the human is not bothered.',
+        parameters: { question_id: { type: 'string', required: true }, answer: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) { if (!ids.has(args.question_id)) return `question ${args.question_id} is not part of this triage`; try { self.answerQuestion(sourceId, args.question_id, args.answer, actor); return `answered ${args.question_id}` } catch (error) { return error instanceof Error ? error.message : String(error) } },
+      }),
+      defineTool({
+        name: 'companai_needs_human',
+        description: 'Mark a question as one only the human can answer (a fact or decision nobody in the company has). It reaches the human if the gate approves.',
+        parameters: { question_id: { type: 'string', required: true }, why: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!ids.has(args.question_id)) return `question ${args.question_id} is not part of this triage`
+          self.store.runs.update(triage.id, r => ({ ...r, run_context: { ...r.run_context, needs_human: { ...((r.run_context.needs_human as Record<string, string> | undefined) ?? {}), [args.question_id]: `${actor.split(':')[0]}: ${args.why}` } } }))
+          return `marked ${args.question_id} for the human`
+        },
+      }),
+    ]
+  }
+
+  /** Gate effect of human-question: the marked, still unanswered questions become visible to the human. */
+  escalateQuestionsEffect = (triage: ProcessRun, decidedBy: string): void => {
+    const sourceId = triage.run_context.source_run_id as string
+    const marked = (triage.run_context.needs_human as Record<string, string> | undefined) ?? {}
+    const source = this.run(sourceId)
+    const now = Date.now()
+    let n = 0
+    const qs = normalizeQuestions(source.run_context.open_questions).map(q => { if (marked[q.id] && !q.answer) { n++; return { ...q, escalated_at: now, escalation_reason: marked[q.id] } } return q })
+    this.save({ ...source, run_context: { ...source.run_context, open_questions: qs } })
+    this.core.record('process/questions-escalated', decidedBy, { run_id: sourceId, triage_run_id: triage.id, count: n, question_ids: Object.keys(marked) }, { kind: 'run', id: sourceId })
+  }
+
+  /** The human (or a triaging persona) answers a question an agent asked; the answer is binding for later steps and is messaged to the asker. */
   answerQuestion(runId: string, questionId: string, answer: string, actor = 'human'): ProcessRun {
     const run = this.run(runId)
     const qs = normalizeQuestions(run.run_context.open_questions)
@@ -604,7 +661,7 @@ export class ProcessEngine {
           return advanced
         }
       }
-      if (proc.auto_execute && advanced.state === 'running' && advanced.current_stage_id) setTimeout(() => this.autoExecute(runId), 0)
+      if (this.autonomous(proc) && advanced.state === 'running' && advanced.current_stage_id) setTimeout(() => this.autoExecute(runId), 0)
       return advanced
     }
     run = this.save({ ...run, state: 'failed', last_error: `gate rejected by ${decidedBy}: ${reason}` })
@@ -630,6 +687,7 @@ export class ProcessEngine {
     const unblock = STEERABLE_STATES.has(run.state)
     run = this.save({ ...run, run_context: { ...run.run_context, steers }, ...(unblock ? { state: 'running', last_error: undefined as never } : {}) })
     this.core.record('process/steered', actor, { run_id: runId, instruction, unblocked: unblock, state: run.state }, { kind: 'run', id: runId })
+    if (unblock && this.autonomous(this.process(run.process_id, run.process_version))) setTimeout(() => this.autoExecute(runId), 0)
     return run
   }
   interrupt(runId: string, reason = 'human interrupt', actor = 'human'): ProcessRun {
@@ -698,9 +756,9 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   if (steers.length) lines.push('## Human steering (binding, latest last)', ...steers.map(s => `- (${s.by}) ${s.text}`), '')
   const qs = normalizeQuestions(run.run_context.open_questions)
   const answered = qs.filter(q => q.answer).slice(-10)
-  if (answered.length) lines.push('## Answers from the human to earlier questions (binding)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${q.text}\n  A: ${q.answer}`), '')
+  if (answered.length) lines.push('## Answers to earlier questions (binding)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${q.text}\n  A (${q.answered_by ?? 'human'}): ${q.answer}`), '')
   const open = qs.filter(q => !q.answer).slice(-10)
-  if (open.length) lines.push('## Questions to the human still unanswered (do not re-ask; proceed with stated assumptions)', ...open.map(q => `- (${q.stage_id}/${q.step_id}) ${q.text}`), '')
+  if (open.length) lines.push('## Earlier questions still unanswered (in triage or with the human; do not re-ask; proceed with stated assumptions)', ...open.map(q => `- (${q.stage_id}/${q.step_id}) ${q.text}`), '')
   const abstracts = (run.run_context.abstracts as Record<string, string> | undefined) ?? {}
   if (Object.keys(abstracts).length) lines.push('## Abstracts from completed stages', ...Object.entries(abstracts).map(([k, v]) => `### ${k}\n${v}`), '')
   if (prior.length) {
@@ -723,7 +781,7 @@ function lexicalQuery(q: string): Float32Array {
 }
 import { lexicalEmbedding as lexicalEmbed } from '@companai/domain'
 
-export interface OpenQuestion { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number }
+export interface OpenQuestion { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string }
 /** Older runs stored questions as `[stage/step] text` strings; read both shapes. */
 export function normalizeQuestions(raw: unknown): OpenQuestion[] {
   if (!Array.isArray(raw)) return []

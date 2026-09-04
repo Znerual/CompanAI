@@ -14,13 +14,13 @@ export const ROOT = resolve(import.meta.dirname, '../../..')
 export interface ScriptedCall { spec: Omit<AgentSpec, 'onUsage'>; prompt: string; attribution: Attribution }
 export type Script = (call: ScriptedCall, tools: Map<string, ToolDefinition>) => Promise<Partial<TurnResult> & { structured?: unknown; text?: string; error?: string }>
 
-export function makeServices(script: Script, llm: { json?: (system: string, user: string) => unknown; text?: (system: string, user: string) => string } = {}): { services: CompanaiServices; ctx: Context; calls: ScriptedCall[]; dir: string } {
+export function makeServices(script: Script, llm: { json?: (system: string, user: string) => unknown; text?: (system: string, user: string) => string } = {}, overrides: Record<string, unknown> = {}): { services: CompanaiServices; ctx: Context; calls: ScriptedCall[]; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), 'companai-test-'))
   const ctx = new Context()
   const config = Config({
     dataDir: dir, processesDir: join(ROOT, 'processes'), guidelinesDir: join(ROOT, 'guidelines'), specialistsDir: join(ROOT, 'specialists_configs'), pricingPath: join(ROOT, 'pricing.yaml'),
     models: { primary: { provider: 'test', model: 'fake-model' }, fallback: { provider: 'test-fallback', model: 'fake-model' } },
-    slaTickSeconds: 3600, uiDist: join(dir, 'no-ui'), workspaceDir: join(dir, 'ws'),
+    slaTickSeconds: 3600, uiDist: join(dir, 'no-ui'), workspaceDir: join(dir, 'ws'), autonomy: false, ...overrides,
   } as never)
   const services = createCompanai(ctx, config)
   const calls: ScriptedCall[] = []

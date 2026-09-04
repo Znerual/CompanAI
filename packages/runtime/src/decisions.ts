@@ -93,7 +93,8 @@ export class DecisionChain {
     const p = this.proposal(proposalId)
     if (p.status !== 'pending') return undefined
     const gate = p.payload.gate as Stage['gate']
-    const reviewers = gate.reviewers.length ? gate.reviewers : gate.jury
+    const byType: Record<string, string[]> = { management: ['management'], chairman: ['chairman'], budget_check: ['budget', 'management'], peer_review: ['scientific', 'engineering'] }
+    const reviewers = gate.reviewers.length ? gate.reviewers : gate.jury.length ? gate.jury : byType[gate.type] ?? []
     if (!reviewers.length) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'gate has no reviewers' }, { kind: 'proposal', id: p.id }); return undefined }
     const jury = await this.runJury(proposalId, reviewers, 'system')
     if (this.proposal(proposalId).status !== 'pending') return undefined

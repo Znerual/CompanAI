@@ -141,6 +141,14 @@ gate themselves (unanimous), and `on_approve` names an effect the engine runs (`
 
 See `COLLABORATION.md` and `MEMORY.md`.
 
+## 12b. Autonomy
+
+With `autonomy: true` (default) every run executes its stages and proposes its gates on its own; gates are decided by
+the reviewer jury unless the definition says `decided_by: human`; approval starts the next stage. The human steers
+(messages, meetings, `runs.steer`), decides a gate only when the jury cannot (inbox), and interrupts or resumes as
+the exception. Questions agents cannot settle among themselves go through the `human-question` process (management +
+scientific triage, jury gate, effect `escalate_questions`) before they reach the inbox.
+
 ## 13. Guidelines and project folders (`guidelines.ts`, `workspace.ts`)
 
 Guidelines are versioned records (seeded from `guidelines/*.md` front matter, changed by the `guideline-change` /

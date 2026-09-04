@@ -1,0 +1,44 @@
+id: human-question
+version: 1.0.0
+display_name: Ask the human?
+kind: company
+auto_execute: true
+mission: Keep human input to the minimum — answer an agent's question inside the company first; escalate only what nobody here can answer.
+description: >
+  Started automatically when a step ends with open questions. Management and the scientific lead try to answer from
+  the artefacts, the project folder, memories and messages (companai_answer_question answers on the human's behalf and
+  notifies the asker). Whatever remains is submitted with companai_needs_human; the jury of management and the
+  scientific lead approves the escalation; approved questions land in the human's inbox.
+stages:
+  - id: triage
+    display_name: Answer inside the company or escalate
+    owner: management
+    metadata:
+      description: Try to answer the agent's questions without the human; escalate only what needs a human decision or fact nobody has.
+      expected_artefacts: [triage note]
+      checklist:
+        - every question is either answered or marked for the human with the reason
+        - answers cite artefacts, PM documents or messages
+    steps:
+      - id: management
+        name: Management answers what it can
+        description: >
+          Read the questions in the brief. Answer what you can from the charter, PM documents, artefacts and earlier
+          decisions with companai_answer_question. For questions that need a human fact or decision, call
+          companai_needs_human with one line why. Publish a short triage note.
+        expected_artefact_kinds: [markdown]
+        parallel_group: triage
+      - id: scientific
+        name: Scientific lead answers what it can
+        agent_role: scientific
+        description: >
+          Same questions, from the scientific side: answer method, data and evidence questions with
+          companai_answer_question (cite artefacts). Mark what truly needs the human with companai_needs_human. Publish a short note.
+        expected_artefact_kinds: [markdown]
+        parallel_group: triage
+    gate:
+      type: management
+      reviewers: [management, scientific]
+      decided_by: jury
+      require_artefact: true
+    on_approve: escalate_questions

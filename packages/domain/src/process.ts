@@ -55,8 +55,8 @@ export const StageGate = z.object({
   require_artefact: z.boolean().default(true),
   confidence_threshold: z.number().min(0).max(1).default(0.85),
   requires: z.array(GateRequirement).default([]),
-  /** `jury`: the reviewers vote as a jury and settle the gate themselves when unanimous (disagreement goes to the human). */
-  decided_by: z.enum(['human', 'jury']).default('human'),
+  /** `jury` (default): the reviewers vote as a jury and settle the gate themselves when unanimous; disagreement goes to the human. `human`: always waits for the human. */
+  decided_by: z.enum(['human', 'jury']).default('jury'),
 })
 export type StageGate = z.infer<typeof StageGate>
 

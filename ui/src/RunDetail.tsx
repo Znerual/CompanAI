@@ -44,14 +44,17 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep 
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
       {run.last_error ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
       <div className="toolbar" style={{ margin: '4px 0 10px' }}>
-        <button className="primary" disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>{activeJob ? 'Agents working…' : 'Execute stage'}</button>
-        <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose gate</button>
+        {activeJob ? <span className="state running">agents working</span> : run.state === 'running' ? <span className="state running">runs on its own</span> : <State v={run.state} />}
         <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
         <button disabled={act.busy || !['interrupted', 'failed', 'blocked_budget'].includes(run.state)} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>Resume</button>
         {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
         <button className="quiet" onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
         <input style={{ flex: 1, minWidth: 200 }} placeholder="Steer the agents (Enter to send)" value={steer} onChange={e => setSteer(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && steer) act.run(() => call('runs.steer', { id, instruction: steer }), () => { setSteer(''); refresh() }) }} />
       </div>
+      <details className="disclosure intervene"><summary>Intervene manually <span className="faint">(the exception: the process runs on its own)</span></summary><div className="row">
+        <button disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>Execute the stage now</button>
+        <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose the gate now</button>
+      </div></details>
       {act.error ? <div className="error">{act.error}</div> : null}
       {activeJob || live.length ? <details className="disclosure" open={Boolean(activeJob)}><summary>{activeJob ? 'Agents working — live activity' : 'Activity log'}</summary><div className="log">{live.slice(-80).map((l, i) => <div key={i}>{l}</div>)}</div></details> : null}
 
@@ -98,7 +101,7 @@ function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onT
   return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'failed' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.abort_on_match ? ', aborts on match' : ''}) {r.evidence}</span>{['checklist', 'manual', 'web_search'].includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>Mark done</button> : null}</div>)}</div>
 }
 
-type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number }
+type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string }
 function normQ(raw: unknown[]): OpenQ[] { return raw.map((x, i) => typeof x === 'string' ? (() => { const m = /^\[([^/\]]+)\/([^\]]+)\]\s*(.*)$/s.exec(x); return { id: `legacy_${i}`, text: m?.[3] ?? x, stage_id: m?.[1] ?? '?', step_id: m?.[2] ?? '?', actor: 'unknown', asked_at: 0 } })() : x as OpenQ) }
 
 /** Questions agents asked the human during their steps: who asked, where, answer inline (binding for later steps, messaged to the asker) or take it to a meeting. */
@@ -106,19 +109,21 @@ function Questions({ run, reload }: { run: Any; reload: () => void }) {
   const act = useAction()
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const qs = normQ(run.run_context.open_questions as unknown[])
-  const open = qs.filter(q => !q.answer), done = qs.filter(q => q.answer)
+  const open = qs.filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_'))), triage = qs.filter(q => !q.answer && !q.escalated_at && !q.id.startsWith('legacy_')), done = qs.filter(q => q.answer)
   const who = (a: string) => a === 'unknown' ? 'an agent' : a.includes(':') ? <a href={`#/persona/${a}`}>{a.split(':')[0]}</a> : a
   const row = (q: OpenQ) => <div key={q.id} className="qrow">
-    <div className="small muted">{who(q.actor)} asked you in <a href={`#/run/${run.id}?stage=${q.stage_id}&step=${q.step_id}`}>{q.stage_id} / {q.step_id}</a>{q.asked_at ? ` · ${new Date(q.asked_at).toLocaleString()}` : ''}</div>
+    <div className="small muted">{who(q.actor)} asked in <a href={`#/run/${run.id}?stage=${q.stage_id}&step=${q.step_id}`}>{q.stage_id} / {q.step_id}</a>{q.asked_at ? ` · ${new Date(q.asked_at).toLocaleString()}` : ''}</div>
     <div className="qtext">{q.text}</div>
-    {q.answer ? <div className="qanswer"><span className="muted small">You answered{q.answered_at ? ` ${new Date(q.answered_at).toLocaleString()}` : ''}: </span>{q.answer}</div>
+    {q.answer ? <div className="qanswer"><span className="muted small">{q.answered_by && q.answered_by !== 'human' ? `${q.answered_by.split(':')[0]} answered` : 'You answered'}{q.answered_at ? ` ${new Date(q.answered_at).toLocaleString()}` : ''}: </span>{q.answer}</div>
+      : !q.escalated_at && !q.id.startsWith('legacy_') ? <div className="small muted">In triage: management and the scientific lead try to answer this first; it reaches your inbox only if they cannot.</div>
       : <div className="row" style={{ marginTop: 4 }}><input placeholder="Your answer (binding for later steps; also sent to the asker)" value={drafts[q.id] ?? ''} onChange={e => setDrafts({ ...drafts, [q.id]: e.target.value })} onKeyDown={e => { if (e.key === 'Enter' && (drafts[q.id] ?? '').trim()) act.run(() => call('runs.answer_question', { id: run.id, question_id: q.id, answer: drafts[q.id] }), reload) }} style={{ flex: 1 }} /><button className="primary" disabled={act.busy || !(drafts[q.id] ?? '').trim()} onClick={() => act.run(() => call('runs.answer_question', { id: run.id, question_id: q.id, answer: drafts[q.id] }), reload)}>Answer</button><button className="quiet" onClick={() => go('meeting/new', { run: run.id, project: run.project_id ?? undefined, purpose: 'status', agenda: `Question from ${q.actor.split(':')[0]} (${q.stage_id}/${q.step_id}): ${q.text}` })}>Discuss in a meeting</button></div>}
   </div>
   return <details className="disclosure" open={open.length > 0}>
-    <summary>Questions for you from the agents <span className="faint">{open.length} open{done.length ? ` · ${done.length} answered` : ''}</span></summary>
+    <summary>Questions from the agents <span className="faint">{open.length} for you{triage.length ? ` · ${triage.length} in triage` : ''}{done.length ? ` · ${done.length} answered` : ''}</span></summary>
     <div>
-      <p className="small muted">Agents ask these at the end of a step when they need a fact or a decision from you. Short answer here: it becomes binding context for the next steps and is messaged to the asker. Bigger topic: take it to a meeting.</p>
+      <p className="small muted">Agents ask colleagues first; what nobody in the company can answer goes through a triage by management and the scientific lead and only then reaches you. A short answer here is binding for later steps and is messaged to the asker; a bigger topic goes to a meeting.</p>
       {open.map(row)}
+      {triage.length ? <details className="disclosure inline"><summary>in triage ({triage.length})</summary><div>{triage.map(row)}</div></details> : null}
       {done.length ? <details className="disclosure inline"><summary>answered ({done.length})</summary><div>{done.map(row)}</div></details> : null}
       {act.error ? <div className="error">{act.error}</div> : null}
     </div>

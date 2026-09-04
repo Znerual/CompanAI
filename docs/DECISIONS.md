@@ -104,6 +104,11 @@
 - **Why:** patterns and expected behaviour must be readable, versioned and changeable by the company itself; long-term storage of data/code/results needs one predictable place under version control.
 - **Consequences:** `guideline.ts`, `guidelines.ts`, `workspace.ts`, requirement kinds `workspace|git|file`, new guidelines (project-folder-structure, version-control, persona-initialization, project-management, collaboration-messaging, memory-hygiene, artefact-standards), `docs/GUIDELINES.md`, `docs/WORKSPACE.md`.
 
+### D-017 - Autonomy by default; human input is the exception
+- **Decision (2026-09-04):** runs execute and propose gates without clicks (`autonomy`), gates default to `decided_by: jury`, approval starts the next stage, steering a blocked run resumes it. Agents ask colleagues by message; open questions to the human pass the `human-question` company process (management and scientific lead answer what they can, jury approves escalation) and only escalated questions reach the inbox. Console: "Execute stage" / "Propose gate" moved under "Intervene manually"; runs are shown as processes in progress.
+- **Why:** the process definition already says what is done, by whom and when; a human click adds nothing but latency, and every human question is a cost the company should try to avoid first.
+- **Consequences:** `config.autonomy`, `processes/company/human-question.yaml`, guideline `human-input`, effect `escalate_questions`, tests run with `autonomy: false` for determinism plus one autonomous end-to-end test.
+
 ## 3  Resolved open questions (OQ-001 … OQ-011 + sprint-2 Q1 … Q8)
 
 All human answers below are **implemented or architecturally reserved**; no blocker.
@@ -225,3 +230,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-03 17:30 | Claude | D-014 collaboration: topology + messaging + two-role change gate + step workers (`collaboration.ts`, tests 23 passed) |
 | 2026-09-03 22:30 | Claude | D-015 company processes (project-start, reflection, memory-review, topology-change, process-change), memory model, chairman + psychiatrist roles |
 | 2026-09-03 23:30 | Claude | D-016 guidelines system, project folders + write gate, project-start v2 |
+| 2026-09-04 00:30 | Claude | D-017 autonomy by default, human-question triage process, intervene-only controls |

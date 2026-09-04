@@ -27,6 +27,8 @@ export interface Config {
   meeting: { maxSpeakersPerTurn: number; replySentences: number; allowCrosstalk: boolean }
   memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
+  /** Runs execute and gates are proposed without a human click; the human steers, decides when a jury cannot, interrupts. */
+  autonomy: boolean
   agents: { maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number }
   /** Seconds between SLA scans. */
   slaTickSeconds: number
@@ -62,6 +64,7 @@ export const Config: z<Config> = z.object({
   meeting: z.object({ maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true) }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(180_000) }).default({} as never),
+  autonomy: z.boolean().default(true),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192) }).default({} as never),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),
