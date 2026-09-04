@@ -131,7 +131,7 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .halves { display: grid; min-height: 0; }
 /* Meeting views take the whole window below the top bar; the inbox and calendar come back when the meeting route is left. */
 .focus { min-height: 0; overflow: auto; display: flex; justify-content: center; }
-.focus .focusops { width: 100%; max-width: 1180px; padding: 14px 28px 40px; }
+.focus .focusops { width: 100%; padding: 14px 28px 40px; }
 .focus .turn { grid-template-columns: 190px 1fr; font-size: 14.5px; padding: 9px 0; }
 .focus .turn .who { font-size: 13px; }
 .left { display: grid; min-height: 0; }
