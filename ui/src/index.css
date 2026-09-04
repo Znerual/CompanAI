@@ -323,11 +323,13 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .turn .text .markdown { max-width: none; line-height: 1.5; } .turn .text .markdown p { margin: 0 0 6px; } .turn .text .markdown p:last-child { margin-bottom: 0; } .turn .text .markdown ul, .turn .text .markdown ol { margin: 4px 0; } .turn .text .markdown h1, .turn .text .markdown h2, .turn .text .markdown h3 { font-size: 13.5px; margin: 6px 0 4px; }
 .turn .text.streaming .markdown p:last-child::after { content: '▍'; opacity: .6; }
 /* The meeting room fills its pane: transcript scrolls inside, the input stays visible under it, details fold below. */
-.focus .focusops:has(.room), .ops:has(.room) { display: flex; flex-direction: column; min-height: 0; height: 100%; box-sizing: border-box; }
+/* The pane itself never scrolls: the main column scrolls on its own when folded details grow, so the people bar always
+   spans the full pane height instead of scrolling away with the page. */
+.focus .focusops:has(.room), .ops:has(.room) { display: flex; flex-direction: column; min-height: 0; height: 100%; box-sizing: border-box; overflow: hidden; }
 .room { flex: 1 1 auto; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
-.roommain { display: flex; flex-direction: column; min-height: 0; }
+.roommain { display: flex; flex-direction: column; min-height: 0; overflow: auto; padding-right: 2px; }
 .roommain > .disclosure { flex: 0 0 auto; }
-.people { align-self: start; max-height: 100%; overflow: auto; }
+.people { position: static; align-self: stretch; min-height: 0; overflow: auto; }
 /* Worker trace inside the meeting's worker list */
 .worker { border-bottom: 1px solid var(--rule-2); }
 .tracebox { margin: 4px 0 10px; padding: 8px 10px; background: var(--paper-2); border-radius: 4px; max-height: 50vh; overflow: auto; font-size: 13px; }
