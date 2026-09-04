@@ -516,9 +516,10 @@ export class ProcessEngine {
   answerQuestion(runId: string, questionId: string, answer: string, actor = 'human'): ProcessRun {
     const run = this.run(runId)
     const qs = normalizeQuestions(run.run_context.open_questions)
-    const q = qs.find(x => x.id === questionId)
+    let q = qs.find(x => x.id === questionId)
     if (!q) throw new ProcessError(`question ${questionId} not found on run ${runId}`, 'NOT_FOUND')
-    const next = this.save({ ...run, run_context: { ...run.run_context, open_questions: qs.map(x => x.id === questionId ? { ...x, answer, answered_by: actor, answered_at: Date.now() } : x) } })
+    if (q.actor === 'unknown') { const sr = this.store.stepRuns.list({ run_id: runId }).find(x => x.step_id === q!.step_id); if (sr) q = { ...q, actor: sr.actor } }
+    const next = this.save({ ...run, run_context: { ...run.run_context, open_questions: qs.map(x => x.id === questionId ? { ...q!, answer, answered_by: actor, answered_at: Date.now() } : x) } })
     this.core.record('process/question-answered', actor, { run_id: runId, question_id: q.id, stage_id: q.stage_id, step_id: q.step_id, asked_by: q.actor, question: q.text, answer }, { kind: 'run', id: runId })
     if (run.project_id && q.actor.includes(':')) {
       try { this.core.collaboration.send({ project_id: run.project_id, from: actor, to: q.actor, kind: 'answer', text: `Answer to your question from ${q.stage_id}/${q.step_id} ("${q.text.slice(0, 120)}"): ${answer}`, run_id: runId, stage_id: q.stage_id }) } catch (error) { this.ctx.logger.debug('companai: could not message the asker: %s', String(error)) }
@@ -663,8 +664,10 @@ export class ProcessEngine {
     const proposals = this.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC' })
     const decisions = this.store.decisions.list({ run_id: runId })
     const spend = this.core.store.ledger.sum({ run_id: runId })
+    // Questions: normalise old string entries and backfill the asker from the step records.
+    const questions = normalizeQuestions(run.run_context.open_questions).map(q => q.actor === 'unknown' ? { ...q, actor: stepRuns.find(sr => sr.step_id === q.step_id && this.store.stageRuns.get(sr.stage_run_id)?.stage_id === q.stage_id)?.actor ?? 'unknown', asked_at: q.asked_at || (stepRuns.find(sr => sr.step_id === q.step_id)?.ended_at ?? 0) } : q)
     return {
-      run, process: proc, latest_version: this.store.processes.get(run.process_id)?.version ?? run.process_version, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
+      run: { ...run, run_context: { ...run.run_context, open_questions: questions } as typeof run.run_context }, process: proc, latest_version: this.store.processes.get(run.process_id)?.version ?? run.process_version, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
       stage_runs: stageRuns, step_runs: stepRuns, artefacts, proposals, decisions,
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
       jobs: this.store.jobs.list({ kind: 'stage-execution' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.ref.run_id === runId),
