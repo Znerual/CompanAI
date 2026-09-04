@@ -306,8 +306,11 @@ export class Companai extends Service {
         const e = event as unknown as { type: string; data?: Record<string, unknown> }
         if (e.type === 'tool/result') {
           const d = e.data ?? {}
-          const out = typeof d.output === 'string' ? d.output : typeof d.result === 'string' ? d.result : JSON.stringify(d.output ?? d.result ?? d.content ?? '').slice(0, 600)
-          const ev = { ts: Date.now(), label, kind: 'result' as const, name: String(d.name ?? d.toolName ?? ''), detail: String(out).slice(0, 600) }
+          const raw = d.output ?? d.result ?? d.content ?? ''
+          const out = typeof raw === 'string' ? raw : JSON.stringify(raw)
+          // The result event does not always name its tool: fall back to the last call under this label.
+          const lastCall = [...t.events].reverse().find(x => x.label === label && x.kind === 'tool')
+          const ev = { ts: Date.now(), label, kind: 'result' as const, name: String(d.name ?? d.toolName ?? lastCall?.name ?? ''), detail: (out && out !== '""' ? out : '(no output)').slice(0, 600) }
           t.events.push(ev); if (t.events.length > 400) t.events.shift(); emit({ event: ev })
         }
       },

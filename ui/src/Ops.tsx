@@ -264,7 +264,7 @@ function WorkerRow({ job, who, onEvent }: { job: Any; who: string; onEvent: Even
   const [open, setOpen] = useState(false)
   return <div className="worker">
     <div className="small" style={{ padding: '5px 0' }}>
-      <b>{who}</b> <span className="muted">{job.kind === 'meeting-prepare' ? 'is preparing' : 'delegated'} · started {fmtTime(job.created_at)}</span>
+      <b>{who}</b> <span className="muted">{job.kind === 'meeting-prepare' ? (job.status === 'done' ? 'prepared briefs' : 'is preparing') : job.status === 'done' ? 'delegated, finished' : job.status === 'failed' ? 'delegated, failed' : 'delegated'} · {job.status === 'running' || job.status === 'queued' ? 'started' : 'ended'} {fmtTime(job.status === 'running' || job.status === 'queued' ? job.created_at : job.updated_at)}</span>{job.error ? <div className="error">{job.error}</div> : null}
       <div>{job.title}</div>
       {job.ref?.task && job.ref.task !== job.title ? <div className="muted wrap">{job.ref.task}</div> : null}
       <a onClick={() => setOpen(o => !o)}>{open ? 'Hide what it is doing' : 'Show what it is doing'}</a>
@@ -330,6 +330,9 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
   const { meeting: m, turns, deltas, artefacts, jobs } = d.data as { meeting: Any; turns: Any[]; deltas: Any[]; artefacts: Any[]; jobs: Any[] }
   const name = (actor: string) => m.participants.find((p: Any) => p.actor === actor)?.display_name ?? actor
   const activeJobs = jobs.filter(j => j.status === 'running' || j.status === 'queued')
+  // Finished workers stay listed for a while so what they did can still be opened.
+  const recentJobs = jobs.filter(j => (j.status === 'done' || j.status === 'failed') && j.updated_at > Date.now() - 20 * 60_000).slice(0, 8)
+  const listedJobs = [...activeJobs, ...recentJobs]
   // Artefacts known to this meeting (briefs, deck, worker results, anything a turn referenced) for links and @ completion.
   const artefactTitles = new Map<string, string>(artefacts.map(a => [a.id, a.title] as [string, string]))
   for (const t of turns) for (const a of t.artefact_ids ?? []) if (!artefactTitles.has(a)) artefactTitles.set(a, a)
@@ -354,7 +357,7 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
       {!['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('meetings.cancel', { id }), d.reload)}>Cancel meeting</button> : null}
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
-    {activeJobs.length ? <details className="disclosure workers"><summary><span className="pulse" />{activeJobs.length === 1 ? 'One background worker running' : `${activeJobs.length} background workers running`}</summary><div>{activeJobs.map(j => <WorkerRow key={j.id} job={j} who={name(j.requested_by)} onEvent={onEvent} />)}</div></details> : null}
+    {listedJobs.length ? <details className="disclosure workers"><summary>{activeJobs.length ? <span className="pulse" /> : null}{activeJobs.length === 1 ? 'One background worker running' : activeJobs.length ? `${activeJobs.length} background workers running` : 'No background worker running'}{recentJobs.length ? ` · ${recentJobs.length} finished recently` : ''}</summary><div>{listedJobs.map(j => <WorkerRow key={j.id} job={j} who={name(j.requested_by)} onEvent={onEvent} />)}</div></details> : null}
     {dmPartner ? <div className="dmbar"><span>Direct message with <b>{dmPartner.display_name}</b>. The other participants do not see this.</span><button className="quiet" onClick={() => setDm(null)}>Back to the meeting</button></div> : null}
     <div className="chat">
       {dm && !shown.length ? <div className="turn system"><div className="who" /><div className="text">No messages yet. Whatever you write here goes only to {dmPartner?.display_name}.</div></div> : null}
