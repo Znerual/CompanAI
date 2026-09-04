@@ -25,7 +25,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
-  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} /></>
+  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />

@@ -54,6 +54,7 @@ export class CompanaiApi {
     o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
     o('runs.propose', async p => ({ proposal: await engine.proposeGate(s(p.id, 'id'), { ...(num(p.confidence) !== undefined ? { confidence: num(p.confidence)! } : {}), ...(opt(p.notes) ? { notes: opt(p.notes)! } : {}) }), run: engine.run(s(p.id, 'id')) }))
     o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? 'human'))
+    o('runs.forward_question', p => engine.forwardQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.to, 'to'), opt(p.note) ?? '', opt(p.actor) ?? 'human'))
     o('runs.steer', p => engine.steer(s(p.id, 'id'), s(p.instruction, 'instruction'), opt(p.actor) ?? 'human'))
     o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? 'human'))
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? 'human'))
@@ -251,7 +252,7 @@ function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, 
   for (const r of engine.listRuns()) {
     if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Resume or stop ${r.process_id}` : `Steer ${r.process_id} (${r.current_stage_id})`, detail: r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
     else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id)) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
-    const oq = normalizeQuestions(r.run_context.open_questions).filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_'))).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
+    const oq = normalizeQuestions(r.run_context.open_questions).filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_')) && (!q.forwarded_to || q.forward_declined)).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
     if (oq.length && r.state !== 'completed') items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
   }
   for (const m of meetings.list()) {

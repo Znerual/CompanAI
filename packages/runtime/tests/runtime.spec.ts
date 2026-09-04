@@ -66,6 +66,11 @@ const cooperative: Script = async (call, tools) => {
   if (call.spec.label.startsWith('reply/')) {
     if (call.prompt.includes('rewrite the whole pipeline')) return { structured: { action: 'decline', reason: 'out of scope for a message; file it as a step' } }
     const id = /message (msg_\w+)/.exec(call.prompt)![1]!
+    if (call.prompt.includes('on my behalf')) {
+      if (call.prompt.includes('please decline')) return { structured: { action: 'decline', reason: 'not my field' } }
+      await callTool(tools, 'companai_send_message', { to: 'human', kind: 'answer', text: 'Roughly 20 engineer-minutes per wrong answer, from the support log.', in_reply_to: id })
+      return { structured: { action: 'reply' } }
+    }
     const to = /^(.+?) wrote/.exec(call.prompt)![1]!
     void to
     await callTool(tools, 'companai_send_message', { to: 'scientific:collab-p:default', kind: 'answer', text: 'An A100 80GB, see the assessment.', in_reply_to: id })
@@ -479,10 +484,24 @@ describe('autonomy and human questions', () => {
     expect(core.store.audit.list({ type: 'process/questions-escalated' }).length).toBe(1)
     // the answer reached the asker as a message and later prompts carry it
     expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'answer' && m.text.includes('internal PDFs only'))).toBe(true)
-    // the human answers the escalated one from the inbox
+    // the human forwards the escalated one: first to engineering, who declines (it comes back), then to scientific, who answers on the human's behalf
     const open = qs.find(q => !q.answer)!
-    engine.answerQuestion(run.id, open.id, 'About 20 minutes of an engineer per wrong answer.', 'human')
-    expect(normalizeQuestions(engine.run(run.id).run_context.open_questions).every(q => q.answer)).toBe(true)
+    const q = () => normalizeQuestions(engine.run(run.id).run_context.open_questions).find(x => x.id === open.id)!
+    engine.forwardQuestion(run.id, open.id, 'engineering', 'please decline', 'human')
+    expect(q().forwarded_to).toBe('engineering:auto-p:default')
+    expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'request' && m.from === 'human' && m.text.includes('on my behalf'))).toBe(true)
+    await until(() => Boolean(q().forward_declined), 'declined forward', 15000)
+    expect(q().forward_declined).toContain('engineering declined')
+    expect(q().answer).toBeUndefined()
+    engine.forwardQuestion(run.id, open.id, 'business', '', 'human')
+    await until(() => Boolean(q().answer), 'forwarded answer', 15000)
+    expect(q().answered_by).toBe('business:auto-p:default')
+    expect(q().answer).toContain('engineer-minutes')
+    expect(core.store.audit.list({ type: 'process/question-forwarded' }).length).toBe(2)
+    expect(core.store.audit.list({ type: 'process/question-forward-returned' }).length).toBe(1)
+    // the asker got the answer as a message
+    expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'answer' && m.from === 'business:auto-p:default' && m.text.includes('engineer-minutes') && m.to !== 'human')).toBe(true)
+    expect(normalizeQuestions(engine.run(run.id).run_context.open_questions).every(x => x.answer)).toBe(true)
   })
 })
 

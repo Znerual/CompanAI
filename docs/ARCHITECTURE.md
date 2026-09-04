@@ -155,7 +155,11 @@ With `autonomy: true` (default) every run executes its stages and proposes its g
 the reviewer jury unless the definition says `decided_by: human`; approval starts the next stage. The human steers
 (messages, meetings, `runs.steer`), decides a gate only when the jury cannot (inbox), and interrupts or resumes as
 the exception. Questions agents cannot settle among themselves go through the `human-question` process (management +
-scientific triage, jury gate, effect `escalate_questions`) before they reach the inbox.
+scientific triage, jury gate, effect `escalate_questions`) before they reach the inbox. An inbox question item opens
+the run at its questions. The human answers, takes it to a meeting, or **forwards** it (`runs.forward_question`): a
+`request` message goes to the chosen persona, the scheduler runs them, a reply becomes the binding answer
+(`answered_by` = that persona, messaged to the asker), a decline hands the question back with the reason
+(`process/question-forwarded`, `process/question-forward-returned`).
 
 ## 13. Guidelines and project folders (`guidelines.ts`, `workspace.ts`)
 

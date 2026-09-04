@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { call, fmtUsd, short } from './api.ts'
 import { State, go, useAction, useAsync, type EventSink } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
@@ -8,13 +8,19 @@ import { GateDetail } from './GateDetail.tsx'
 type Any = Record<string, any>
 
 /** One run: graph first, then only the selected stage or gate — everything else behind a click. */
-export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; focusStage?: string; focusStep?: string }) {
+export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep, focusQuestions }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
   const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
   const [live, setLive] = useState<string[]>([])
   const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null)
   const [steer, setSteer] = useState('')
   const act = useAction()
   useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null) }, [id, gateStage, focusStage])
+  useEffect(() => {
+    if (!focusQuestions || !d.data) return
+    const open = normQ((d.data.run.run_context.open_questions as unknown[] | undefined) ?? []).filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_')))
+    const st = (open[open.length - 1] ?? normQ((d.data.run.run_context.open_questions as unknown[] | undefined) ?? [])[0])?.stage_id
+    if (st && d.data.process.stages.some((x: Any) => x.id === st)) setSel({ kind: 'stage', id: st })
+  }, [focusQuestions, d.data?.run.id])
   useEffect(() => onEvent(e => {
     if (e.ref_id !== id) return
     if (e.type === 'process/step-delta') setLive(l => appendDelta(l, e.actor, String(e.payload.delta)))
@@ -68,7 +74,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep 
         <details className="disclosure" open={Boolean(focusStep)}><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} artefacts={stageArtefacts} decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id)} {...(focusStep ? { focusStep } : {})} /></div></details>
         {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} runId={id} onTick={refresh} /></div></details> : null}
         {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
-        {(run.run_context.open_questions as unknown[] | undefined)?.length ? <Questions run={run} reload={d.reload} /> : null}
+        {(run.run_context.open_questions as unknown[] | undefined)?.length ? <Questions run={run} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
         {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
         <details className="disclosure"><summary>Decisions on this run ({d.data.decisions.length})</summary><div className="small">{d.data.decisions.map((x: Any) => <div key={x.id} style={{ padding: '4px 0' }}><State v={x.outcome} /> {x.stage_id} by {x.decided_by}: {x.reason} <span className="mono faint">{x.hash.slice(0, 10)}</span></div>)}</div></details>
       </>}
@@ -102,28 +108,47 @@ function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onT
   return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'failed' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.abort_on_match ? ', aborts on match' : ''}) {r.evidence}</span>{['checklist', 'manual', 'web_search'].includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>Mark done</button> : null}</div>)}</div>
 }
 
-type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string }
+type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }
 function normQ(raw: unknown[]): OpenQ[] { return raw.map((x, i) => typeof x === 'string' ? (() => { const m = /^\[([^/\]]+)\/([^\]]+)\]\s*(.*)$/s.exec(x); return { id: `legacy_${i}`, text: m?.[3] ?? x, stage_id: m?.[1] ?? '?', step_id: m?.[2] ?? '?', actor: 'unknown', asked_at: 0 } })() : x as OpenQ) }
 
-/** Questions agents asked the human during their steps: who asked, where, answer inline (binding for later steps, messaged to the asker) or take it to a meeting. */
-function Questions({ run, reload }: { run: Any; reload: () => void }) {
+/** Questions agents asked the human during their steps: who asked, where; answer inline (binding for later steps, messaged to the asker), forward to a persona who answers on your behalf, or take it to a meeting. */
+function Questions({ run, reload, focus }: { run: Any; reload: () => void; focus: boolean }) {
   const act = useAction()
   const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const [fwd, setFwd] = useState<Record<string, { to: string; note: string }>>({})
+  const ref = useRef<HTMLDetailsElement>(null)
+  const people = useAsync(async () => run.project_id ? [...await call<Any[]>('personas.list', { project_id: run.project_id }), ...await call<Any[]>('personas.list', { project_id: 'company' })] : [], [run.project_id])
+  useEffect(() => { if (focus && ref.current) { ref.current.open = true; ref.current.scrollIntoView({ behavior: 'smooth', block: 'start' }) } }, [focus, run.id])
   const qs = normQ(run.run_context.open_questions as unknown[])
-  const open = qs.filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_'))), triage = qs.filter(q => !q.answer && !q.escalated_at && !q.id.startsWith('legacy_')), done = qs.filter(q => q.answer)
+  const isOpen = (q: OpenQ) => !q.answer && (q.escalated_at || q.id.startsWith('legacy_'))
+  const open = qs.filter(q => isOpen(q) && (!q.forwarded_to || q.forward_declined)), forwarded = qs.filter(q => isOpen(q) && q.forwarded_to && !q.forward_declined), triage = qs.filter(q => !q.answer && !q.escalated_at && !q.id.startsWith('legacy_')), done = qs.filter(q => q.answer)
   const who = (a: string) => a === 'unknown' ? 'an agent' : a.includes(':') ? <a href={`#/persona/${a}`}>{a.split(':')[0]}</a> : a
-  const row = (q: OpenQ) => <div key={q.id} className="qrow">
-    <div className="small muted">{who(q.actor)} asked in <a href={`#/run/${run.id}?stage=${q.stage_id}&step=${q.step_id}`}>{q.stage_id} / {q.step_id}</a>{q.asked_at ? ` · ${new Date(q.asked_at).toLocaleString()}` : ''}</div>
-    <div className="qtext">{q.text}</div>
-    {q.answer ? <div className="qanswer"><span className="muted small">{q.answered_by && q.answered_by !== 'human' ? `${q.answered_by.split(':')[0]} answered` : 'You answered'}{q.answered_at ? ` ${new Date(q.answered_at).toLocaleString()}` : ''}: </span>{q.answer}</div>
-      : !q.escalated_at && !q.id.startsWith('legacy_') ? <div className="small muted">In triage: management and the scientific lead try to answer this first; it reaches your inbox only if they cannot.</div>
-      : <div className="row" style={{ marginTop: 4 }}><input placeholder="Your answer (binding for later steps; also sent to the asker)" value={drafts[q.id] ?? ''} onChange={e => setDrafts({ ...drafts, [q.id]: e.target.value })} onKeyDown={e => { if (e.key === 'Enter' && (drafts[q.id] ?? '').trim()) act.run(() => call('runs.answer_question', { id: run.id, question_id: q.id, answer: drafts[q.id] }), reload) }} style={{ flex: 1 }} /><button className="primary" disabled={act.busy || !(drafts[q.id] ?? '').trim()} onClick={() => act.run(() => call('runs.answer_question', { id: run.id, question_id: q.id, answer: drafts[q.id] }), reload)}>Answer</button><button className="quiet" onClick={() => go('meeting/new', { run: run.id, project: run.project_id ?? undefined, purpose: 'status', agenda: `Question from ${q.actor.split(':')[0]} (${q.stage_id}/${q.step_id}): ${q.text}` })}>Discuss in a meeting</button></div>}
-  </div>
-  return <details className="disclosure" open={open.length > 0}>
-    <summary>Questions from the agents <span className="faint">{open.length} for you{triage.length ? ` · ${triage.length} in triage` : ''}{done.length ? ` · ${done.length} answered` : ''}</span></summary>
+  const candidates = (q: OpenQ) => (people.data ?? []).filter(p => p.id !== q.actor)
+  const row = (q: OpenQ) => {
+    const f = fwd[q.id]
+    return <div key={q.id} className="qrow">
+      <div className="small muted">{who(q.actor)} asked in <a href={`#/run/${run.id}?stage=${q.stage_id}&step=${q.step_id}`}>{q.stage_id} / {q.step_id}</a>{q.asked_at ? ` · ${new Date(q.asked_at).toLocaleString()}` : ''}{q.escalation_reason ? <> · <span title={q.escalation_reason}>escalated by {q.escalation_reason.split(':')[0]}</span></> : null}</div>
+      <div className="qtext">{q.text}</div>
+      {q.forward_declined && !q.answer ? <div className="small warn">Came back: {q.forward_declined}</div> : null}
+      {q.answer ? <div className="qanswer"><span className="muted small">{q.answered_by && q.answered_by !== 'human' ? <>{who(q.answered_by)} answered{q.forwarded_to ? ' on your behalf' : ''}</> : 'You answered'}{q.answered_at ? ` ${new Date(q.answered_at).toLocaleString()}` : ''}: </span>{q.answer}</div>
+        : q.forwarded_to && !q.forward_declined ? <div className="small muted">Forwarded to {who(q.forwarded_to)}{q.forwarded_at ? ` ${new Date(q.forwarded_at).toLocaleString()}` : ''}{q.forward_note ? ` — "${q.forward_note}"` : ''}. They are scheduled to answer; their reply becomes the binding answer. If they decline, it comes back to you.</div>
+        : !q.escalated_at && !q.id.startsWith('legacy_') ? <div className="small muted">In triage: management and the scientific lead try to answer this first; it reaches your inbox only if they cannot.</div>
+        : <>
+          <div className="row" style={{ marginTop: 4 }}><input placeholder="Your answer (binding for later steps; also sent to the asker)" value={drafts[q.id] ?? ''} onChange={e => setDrafts({ ...drafts, [q.id]: e.target.value })} onKeyDown={e => { if (e.key === 'Enter' && (drafts[q.id] ?? '').trim()) act.run(() => call('runs.answer_question', { id: run.id, question_id: q.id, answer: drafts[q.id] }), reload) }} style={{ flex: 1 }} /><button className="primary" disabled={act.busy || !(drafts[q.id] ?? '').trim()} onClick={() => act.run(() => call('runs.answer_question', { id: run.id, question_id: q.id, answer: drafts[q.id] }), reload)}>Answer</button><button className={f ? '' : 'quiet'} disabled={!run.project_id} title={run.project_id ? 'Let a persona answer on your behalf' : 'Needs a project (message topology)'} onClick={() => setFwd({ ...fwd, [q.id]: f ? undefined as never : { to: candidates(q)[0]?.id ?? '', note: '' } })}>Forward…</button><button className="quiet" onClick={() => go('meeting/new', { run: run.id, project: run.project_id ?? undefined, purpose: 'status', agenda: `Question from ${q.actor.split(':')[0]} (${q.stage_id}/${q.step_id}): ${q.text}` })}>Discuss in a meeting</button></div>
+          {f ? <div className="row" style={{ marginTop: 4 }}>
+            <select value={f.to} onChange={e => setFwd({ ...fwd, [q.id]: { ...f, to: e.target.value } })} style={{ maxWidth: 340 }}>{candidates(q).map(p => <option key={p.id} value={p.id}>{p.display_name ?? p.role}{p.project_id === 'company' ? ' (company)' : ''} · {p.role}</option>)}</select>
+            <input placeholder="Optional note for them" value={f.note} onChange={e => setFwd({ ...fwd, [q.id]: { ...f, note: e.target.value } })} style={{ flex: 1 }} />
+            <button className="primary" disabled={act.busy || !f.to} onClick={() => act.run(() => call('runs.forward_question', { id: run.id, question_id: q.id, to: f.to, note: f.note }), () => { setFwd({ ...fwd, [q.id]: undefined as never }); reload() })}>Forward</button>
+          </div> : null}
+        </>}
+    </div>
+  }
+  return <details ref={ref} className="disclosure" open={open.length > 0 || focus}>
+    <summary>Questions from the agents <span className="faint">{open.length} for you{forwarded.length ? ` · ${forwarded.length} forwarded` : ''}{triage.length ? ` · ${triage.length} in triage` : ''}{done.length ? ` · ${done.length} answered` : ''}</span></summary>
     <div>
-      <p className="small muted">Agents ask colleagues first; what nobody in the company can answer goes through a triage by management and the scientific lead and only then reaches you. A short answer here is binding for later steps and is messaged to the asker; a bigger topic goes to a meeting.</p>
-      {open.map(row)}
+      <p className="small muted">Agents ask colleagues first; what nobody in the company can answer goes through a triage by management and the scientific lead and only then reaches you. Answer here (binding for later steps, messaged to the asker), forward it to a persona who answers on your behalf, or take a bigger topic to a meeting.</p>
+      {open.length ? open.map(row) : <div className="small faint">Nothing waits for you on this run.</div>}
+      {forwarded.length ? <details className="disclosure inline" open><summary>forwarded ({forwarded.length})</summary><div>{forwarded.map(row)}</div></details> : null}
       {triage.length ? <details className="disclosure inline"><summary>in triage ({triage.length})</summary><div>{triage.map(row)}</div></details> : null}
       {done.length ? <details className="disclosure inline"><summary>answered ({done.length})</summary><div>{done.map(row)}</div></details> : null}
       {act.error ? <div className="error">{act.error}</div> : null}

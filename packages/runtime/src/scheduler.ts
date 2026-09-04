@@ -114,6 +114,8 @@ export class Scheduler {
       } else if (action === 'reply' && !answered && r.text.trim()) {
         collab.send({ project_id: fresh.project_id, from: actor.actor, to: fresh.from, kind: 'answer', text: r.text.trim().slice(0, 2000), in_reply_to: fresh.id, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
       }
+      const replyText = answered ? this.store.messages.list({ project_id: fresh.project_id }).filter(x => x.in_reply_to === fresh.id && x.from === actor.actor).map(x => x.text).join('\n\n') : action === 'reply' ? r.text.trim().slice(0, 2000) : undefined
+      try { collab.engine?.onForwardOutcome(fresh.id, action as never, replyText, actor.actor, s.reason) } catch (error) { this.ctx.logger.warn('companai forward outcome failed: %o', error) }
       collab.markRead(actor.actor, [fresh], 'tool', { message_id: fresh.id, via_reply_job: true })
       core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
       return { action, reason: s.reason ?? null, session_id: r.sessionId }

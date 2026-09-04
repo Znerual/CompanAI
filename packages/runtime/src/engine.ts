@@ -614,6 +614,45 @@ export class ProcessEngine {
     return next
   }
 
+  /**
+   * The human forwards an escalated question to a persona who answers on their behalf. The persona is scheduled
+   * through the normal request path (reply / decline / defer); a reply becomes the binding answer, a decline hands
+   * the question back to the human with the reason. Everything is a message plus audit events.
+   */
+  forwardQuestion(runId: string, questionId: string, to: string, note = '', actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    if (!run.project_id) throw new ProcessError(`run ${runId} has no project; forwarding needs a project topology`, 'BAD_STATE')
+    const qs = normalizeQuestions(run.run_context.open_questions)
+    const q = qs.find(x => x.id === questionId)
+    if (!q) throw new ProcessError(`question ${questionId} not found on run ${runId}`, 'NOT_FOUND')
+    if (q.answer) throw new ProcessError(`question ${questionId} is already answered`, 'BAD_STATE')
+    if (q.forwarded_to && !q.forward_declined) throw new ProcessError(`question ${questionId} is already with ${q.forwarded_to}`, 'BAD_STATE')
+    const target = this.core.specialists.resolveActor(to, run.project_id).actor
+    if (target === q.actor) throw new ProcessError(`${target} asked this question; forward it to someone else`, 'BAD_STATE')
+    const text = [`Please answer this question on my behalf; your reply becomes the binding answer for run ${run.id} (${run.process_id}).`,
+      `Asked by ${q.actor.split(':')[0]} in ${q.stage_id}/${q.step_id}: ${q.text}`, note ? `Note from ${actor}: ${note}` : ''].filter(Boolean).join('\n\n')
+    const msg = this.core.collaboration.send({ project_id: run.project_id, from: actor, to: target, kind: 'request', text, run_id: run.id, stage_id: q.stage_id })
+    const next = this.save({ ...run, run_context: { ...run.run_context, open_questions: qs.map(x => x.id === questionId ? { ...x, forwarded_to: target, forwarded_at: Date.now(), forward_message_id: msg.id, ...(note ? { forward_note: note } : {}), forward_declined: undefined } : x) } })
+    this.core.record('process/question-forwarded', actor, { run_id: run.id, question_id: q.id, to: target, message_id: msg.id, note: note || null, question: q.text }, { kind: 'run', id: run.id })
+    return next
+  }
+
+  /** Called by the scheduler when the addressee of a request finished: was that request a forwarded question? */
+  onForwardOutcome(requestMessageId: string, action: 'reply' | 'decline' | 'defer' | 'failed', replyText: string | undefined, actor: string, reason?: string): void {
+    const m = this.store.messages.get(requestMessageId)
+    if (!m?.run_id) return
+    let run: ProcessRun
+    try { run = this.run(m.run_id) } catch { return }
+    const qs = normalizeQuestions(run.run_context.open_questions)
+    const q = qs.find(x => x.forward_message_id === requestMessageId && !x.answer)
+    if (!q) return
+    if (action === 'reply' && replyText?.trim()) { this.answerQuestion(run.id, q.id, replyText.trim(), actor); return }
+    if (action === 'defer') return // stays with the persona; it answers in its next step through companai_answer_question or a message
+    const why = `${actor.split(':')[0]} ${action === 'decline' ? 'declined' : 'could not answer'}${reason ? `: ${reason}` : ''}`
+    this.save({ ...run, run_context: { ...run.run_context, open_questions: qs.map(x => x.id === q.id ? { ...x, forward_declined: why } : x) } })
+    this.core.record('process/question-forward-returned', actor, { run_id: run.id, question_id: q.id, action, reason: reason ?? null }, { kind: 'run', id: run.id })
+  }
+
   tickRequirement(runId: string, reqId: string, kind: 'checklist' | 'manual' | 'web_search', actor: string, done = true): ProcessRun {
     const key = `${kind}_done`
     const run = this.store.runs.update(runId, r => ({ ...r, run_context: { ...r.run_context, [key]: { ...((r.run_context[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } } }))
@@ -829,7 +868,7 @@ function lexicalQuery(q: string): Float32Array {
 }
 import { lexicalEmbedding as lexicalEmbed } from '@companai/domain'
 
-export interface OpenQuestion { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string }
+export interface OpenQuestion { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }
 /** Older runs stored questions as `[stage/step] text` strings; read both shapes. */
 export function normalizeQuestions(raw: unknown): OpenQuestion[] {
   if (!Array.isArray(raw)) return []

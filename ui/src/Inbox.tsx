@@ -7,7 +7,8 @@ export function Inbox({ tick, full }: { tick: number; full: boolean }) {
   const q = useAsync(() => call<Task[]>('inbox.list'), [tick])
   const items = q.data ?? []
   const openTask = (t: Task) => {
-    if (t.ref_kind === 'proposal') go(`proposal/${t.ref_id}`)
+    if (t.kind === 'question' && t.ref_kind === 'run') go(`run/${t.ref_id}`, { questions: '1' })
+    else if (t.ref_kind === 'proposal') go(`proposal/${t.ref_id}`)
     else if (t.ref_kind === 'run') go(`run/${t.ref_id}`)
     else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
     else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)
