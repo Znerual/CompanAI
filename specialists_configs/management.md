@@ -1,7 +1,7 @@
 ---
 display_name: Management & Strategy Council
 # Harness global tools this role may use (unknown names are ignored). CompanAI tools are always available.
-tools: [read]
+tools: [read, glob, grep, web_search, web_fetch]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
 # What this role may do beyond its steps (see roles.capabilities in the console).

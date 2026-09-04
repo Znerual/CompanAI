@@ -23,6 +23,26 @@
           - { id: qwen/qwen3.8-flash, name: Qwen 3.8 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
           - { id: deepseek/deepseek-v4-flash, name: DeepSeek V4 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
           - { id: anthropic/claude-sonnet-4.6, name: Claude Sonnet 4.6 (OpenRouter), contextWindow: 200000, maxTokens: 16384 }
+# Tools for the personas. The web-app bundle moves bash and web tools into its chat presets and disables the host-plane
+# rows; CompanAI agents are host-plane sessions, so they are switched back on here. Reads are unconfined by the file
+# sandbox (writes outside a project folder are held for management by CompanAI's own guard); bash is confined the same way.
+- id: tool-bash
+  disabled: false
+- id: tool-web
+  disabled: false
+  config:
+    fetch: true
+    searchTimeoutMs: 60000
+# Web search through OpenRouter's Perplexity Sonar (no separate search key needed); web_fetch is plain HTTP.
+- id: web
+  config:
+    searchProvider: perplexity
+    fetchProvider: http
+- id: web-search-perplexity
+  config:
+    apiKey: !!js process.env.OPENROUTER_API_KEY || ''
+    baseURL: https://openrouter.ai/api/v1
+    model: perplexity/sonar
 - id: agent-default-model
   config:
     provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'

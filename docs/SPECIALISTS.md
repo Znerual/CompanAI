@@ -26,6 +26,15 @@ model: deepseek/deepseek-v4-flash
 Unknown roles referenced by a process (`research`, `general`, `chairman`) get a generic persona. Add a role by adding a
 file; `roles.reload` (console: Personas → reload) re-reads files and guidelines without a restart.
 
+## Tools
+
+`tools:` in the role front matter names harness tools the role may use (unknown names are dropped). Every role reads
+anywhere (`read`, `glob`, `grep`) and browses (`web_search`, `web_fetch`); makers also get `bash`, and engineering
+`write`/`edit`. Reads are unconfined by the file sandbox; writes and commands that target a path outside the project
+folder are held for management by the workspace guard (see WORKSPACE.md). The web-app bundle disables the host-plane
+`tool-web`/`tool-bash` rows, so `companai.dev.patch.yml` (and the generated profile patch) switch them back on and route
+`web_search` through OpenRouter's Perplexity Sonar. `tools.available` in the console lists what the harness exposes.
+
 ## Capabilities and defaults (front matter)
 
 What a role may do beyond its steps is declared in its file, not in code: `capabilities: [approve_writes, topology_core,

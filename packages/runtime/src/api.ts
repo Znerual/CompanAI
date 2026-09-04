@@ -150,6 +150,8 @@ export class CompanaiApi {
     o('gates.types', () => ({ types: core.gateTypes, default_jury: core.config.defaultJury, human: core.config.roles }))
     o('meetings.purposes', () => meetings.purposes())
     o('jobs.trace', p => core.jobTrace(s(p.id, 'id')))
+    // Harness tools the personas can be given (role front matter `tools:`); names not in this list are dropped silently.
+    o('tools.available', () => ({ tools: this.ctx.tools.schemas().map(t => t.name).sort(), roles: core.specialists.listRoles().map(r => ({ role: r.role, tools: r.tools, missing: r.tools.filter(t => !this.ctx.tools.get(t)) })) }))
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
     o('inbox.list', () => inbox(core, engine, decisions, meetings))
@@ -275,7 +277,7 @@ export class CompanaiApi {
 }
 
 type Json = Record<string, unknown>
-const READ_OPS = /^(state|store\.doctor|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|store\.doctor|tools\.available|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

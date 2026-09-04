@@ -1,6 +1,6 @@
 ---
 display_name: Secretary (Templates & Consistency)
-tools: [read]
+tools: [read, glob, grep, web_search, web_fetch]
 scope: company
 capabilities: [form_review]
 ---
