@@ -378,7 +378,10 @@ describe('meet now', () => {
     expect(core.store.jobs.require(job.id).error).toBeUndefined()
     expect(core.store.jobs.require(job.id).status).toBe('done')
     expect(meetings.meeting(meeting.id).status).toBe('live')
-    expect(meetings.turns(meeting.id).filter(t => t.kind === 'worker').length).toBe(2)
+    // briefs are the participants' own preparation: listed as artefacts and linked per participant, never a chat turn
+    expect(meetings.turns(meeting.id).filter(t => t.kind === 'worker').length).toBe(0)
+    expect(core.store.audit.list({ type: 'meeting/brief-ready' }).filter(e => e.payload.meeting_id === meeting.id).length).toBe(2)
+    expect(meetings.meeting(meeting.id).participants.every(p => p.brief_artefact_id)).toBe(true)
     expect(injected.some(t => t.startsWith('[brief from'))).toBe(true)
     expect(meetings.meeting(meeting.id).deck_artefact_id).toBeDefined()
   })

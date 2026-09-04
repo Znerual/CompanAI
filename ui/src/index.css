@@ -256,7 +256,9 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .people .person:not(.static):hover, .people .person.sel { background: var(--accent-soft); }
 .people .person .pname { grid-area: name; font-size: 13.5px; }
 .people .person .prole { grid-area: role; font-size: 11.5px; color: var(--ink-3); }
-.people .person .plink { grid-area: link; align-self: center; font-size: 12px; opacity: 0; padding: 2px 0; }
+.people .person .plinks { grid-area: link; align-self: center; display: flex; gap: 10px; }
+.people .person > .plink { grid-area: link; align-self: center; }
+.people .person .plink { font-size: 12px; opacity: 0; padding: 2px 0; }
 .people .person:hover .plink, .people .person.sel .plink, .people .person .plink:focus { opacity: 1; }
 .people .person.static .plink { opacity: 1; }
 .dmbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 10px; margin-bottom: 6px; font-size: 13px; background: var(--accent-soft); border-radius: 4px; }

@@ -108,10 +108,10 @@ export class MeetingEngine {
         if (wasLive) {
           const fresh = this.meeting(meetingId)
           if (fresh.status === 'live') {
-            // The turn points at the brief (linked below the message); the full text is never shortened with an ellipsis.
-            const briefTitle = (/^#+\s*(.+)$/m.exec(briefMd)?.[1] ?? briefMd.split('\n').find(l => l.trim()) ?? 'brief').trim()
-            this.addTurn(fresh, 'worker', actor.actor, `Brief ready: ${briefTitle} (artefact ${art.id})`, this.currentRound(m.id), [art.id], r.sessionId)
+            // A brief is the persona's own preparation, not a message to the room: no turn in the chat. It is listed under the
+            // meeting's artefacts and linked from the people bar; the other participants get it injected into their session.
             for (const [id, ag] of this.live.get(m.id) ?? []) ag.inject(`[brief from ${id === actor.actor ? 'you' : part.display_name}] ${briefMd.slice(0, 1500)}`)
+            this.core.record('meeting/brief-ready', actor.actor, { meeting_id: m.id, artefact_id: art.id, title: art.title }, { kind: 'meeting', id: m.id }, r.sessionId)
           }
         }
         return { part, briefMd, questions: s?.questions ?? [], artefactId: art.id, sessionId: r.sessionId }
