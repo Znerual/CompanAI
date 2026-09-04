@@ -28,14 +28,17 @@ export function GuidelineView({ id, tick }: { id: string; tick: number }) {
   const [diffFrom, setDiffFrom] = useState<string | null>(null)
   const diff = useAsync(() => diffFrom && q.data ? call<Any>('guidelines.diff', { id, from: diffFrom, to: q.data.version }) : Promise.resolve(null), [id, diffFrom, q.data?.version])
   const act = useAction()
+  const [editing, setEditing] = useState(false)
   if (q.error) return <div className="error">{q.error}</div>
   const g = q.data
   if (!g) return <div className="muted">Loading…</div>
+  const discuss = () => go('meeting/new', { purpose: 'guideline_change', guideline: g.guideline_id, agenda: `Guideline change for "${g.title}" (${g.guideline_id} v${g.version}): what is wrong or missing, what should it say instead, who does it apply to. End with the exact new wording.` })
   return <div>
-    <div className="crumbs"><span><a href="#/processes">Processes</a></span><span>Guidelines</span><span>{g.guideline_id}</span></div>
+    <div className="crumbs"><span><a href="#/guidelines">Guidelines</a></span><span>{g.guideline_id}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{g.title}</div><div className="meta">{g.guideline_id} · v{g.version}{g.current ? ' · current' : ''} · <State v={g.status} /> · {g.source} · {fmtTime(g.created_at)} by {g.created_by}{g.run_id ? <> · <a href={`#/run/${g.run_id}`}>run</a></> : null}</div></div>
-      <div className="row"><button className="quiet" onClick={() => act.run(() => call('guidelines.request_change', { guideline_id: g.guideline_id, rationale: 'update requested from the console', change: prompt('What should change?') ?? '' }))}>Propose an update</button>{g.status === 'active' ? <button className="quiet" onClick={() => { const why = prompt('Why retire this guideline?'); if (why) act.run(() => call('guidelines.retire', { guideline_id: g.guideline_id, reason: why })) }}>Retire</button> : null}</div></div>
+      <div className="row"><button className={editing ? '' : 'primary'} onClick={() => setEditing(e => !e)} disabled={g.status !== 'active'}>{editing ? 'Cancel editing' : 'Edit'}</button><button onClick={discuss}>Discuss in a meeting</button><button className="quiet" onClick={() => { const change = prompt('What should change, and why? The guideline-change process (management jury) drafts and gates it.'); if (change) act.run(() => call('guidelines.request_change', { guideline_id: g.guideline_id, rationale: change.split('\n')[0], change })) }}>Let the agents propose an update</button>{g.status === 'active' ? <button className="quiet" onClick={() => { const why = prompt('Why retire this guideline?'); if (why) act.run(() => call('guidelines.retire', { guideline_id: g.guideline_id, reason: why })) }}>Retire</button> : null}</div></div>
     {act.error ? <div className="error">{act.error}</div> : null}
+    {editing ? <DocEditor kind="guideline" doc={g} onDone={() => { setEditing(false); setVersion(undefined); q.reload() }} /> : null}
     <p className="small muted">Applies to {g.applies_to.roles.length ? `roles ${g.applies_to.roles.join(', ')}` : 'all roles'}{g.applies_to.processes.length ? ` · processes ${g.applies_to.processes.join(', ')}` : ''}{g.applies_to.stages.length ? ` · stages ${g.applies_to.stages.join(', ')}` : ''}{g.references.length ? ` · referenced by ${g.references.map((r: Any) => r.process_id + (r.stage_id ? '/' + r.stage_id : '')).join(', ')}` : ' · not referenced by a process'}{g.change_summary ? ` — ${g.change_summary}` : ''}</p>
     <div className="row small" style={{ marginBottom: 8 }}>Versions: {g.versions.map((v: Any) => <a key={v.version} className={v.version === g.version ? 'sel' : ''} onClick={() => { setVersion(v.version); setDiffFrom(null) }} title={`${v.change_summary} · ${fmtDate(v.created_at)}`}>v{v.version}{v.current ? ' (current)' : ''}</a>)}{g.versions.length > 1 ? <span className="muted">· compare with {g.versions.filter((v: Any) => v.version !== g.version).map((v: Any) => <a key={v.version} onClick={() => setDiffFrom(diffFrom === v.version ? null : v.version)} style={{ marginLeft: 6 }}>v{v.version}</a>)}</span> : null}</div>
     {diff.data ? <pre className="diff">{diff.data.lines.map((l: [string, string], i: number) => <div key={i} className={l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : ''}>{l[0]} {l[1]}</div>)}</pre> : <div className="doc"><Markdown text={g.body_md} /></div>}
@@ -87,15 +90,55 @@ export function TemplateView({ id, projectId, tick }: { id: string; projectId?: 
   const q = useAsync(() => call<Any>('templates.get', { id, ...(projectId ? { project_id: projectId, strict: '1' } : {}) }), [id, projectId, tick])
   const [diffFrom, setDiffFrom] = useState<string | null>(null)
   const diff = useAsync(() => diffFrom && q.data ? call<Any>('templates.diff', { from: diffFrom, to: q.data.id }) : Promise.resolve(null), [diffFrom, q.data?.id])
+  const [editing, setEditing] = useState(false)
+  const act = useAction()
   if (q.error) return <div className="error">{q.error}</div>
   const t = q.data
   if (!t) return <div className="muted">Loading…</div>
   const scopeKey = t.scope === 'project' ? t.project_id : 'company'
+  const discuss = () => go('meeting/new', { purpose: 'template_change', template: t.template_id, project: t.scope === 'project' ? t.project_id : undefined, agenda: `Template change for "${t.title}" (${t.template_id} v${t.version}${t.scope === 'project' ? `, adapted for ${t.project_id}` : ''}): which section should change, what structure instead, and why. End with the exact new template text.` })
   return <div>
-    <div className="crumbs"><span><a href="#/processes">Processes</a></span><span>Templates</span><span>{t.template_id}</span>{t.scope === 'project' ? <span>{t.project_id}</span> : null}</div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{t.title}</div><div className="meta">{t.template_id} · v{t.version} · {t.scope === 'project' ? <>adapted for <a href={`#/project/${t.project_id}`}>{t.project_id}</a></> : 'company'} · {t.kind} · <State v={t.status} /> · {t.source} · {fmtTime(t.created_at)} by {t.created_by}{t.run_id ? <> · <a href={`#/run/${t.run_id}`}>run</a></> : null}</div></div></div>
+    <div className="crumbs"><span><a href="#/templates">Templates</a></span><span>{t.template_id}</span>{t.scope === 'project' ? <span>{t.project_id}</span> : null}</div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{t.title}</div><div className="meta">{t.template_id} · v{t.version} · {t.scope === 'project' ? <>adapted for <a href={`#/project/${t.project_id}`}>{t.project_id}</a></> : 'company'} · {t.kind} · <State v={t.status} /> · {t.source} · {fmtTime(t.created_at)} by {t.created_by}{t.run_id ? <> · <a href={`#/run/${t.run_id}`}>run</a></> : null}</div></div>
+      <div className="row"><button className={editing ? '' : 'primary'} onClick={() => setEditing(e => !e)} disabled={t.status !== 'active'}>{editing ? 'Cancel editing' : 'Edit'}</button><button onClick={discuss}>Discuss in a meeting</button><button className="quiet" onClick={() => { const change = prompt(t.scope === 'project' ? 'What should change in this adaptation, and why? The project-template-change process (project management) gates it.' : 'What should change, and why? The secretary drafts it; management and chairman gate it.'); if (change) act.run(() => call('templates.request_change', { template_id: t.template_id, ...(t.scope === 'project' ? { project_id: t.project_id } : {}), rationale: change.split('\n')[0], change })) }}>Let the agents propose an update</button></div></div>
+    {act.error ? <div className="error">{act.error}</div> : null}
+    {editing ? <DocEditor kind="template" doc={t} onDone={() => { setEditing(false); q.reload() }} /> : null}
     <p className="small muted">{t.purpose}{t.company ? <> · inherits from the company version v{t.company.version} (<a onClick={() => setDiffFrom(diffFrom ? null : t.company.id)}>{diffFrom ? 'hide' : 'show'} differences</a>)</> : null}{t.adaptations?.length ? <> · adapted by {t.adaptations.map((a: Any) => <a key={a.project_id} href={`#/template/${t.template_id}?project=${a.project_id}`} style={{ marginLeft: 6 }}>{a.project_id} v{a.version}</a>)}</> : null}{t.change_summary ? ` — ${t.change_summary}` : ''}</p>
     <div className="row small" style={{ marginBottom: 8 }}>Versions: {t.versions.map((v: Any) => <a key={v.version} className={v.version === t.version ? 'sel' : ''} href={`#/template/${t.template_id}?${t.scope === 'project' ? `project=${t.project_id}&` : ''}version=${v.version}`} title={`${v.change_summary} · ${fmtDate(v.created_at)}`}>v{v.version}{v.current ? ' (current)' : ''}</a>)}{t.versions.length > 1 ? <span className="muted">· compare with {t.versions.filter((v: Any) => v.version !== t.version).map((v: Any) => <a key={v.version} onClick={() => setDiffFrom(diffFrom === `${t.template_id}@${scopeKey}@${v.version}` ? null : `${t.template_id}@${scopeKey}@${v.version}`)} style={{ marginLeft: 6 }}>v{v.version}</a>)}</span> : null}</div>
     {diff.data ? <pre className="diff">{diff.data.lines.map((l: [string, string], i: number) => <div key={i} className={l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : ''}>{l[0]} {l[1]}</div>)}</pre> : <div className="doc"><pre className="tpl">{t.body_md}</pre></div>}
+  </div>
+}
+
+/** Direct edit by the human: a new version (patch bump) with source `human`, audited like every other change. */
+function DocEditor({ kind, doc, onDone }: { kind: 'guideline' | 'template'; doc: Any; onDone: () => void }) {
+  const act = useAction()
+  const bump = (v: string) => { const [a, b, c] = v.split('.').map(Number); return `${a}.${b}.${(c ?? 0) + 1}` }
+  const list = (xs: string[] | undefined) => (xs ?? []).join(', ')
+  const parse = (s: string) => s.split(',').map(x => x.trim()).filter(Boolean)
+  const [title, setTitle] = useState<string>(doc.title)
+  const [body, setBody] = useState<string>(doc.body_md)
+  const [summary, setSummary] = useState('')
+  const [version, setVersion] = useState(bump(doc.version))
+  const [purpose, setPurpose] = useState<string>(doc.purpose ?? '')
+  const [onDemand, setOnDemand] = useState<boolean>(Boolean(doc.on_demand))
+  const a = doc.applies_to ?? {}
+  const [roles, setRoles] = useState(list(a.roles)), [processes, setProcesses] = useState(list(a.processes)), [stages, setStages] = useState(list(a.stages)), [steps, setSteps] = useState(list(a.steps)), [kinds, setKinds] = useState(list(a.artefact_kinds))
+  const save = () => act.run(() => kind === 'guideline'
+    ? call('guidelines.set', { guideline_id: doc.guideline_id, version, title, body_md: body, applies_to: { roles: parse(roles), processes: parse(processes), stages: parse(stages) }, on_demand: onDemand, tags: doc.tags ?? [], change_summary: summary || 'edited by the human' })
+    : call('templates.set', { template_id: doc.template_id, version, title, body_md: body, kind: doc.kind, purpose, applies_to: { artefact_kinds: parse(kinds), processes: parse(processes), stages: parse(stages), steps: parse(steps) }, ...(doc.scope === 'project' ? { project_id: doc.project_id } : {}), change_summary: summary || 'edited by the human' }), onDone)
+  return <div className="form editor" style={{ maxWidth: 'none', margin: '8px 0 14px' }}>
+    <p className="small muted">You edit as the human: the result is v{version} with source <code>human</code>, becomes current immediately, and is audited. Prompts pick it up from the next step on. Use "Let the agents propose an update" if you want it drafted and gated instead.</p>
+    <div className="row"><label style={{ flex: 1 }}>Title<input value={title} onChange={e => setTitle(e.target.value)} /></label><label style={{ width: 120 }}>New version<input value={version} onChange={e => setVersion(e.target.value)} /></label></div>
+    {kind === 'template' ? <label>Purpose<input value={purpose} onChange={e => setPurpose(e.target.value)} /></label> : null}
+    <div className="row">
+      {kind === 'guideline' ? <label style={{ flex: 1 }}>Roles (empty = all)<input value={roles} onChange={e => setRoles(e.target.value)} placeholder="management, scientific" /></label> : <label style={{ flex: 1 }}>Artefact kinds (empty = all)<input value={kinds} onChange={e => setKinds(e.target.value)} placeholder="markdown, table" /></label>}
+      <label style={{ flex: 1 }}>Processes (empty = all)<input value={processes} onChange={e => setProcesses(e.target.value)} placeholder="research-to-product" /></label>
+      <label style={{ flex: 1 }}>Stages (empty = all)<input value={stages} onChange={e => setStages(e.target.value)} placeholder="ideation, validation" /></label>
+      {kind === 'template' ? <label style={{ flex: 1 }}>Steps (empty = all)<input value={steps} onChange={e => setSteps(e.target.value)} /></label> : <label className="row" style={{ alignSelf: 'end', paddingBottom: 6 }}><input type="checkbox" checked={onDemand} onChange={e => setOnDemand(e.target.checked)} style={{ width: 'auto' }} /> read on demand (not injected)</label>}
+    </div>
+    <label>{kind === 'guideline' ? 'Guideline text (markdown)' : `Template text (${doc.kind})`}<textarea className="mono" style={{ minHeight: 360, fontFamily: 'ui-monospace, monospace', fontSize: 12.5 }} value={body} onChange={e => setBody(e.target.value)} /></label>
+    <label>What changed and why<input value={summary} onChange={e => setSummary(e.target.value)} placeholder="One line; shown in the version history" /></label>
+    <div className="row"><button className="primary" disabled={act.busy || !title.trim() || !body.trim()} onClick={save}>Save as v{version}</button><button className="quiet" onClick={onDone}>Cancel</button></div>
+    {act.error ? <div className="error">{act.error}</div> : null}
   </div>
 }

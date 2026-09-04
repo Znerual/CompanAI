@@ -18,7 +18,7 @@ export const MeetingParticipant = z.object({
 })
 export type MeetingParticipant = z.infer<typeof MeetingParticipant>
 
-export const MeetingPurpose = z.enum(['status', 'gate', 'process_change', 'new_project', 'general'])
+export const MeetingPurpose = z.enum(['status', 'gate', 'process_change', 'new_project', 'guideline_change', 'template_change', 'general'])
 export type MeetingPurpose = z.infer<typeof MeetingPurpose>
 
 export const Meeting = z.object({
@@ -35,6 +35,8 @@ export const Meeting = z.object({
   linked_process_id: z.string().optional(),
   linked_stage_id: z.string().optional(),
   linked_proposal_id: z.string().optional(),
+  linked_guideline_id: z.string().optional(),
+  linked_template_id: z.string().optional(),
   project_id: z.string().optional(),
   deck_artefact_id: z.string().optional(),
   summary_artefact_id: z.string().optional(),

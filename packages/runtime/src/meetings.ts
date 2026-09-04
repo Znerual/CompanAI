@@ -57,7 +57,7 @@ export class MeetingEngine {
   deltas(meetingId: string): GuidelineDelta[] { return this.store.deltas.list({ meeting_id: meetingId }) }
   private save(m: Meeting): Meeting { return this.store.meetings.put({ ...m, updated_at: Date.now() }) }
 
-  schedule(input: { title?: string; agenda_md: string; participants: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; linked_process_id?: string; project_id?: string; purpose?: MeetingPurpose; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
+  schedule(input: { title?: string; agenda_md: string; participants: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; linked_process_id?: string; linked_guideline_id?: string; linked_template_id?: string; project_id?: string; purpose?: MeetingPurpose; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
     if (!input.participants.length) throw new ProcessError('a meeting needs at least one participant', 'BAD_REQUEST')
     const run = input.linked_run_id ? this.engine.run(input.linked_run_id) : undefined
     const projectId = input.project_id ?? run?.project_id
@@ -74,6 +74,7 @@ export class MeetingEngine {
       ...(input.scheduled_at ? { scheduled_at: input.scheduled_at } : {}), ...(run ? { linked_run_id: run.id, linked_process_id: run.process_id, ...(run.current_stage_id ? { linked_stage_id: run.current_stage_id } : {}) } : {}),
       ...(input.linked_proposal_id ? { linked_proposal_id: input.linked_proposal_id } : {}), ...(projectId ? { project_id: projectId } : {}),
       ...(!run && input.linked_process_id ? { linked_process_id: input.linked_process_id } : {}),
+      ...(input.linked_guideline_id ? { linked_guideline_id: input.linked_guideline_id } : {}), ...(input.linked_template_id ? { linked_template_id: input.linked_template_id } : {}),
     }
     this.store.meetings.put(meeting)
     this.core.record('meeting/scheduled', meeting.created_by, { meeting_id: meeting.id, title: meeting.title, purpose: meeting.purpose, template: meeting.template, participants: participants.map(p => p.actor), linked_run_id: meeting.linked_run_id ?? null }, { kind: 'meeting', id: meeting.id })
@@ -133,6 +134,14 @@ export class MeetingEngine {
       const proc = m.linked_process_id ? this.store.processes.get(m.linked_process_id) : undefined
       parts.push('Purpose of this meeting: decide changes to the process definition below. Proposed changes must name the stage/gate/step and the exact field; the minutes become a new process version.')
       if (proc) parts.push(`### Current process definition (${proc.id} v${proc.version})\n\`\`\`yaml\n${serializeProcessYaml(proc).slice(0, 12000)}\n\`\`\``)
+    } else if (m.purpose === 'guideline_change') {
+      const g = m.linked_guideline_id ? this.core.guidelines.get(m.linked_guideline_id) : undefined
+      parts.push('Purpose of this meeting: decide changes to the guideline below (or a new guideline). Name the exact paragraph and the new wording, and why; the minutes end with a concrete list of edits that the human can apply directly or file through the guideline-change process.')
+      if (g) parts.push(`### Current guideline ${g.guideline_id} v${g.version} — ${g.title}\nApplies to: roles ${g.applies_to.roles.join(', ') || 'all'}; processes ${g.applies_to.processes.join(', ') || 'all'}; stages ${g.applies_to.stages.join(', ') || 'all'}${g.on_demand ? '; read on demand' : ''}\n\n${g.body_md.slice(0, 12000)}`)
+    } else if (m.purpose === 'template_change') {
+      const t = m.linked_template_id ? this.core.templates.current(m.linked_template_id, m.project_id) : undefined
+      parts.push('Purpose of this meeting: decide changes to the template below (or a new template). Name the section and the new structure, and why; the minutes end with a concrete list of edits that the human can apply directly or that the secretary files through template-change.')
+      if (t) parts.push(`### Current template ${t.template_id} v${t.version} (${t.scope}) — ${t.title}\n${t.purpose}\n\n\`\`\`${t.kind}\n${t.body_md.slice(0, 12000)}\n\`\`\``)
     } else if (m.purpose === 'new_project') {
       parts.push('Purpose of this meeting: define a new project — its goal, the process to run, the brief for the first stage, budget cap and the personas to staff it. End with a concrete proposal the human can approve.', `### Available processes\n${this.store.processes.list().map(p => `- ${p.id} v${p.version}: ${p.display_name} — ${p.mission ?? ''}`).join('\n')}`)
     }

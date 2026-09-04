@@ -206,22 +206,23 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
   const [processId, setProcessId] = useState(query.process ?? '')
   const [agenda, setAgenda] = useState(query.agenda ?? '')
   const [when, setWhen] = useState(query.at ? toLocalInput(Number(query.at)) : '')
-  const [parts, setParts] = useState<string[]>(query.purpose === 'new_project' ? ['management', 'business', 'budget'] : query.purpose === 'process_change' ? ['management', 'scientific', 'engineering'] : ['scientific', 'business'])
+  const [parts, setParts] = useState<string[]>(query.purpose === 'new_project' ? ['management', 'business', 'budget'] : query.purpose === 'process_change' ? ['management', 'scientific', 'engineering'] : query.purpose === 'guideline_change' ? ['management', 'scientific', 'secretary'] : query.purpose === 'template_change' ? ['secretary', 'management'] : ['scientific', 'business'])
   const act = useAction()
   useEffect(() => { if (!agenda) setAgenda(defaultAgenda(purpose, processId, project)) }, [purpose, processId, project]) // eslint-disable-line react-hooks/exhaustive-deps
   const toggle = (a: string) => setParts(p => p.includes(a) ? p.filter(x => x !== a) : [...p, a])
-  const payload = () => ({ agenda_md: agenda, participants: parts, purpose, ...(project ? { project_id: project } : {}), ...(query.run ? { linked_run_id: query.run } : {}), ...(query.proposal ? { linked_proposal_id: query.proposal } : {}), ...(processId ? { linked_process_id: processId } : {}), ...(when ? { scheduled_at: new Date(when).getTime() } : {}) })
+  const payload = () => ({ agenda_md: agenda, participants: parts, purpose, ...(project ? { project_id: project } : {}), ...(query.run ? { linked_run_id: query.run } : {}), ...(query.proposal ? { linked_proposal_id: query.proposal } : {}), ...(processId ? { linked_process_id: processId } : {}), ...(query.guideline ? { linked_guideline_id: query.guideline } : {}), ...(query.template ? { linked_template_id: query.template } : {}), ...(when ? { scheduled_at: new Date(when).getTime() } : {}) })
   const projectPersonas = (personas.data ?? []).filter(p => !project || p.project_id === project)
   return <div>
     <div className="crumbs"><span><a href="#/meetings">Meetings</a></span><span>New meeting</span></div>
     <h2>New meeting</h2>
     <div className="form" style={{ marginTop: 10 }}>
-      <label>Purpose<select value={purpose} onChange={e => setPurpose(e.target.value)}><option value="general">General discussion</option><option value="status">Status review of a run</option><option value="gate">Gate decision</option><option value="process_change">Change a process definition</option><option value="new_project">Plan a new project</option></select></label>
+      <label>Purpose<select value={purpose} onChange={e => setPurpose(e.target.value)}><option value="general">General discussion</option><option value="status">Status review of a run</option><option value="gate">Gate decision</option><option value="process_change">Change a process definition</option><option value="new_project">Plan a new project</option><option value="guideline_change">Change a guideline</option><option value="template_change">Change a template</option></select></label>
       <div className="row">
         <label style={{ flex: 1 }}>Project<input list="projects3" value={project} onChange={e => setProject(e.target.value)} placeholder={purpose === 'new_project' ? 'new project id' : 'optional'} /><datalist id="projects3">{(projects.data ?? []).map(p => <option key={p.id} value={p.id} />)}</datalist></label>
         {purpose === 'process_change' ? <label style={{ flex: 1 }}>Process<select value={processId} onChange={e => setProcessId(e.target.value)}><option value="">choose</option>{(processes.data ?? []).map(p => <option key={p.id} value={p.id}>{p.display_name} v{p.version}</option>)}</select></label> : null}
         <label style={{ width: 230 }}>When (empty = now)<input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} /></label>
       </div>
+      {query.guideline ? <div className="small muted">Linked to guideline {query.guideline} — the participants receive its current text.</div> : null}{query.template ? <div className="small muted">Linked to template {query.template} — the participants receive its current text.</div> : null}
       {query.run ? <div className="small muted">Linked to run {query.run}{query.proposal ? ` and proposal ${query.proposal}` : ''} — the participants receive its state and artefacts.</div> : null}
       <label>Invite roles<div className="chips">{(roles.data ?? []).filter(r => !['chairman', 'general'].includes(r.role)).map(r => <button key={r.role} className={parts.includes(r.role) ? 'on' : ''} onClick={() => toggle(r.role)}>{r.display_name}</button>)}</div></label>
       {projectPersonas.length ? <label>Or specific people<div className="chips">{projectPersonas.map(p => <button key={p.id} className={parts.includes(p.id) ? 'on' : ''} onClick={() => toggle(p.id)}>{p.display_name} <span className="faint">{p.role}</span></button>)}</div></label> : null}
@@ -241,6 +242,8 @@ function defaultAgenda(purpose: string, processId: string, project: string): str
     case 'status': return 'Status review: where does the run stand, what blocks the next gate, what do you need from me?'
     case 'gate': return 'Gate decision: walk through the key questions of the management card, name the evidence, and recommend approve, amend or reject.'
     case 'process_change': return `Process change${processId ? ` for ${processId}` : ''}: which stage, gate or step should change, why, and what is the risk of the change? End with a concrete list of edits.`
+    case 'guideline_change': return 'Guideline change: which paragraph is wrong or missing, what should it say instead, and which roles, processes or stages it applies to. End with the exact new wording.'
+    case 'template_change': return 'Template change: which section of the deliverable should change, what structure should it have instead, and why. End with the exact new template text.'
     case 'new_project': return `New project${project ? ` "${project}"` : ''}: goal, which process to run, the brief for the first stage, budget cap, and who should staff it.`
     default: return ''
   }

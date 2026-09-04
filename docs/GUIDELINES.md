@@ -52,3 +52,8 @@ prompt renders each as `### Title (id vX.Y.Z)` under "Company guidelines (bindin
 
 Console: Processes → Guidelines (list, scope, references), a guideline page with versions and diffs, "Propose a
 guideline" / "Propose an update" / "Retire" start the processes. API: `guidelines.list|get|diff|request_change|retire|set`.
+
+
+## Console
+
+A guideline page offers **Edit** (direct new version by the human, source `human`, audited), **Discuss in a meeting** (a `guideline_change` meeting linked to the guideline, current text in the participants' context) and **Let the agents propose an update** (guideline-change process, management jury). Retirement still goes through guideline-retire.

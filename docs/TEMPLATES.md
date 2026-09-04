@@ -57,3 +57,8 @@ when it is only needed at that moment.
 
 Console: Processes → Templates (company set), a template page with versions, diffs and the inheritance line;
 project page → Templates (adapted vs inherited, "Adapt a template"). API: `templates.list|get|diff|request_change`.
+
+
+## Console
+
+A template page offers three ways to change it: **Edit** (the human writes a new patch version directly, source `human`, current at once, audited as `template/updated`), **Discuss in a meeting** (a `template_change` meeting linked to the template; participants see its current text and end with concrete edits), and **Let the agents propose an update** (the template-change / project-template-change process with its gates).
