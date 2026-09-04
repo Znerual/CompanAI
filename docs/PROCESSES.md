@@ -136,6 +136,17 @@ Checklist for each stage:
 
 The console renders the management card exactly as the gate proposal carries it (`runs.get` → `management_card`).
 
+## Tool sets
+
+Steps get the harness tools their role allows plus, for company processes, **tool sets**: named bundles registered in
+code (`packages/runtime/src/toolsets.ts`) and asked for by name in the YAML — `tool_sets: [topology]` on the process,
+or on one stage when only that stage needs them (`memory-review` gives `memory_review` to `curate` only). The name is
+the whole contract: the console lists registered sets and their users (`processes.tool_sets`), loading a definition that
+names an unregistered set records a warning, and starting a run from it fails with the registered names. Because the
+list lives in the definition, it is versioned and changed like everything else about a process (process-change), and a
+new set is one `registerToolSet` line. Definitions stored before this field existed fall back to the mapping the engine
+used to hard-code.
+
 ## Execution
 
 Every step is executed by a real specialist agent (harness session) with the role's tool allowlist plus the CompanAI

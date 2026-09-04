@@ -1,7 +1,8 @@
 id: project-template-change
-version: 1.0.0
+version: 1.0.1
 display_name: Adapt a template for a project
 kind: company
+tool_sets: [templates]
 auto_execute: true
 guidelines: [template-deviation]
 mission: Let a project adapt company templates to its needs without touching the company's version.

@@ -1,7 +1,8 @@
 id: template-change
-version: 1.0.0
+version: 1.0.1
 display_name: Create, update or retire a company template
 kind: company
+tool_sets: [templates]
 auto_execute: true
 guidelines: [template-deviation]
 mission: Keep the company's templates consistent, short and current; upper management gates every change.

@@ -8,6 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-timer'
 import { Config } from './config.ts'
+import { registerCompanyToolSets } from './toolsets.ts'
 import { Companai } from './core.ts'
 import { DecisionChain } from './decisions.ts'
 import { ProcessEngine } from './engine.ts'
@@ -44,6 +45,7 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   engine.decisions = decisions
   decisions.engine = engine
   const meetings = new MeetingEngine(ctx, core, engine)
+  core.meetings = meetings
   core.collaboration.engine = engine
   core.memory.engine = engine
   engine.registerEffect('apply_topology', core.collaboration.applyTopologyEffect)
@@ -56,6 +58,7 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   engine.registerEffect('escalate_questions', engine.escalateQuestionsEffect)
   core.templates.engine = engine
   engine.registerEffect('apply_template', core.templates.applyTemplateEffect)
+  registerCompanyToolSets(engine, core)
   const seededTemplates = core.templates.loadDir(core.paths.templatesDir)
   if (seededTemplates.loaded.length) ctx.logger.info('companai: templates loaded %s', seededTemplates.loaded.join(', '))
   // Seed/upgrade guidelines from the repo folder, then rebuild role prompts with the versioned set.

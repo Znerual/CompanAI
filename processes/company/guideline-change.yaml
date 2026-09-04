@@ -1,7 +1,8 @@
 id: guideline-change
-version: 1.0.0
+version: 1.0.1
 display_name: Create or update a guideline
 kind: company
+tool_sets: [guidelines]
 auto_execute: true
 mission: Keep company doctrine explicit, versioned and gated instead of hard-coded.
 description: >

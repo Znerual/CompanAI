@@ -85,7 +85,11 @@ export const GuidelineDelta = z.object({
   title: z.string(),
   content: z.string(),
   targets: z.array(z.string()).default([]),
-  status: z.enum(['proposed', 'accepted', 'rejected', 'applied']).default('proposed'),
+  /** Guideline this delta changes; absent = a new guideline. */
+  guideline_id: z.string().optional(),
+  /** `submitted`: handed to management as a guideline-change run (`run_id`); `applied`/`rejected` follow that run's gate. */
+  status: z.enum(['proposed', 'submitted', 'accepted', 'rejected', 'applied']).default('proposed'),
+  run_id: z.string().optional(),
   source_turn_id: z.string().optional(),
   created_at: z.number(),
 })

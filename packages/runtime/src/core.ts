@@ -39,6 +39,8 @@ export class BudgetExceededError extends Error {
 }
 
 export class Companai extends Service {
+  /** Set by the wiring; the guideline effect uses it to settle meeting deltas. */
+  meetings?: { settleDeltas(runId: string, status: 'applied' | 'rejected', actor: string): void }
   readonly paths: ResolvedPaths
   readonly store: CompanaiStore
   readonly hub: EventHub

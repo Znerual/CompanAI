@@ -286,7 +286,23 @@ describe('meetings (scripted agents)', () => {
     expect(closed.deltas.some(d => d.kind === 'guideline' && d.content.includes('negative case'))).toBe(true)
     expect(closed.deltas.some(d => d.kind === 'action')).toBe(true)
     expect(core.store.artefacts.require(closed.summary_artefact_id!).content).toContain('Transcript')
+    // guideline outcomes are not left to the human: each went to management as a guideline-change run
+    const gl = closed.deltas.filter(d => d.kind === 'guideline' || d.kind === 'adaptation')
+    expect(gl.length).toBeGreaterThan(0)
+    for (const d of gl) { expect(d.status).toBe('submitted'); expect(core.store.runs.require(d.run_id!).process_id).toBe('guideline-change') }
+    expect(core.store.audit.list({ type: 'guideline/delta-submitted' }).length).toBeGreaterThan(0)
     expect(core.store.audit.verify().ok).toBe(true)
+  })
+
+  it('hands out step tools by named tool sets from the definition and refuses unknown ones', async () => {
+    const { services } = makeServices({ replies: [] })
+    const { core, engine } = services
+    const sets = engine.listToolSets()
+    expect(sets.find(t => t.name === 'topology')?.used_by).toContain('project-start')
+    expect(sets.find(t => t.name === 'memory_review')?.used_by).toContain('memory-review')
+    const base = core.store.processes.require('reflection')
+    core.store.processes.put({ ...base, id: 'bad-tools', tool_sets: ['nope'] })
+    expect(() => engine.createRun({ process_id: 'bad-tools', initiator: 'human', run_context: { topic: 'x', participants: ['scientific:auto-p:default'] } })).toThrow(/unknown tool set\(s\) nope/)
   })
 })
 

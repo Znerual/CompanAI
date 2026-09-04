@@ -1,7 +1,8 @@
 id: project-start
-version: 2.1.0
+version: 2.1.1
 display_name: Project start — team, workspace, plan and topology
 kind: company
+tool_sets: [topology, project_templates]
 auto_execute: true
 guidelines: [project-folder-structure, version-control, persona-initialization, project-management, template-deviation]
 mission: Give a new project a fitting team, a correctly initialised project folder under version control, its first project-management documents and a lean message topology before real work begins.

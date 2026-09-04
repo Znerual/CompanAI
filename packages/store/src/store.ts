@@ -53,7 +53,7 @@ export class CompanaiStore {
     this.artefacts = new JsonRepo(this.db, { table: 'artefacts', schema: Artefact, indexes: { run_id: r => r.run_id ?? null, process_id: r => r.process_id, stage_id: r => r.stage_id, project_id: r => r.project_id ?? null, kind: r => r.kind, meeting_id: r => r.meeting_id ?? null, created_by: r => r.created_by, created_at: r => r.created_at } })
     this.meetings = new JsonRepo(this.db, { table: 'meetings', schema: Meeting, indexes: { status: r => r.status, project_id: r => r.project_id ?? null, linked_run_id: r => r.linked_run_id ?? null, created_at: r => r.created_at } })
     this.turns = new JsonRepo(this.db, { table: 'meeting_turns', schema: MeetingTurn, indexes: { meeting_id: r => r.meeting_id, seq: r => r.seq, round: r => r.round } })
-    this.deltas = new JsonRepo(this.db, { table: 'guideline_deltas', schema: GuidelineDelta, indexes: { meeting_id: r => r.meeting_id, status: r => r.status, kind: r => r.kind } })
+    this.deltas = new JsonRepo(this.db, { table: 'guideline_deltas', schema: GuidelineDelta, indexes: { meeting_id: r => r.meeting_id, status: r => r.status, kind: r => r.kind, run_id: r => r.run_id ?? null } })
     this.jobs = new JsonRepo(this.db, { table: 'jobs', schema: Job, indexes: { status: r => r.status, kind: r => r.kind, created_at: r => r.created_at } })
     this.modelRequests = new JsonRepo(this.db, { table: 'model_requests', schema: ModelChangeRequest, indexes: { instance_id: r => r.instance_id, status: r => r.status, project_id: r => r.project_id, decider: r => r.decider ?? null } })
     this.topologies = new JsonRepo(this.db, { table: 'topologies', schema: Topology, indexes: { project_id: r => r.project_id, version: r => r.version, active: r => r.active ? 1 : 0 } })

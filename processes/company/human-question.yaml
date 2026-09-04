@@ -1,7 +1,8 @@
 id: human-question
-version: 1.0.0
+version: 1.0.1
 display_name: Ask the human?
 kind: company
+tool_sets: [triage]
 human_start: false
 auto_execute: true
 mission: Keep human input to the minimum — answer an agent's question inside the company first; escalate only what nobody here can answer.

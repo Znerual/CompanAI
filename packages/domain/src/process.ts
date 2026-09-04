@@ -109,6 +109,8 @@ export const Stage = z.object({
   on_approve: z.string().optional(),
   /** Guideline ids injected into every step prompt of this stage (in addition to those that apply by role/process). */
   guidelines: z.array(z.string()).default([]),
+  /** Named tool sets the engine hands to this stage's steps, in addition to the process-level ones (e.g. `memory_review`). */
+  tool_sets: z.array(kebab).default([]),
   entry_criteria: z.string().optional(),
   exit_criteria: z.string().optional(),
 }).superRefine((stage, ctx) => {
@@ -142,6 +144,8 @@ export const Process = z.object({
   human_start: z.boolean().default(true),
   /** Guideline ids every step of this process must follow (injected into prompts, shown in the process view). */
   guidelines: z.array(z.string()).default([]),
+  /** Named tool sets every step of this process gets (registered in code, listed by `processes.tool_sets`; e.g. `topology`, `guidelines`). */
+  tool_sets: z.array(kebab).default([]),
   stages: z.array(Stage).min(1, 'Process must have at least one stage'),
 }).superRefine((proc, ctx) => {
   const ids = proc.stages.map(s => s.id)

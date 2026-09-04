@@ -1,5 +1,5 @@
 id: memory-review
-version: 1.0.0
+version: 1.0.1
 display_name: Memory review with the psychiatrist
 kind: company
 human_start: false
@@ -11,6 +11,7 @@ description: >
   management then proposes the promotions and the psychiatrist gates them as juror.
 stages:
   - id: curate
+    tool_sets: [memory_review]
     display_name: Curate the cohort's memories
     owner: psychiatrist
     metadata:

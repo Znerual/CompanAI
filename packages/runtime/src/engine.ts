@@ -31,6 +31,22 @@ const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
 
 export interface RequirementEvaluation { id: string; kind: string; description: string; blocking: boolean; abort_on_match: boolean; satisfied: boolean; evidence: string }
 
+export type ToolSetFactory = (ctx: { run: ProcessRun; proc: Process; stage: Stage; step: Step; actor: string; stepRun?: StepRun }) => ToolDefinition[]
+
+/** Definitions stored before `tool_sets` existed keep working: the mapping the engine used to hard-code, keyed by process id. */
+const LEGACY_TOOL_SETS: Record<string, (stageId: string) => string[]> = {
+  'project-start': () => ['topology', 'project_templates'],
+  'topology-change': () => ['topology'],
+  reflection: () => ['reflection'],
+  'memory-review': stage => (stage === 'curate' ? ['memory_review'] : []),
+  'process-change': () => ['process_change'],
+  'guideline-change': () => ['guidelines'],
+  'guideline-retire': () => ['guidelines'],
+  'human-question': () => ['triage'],
+  'template-change': () => ['templates'],
+  'project-template-change': () => ['templates'],
+}
+
 export class ProcessEngine {
   private readonly locks = new KeyedMutex()
   decisions!: DecisionChain
@@ -55,6 +71,8 @@ export class ProcessEngine {
         // Folder on disk doubles as the library folder unless the YAML names one.
         if (!proc.category) { const folder = relative(dir, dirname(path)).split('\\').join('/'); if (folder && folder !== '.') proc.category = folder }
         const existing = this.store.processes.get(proc.id, proc.version)
+        const unknownSets = this.unknownToolSets(proc)
+        if (unknownSets.length) this.core.record('process/definition-warning', 'system', { process_id: proc.id, version: proc.version, path, warning: `unknown tool set(s): ${unknownSets.join(', ')}` }, { kind: 'process', id: proc.id })
         if (!existing || JSON.stringify(existing) !== JSON.stringify(proc)) {
           this.store.processes.put(proc, path, yaml)
           this.core.record('process/definition-loaded', 'system', { process_id: proc.id, version: proc.version, path, stages: proc.stages.length }, { kind: 'process', id: proc.id })
@@ -168,12 +186,35 @@ export class ProcessEngine {
   // -- gate effects (registered by createCompanai) -------------------------------------------
   private readonly effects = new Map<string, (run: ProcessRun, decidedBy: string) => void>()
   registerEffect(name: string, fn: (run: ProcessRun, decidedBy: string) => void): void { this.effects.set(name, fn) }
+
+  // -- tool sets: named bundles of step tools a process or stage asks for in its YAML (`tool_sets: [topology]`) ---------
+  private readonly toolSets = new Map<string, { description: string; factory: ToolSetFactory }>()
+  registerToolSet(name: string, description: string, factory: ToolSetFactory): void { this.toolSets.set(name, { description, factory }) }
+  listToolSets(): { name: string; description: string; used_by: string[] }[] {
+    const procs = this.store.processes.list()
+    return [...this.toolSets].map(([name, t]) => ({ name, description: t.description, used_by: procs.filter(p => p.tool_sets.includes(name) || p.stages.some(st => st.tool_sets.includes(name))).map(p => p.id) }))
+  }
+  /** Process-level sets plus the stage's own, deduplicated. Older definitions without `tool_sets` fall back to the historical per-process mapping. */
+  private toolSetsFor(proc: Process, stage: Stage): string[] {
+    const declared = [...new Set([...proc.tool_sets, ...stage.tool_sets])]
+    const names = declared.length ? declared : (LEGACY_TOOL_SETS[proc.id]?.(stage.id) ?? [])
+    const unknown = names.filter(n => !this.toolSets.has(n))
+    if (unknown.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknown.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
+    return names
+  }
+  /** Names a definition uses that nothing registered (checked when loading and when a run starts). */
+  unknownToolSets(proc: Process): string[] {
+    const names = new Set([...proc.tool_sets, ...proc.stages.flatMap(st => st.tool_sets)])
+    return [...names].filter(n => !this.toolSets.has(n))
+  }
   /** One abort controller per executing run: `interrupt()` cancels the step agents instead of letting them finish silently. */
   private readonly aborts = new Map<string, AbortController>()
 
   // -- runs ------------------------------------------------------------------------------
   createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number; deferred?: boolean }): ProcessRun {
     const proc = this.process(input.process_id)
+    const unknownSets = this.unknownToolSets(proc)
+    if (unknownSets.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknownSets.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
     const projectId = input.project_id ?? proc.project_id ?? (typeof input.run_context?.project_id === 'string' ? input.run_context.project_id : undefined)
     if (projectId) this.core.specialists.ensureProject(projectId)
     const now = Date.now()
@@ -386,16 +427,9 @@ export class ProcessEngine {
     const core = this.core
     const participants = this.participantSnapshots(run, actor)
     const collab = this.core.collaboration
-    const memory = this.core.memory
     const projectId = run.project_id
     const stepRunId = stepRun?.id ?? 'meeting-worker'
-    const companyTools: ToolDefinition[] = proc.id === 'project-start' || proc.id === 'topology-change' ? [...collab.topologyTools(run, actor), ...(proc.id === 'project-start' ? this.core.templates.projectStartTools(run, actor) : [])]
-      : proc.id === 'reflection' ? memory.reflectionTools(run, actor)
-      : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
-      : proc.id === 'process-change' ? memory.processChangeTools(run, actor)
-      : proc.id === 'guideline-change' || proc.id === 'guideline-retire' ? this.core.guidelines.tools(run, actor)
-      : proc.id === 'human-question' ? this.triageTools(run, actor)
-      : proc.id === 'template-change' || proc.id === 'project-template-change' ? this.core.templates.tools(run, actor) : []
+    const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}) }))
     const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
     return [
       ...companyTools,
@@ -621,7 +655,7 @@ export class ProcessEngine {
   }
 
   /** Tools of the human-question triage stage. */
-  private triageTools(triage: ProcessRun, actor: string): ToolDefinition[] {
+  triageTools(triage: ProcessRun, actor: string): ToolDefinition[] {
     const self = this
     const sourceId = triage.run_context.source_run_id as string
     const ids = new Set((triage.run_context.question_ids as string[] | undefined) ?? [])
@@ -787,6 +821,7 @@ export class ProcessEngine {
       if (!tooMany && this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
       return run
     }
+    if (outcome === 'rejected' && proc.id === 'guideline-change') this.core.meetings?.settleDeltas(run.id, 'rejected', decidedBy)
     if (outcome === 'approved') {
       let advanced = this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
       if (stage.on_approve) {

@@ -18,8 +18,6 @@ import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
-import { appendFileSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
 
 const BRIEF_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['brief_md'],
@@ -34,8 +32,9 @@ const Summary = z.object({
   summary_md: z.string(),
   decisions: z.array(z.string()).default([]),
   actions: z.array(z.object({ text: z.string(), owner: z.string().optional() })).default([]),
-  guidelines: z.array(z.string()).default([]),
-  adaptations: z.array(z.string()).default([]),
+  /** Standing rules the team agreed. `guideline_id` names the existing guideline to amend; null = a new guideline. */
+  guidelines: z.array(z.union([z.string(), z.object({ text: z.string(), guideline_id: z.string().nullable().optional(), roles: z.array(z.string()).optional() })])).default([]),
+  adaptations: z.array(z.union([z.string(), z.object({ text: z.string(), guideline_id: z.string().nullable().optional(), roles: z.array(z.string()).optional() })])).default([]),
   ideas: z.array(z.string()).default([]),
 })
 
@@ -468,17 +467,19 @@ export class MeetingEngine {
       const turns = this.publicTurns(meetingId)
       const transcript = renderTranscript(turns)
       const deltas: GuidelineDelta[] = []
-      const mk = (kind: DeltaKind, content: string, targets: string[] = []) => deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now() })
+      const known = new Set(this.core.guidelines.active().map(g => g.guideline_id))
+      const mk = (kind: DeltaKind, content: string, targets: string[] = [], guidelineId?: string | null) => deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now(), ...(guidelineId && known.has(guidelineId) ? { guideline_id: guidelineId } : {}) })
       for (const d of extractMarkedDeltas(transcript)) mk(d.kind, d.content, m.participants.map(p => p.role))
       let summaryMd = `# ${m.title} — summary\n\n${turns.length} turns, ${m.participants.length} participants.\n\n## Transcript\n\n${transcript}`
       if (turns.some(t => t.kind !== 'system')) {
         try {
           const { value } = await this.core.llm.json(this.core.route('utility'),
-            'You are the minute-taker of a company meeting. From the transcript, produce JSON: {"summary_md": markdown ≤ 300 words, "decisions": [..], "actions": [{"text","owner"}], "guidelines": [new standing rules the team agreed], "adaptations": [changes to existing practice], "ideas": [..]}. Only include items actually agreed or clearly proposed.',
+            `You are the minute-taker of a company meeting. From the transcript, produce JSON: {"summary_md": markdown ≤ 300 words, "decisions": [..], "actions": [{"text","owner"}], "guidelines": [{"text": a standing rule the team agreed, "guideline_id": id of the existing guideline it amends or null for a new one, "roles": [roles it applies to, empty = all]}], "adaptations": [{"text": a change to existing practice, "guideline_id", "roles"}], "ideas": [..]}. Existing guidelines: ${this.core.guidelines.active().map(g => `${g.guideline_id} (${g.title})`).join('; ') || 'none'}. Only include items actually agreed or clearly proposed.`,
             `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`, v => Summary.parse(v), { maxTokens: 2000 })
           summaryMd = `# ${m.title} — summary\n\n${value.summary_md}\n\n${value.decisions.length ? `## Decisions\n${value.decisions.map(d => `- ${d}`).join('\n')}\n\n` : ''}${value.actions.length ? `## Actions\n${value.actions.map(a => `- ${a.text}${a.owner ? ` (owner: ${a.owner})` : ''}`).join('\n')}\n\n` : ''}## Transcript\n\n${transcript}`
-          for (const g of value.guidelines) if (!deltas.some(d => d.content === g)) mk('guideline', g, m.participants.map(p => p.role))
-          for (const a of value.adaptations) if (!deltas.some(d => d.content === a)) mk('adaptation', a, m.participants.map(p => p.role))
+          const norm = (x: string | { text: string; guideline_id?: string | null | undefined; roles?: string[] | undefined }) => typeof x === 'string' ? { text: x, guideline_id: null, roles: [] as string[] } : { text: x.text, guideline_id: x.guideline_id ?? null, roles: x.roles ?? [] }
+          for (const g of value.guidelines.map(norm)) if (!deltas.some(d => d.content === g.text)) mk('guideline', g.text, g.roles.length ? g.roles : m.participants.map(p => p.role), g.guideline_id)
+          for (const a of value.adaptations.map(norm)) if (!deltas.some(d => d.content === a.text)) mk('adaptation', a.text, a.roles.length ? a.roles : m.participants.map(p => p.role), a.guideline_id)
           for (const d of value.decisions) mk('decision', d)
           for (const a of value.actions) mk('action', a.owner ? `${a.text} (owner: ${a.owner})` : a.text, a.owner ? [a.owner] : [])
           for (const i of value.ideas) mk('idea', i)
@@ -490,7 +491,9 @@ export class MeetingEngine {
       const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Minutes — ${m.title}`, content: summaryMd, created_by: 'facilitator', meeting_id: m.id, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
       const done = this.save({ ...this.meeting(meetingId), status: 'done', summary_artefact_id: art.id, cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
       this.core.record('meeting/done', actor, { meeting_id: m.id, turns: turns.length, deltas: deltas.map(d => ({ id: d.id, kind: d.kind, title: d.title })), summary_artefact_id: art.id, cost_usd: done.cost_usd }, { kind: 'meeting', id: m.id })
-      return { meeting: done, deltas, summary_artefact_id: art.id }
+      // Guideline outcomes go straight to management: one guideline-change run per target (new guidelines one each); the jury decides, not the human.
+      const submitted = this.submitDeltas(done, deltas.filter(d => d.kind === 'guideline' || d.kind === 'adaptation'), art.id)
+      return { meeting: done, deltas: submitted.length ? this.deltas(meetingId) : deltas, summary_artefact_id: art.id }
     })
   }
 
@@ -501,20 +504,40 @@ export class MeetingEngine {
     return m
   }
 
-  /** Accept a delta: guidelines/adaptations are appended to `guidelines/meeting_deltas.md` and specialists reload. */
-  applyDelta(deltaId: string, actor = 'human'): GuidelineDelta {
-    const d = this.store.deltas.require(deltaId)
-    if (d.kind === 'guideline' || d.kind === 'adaptation') {
-      mkdirSync(this.core.paths.guidelinesDir, { recursive: true })
-      const m = this.meeting(d.meeting_id)
-      appendFileSync(join(this.core.paths.guidelinesDir, 'meeting_deltas.md'), `\n## ${d.kind === 'guideline' ? 'Guideline' : 'Adaptation'} (from meeting ${m.id} — ${m.title}, ${new Date(d.created_at).toISOString().slice(0, 10)})\n\n${d.content}\n`, 'utf8')
-      this.core.specialists.reload()
+  /**
+   * Hand guideline/adaptation deltas to management as `guideline-change` runs. Deltas naming the same existing guideline
+   * travel together; each new guideline gets its own run. Never silent: every delta records the run it went into.
+   */
+  private submitDeltas(m: Meeting, deltas: GuidelineDelta[], minutesId: string): GuidelineDelta[] {
+    if (!deltas.length) return []
+    const groups = new Map<string, GuidelineDelta[]>()
+    for (const d of deltas) { const key = d.guideline_id ?? `new:${d.id}`; groups.set(key, [...(groups.get(key) ?? []), d]) }
+    const out: GuidelineDelta[] = []
+    for (const [key, group] of groups) {
+      const target = key.startsWith('new:') ? undefined : key
+      const roles = [...new Set(group.flatMap(d => d.targets))]
+      const change = group.map(d => `- (${d.kind}) ${d.content}`).join('\n') + (roles.length ? `\n\nApplies to roles: ${roles.join(', ')}.` : '')
+      try {
+        const run = this.core.guidelines.requestChange({ ...(target ? { guideline_id: target } : {}), requested_by: 'facilitator', rationale: `Agreed in meeting "${m.title}" (${m.id}); minutes: artefact ${minutesId}.`, change, ...(m.project_id ? { project_id: m.project_id } : {}) })
+        for (const d of group) out.push(this.store.deltas.put({ ...d, status: 'submitted', run_id: run.id }))
+        this.core.record('guideline/delta-submitted', 'facilitator', { meeting_id: m.id, run_id: run.id, guideline_id: target ?? null, delta_ids: group.map(d => d.id) }, { kind: 'meeting', id: m.id })
+      } catch (error) {
+        this.ctx.logger.warn('companai: could not submit meeting deltas for %s: %o', m.id, error)
+        this.core.record('guideline/delta-submit-failed', 'facilitator', { meeting_id: m.id, guideline_id: target ?? null, delta_ids: group.map(d => d.id), error: error instanceof Error ? error.message : String(error) }, { kind: 'meeting', id: m.id })
+      }
     }
-    const applied = this.store.deltas.put({ ...d, status: 'applied' })
-    this.core.record('guideline/applied', actor, { delta_id: d.id, kind: d.kind, content: d.content, meeting_id: d.meeting_id, targets: d.targets }, { kind: 'meeting', id: d.meeting_id })
-    return applied
+    return out
   }
 
+  /** Called by the guideline-change run's outcome: mark the deltas that travelled in it. */
+  settleDeltas(runId: string, status: 'applied' | 'rejected', actor: string): void {
+    for (const d of this.store.deltas.list({ run_id: runId })) {
+      this.store.deltas.put({ ...d, status })
+      this.core.record(status === 'applied' ? 'guideline/applied' : 'guideline/rejected', actor, { delta_id: d.id, kind: d.kind, content: d.content, meeting_id: d.meeting_id, run_id: runId }, { kind: 'meeting', id: d.meeting_id })
+    }
+  }
+
+  /** A human veto is still possible before management decided; it withdraws nothing already running. */
   rejectDelta(deltaId: string, actor = 'human'): GuidelineDelta {
     const d = this.store.deltas.put({ ...this.store.deltas.require(deltaId), status: 'rejected' })
     this.core.record('guideline/rejected', actor, { delta_id: d.id }, { kind: 'meeting', id: d.meeting_id })

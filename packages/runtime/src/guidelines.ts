@@ -169,6 +169,7 @@ export class GuidelineEngine {
   }
 
   applyGuidelineEffect = (run: ProcessRun, decidedBy: string): void => {
+    this.core.meetings?.settleDeltas(run.id, 'applied', decidedBy)
     const p = run.run_context.proposed_guideline as { guideline_id: string; version: string; title: string; body_md: string; applies_to: Guideline['applies_to']; change_summary: string; on_demand?: boolean; by: string } | undefined
     if (!p) throw new ProcessError(`run ${run.id} approved without a proposed guideline (call companai_propose_guideline)`, 'BAD_STATE')
     this.put({ ...p, source: 'process', created_by: p.by, change_summary: `${p.change_summary} (approved by ${decidedBy})`, run_id: run.id })

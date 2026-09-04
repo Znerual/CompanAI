@@ -137,13 +137,13 @@ export class CompanaiApi {
     o('meetings.turns', p => meetings.turns(s(p.id, 'id'), num(p.since_seq) ?? 0))
     o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.cancel', p => meetings.cancel(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
-    o('deltas.apply', p => meetings.applyDelta(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('deltas.reject', p => meetings.rejectDelta(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('deltas.list', p => core.store.deltas.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 200 }))
     o('jobs.list', p => core.store.jobs.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('jobs.get', p => core.store.jobs.require(s(p.id, 'id')))
     o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500 }))
     o('audit.verify', () => core.store.audit.verify())
+    o('processes.tool_sets', () => engine.listToolSets())
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
     o('inbox.list', () => inbox(core, engine, decisions, meetings))
@@ -269,7 +269,7 @@ export class CompanaiApi {
 }
 
 type Json = Record<string, unknown>
-const READ_OPS = /^(state|store\.doctor|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|store\.doctor|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -299,9 +299,6 @@ function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, 
     if (m.status === 'ready') items.push({ id: `start:${m.id}`, kind: 'meeting', title: `Start the meeting “${m.title}”`, detail: `${m.participants.map(p => p.display_name).join(', ')} prepared briefs`, ref_kind: 'meeting', ref_id: m.id, created_at: m.updated_at, priority: 2, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.scheduled_at ? { due_at: m.scheduled_at } : {}) })
     else if (m.status === 'live') { const last = meetings.turns(m.id).slice(-1)[0]; if (last && last.kind !== 'user') items.push({ id: `reply:${m.id}`, kind: 'meeting', title: `Your turn in “${m.title}”`, detail: `${m.participants.find(p => p.actor === last.speaker)?.display_name ?? last.speaker}: ${last.text.slice(0, 140)}`, ref_kind: 'meeting', ref_id: m.id, created_at: last.created_at, priority: 1, ...(m.project_id ? { project_id: m.project_id } : {}) }) }
     else if (m.status === 'scheduled' && m.scheduled_at && m.scheduled_at < Date.now() + 3600_000) items.push({ id: `upcoming:${m.id}`, kind: 'meeting', title: `Upcoming: “${m.title}”`, detail: new Date(m.scheduled_at).toLocaleString(), ref_kind: 'meeting', ref_id: m.id, created_at: m.created_at, due_at: m.scheduled_at, priority: 3, ...(m.project_id ? { project_id: m.project_id } : {}) })
-  }
-  for (const d of core.store.deltas.list({ status: 'proposed' }, { orderBy: 'created_at DESC', limit: 50 })) {
-    if (d.kind === 'guideline' || d.kind === 'adaptation') items.push({ id: `delta:${d.id}`, kind: 'delta', title: `Accept or reject a proposed ${d.kind}`, detail: d.content.slice(0, 160), ref_kind: 'meeting', ref_id: d.meeting_id, created_at: d.created_at, priority: 4 })
   }
   for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id })
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
