@@ -27,6 +27,8 @@ const REPLY_SCHEMA = {
 export class Scheduler {
   /** Per-persona lock: a persona never runs two things at once. */
   readonly actorLock = new KeyedMutex()
+  /** What a locked persona is doing right now (set inside the lock), so colleagues can be told "busy in step X" instead of waiting. */
+  readonly activity = new Map<string, { kind: 'step' | 'reply'; label: string; since: number }>()
   private readonly scheduled = new Set<string>()
   constructor(readonly ctx: Context, private readonly core: Companai) {}
   private get store() { return this.core.store }
@@ -62,9 +64,23 @@ export class Scheduler {
 
   private async reply(m: Message): Promise<Record<string, unknown>> {
     const core = this.core
-    const collab = core.collaboration
     const actor = core.specialists.resolveActor(m.to!, m.project_id)
     return this.actorLock.run(actor.actor, async () => {
+      this.activity.set(actor.actor, { kind: 'reply', label: `answering ${shortName(m.from)}`, since: Date.now() })
+      try { return await this.replyLocked(m, actor) } finally { this.activity.delete(actor.actor) }
+    })
+  }
+
+  /** A persona is in a step (not merely answering): requests to it wait for the step to end. */
+  busyInStep(actor: string): { label: string; since: number } | undefined {
+    const a = this.activity.get(actor)
+    return a?.kind === 'step' ? { label: a.label, since: a.since } : undefined
+  }
+
+  private async replyLocked(m: Message, actor: ReturnType<Companai['specialists']['resolveActor']>): Promise<Record<string, unknown>> {
+    const core = this.core
+    const collab = core.collaboration
+    {
       const fresh = this.store.messages.get(m.id)
       if (!fresh || this.store.messages.count({ in_reply_to: m.id }) > 0) return { skipped: 'already answered' }
       const thread = this.thread(fresh)
@@ -125,7 +141,7 @@ export class Scheduler {
       collab.markRead(actor.actor, [fresh], 'tool', { message_id: fresh.id, via_reply_job: true })
       core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
       return { action, reason: s.reason ?? null, session_id: r.sessionId }
-    })
+    }
   }
 
   private thread(m: Message): string {
@@ -139,9 +155,10 @@ export class Scheduler {
   /** Step tool: wait (bounded) for a reply to a message you sent. */
   awaitReplyTool(): ToolDefinition {
     const store = this.store
+    const self = this
     return defineTool({
       name: 'companai_await_reply',
-      description: 'Wait for a colleague\'s answer to a message you sent (they are scheduled to answer, decline or defer). Bounded; use it when you cannot continue without the answer.',
+      description: 'Wait for a colleague\'s answer to a message you sent (they are scheduled to answer, decline or defer). Returns at once if the colleague is busy in a step of their own: then continue with other work and read the answer in your next task. Bounded otherwise.',
       parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 240' } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
       async execute(args) {
@@ -151,6 +168,8 @@ export class Scheduler {
           if (!m) return `message ${args.message_id} not found`
           const replies = store.messages.list({ in_reply_to: m.id })
           if (replies.length) return replies.map(x => `- ${x.id} [${x.kind}] ${x.from}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
+          const busy = m.to ? self.busyInStep(m.to) : undefined
+          if (busy) return `${shortName(m.to!)} is busy (${busy.label}, since ${Math.round((Date.now() - busy.since) / 60_000)} min) and will answer ${m.id} after that task. Do not wait: continue with other work; the answer arrives in your messages.`
           if (Date.now() > deadline) return `no answer yet to ${m.id}; continue and check your messages in your next task`
           await new Promise(r => setTimeout(r, 1500))
         }

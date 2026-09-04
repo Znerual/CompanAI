@@ -18,6 +18,25 @@ export class KeyedMutex {
   isLocked(key: string): boolean { return this.tails.has(key) }
 }
 
+/** Counting semaphore: bounds how many turns hit one model provider at a time. */
+export class Semaphore {
+  private active = 0
+  private readonly waiters: (() => void)[] = []
+  constructor(readonly limit: number) {}
+  get inUse(): number { return this.active }
+  get waiting(): number { return this.waiters.length }
+  async acquire(): Promise<() => void> {
+    if (this.active < this.limit) { this.active++; return this.releaser() }
+    await new Promise<void>(r => this.waiters.push(r))
+    this.active++
+    return this.releaser()
+  }
+  private releaser(): () => void {
+    let done = false
+    return () => { if (done) return; done = true; this.active--; this.waiters.shift()?.() }
+  }
+}
+
 /** Run async tasks with bounded concurrency, preserving result order. All tasks settle before the first error is rethrown, so siblings are never abandoned mid-flight. */
 export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length)

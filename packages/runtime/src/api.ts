@@ -144,6 +144,7 @@ export class CompanaiApi {
     o('jobs.get', p => core.store.jobs.require(s(p.id, 'id')))
     o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500 }))
     o('audit.verify', () => core.store.audit.verify())
+    o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
     o('inbox.list', () => inbox(core, engine, decisions, meetings))
     o('timeline.list', p => timeline(core, num(p.from), num(p.to)))
@@ -159,7 +160,7 @@ export class CompanaiApi {
       const votes = core.store.proposals.list({}, { orderBy: 'created_at DESC', limit: 200 }).flatMap(pp => (pp.jury?.votes ?? []).filter(v => v.instance_id === id).map(v => ({ proposal_id: pp.id, stage_id: pp.stage_id, vote: v.vote, rationale: v.rationale, created_at: pp.jury!.ran_at })))
       const turns = core.store.turns.list({}, { orderBy: 'created_at DESC', limit: 500 }).filter(t => t.speaker === id).slice(0, 50)
       const stageOf = (st: { stage_run_id: string }) => core.store.stageRuns.get(st.stage_run_id)?.stage_id ?? null
-      return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps: steps.map(st => ({ ...st, stage_id: stageOf(st), process_id: core.store.runs.get(st.run_id)?.process_id ?? null, artefacts: st.artefact_ids.map(aid => ({ id: aid, title: core.store.artefacts.get(aid)?.title ?? aid, kind: core.store.artefacts.get(aid)?.kind ?? null })) })), votes, turns, spent_usd: core.store.ledger.list({}, 100000).filter(l => l.actor === id).reduce((acc, l) => acc + l.cost_usd, 0) }
+      return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps: steps.map(st => ({ ...st, stage_id: stageOf(st), process_id: core.store.runs.get(st.run_id)?.process_id ?? null, artefacts: st.artefact_ids.map(aid => ({ id: aid, title: core.store.artefacts.get(aid)?.title ?? aid, kind: core.store.artefacts.get(aid)?.kind ?? null })) })), votes, turns, spent_usd: core.store.ledger.sumActor(id) }
     })
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
     o('budget.ledger', p => core.store.ledger.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}) }, num(p.limit) ?? 500))
@@ -201,7 +202,11 @@ export class CompanaiApi {
     if (!fn) return { status: 404, body: { ok: false, error: { code: 'UNKNOWN_OP', message: `unknown op ${op}`, ops: [...this.ops.keys()] } } }
     try {
       // Every mutating console action is audited as a user action (in addition to the domain events it causes).
-      if (!READ_OPS.test(op)) this.core.record('user/action', typeof params.actor === 'string' ? params.actor : typeof params.decided_by === 'string' ? params.decided_by : 'human', { op, params: truncateParams(params) }, refOf(params))
+      // The console is the human. Whoever the call names (actor, decided_by, speaker, from) is recorded as acting_as, never as the actor.
+      if (!READ_OPS.test(op)) {
+        const named = [params.actor, params.decided_by, params.speaker, params.from].find(v => typeof v === 'string' && v && v !== 'human') as string | undefined
+        this.core.record('user/action', 'human', { op, params: truncateParams(params), ...(named ? { acting_as: named } : {}) }, refOf(params))
+      }
       const value = await fn(params)
       return { status: 200, body: { ok: true, value: value ?? null } }
     } catch (error) {
@@ -264,7 +269,7 @@ export class CompanaiApi {
 }
 
 type Json = Record<string, unknown>
-const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|store\.doctor|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

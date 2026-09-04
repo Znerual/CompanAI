@@ -384,8 +384,10 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' }).channel_id).toBe('biz-eng')
     expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/changed']))
 
-    // reflection: decided gates start a reflection run (participants store memories) — except trivial stages (one cheap step, approved cleanly), which are skipped and audited
-    await until(() => core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' }).some(r => r.state === 'completed'), 'reflection run')
+    // reflection: decided gates create a deferred reflection run that the idle scheduler executes (participants store memories) — except trivial stages (one cheap step, approved cleanly), which are skipped and audited
+    await until(() => core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' }).some(r => r.run_context.deferred === true), 'deferred reflection run')
+    expect(core.store.audit.list({ type: 'process/deferred' }).length).toBeGreaterThan(0)
+    await until(() => { void core.memory.scheduleIfIdle(); return core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' }).some(r => r.state === 'completed') }, 'reflection run')
     const reflections = core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' })
     expect(reflections.some(r => (r.run_context.source as { run_id: string; stage_id: string }).run_id === start.id && (r.run_context.source as { stage_id: string }).stage_id === 'plan')).toBe(true)
     expect(reflections.some(r => (r.run_context.source as { run_id: string }).run_id === change.id)).toBe(false)

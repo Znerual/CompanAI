@@ -10,8 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun,
-} from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -95,10 +94,27 @@ export class ProcessEngine {
   }
 
   /** After a restart: runs that should be progressing continue on their own. */
-  resumeAutonomous(): number {
+  resumeAutonomous(opts: { recover?: boolean } = {}): number {
     let n = 0
+    if (opts.recover) {
+      // Runs the restart itself marked failed go straight back to work; jury gates that were being voted on are re-fired.
+      for (const r of this.store.runs.list({ state: 'failed' })) {
+        if (!r.last_error?.startsWith('stage execution interrupted by restart') || !r.current_stage_id) continue
+        const proc = this.store.processes.get(r.process_id, r.process_version)
+        if (!proc || !this.autonomous(proc)) continue
+        this.save({ ...r, state: 'running', last_error: undefined as never })
+        this.core.record('process/resumed', 'system', { run_id: r.id, from: 'failed', reason: 'restart recovery' }, { kind: 'run', id: r.id })
+      }
+      for (const p of this.decisions.pending()) {
+        const gate = p.payload.gate as { decided_by?: string } | undefined
+        if (gate?.decided_by !== 'jury' || p.jury) continue
+        this.core.record('decision/jury-refired', 'system', { proposal_id: p.id, run_id: p.run_id, reason: 'restart recovery' }, { kind: 'proposal', id: p.id })
+        setTimeout(() => { this.decisions.juryDecide(p.id).catch(error => this.ctx.logger.warn('companai jury decision failed for %s: %o', p.id, error)) }, 0)
+        n++
+      }
+    }
     for (const r of this.store.runs.list({ state: 'running' })) {
-      if (r.waiting_proposal_id || !r.current_stage_id) continue
+      if (r.waiting_proposal_id || !r.current_stage_id || r.run_context.deferred === true) continue
       const proc = this.store.processes.get(r.process_id, r.process_version)
       if (!proc || !this.autonomous(proc)) continue
       // a stage with artefacts but no gate yet → propose; otherwise execute
@@ -138,7 +154,11 @@ export class ProcessEngine {
       const run = this.run(runId)
       if (run.state === 'running' && run.current_stage_id) this.autoExecute(runId)
     } catch (error) {
-      this.core.record('process/auto-advance-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId })
+      const message = error instanceof Error ? error.message : String(error)
+      this.core.record('process/auto-advance-failed', 'system', { run_id: runId, error: message }, { kind: 'run', id: runId })
+      // Without this the run sat in `running` with a finished stage and nothing to retry it; failed + reason puts it in the inbox.
+      const run = this.store.runs.get(runId)
+      if (run && run.state === 'running' && !run.waiting_proposal_id) this.save({ ...run, state: 'failed', last_error: `could not propose the gate: ${message}` })
     }
   }
 
@@ -152,7 +172,7 @@ export class ProcessEngine {
   private readonly aborts = new Map<string, AbortController>()
 
   // -- runs ------------------------------------------------------------------------------
-  createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number }): ProcessRun {
+  createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number; deferred?: boolean }): ProcessRun {
     const proc = this.process(input.process_id)
     const projectId = input.project_id ?? proc.project_id ?? (typeof input.run_context?.project_id === 'string' ? input.run_context.project_id : undefined)
     if (projectId) this.core.specialists.ensureProject(projectId)
@@ -176,8 +196,28 @@ export class ProcessEngine {
       }
       this.ctx.logger.warn('companai: process project-start is not defined; %s runs without a topology', run.id)
     }
+    if (input.deferred) {
+      // Runs the idle scheduler picks up later (reflection): created now, executed when no stage or meeting is live.
+      const deferred = this.save({ ...run, run_context: { ...run.run_context, deferred: true } })
+      this.core.record('process/deferred', 'system', { run_id: run.id, process_id: proc.id, reason: 'waits for an idle moment' }, { kind: 'run', id: run.id })
+      return deferred
+    }
     if (this.autonomous(proc)) this.autoExecute(run.id)
     return run
+  }
+
+  /** Deferred runs that nobody executed yet. */
+  deferredRuns(): ProcessRun[] {
+    return this.store.runs.list({ state: 'running' }).filter(r => r.run_context.deferred === true && !r.waiting_proposal_id)
+  }
+  /** Start a deferred run now (idle scheduler). */
+  startDeferred(runId: string, reason: string): void {
+    const run = this.run(runId)
+    if (run.run_context.deferred !== true || run.state !== 'running') return
+    const { deferred: _d, ...ctx } = run.run_context
+    this.save({ ...run, run_context: ctx })
+    this.core.record('process/deferred-started', 'system', { run_id: runId, reason }, { kind: 'run', id: runId })
+    this.autoExecute(runId)
   }
 
   run(id: string): ProcessRun { return this.store.runs.require(id) }
@@ -280,6 +320,13 @@ export class ProcessEngine {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
     if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
+    // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
+    run = this.store.runs.get(run.id) ?? run
+    this.core.scheduler.activity.set(actor.actor, { kind: 'step', label: `step ${step.id} of ${run.process_id} (run ${run.id})`, since: Date.now() })
+    try { return await this.executeStepBody(run, proc, stage, stageRun, step, priorInStage, actor, signal) } finally { this.core.scheduler.activity.delete(actor.actor) }
+  }
+
+  private async executeStepBody(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal): Promise<StepRun> {
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
@@ -335,6 +382,7 @@ export class ProcessEngine {
 
   /** CompanAI tools registered on the step agent's own scope. */
   private stepTools(run: ProcessRun, proc: Process, stage: Stage, step: Step, actor: string, published: string[], stepRun?: StepRun): ToolDefinition[] {
+    const self = this
     const core = this.core
     const participants = this.participantSnapshots(run, actor)
     const collab = this.core.collaboration
@@ -400,7 +448,8 @@ export class ProcessEngine {
           if (!projectId) return 'this run has no project, so there is no message topology'
           try {
             const m = collab.send({ project_id: projectId, from: actor, to: args.to, kind: args.kind as never, text: args.text, artefact_ids: args.artefact_ids ?? [], run_id: run.id, stage_id: stage.id, step_run_id: stepRunId, ...(args.in_reply_to ? { in_reply_to: args.in_reply_to } : {}) })
-            return `sent ${m.id} to ${args.to} via channel "${m.channel_id}"`
+            const busy = (args.kind === 'request' || args.kind === 'handoff') ? self.core.scheduler.busyInStep(args.to) : undefined
+            return `sent ${m.id} to ${args.to} via channel "${m.channel_id}"${busy ? `. ${shortName(args.to)} is busy right now (${busy.label}) and will answer after that task; continue with other work instead of waiting.` : ''}`
           } catch (error) { return error instanceof Error ? error.message : String(error) }
         },
       }),

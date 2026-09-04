@@ -364,7 +364,9 @@ export class MeetingEngine {
     const agents = await this.ensureAgents(m)
     const produced: MeetingTurn[] = []
     const speakers = await this.pickSpeakers(m, userTurn)
-    this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor) }, { kind: 'meeting', id: m.id })
+    // Someone mid-step still speaks (a meeting is a short interruption), but after the colleagues who are free.
+    speakers.sort((a, b) => Number(Boolean(this.core.scheduler.busyInStep(a.actor))) - Number(Boolean(this.core.scheduler.busyInStep(b.actor))))
+    this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor), busy: speakers.filter(s => this.core.scheduler.busyInStep(s.actor)).map(s => s.actor) }, { kind: 'meeting', id: m.id })
     let crosstalkUsed = false
     for (const part of speakers) {
       const reply = await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, produced), userTurn.speaker)
@@ -409,6 +411,8 @@ export class MeetingEngine {
     const lastMine = [...shared].reverse().find(t => t.speaker === part.actor && t.kind !== 'worker')
     const since = shared.filter(t => t.seq > (lastMine?.seq ?? 0) && t.seq < userTurn.seq && t.kind !== 'system')
     const lines: string[] = []
+    const busy = this.core.scheduler.busyInStep(part.actor)
+    if (busy) lines.push(`Note: you are currently also working on ${busy.label}. This meeting turn is a short interruption; answer from what you know, do not start work here.`, '')
     if (since.length) lines.push('Since you last spoke:', ...since.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
     if (produced.length) lines.push('Earlier in this round:', ...produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
     lines.push(`${userTurn.speaker === 'human' ? 'The human' : userTurn.speaker} says: "${userTurn.text}"`, '', `Reply as ${part.display_name} — at most ${m.settings.reply_sentences} sentence(s), one point.`)

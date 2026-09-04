@@ -38,6 +38,7 @@ stop:
 
 ## restart: used by the dev loop; does not open a browser tab
 restart: export NO_OPEN=1
+restart: export COMPANAI_RESUME_ON_RESTART=0
 restart: stop start-bg
 
 status:

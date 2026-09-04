@@ -16,11 +16,15 @@ export interface Where { [column: string]: SqlValue | SqlValue[] | undefined }
 export class JsonRepo<T extends { id: string }> {
   private readonly cols: string[]
   private readonly def: RepoDef<T>
+  readonly table: string
+  /** Ids of rows `list` could not parse since startup (schema drift). They stay on disk; `get` still throws for them. */
+  readonly unreadable = new Set<string>()
 
   constructor(private readonly db: DatabaseSync, def: RepoDef<T>) {
     // Every repo gets a `created_at` sort column (falls back to started_at / now) so listings can order by creation.
     const withCreated: RepoDef<T> = { ...def, indexes: { ...def.indexes, ...(def.indexes.created_at ? {} : { created_at: (row: T) => { const r = row as unknown as { created_at?: number; started_at?: number }; return r.created_at ?? r.started_at ?? Date.now() } }) } }
     this.def = withCreated
+    this.table = def.table
     this.cols = Object.keys(withCreated.indexes)
     // Index columns are declared without a type: a TEXT column would coerce numbers to text and sort `10` before `9`
     // (turn seq, topology version). Existing tables from older builds are rebuilt in place, as are tables that lack a
@@ -93,9 +97,22 @@ export class JsonRepo<T extends { id: string }> {
     return this.put(next)
   }
 
+  /** One row that no longer matches the schema must not take the whole listing down: it is skipped and remembered. */
   list(where: Where = {}, opts: { orderBy?: string; limit?: number; offset?: number } = {}): T[] {
-    const { sql, params } = this.select('data', where, opts)
-    return (this.db.prepare(sql).all(...params) as { data: string }[]).map(r => this.def.schema.parse(JSON.parse(r.data)))
+    const { sql, params } = this.select('id, data', where, opts)
+    const out: T[] = []
+    for (const r of this.db.prepare(sql).all(...params) as { id: string; data: string }[]) {
+      const parsed = this.def.schema.safeParse(JSON.parse(r.data))
+      if (parsed.success) out.push(parsed.data)
+      else this.unreadable.add(r.id)
+    }
+    return out
+  }
+
+  doctor(): { rows: number; unreadable: number } {
+    let unreadable = 0
+    for (const r of this.db.prepare(`SELECT id, data FROM ${this.def.table}`).all() as { id: string; data: string }[]) if (!this.def.schema.safeParse(JSON.parse(r.data)).success) { unreadable++; this.unreadable.add(r.id) }
+    return { rows: this.count(), unreadable }
   }
 
   count(where: Where = {}): number {

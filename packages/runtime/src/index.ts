@@ -97,7 +97,10 @@ export function apply(ctx: Context, config: Config): void {
     core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: 'interrupted by restart' }, { kind: 'run', id: run.id })
   }
   const resumed = core.scheduler.resume()
-  const continued = engine.resumeAutonomous()
+  const envResume = process.env.COMPANAI_RESUME_ON_RESTART
+  const recover = envResume !== undefined ? envResume !== '0' && envResume !== 'false' : config.resumeOnRestart
+  if (!recover) ctx.logger.info('companai: restart recovery off (COMPANAI_RESUME_ON_RESTART / resumeOnRestart) — interrupted runs and jury gates wait for a human')
+  const continued = engine.resumeAutonomous({ recover })
   if (continued) ctx.logger.info('companai: %d run(s) continue on their own after the restart', continued)
   if (resumed) ctx.logger.info('companai: %d unanswered request(s) re-scheduled', resumed)
 

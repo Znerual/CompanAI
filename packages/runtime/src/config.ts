@@ -34,7 +34,13 @@ export interface Config {
   maxReworks: number
   /** The secretary joins every project-process jury to check templates and guidelines. */
   secretaryReviews: boolean
-  agents: { maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number; maxTokensFree: number }
+  agents: {
+    maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number; maxTokensFree: number
+    /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
+    maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
+  }
+  /** After a restart, re-fire pending jury decisions and re-execute autonomous runs the restart interrupted. `COMPANAI_RESUME_ON_RESTART=0` overrides (dev restarts). */
+  resumeOnRestart: boolean
   /** Providers whose tokens cost nothing (local models): no budget metering, output cap `agents.maxTokensFree`. */
   freeProviders: string[]
   /** Seconds between SLA scans. */
@@ -75,7 +81,8 @@ export const Config: z<Config> = z.object({
   autonomy: z.boolean().default(true),
   maxReworks: z.number().default(3),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072) }).default({} as never),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2) }).default({} as never),
+  resumeOnRestart: z.boolean().default(true),
   freeProviders: z.array(z.string()).default(['lmstudio']),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),

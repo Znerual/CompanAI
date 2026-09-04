@@ -88,7 +88,7 @@ export class Companai extends Service {
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
-    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir })
+    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider })
     for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
     ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))

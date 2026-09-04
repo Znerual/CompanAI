@@ -74,6 +74,16 @@ export class CompanaiStore {
 
   static memory(): CompanaiStore { return new CompanaiStore({ path: ':memory:' }) }
 
+  /** Rows that no longer parse with the current schemas (skipped by `list`, kept on disk), per table. */
+  doctor(): { tables: Record<string, { rows: number; unreadable: number }>; unreadable_total: number } {
+    const tables: Record<string, { rows: number; unreadable: number }> = {}
+    let total = 0
+    for (const repo of [this.projects, this.personas, this.runs, this.stageRuns, this.stepRuns, this.proposals, this.artefacts, this.meetings, this.turns, this.deltas, this.jobs, this.modelRequests, this.topologies, this.messages, this.guidelines, this.templates, this.writeRequests, this.processRecords, this.decisionRepo] as unknown as JsonRepo<{ id: string }>[]) {
+      const r = repo.doctor(); tables[repo.table] = r; total += r.unreadable
+    }
+    return { tables, unreadable_total: total }
+  }
+
   close(): void { this.db.close() }
 
   /** Reentrant: nested calls become savepoints, so store helpers that transact can be composed by callers. */
@@ -190,6 +200,9 @@ export class CompanaiStore {
     },
     delete: (id: string): boolean => this.db.prepare('DELETE FROM knowledge WHERE id = ?').run(id).changes > 0,
     count: (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM knowledge').get() as { n: number }).n,
+    /** Per persona: active instance memories, and how many were last reviewed (or created) before `staleBefore`. One query instead of a list per persona. */
+    ownerStats: (staleBefore: number): { owner: string; total: number; stale: number }[] =>
+      this.db.prepare(`SELECT owner, COUNT(*) AS total, SUM(CASE WHEN COALESCE(json_extract(data, '$.last_reviewed_at'), created_at) < ? THEN 1 ELSE 0 END) AS stale FROM knowledge WHERE scope = 'instance' AND owner IS NOT NULL AND COALESCE(json_extract(data, '$.status'), 'active') = 'active' GROUP BY owner`).all(staleBefore) as { owner: string; total: number; stale: number }[],
     list: (filter: KnowledgeFilter = {}, limit = 200): KnowledgeItem[] => {
       const { sql, params } = knowledgeWhere(filter)
       return (this.db.prepare(`SELECT data FROM knowledge ${sql} ORDER BY created_at DESC LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 200))}`).all(...params) as { data: string }[]).map(r => KnowledgeItem.parse(JSON.parse(r.data)))
@@ -197,16 +210,18 @@ export class CompanaiStore {
     /** Cosine search over the filtered subset. Scopes are OR-ed: e.g. instance memory of X + project P + shared pool of role R. */
     search: (query: Float32Array, filter: KnowledgeFilter = {}, topK = 8): KnowledgeHit[] => {
       const { sql, params } = knowledgeWhere(filter)
-      const rows = this.db.prepare(`SELECT data, embedding, dim FROM knowledge ${sql}`).all(...params) as { data: string; embedding: Uint8Array | null; dim: number }[]
-      const scored: KnowledgeHit[] = []
+      // Score every candidate from its embedding; parse only the top-K documents.
+      const rows = this.db.prepare(`SELECT id, embedding, dim FROM knowledge ${sql}`).all(...params) as { id: string; embedding: Uint8Array | null; dim: number }[]
+      const scored: { id: string; score: number }[] = []
       for (const r of rows) {
         if (!r.embedding || r.dim !== query.length) continue
         const buf = r.embedding
-        const vec = new Float32Array(buf.buffer, buf.byteOffset, r.dim)
-        scored.push({ item: KnowledgeItem.parse(JSON.parse(r.data)), score: cosine(query, vec) })
+        scored.push({ id: r.id, score: cosine(query, new Float32Array(buf.buffer, buf.byteOffset, r.dim)) })
       }
       scored.sort((a, b) => b.score - a.score)
-      return scored.slice(0, topK)
+      const out: KnowledgeHit[] = []
+      for (const s of scored.slice(0, topK)) { const item = this.knowledge.get(s.id); if (item) out.push({ item, score: s.score }) }
+      return out
     },
   }
 
@@ -226,6 +241,7 @@ export class CompanaiStore {
       return row
     },
     total: (): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual'").get() as { c: number }).c,
+    sumActor: (actor: string): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual' AND json_extract(data, '$.actor') = ?").get(actor) as { c: number }).c,
     list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}, limit = 1000): LedgerEntry[] => {
       const clauses: string[] = []
       const params: string[] = []

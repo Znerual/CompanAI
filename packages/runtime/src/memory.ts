@@ -19,7 +19,8 @@ import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 
-const NO_REFLECTION = new Set(['reflection', 'memory-review'])
+/** Housekeeping processes never reflect: the reflection itself, memory review, and the human-question triage. */
+const NO_REFLECTION = new Set(['reflection', 'memory-review', 'human-question'])
 
 export class MemoryEngine {
   engine!: ProcessEngine
@@ -29,9 +30,12 @@ export class MemoryEngine {
   // -- reflection ---------------------------------------------------------------------------------
   /** Start the reflection process for a decided gate. Company processes reflect too, except reflection/memory-review. */
   reflectOnGate(p: Proposal, rec: DecisionRecord): ProcessRun | undefined {
-    if (NO_REFLECTION.has(p.process_id)) return undefined
     const run = this.store.runs.get(p.run_id)
     if (!run) return undefined
+    if (NO_REFLECTION.has(p.process_id)) {
+      if (p.process_id !== 'reflection') this.core.record('memory/reflection-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, reason: `housekeeping process ${p.process_id}` }, { kind: 'run', id: run.id })
+      return undefined
+    }
     const stageRuns = this.store.stageRuns.list({ run_id: run.id, stage_id: p.stage_id })
     const steps = stageRuns.flatMap(sr => this.store.stepRuns.list({ stage_run_id: sr.id }))
     const participants = [...new Set([...steps.map(s => s.actor), ...(rec.decided_by.includes(':') ? [rec.decided_by] : [])])].filter(a => a.includes(':'))
@@ -59,8 +63,9 @@ export class MemoryEngine {
       '', '## Jury', jury,
       '', Array.isArray(p.payload.open_questions) && (p.payload.open_questions as unknown[]).length ? `## Open questions to the human\n${(p.payload.open_questions as unknown[]).map(q => `- ${typeof q === 'string' ? q : JSON.stringify(q)}`).join('\n')}` : '',
     ].join('\n')
+    // Created at the gate, executed when the company is idle: reflection must not take a persona's lock ahead of real work.
     const reflection = this.engine.createRun({
-      process_id: 'reflection', initiator: 'system', ...(run.project_id ? { project_id: run.project_id } : {}),
+      process_id: 'reflection', initiator: 'system', deferred: true, ...(run.project_id ? { project_id: run.project_id } : {}),
       run_context: { topic: brief, participants, mode, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, proposal_id: p.id, decision_id: rec.id, outcome: rec.outcome, decided_by: rec.decided_by } },
     })
     this.core.record('memory/reflection-started', 'system', { reflection_run_id: reflection.id, source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, participants, mode, stage_cost_usd: cost }, { kind: 'run', id: run.id })
@@ -166,12 +171,13 @@ export class MemoryEngine {
     const cfg = this.core.config.memory
     const out = new Map<string, string[]>()
     const staleBefore = Date.now() - cfg.staleDays * 86400_000
+    const stats = new Map(this.store.knowledge.ownerStats(staleBefore).map(s => [s.owner, s]))
     for (const p of this.core.specialists.listInstances()) {
-      const mine = this.store.knowledge.list({ scopes: [{ scope: 'instance', owner: p.id }] }, 1000)
+      const s = stats.get(p.id)
+      if (!s) continue
       const reasons: string[] = []
-      if (mine.length > cfg.reviewThreshold) reasons.push(`${p.id} holds ${mine.length} memories (> ${cfg.reviewThreshold})`)
-      const stale = mine.filter(m => (m.last_reviewed_at ?? m.created_at) < staleBefore)
-      if (stale.length) reasons.push(`${p.id} has ${stale.length} memories not reviewed for ${cfg.staleDays} days`)
+      if (s.total > cfg.reviewThreshold) reasons.push(`${p.id} holds ${s.total} memories (> ${cfg.reviewThreshold})`)
+      if (s.stale) reasons.push(`${p.id} has ${s.stale} memories not reviewed for ${cfg.staleDays} days`)
       if (reasons.length) out.set(p.project_id, [...(out.get(p.project_id) ?? []), ...reasons])
     }
     return [...out].map(([project_id, reasons]) => ({ project_id, reasons }))
@@ -185,6 +191,9 @@ export class MemoryEngine {
   async scheduleIfIdle(): Promise<ProcessRun | undefined> {
     const busy = this.store.jobs.list({ status: 'running' }).some(j => j.kind === 'stage-execution') || this.store.meetings.list({ status: 'live' }).length > 0
     if (busy) return undefined
+    // Deferred reflections first, oldest first, one per idle tick.
+    const deferred = this.engine.deferredRuns().sort((a, b) => a.created_at - b.created_at)[0]
+    if (deferred) { this.engine.startDeferred(deferred.id, 'company idle'); return deferred }
     for (const d of this.due()) {
       if (this.reviewActive(d.project_id)) continue
       return this.startReview(d.project_id, 'scheduler', d.reasons)

@@ -9,6 +9,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import { Semaphore } from './mutex.ts'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
@@ -82,7 +83,21 @@ interface StructuredCapture { captured(): { value: unknown } | undefined; reset(
 export class AgentRunner {
   private live = new Map<string, PersonaAgent>()
 
-  constructor(private readonly ctx: Context, private readonly defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string }) {}
+  /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
+  private readonly pools = new Map<string, Semaphore>()
+  constructor(private readonly ctx: Context, private readonly defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number }) {}
+
+  private pool(route: ModelRoute, label: string): Semaphore {
+    const worker = label.startsWith('worker/')
+    const key = worker ? `${route.provider}#worker` : route.provider
+    let s = this.pools.get(key)
+    if (!s) { s = new Semaphore(Math.max(1, worker ? this.defaults.workerConcurrentPerProvider ?? 2 : this.defaults.maxConcurrentPerProvider ?? 4)); this.pools.set(key, s) }
+    return s
+  }
+  /** Queue depth per provider pool, for the status endpoint. */
+  poolStats(): Record<string, { limit: number; in_use: number; waiting: number }> {
+    return Object.fromEntries([...this.pools].map(([k, s]) => [k, { limit: s.limit, in_use: s.inUse, waiting: s.waiting }]))
+  }
 
   liveCount(): number { return this.live.size }
 
@@ -135,12 +150,15 @@ export class AgentRunner {
         const onAbort = () => agent.cancel({ kind: 'hook', reason: 'companai aborted' })
         turnHooks.signal?.addEventListener('abort', onAbort, { once: true })
         let hung = false
+        // One slot per provider for the whole turn: many personas at once must not turn into a request storm on a local model.
+        const release = await runner.pool(spec.route, spec.label).acquire()
         try {
           agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
           // Hard bound: cancel at the timeout, then give the loop a grace period to drain; never wait forever on a stuck provider.
           hung = !(await Promise.race([agent.whenIdle().then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), timeoutMs + 30_000))]))
           if (hung) agent.cancel({ kind: 'hook', reason: 'companai hard timeout' })
         } finally {
+          release()
           clearTimeout(timer)
           turnHooks.signal?.removeEventListener('abort', onAbort)
           hooks.current = {}
