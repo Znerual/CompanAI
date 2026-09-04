@@ -2,6 +2,7 @@ id: reflection
 version: 1.0.0
 display_name: Gate reflection
 kind: company
+human_start: false
 auto_execute: true
 mission: After a gate decision, everyone involved looks back and keeps only the lessons worth keeping.
 description: >

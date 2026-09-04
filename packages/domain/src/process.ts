@@ -138,6 +138,8 @@ export const Process = z.object({
   kind: z.enum(['project', 'company']).default('project'),
   /** Stages execute and gates are proposed without a human click (company processes). */
   auto_execute: z.boolean().default(false),
+  /** false: only the company starts this process (an event, a gate, a tool); it is not offered under "Start a process". */
+  human_start: z.boolean().default(true),
   /** Guideline ids every step of this process must follow (injected into prompts, shown in the process view). */
   guidelines: z.array(z.string()).default([]),
   stages: z.array(Stage).min(1, 'Process must have at least one stage'),

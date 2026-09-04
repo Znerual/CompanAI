@@ -2,6 +2,7 @@ id: topology-change
 version: 1.0.0
 display_name: Change the message topology
 kind: company
+human_start: false
 auto_execute: true
 mission: Let workers and managers change who may talk to whom, with management and budget agreeing.
 description: >

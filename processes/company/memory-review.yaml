@@ -2,6 +2,7 @@ id: memory-review
 version: 1.0.0
 display_name: Memory review with the psychiatrist
 kind: company
+human_start: false
 auto_execute: true
 mission: Keep every persona's memory lean, current and prioritised; promote the rare company-wide lesson.
 description: >

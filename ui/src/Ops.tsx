@@ -70,8 +70,8 @@ function Projects({ tick }: { tick: number }) {
 }
 
 function StartRun({ processes: all, projects, onDone }: { processes: Any[]; projects: Any[]; onDone: (id: string) => void }) {
-  // Company processes (project-start, reflection, human-question, …) are started by the system or by their own buttons, never from here.
-  const processes = all.filter(p => p.kind !== 'company')
+  // Processes marked human_start: false (reflection, memory review, question triage, topology change) are only ever started by the company itself.
+  const processes = all.filter(p => p.human_start !== false)
   const [pid, setPid] = useState(processes[0]?.id ?? '')
   const [brief, setBrief] = useState('')
   const [project, setProject] = useState(projects[0]?.id ?? '')
@@ -81,7 +81,6 @@ function StartRun({ processes: all, projects, onDone }: { processes: Any[]; proj
     <label>Process<select value={pid} onChange={e => setPid(e.target.value)}>{groupByCategory(processes).map(g => <optgroup key={g.category} label={g.category}>{g.items.map(p => <option key={p.id} value={p.id}>{p.display_name}</option>)}</optgroup>)}</select></label>
     <label>Brief — what should the specialists work on?<textarea value={brief} onChange={e => setBrief(e.target.value)} /></label>
     <div className="row"><label style={{ flex: 1 }}>Project<input list="projects" value={project} onChange={e => setProject(e.target.value)} placeholder="new or existing project id" /><datalist id="projects">{projects.map(p => <option key={p.id} value={p.id} />)}</datalist></label><label style={{ width: 120 }}>Budget cap (USD)<input value={cap} onChange={e => setCap(e.target.value)} /></label></div>
-    <p className="small muted" style={{ margin: 0 }}>Only project processes are listed. Company processes (project start, reflection, memory review, question triage, guideline and template changes) run on their own or start from the page they belong to.</p>
     <div className="row"><button className="primary" disabled={act.busy || !pid} onClick={() => act.run(async () => { const r = await call<Any>('runs.create', { process_id: pid, brief, ...(project ? { project_id: project.trim().toLowerCase().replace(/\s+/g, '-') } : {}), budget_cap_usd: Number(cap) || 10 }); onDone(r.id) })}>Start run</button>{act.error ? <span className="error">{act.error}</span> : null}</div>
   </div>
 }
@@ -214,7 +213,7 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
   useEffect(() => { if (!agenda) setAgenda(defaultAgenda(purpose, processId, project)) }, [purpose, processId, project]) // eslint-disable-line react-hooks/exhaustive-deps
   const toggle = (a: string) => setParts(p => p.includes(a) ? p.filter(x => x !== a) : [...p, a])
   const payload = () => ({ agenda_md: agenda, participants: parts, purpose, ...(project ? { project_id: project } : {}), ...(query.run ? { linked_run_id: query.run } : {}), ...(query.proposal ? { linked_proposal_id: query.proposal } : {}), ...(processId ? { linked_process_id: processId } : {}), ...(query.guideline ? { linked_guideline_id: query.guideline } : {}), ...(query.template ? { linked_template_id: query.template } : {}), ...(when ? { scheduled_at: new Date(when).getTime() } : {}) })
-  const projectPersonas = (personas.data ?? []).filter(p => !project || p.project_id === project)
+  const projectPersonas = (personas.data ?? []).filter(p => p.project_id !== 'company' && (!project || p.project_id === project))
   return <div>
     <div className="crumbs"><span><a href="#/meetings">Meetings</a></span><span>New meeting</span></div>
     <h2>New meeting</h2>
@@ -227,8 +226,11 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
       </div>
       {query.guideline ? <div className="small muted">Linked to guideline {query.guideline} — the participants receive its current text.</div> : null}{query.template ? <div className="small muted">Linked to template {query.template} — the participants receive its current text.</div> : null}
       {query.run ? <div className="small muted">Linked to run {query.run}{query.proposal ? ` and proposal ${query.proposal}` : ''} — the participants receive its state and artefacts.</div> : null}
-      <label>Invite roles<div className="chips">{(roles.data ?? []).filter(r => !['chairman', 'general'].includes(r.role)).map(r => <button key={r.role} className={parts.includes(r.role) ? 'on' : ''} onClick={() => toggle(r.role)}>{r.display_name}</button>)}</div></label>
-      {projectPersonas.length ? <label>Or specific people<div className="chips">{projectPersonas.map(p => <button key={p.id} className={parts.includes(p.id) ? 'on' : ''} onClick={() => toggle(p.id)}>{p.display_name} <span className="faint">{p.role}</span></button>)}</div></label> : null}
+      {roles.error || personas.error ? <div className="error">Could not load who can be invited: {roles.error || personas.error}. <a onClick={() => { roles.reload(); personas.reload() }}>Retry</a></div> : null}
+      {roles.loading && !roles.data ? <div className="small muted">Loading roles…</div> : null}
+      <label>Company staff <span className="faint">one persona each, across all projects</span><div className="chips">{(roles.data ?? []).filter(r => r.scope === 'company').map(r => <button key={r.role} className={parts.includes(r.role) ? 'on' : ''} onClick={() => toggle(r.role)}>{r.display_name}</button>)}</div></label>
+      <label>Roles <span className="faint">{project ? `inviting a role brings its persona on ${project}, created now if the project has none yet` : 'a persona of that role is created for the project once it exists; until then the role speaks as itself'}</span><div className="chips">{(roles.data ?? []).filter(r => r.scope !== 'company' && r.role !== 'general').map(r => <button key={r.role} className={parts.includes(r.role) ? 'on' : ''} onClick={() => toggle(r.role)}>{r.display_name}</button>)}</div></label>
+      {projectPersonas.length ? <label>{project ? `People on ${project}` : 'Existing people'} <span className="faint">specific personas, with their memory</span><div className="chips">{projectPersonas.map(p => <button key={p.id} className={parts.includes(p.id) ? 'on' : ''} onClick={() => toggle(p.id)}>{p.display_name} <span className="faint">{p.role} · {p.project_id}</span></button>)}</div></label> : null}
       <label>Agenda<textarea style={{ minHeight: 120 }} value={agenda} onChange={e => setAgenda(e.target.value)} /></label>
       <div className="row">
         <button className="primary" disabled={act.busy || !agenda || !parts.length} onClick={() => act.run(async () => { const r = await call<Any>('meetings.meet_now', payload()); go(`meeting/${r.meeting.id}`) })}>Meet now</button>
@@ -432,7 +434,7 @@ function ProcessLibrary({ tick }: { tick: number }) {
       {f.path ? <div className="rowitem" style={{ gridTemplateColumns: '1fr', padding: '7px 0' }} onClick={() => setOpen(o => ({ ...o, [f.path]: !isOpen(f.path) }))}><div className="t">{isOpen(f.path) ? '▾' : '▸'} {label(f.name)} <span className="faint">{countItems(f)}</span></div></div> : null}
       {isOpen(f.path) || !f.path ? <>
         {[...f.children.values()].sort((a, b) => a.name.localeCompare(b.name)).map(c => renderFolder(c, f.path ? depth + 1 : depth))}
-        {f.items.map(p => <div key={p.id} className="rowitem" style={{ marginLeft: f.path ? 14 : 0 }} onClick={() => go(`process/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.mission ?? p.description?.split('\n')[0]}</div></div><div className="small muted">{p.kind === 'company' ? <span className="state pending" title="Started by the company itself (an event, a gate, a button on the page it belongs to), not from Projects → Start a process">company</span> : null} {p.stages.length} stages · {p.stages.filter((s: Any) => s.gate.type !== 'none').length} gates · v{p.version}</div></div>)}
+        {f.items.map(p => <div key={p.id} className="rowitem" style={{ marginLeft: f.path ? 14 : 0 }} onClick={() => go(`process/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.mission ?? p.description?.split('\n')[0]}</div></div><div className="small muted">{p.kind === 'company' ? <span className="state pending" title={p.human_start === false ? 'Started only by the company itself (an event or a gate), never from Projects → Start a process' : 'A process the company runs on itself; you may also start it by hand'}>{p.human_start === false ? 'automatic' : 'company'}</span> : null} {p.stages.length} stages · {p.stages.filter((s: Any) => s.gate.type !== 'none').length} gates · v{p.version}</div></div>)}
       </> : null}
     </div>
   )
@@ -475,7 +477,7 @@ function ProcessDefinition({ id, tick, stage, version }: { id: string; tick: num
   const active = (runs.data ?? []).filter(r => !['completed', 'aborted'].includes(r.state))
   return <div>
     <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.kind === 'company' ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
+    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.human_start === false ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
     <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}</span></div>
     <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
     <StageGraph process={p} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`) }} />
