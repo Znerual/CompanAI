@@ -123,7 +123,9 @@ export class MeetingEngine {
         '## Structure', ...sections.map((s, i) => `${i + 1}. **${s}**`), ''].join('\n')
       const deckArt = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Deck — ${m.title}`, content: deck, created_by: 'facilitator', meeting_id: m.id, lineage: briefs.map(b => b.artefactId), ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
       const fresh = this.meeting(meetingId)
-      this.save({ ...fresh, status: fresh.status === 'live' ? 'live' : 'ready', deck_artefact_id: deckArt.id, participants: fresh.participants.map(p => ({ ...p, brief_artefact_id: briefs.find(b => b.part.actor === p.actor)?.artefactId as never })), cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
+      // Briefs finishing after the meeting ended (closed, cancelled while preparing) must not revive it.
+      const nextStatus = fresh.status === 'preparing' ? 'ready' : fresh.status
+      this.save({ ...fresh, status: nextStatus, deck_artefact_id: deckArt.id, participants: fresh.participants.map(p => ({ ...p, brief_artefact_id: briefs.find(b => b.part.actor === p.actor)?.artefactId as never })), cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
       this.core.record('meeting/ready', 'system', { meeting_id: m.id, deck_artefact_id: deckArt.id, briefs: briefs.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId })) }, { kind: 'meeting', id: m.id })
       return { deck_artefact_id: deckArt.id, brief_artefact_ids: briefs.map(b => b.artefactId) }
     })
