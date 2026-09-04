@@ -29,11 +29,15 @@ file; `roles.reload` (console: Personas → reload) re-reads files and guideline
 ## Tools
 
 `tools:` in the role front matter names harness tools the role may use (unknown names are dropped). Every role reads
-anywhere (`read`, `glob`, `grep`) and browses (`web_search`, `web_fetch`); makers also get `bash`, and engineering
-`write`/`edit`. Reads are unconfined by the file sandbox; writes and commands that target a path outside the project
-folder are held for management by the workspace guard (see WORKSPACE.md). The web-app bundle disables the host-plane
-`tool-web`/`tool-bash` rows, so `companai.dev.patch.yml` (and the generated profile patch) switch them back on and route
-`web_search` through OpenRouter's Perplexity Sonar. `tools.available` in the console lists what the harness exposes.
+anywhere (`read`, `glob`, `grep`, `bash`) and browses (`web_search`, `web_fetch`); only engineering gets `write`/`edit`.
+`bash` runs under the harness process sandbox: reads anywhere, writes only inside the session workspace (mode
+`workspace-write`). On Linux the sandbox is bwrap or, where AppArmor blocks user namespaces (Ubuntu 24.04+), the Landlock
+launcher, which `make setup`/`make sandbox` builds (`scripts/sandbox.sh`, musl-gcc or zig). Without a usable sandbox
+every bash call fails closed with `SANDBOX_UNAVAILABLE`. Writes and commands that target a path outside the project
+folder are additionally held for management by the workspace guard (see WORKSPACE.md). The web-app bundle disables the
+host-plane file, search, bash and web tool rows, so `companai.dev.patch.yml` (and the generated profile patch) switch
+them back on, raise the glob/grep timeout to 120 s, and route `web_search` through OpenRouter's Perplexity Sonar.
+`tools.available` in the console lists what the harness exposes.
 
 ## Capabilities and defaults (front matter)
 

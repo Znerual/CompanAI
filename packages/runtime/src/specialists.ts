@@ -14,16 +14,17 @@ import type { ModelRoute, ModelTier } from './config.ts'
 
 /** Harness global tool names (dsh-base): web_search, web_fetch, read, write, edit, glob, grep, bash, str_replace_editor, todo_write, skill. */
 const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
-  // Every role reads anywhere and browses the web; only makers write and run commands. Writes outside a project folder
-  // are held for management by the workspace guard, reads are unconfined.
-  scientific: ['read', 'glob', 'grep', 'web_search', 'web_fetch', 'bash'],
+  // Every role reads anywhere (read/glob/grep and a read-confined bash) and browses the web; only engineering writes.
+  // The harness sandbox (bwrap or Landlock) keeps bash writes inside the session workspace; writes outside a project
+  // folder are held for management by the workspace guard.
+  scientific: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
   engineering: ['bash', 'read', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search'],
-  business: ['read', 'glob', 'grep', 'web_search', 'web_fetch'],
-  budget: ['read', 'glob', 'grep', 'web_search', 'web_fetch'],
-  management: ['read', 'glob', 'grep', 'web_search', 'web_fetch'],
-  chairman: ['read', 'glob', 'grep', 'web_search', 'web_fetch'],
-  research: ['read', 'glob', 'grep', 'web_search', 'web_fetch'],
-  general: ['read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  business: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  budget: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  management: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  chairman: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  research: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  general: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
 }
 
 const DISPLAY_NAMES: Record<string, string> = {

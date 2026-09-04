@@ -15,7 +15,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -48,7 +48,7 @@ logs:
 	@tail -f $(LOG)
 
 ## setup: everything required, idempotent (harness checkout+build, node deps, harness links, console build)
-setup: harness deps ui
+setup: harness sandbox deps ui
 
 harness:
 	@command -v node >/dev/null || { echo "node >= 24 required"; exit 1; }
@@ -56,6 +56,10 @@ harness:
 	@if [ ! -f "$(HARNESS)/package.json" ]; then echo ">> cloning DeepSeek Harness into $(HARNESS)"; git clone https://github.com/deepseek-ai/deepseek-harness.git "$(HARNESS)"; fi
 	@if [ ! -d "$(HARNESS)/node_modules" ]; then echo ">> pnpm install (harness)"; (cd "$(HARNESS)" && pnpm install); fi
 	@if [ ! -f "$(HARNESS)/apps/cli/lib/bin.js" ] || [ ! -d "$(HARNESS)/apps/web/dist" ]; then echo ">> pnpm run build (harness, one-time)"; (cd "$(HARNESS)" && pnpm run build); fi
+
+## sandbox: build the Landlock launcher the personas' bash tool runs under (bwrap is blocked on Ubuntu without root)
+sandbox:
+	@bash scripts/sandbox.sh
 
 deps:
 	@if [ ! -d node_modules/@deepseek-ai/cordis ] || [ ! -d node_modules/vitest ]; then echo ">> pnpm install (CompanAI)"; pnpm install; fi

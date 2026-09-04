@@ -30,6 +30,8 @@
   disabled: false
 - id: tool-fs-search
   disabled: false
+  # `config:` replaces the base block, so its required field is repeated. 120 s: glob/grep over big trees (a home directory).
+  config: { sampleOverCapGlobResults: false, timeoutMs: 120000 }
 - id: tool-str-replace-editor
   disabled: false
 - id: tool-bash

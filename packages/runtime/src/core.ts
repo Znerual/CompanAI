@@ -306,7 +306,11 @@ export class Companai extends Service {
         const e = event as unknown as { type: string; data?: Record<string, unknown> }
         if (e.type === 'tool/result') {
           const d = e.data ?? {}
-          const raw = d.output ?? d.result ?? d.content ?? ''
+          // Harness shape: data.message.content[] = tool-result blocks whose content[] holds text parts.
+          const msg = d.message as { content?: unknown } | undefined
+          const blocks = Array.isArray(msg?.content) ? msg.content as { content?: unknown; text?: string }[] : []
+          const texts = blocks.flatMap(b => Array.isArray(b.content) ? (b.content as { text?: string }[]).map(c => c.text ?? '') : [b.text ?? ''])
+          const raw = texts.length ? texts.join('\n') : (d.output ?? d.result ?? d.content ?? '')
           const out = typeof raw === 'string' ? raw : JSON.stringify(raw)
           // The result event does not always name its tool: fall back to the last call under this label.
           const lastCall = [...t.events].reverse().find(x => x.label === label && x.kind === 'tool')
