@@ -208,8 +208,10 @@ export class ProcessEngine {
    * files), meetings (turns, deltas), messages, topologies, personas and their memories, project templates, write requests,
    * model requests, jobs. Kept on purpose: the audit chain, the decision chain and the cost ledger — history is not
    * rewritten, and the removal itself is recorded. Refuses while a run executes or a meeting is live.
+   * Only the human may do this: no persona, tool or process reaches it, whatever capabilities a role claims.
    */
   removeProject(id: string, actor = 'human', reason = ''): { project_id: string; removed: Record<string, number> } {
+    if (actor !== 'human' && !actor.startsWith('human:')) throw new ProcessError(`only the human may remove a project (asked by ${actor})`, 'NOT_AUTHORIZED')
     const project = this.store.projects.require(id)
     const runs = this.store.runs.list({ project_id: id })
     if (runs.some(r => r.state === 'executing')) throw new ProcessError(`project ${id} has a run executing; interrupt it first`, 'BAD_STATE')

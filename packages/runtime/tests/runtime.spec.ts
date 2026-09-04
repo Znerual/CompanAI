@@ -339,6 +339,8 @@ describe('meetings (scripted agents)', () => {
     const persona = core.specialists.resolveActor('scientific', 'old-test')
     await core.specialists.remember(persona.actor, { title: 'm', content: 'remember me', tags: [], process_id: 'reflection', stage_id: 'reflect', run_id: run.id, scope: 'instance' } as never)
     const m = services.meetings.schedule({ agenda_md: 'old', participants: ['management'], project_id: 'old-test' }).meeting
+    expect(() => engine.removeProject('old-test', 'management:old-test:default')).toThrow(/only the human/)
+    expect(() => engine.removeProject('old-test', 'chairman')).toThrow(/only the human/)
     expect(() => engine.removeProject('old-test')).toThrow(/meeting in progress/)
     await services.meetings.cancel(m.id)
     const auditBefore = core.store.audit.count()
