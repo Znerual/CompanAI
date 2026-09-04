@@ -199,6 +199,12 @@ export class CompanaiStore {
       return parsed
     },
     delete: (id: string): boolean => this.db.prepare('DELETE FROM knowledge WHERE id = ?').run(id).changes > 0,
+    /** Remove a project's memories: its project scope and the instance memories of the given persona ids. */
+    deleteForProject: (projectId: string, owners: string[]): number => {
+      let n = Number(this.db.prepare("DELETE FROM knowledge WHERE project_id = ? AND scope <> 'global'").run(projectId).changes)
+      if (owners.length) n += Number(this.db.prepare(`DELETE FROM knowledge WHERE scope = 'instance' AND owner IN (${owners.map(() => '?').join(',')})`).run(...owners).changes)
+      return n
+    },
     count: (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM knowledge').get() as { n: number }).n,
     /** Per persona: active instance memories, and how many were last reviewed (or created) before `staleBefore`. One query instead of a list per persona. */
     ownerStats: (staleBefore: number): { owner: string; total: number; stale: number }[] =>

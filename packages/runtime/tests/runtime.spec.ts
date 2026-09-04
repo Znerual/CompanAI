@@ -330,6 +330,28 @@ describe('meetings (scripted agents)', () => {
     expect(purposes.find(p => p.id === 'new_project')?.participants).toEqual(['management', 'business', 'budget'])
     expect(purposes.find(p => p.id === 'process_change')?.needs).toBe('process')
   })
+
+  it('removes a project with its runs, meetings, personas and memories but keeps audit, decisions and ledger', async () => {
+    const { services } = makeServices({ replies: [] })
+    const { core, engine } = services
+    core.specialists.createProject({ id: 'old-test', display_name: 'Old test' })
+    const run = engine.createRun({ process_id: 'reflection', initiator: 'human', project_id: 'old-test', deferred: true, run_context: { topic: 'x', participants: ['scientific:old-test:default'] } })
+    const persona = core.specialists.resolveActor('scientific', 'old-test')
+    await core.specialists.remember(persona.actor, { title: 'm', content: 'remember me', tags: [], process_id: 'reflection', stage_id: 'reflect', run_id: run.id, scope: 'instance' } as never)
+    const m = services.meetings.schedule({ agenda_md: 'old', participants: ['management'], project_id: 'old-test' }).meeting
+    expect(() => engine.removeProject('old-test')).toThrow(/meeting in progress/)
+    await services.meetings.cancel(m.id)
+    const auditBefore = core.store.audit.count()
+    const out = engine.removeProject('old-test', 'human', 'test cleanup')
+    expect(out.removed.runs).toBe(1); expect(out.removed.meetings).toBe(1); expect(out.removed.projects).toBe(1)
+    expect(out.removed.personas ?? 0).toBeGreaterThan(0); expect(out.removed.memories ?? 0).toBeGreaterThan(0)
+    expect(core.store.projects.has('old-test')).toBe(false); expect(core.store.runs.has(run.id)).toBe(false); expect(core.store.meetings.has(m.id)).toBe(false)
+    expect(core.store.personas.list({ project_id: 'old-test' })).toEqual([])
+    expect(core.store.audit.count()).toBeGreaterThan(auditBefore)
+    expect(core.store.audit.list({ type: 'project/removed' }).at(-1)?.payload.project_id).toBe('old-test')
+    expect(core.store.audit.verify().ok).toBe(true)
+    expect(() => engine.removeProject('old-test')).toThrow()
+  })
 })
 
 async function waitJob(services: ReturnType<typeof makeServices>['services'], id: string) {

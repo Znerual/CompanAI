@@ -3,8 +3,8 @@
  * Stage execution: every step is a real specialist agent run; artefacts are the only output that counts.
  * Gates: assembled management card + artefact pack + requirements → DecisionChain.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { existsSync, readFileSync, readdirSync, statSync, rmSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
@@ -202,6 +202,59 @@ export class ProcessEngine {
     if (unknown.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknown.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
     return names
   }
+  // -- project removal ----------------------------------------------------------------------------------------------
+  /**
+   * Delete a project and everything that only exists because of it: runs (stage/step runs, proposals), artefacts (rows and
+   * files), meetings (turns, deltas), messages, topologies, personas and their memories, project templates, write requests,
+   * model requests, jobs. Kept on purpose: the audit chain, the decision chain and the cost ledger — history is not
+   * rewritten, and the removal itself is recorded. Refuses while a run executes or a meeting is live.
+   */
+  removeProject(id: string, actor = 'human', reason = ''): { project_id: string; removed: Record<string, number> } {
+    const project = this.store.projects.require(id)
+    const runs = this.store.runs.list({ project_id: id })
+    if (runs.some(r => r.state === 'executing')) throw new ProcessError(`project ${id} has a run executing; interrupt it first`, 'BAD_STATE')
+    const meetings = this.store.meetings.list({ project_id: id })
+    if (meetings.some(m => ['live', 'preparing', 'closing'].includes(m.status))) throw new ProcessError(`project ${id} has a meeting in progress; close or cancel it first`, 'BAD_STATE')
+    const personas = this.store.personas.list({ project_id: id })
+    const root = project.root_dir ?? this.core.workspace.rootFor(id) // before the rows go: rootFor would re-create the project
+    const removed: Record<string, number> = {}
+    const count = (k: string, n: number) => { removed[k] = (removed[k] ?? 0) + n }
+    const files: string[] = []
+    this.store.transaction(() => {
+      for (const r of runs) {
+        for (const sr of this.store.stageRuns.list({ run_id: r.id })) { this.store.stageRuns.delete(sr.id); count('stage_runs', 1) }
+        for (const st of this.store.stepRuns.list({ run_id: r.id })) { this.store.stepRuns.delete(st.id); count('step_runs', 1) }
+        for (const p of this.store.proposals.list({ run_id: r.id })) { this.store.proposals.delete(p.id); count('proposals', 1) }
+        this.store.runs.delete(r.id); count('runs', 1)
+      }
+      const meetingIds = new Set(meetings.map(m => m.id))
+      for (const m of meetings) {
+        for (const t of this.store.turns.list({ meeting_id: m.id })) { this.store.turns.delete(t.id); count('turns', 1) }
+        for (const d of this.store.deltas.list({ meeting_id: m.id })) { this.store.deltas.delete(d.id); count('deltas', 1) }
+        this.store.meetings.delete(m.id); count('meetings', 1)
+      }
+      const arts = [...this.store.artefacts.list({ project_id: id }), ...meetings.flatMap(m => this.store.artefacts.list({ meeting_id: m.id }))]
+      for (const a of new Map(arts.map(a => [a.id, a])).values()) { if (a.file_path) files.push(a.file_path); this.store.artefacts.delete(a.id); count('artefacts', 1) }
+      for (const m of this.store.messages.list({ project_id: id })) { this.store.messages.delete(m.id); count('messages', 1) }
+      for (const t of this.store.topologies.list({ project_id: id })) { this.store.topologies.delete(t.id); count('topologies', 1) }
+      for (const w of this.store.writeRequests.list({ project_id: id })) { this.store.writeRequests.delete(w.id); count('write_requests', 1) }
+      for (const t of this.store.templates.list({ scope_key: id })) { this.store.templates.delete(t.id); count('templates', 1) }
+      for (const p of personas) {
+        for (const mr of this.store.modelRequests.list({ instance_id: p.id })) { this.store.modelRequests.delete(mr.id); count('model_requests', 1) }
+        this.store.personas.delete(p.id); count('personas', 1)
+      }
+      count('memories', this.store.knowledge.deleteForProject(id, personas.map(p => p.id)))
+      const runIds = new Set(runs.map(r => r.id))
+      for (const j of this.store.jobs.list({}, { limit: 100000 })) if (runIds.has(String(j.ref.run_id)) || meetingIds.has(String(j.ref.meeting_id)) || j.ref.project_id === id) { this.store.jobs.delete(j.id); count('jobs', 1) }
+      this.store.projects.delete(id); count('projects', 1)
+      this.core.record('project/removed', actor, { project_id: id, display_name: project.display_name, reason, removed, root_dir: project.root_dir ?? null, kept: ['audit', 'decisions', 'ledger'] }, { kind: 'project', id })
+    })
+    // Files after the rows: a failed unlink must not roll back the database.
+    for (const f of files) { try { rmSync(f, { force: true }) } catch { /* best effort */ } }
+    if (root && existsSync(root) && resolve(root).startsWith(resolve(this.core.paths.projectsDir) + sep)) { try { rmSync(root, { recursive: true, force: true }); removed.folders = 1 } catch (error) { this.ctx.logger.warn('companai: could not remove project folder %s: %o', root, error) } }
+    return { project_id: id, removed }
+  }
+
   // -- company roles: which process answers which company event (declared in YAML as `company_role`) --------------
   /** The current process holding a company role; older definitions are matched by their historical id. */
   companyProcess(role: CompanyRole): Process | undefined {

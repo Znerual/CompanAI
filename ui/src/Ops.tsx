@@ -87,6 +87,7 @@ function StartRun({ processes: all, projects, onDone }: { processes: Any[]; proj
 
 function Project({ id, tick }: { id: string; tick: number }) {
   const isOrphans = id === '-'
+  const act = useAction()
   const q = useAsync(() => isOrphans ? call<Any[]>('runs.list').then(rs => ({ project: { id: '-', display_name: 'Runs without a project' }, runs: rs.filter((r: Any) => !r.project_id), personas: [], meetings: [], pending: [], artefacts: [], spent_usd: 0 })) : call<Any>('projects.overview', { id }), [id, tick])
   const d = q.data
   if (q.error) return <div className="error">{q.error}</div>
@@ -107,6 +108,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
     {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
     {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
     {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}
+    {!isOrphans ? <p className="small muted" style={{ marginTop: 28 }}><a onClick={() => { const c = window.prompt(`Remove project ${id} with all its runs, meetings, artefacts, personas and memories? Audit, decisions and costs stay. Type the project id to confirm.`); if (c === id) act.run(() => call('projects.remove', { id, confirm: c, reason: 'removed from the console' }), () => go('projects')) }}>Remove this project…</a>{act.error ? <span className="error"> {act.error}</span> : null}</p> : null}
   </div>
 }
 
