@@ -69,7 +69,9 @@ function Projects({ tick }: { tick: number }) {
   </div>
 }
 
-function StartRun({ processes, projects, onDone }: { processes: Any[]; projects: Any[]; onDone: (id: string) => void }) {
+function StartRun({ processes: all, projects, onDone }: { processes: Any[]; projects: Any[]; onDone: (id: string) => void }) {
+  // Company processes (project-start, reflection, human-question, …) are started by the system or by their own buttons, never from here.
+  const processes = all.filter(p => p.kind !== 'company')
   const [pid, setPid] = useState(processes[0]?.id ?? '')
   const [brief, setBrief] = useState('')
   const [project, setProject] = useState(projects[0]?.id ?? '')
@@ -79,6 +81,7 @@ function StartRun({ processes, projects, onDone }: { processes: Any[]; projects:
     <label>Process<select value={pid} onChange={e => setPid(e.target.value)}>{groupByCategory(processes).map(g => <optgroup key={g.category} label={g.category}>{g.items.map(p => <option key={p.id} value={p.id}>{p.display_name}</option>)}</optgroup>)}</select></label>
     <label>Brief — what should the specialists work on?<textarea value={brief} onChange={e => setBrief(e.target.value)} /></label>
     <div className="row"><label style={{ flex: 1 }}>Project<input list="projects" value={project} onChange={e => setProject(e.target.value)} placeholder="new or existing project id" /><datalist id="projects">{projects.map(p => <option key={p.id} value={p.id} />)}</datalist></label><label style={{ width: 120 }}>Budget cap (USD)<input value={cap} onChange={e => setCap(e.target.value)} /></label></div>
+    <p className="small muted" style={{ margin: 0 }}>Only project processes are listed. Company processes (project start, reflection, memory review, question triage, guideline and template changes) run on their own or start from the page they belong to.</p>
     <div className="row"><button className="primary" disabled={act.busy || !pid} onClick={() => act.run(async () => { const r = await call<Any>('runs.create', { process_id: pid, brief, ...(project ? { project_id: project.trim().toLowerCase().replace(/\s+/g, '-') } : {}), budget_cap_usd: Number(cap) || 10 }); onDone(r.id) })}>Start run</button>{act.error ? <span className="error">{act.error}</span> : null}</div>
   </div>
 }
@@ -429,7 +432,7 @@ function ProcessLibrary({ tick }: { tick: number }) {
       {f.path ? <div className="rowitem" style={{ gridTemplateColumns: '1fr', padding: '7px 0' }} onClick={() => setOpen(o => ({ ...o, [f.path]: !isOpen(f.path) }))}><div className="t">{isOpen(f.path) ? '▾' : '▸'} {label(f.name)} <span className="faint">{countItems(f)}</span></div></div> : null}
       {isOpen(f.path) || !f.path ? <>
         {[...f.children.values()].sort((a, b) => a.name.localeCompare(b.name)).map(c => renderFolder(c, f.path ? depth + 1 : depth))}
-        {f.items.map(p => <div key={p.id} className="rowitem" style={{ marginLeft: f.path ? 14 : 0 }} onClick={() => go(`process/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.mission ?? p.description?.split('\n')[0]}</div></div><div className="small muted">{p.stages.length} stages · {p.stages.filter((s: Any) => s.gate.type !== 'none').length} gates · v{p.version}</div></div>)}
+        {f.items.map(p => <div key={p.id} className="rowitem" style={{ marginLeft: f.path ? 14 : 0 }} onClick={() => go(`process/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.mission ?? p.description?.split('\n')[0]}</div></div><div className="small muted">{p.kind === 'company' ? <span className="state pending" title="Started by the company itself (an event, a gate, a button on the page it belongs to), not from Projects → Start a process">company</span> : null} {p.stages.length} stages · {p.stages.filter((s: Any) => s.gate.type !== 'none').length} gates · v{p.version}</div></div>)}
       </> : null}
     </div>
   )
@@ -440,6 +443,19 @@ function ProcessLibrary({ tick }: { tick: number }) {
     {renderFolder(tree, 0)}
     {list.length === 0 ? <div className="empty">No process definitions match.</div> : null}
   </div>
+}
+function companyTrigger(id: string): string {
+  switch (id) {
+    case 'project-start': return 'when a project gets its first run'
+    case 'reflection': return 'after every gate'
+    case 'memory-review': return 'when the company is idle'
+    case 'human-question': return 'when agents have a question nobody inside can answer'
+    case 'topology-change': return 'when a persona requests a new channel'
+    case 'process-change': return 'from a reflection or a meeting'
+    case 'guideline-change': case 'guideline-retire': return 'from the Guidelines tab or an agent proposal'
+    case 'template-change': case 'project-template-change': return 'from the Templates tab or the secretary'
+    default: return 'by an event inside the company'
+  }
 }
 function label(s: string): string { return s.replace(/[-_]/g, ' ').replace(/^\w/, c => c.toUpperCase()) }
 function countItems(f: Folder): number { return f.items.length + [...f.children.values()].reduce((n, c) => n + countItems(c), 0) }
@@ -459,7 +475,7 @@ function ProcessDefinition({ id, tick, stage, version }: { id: string; tick: num
   const active = (runs.data ?? []).filter(r => !['completed', 'aborted'].includes(r.state))
   return <div>
     <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar"><button className="primary" onClick={() => go('projects', {})} title="Start a process of this process from Projects → Start a process">Start a process</button><button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
+    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.kind === 'company' ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
     <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}</span></div>
     <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
     <StageGraph process={p} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`) }} />
