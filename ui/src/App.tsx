@@ -37,7 +37,15 @@ export function App() {
   const [tick, setTick] = useState(0)
   const handlers = useRef(new Set<(e: CompanaiEvent) => void>())
   useEffect(() => { const f = () => setRoute(parseHash()); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
-  useEffect(() => subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral && !e.replay) setTick(t => t + 1) }, setConnected), [])
+  // Durable events coalesce into one refetch per 400 ms window: a burst of agent messages must not become a burst of
+  // requests from every mounted view. Reconnecting also refetches once, since the replay may have carried changes.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const bump = () => { if (!timer) timer = setTimeout(() => { timer = undefined; setTick(t => t + 1) }, 400) }
+    let was = false
+    const off = subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral) bump() }, v => { setConnected(v); if (v && !was) bump(); was = v })
+    return () => { off(); if (timer) clearTimeout(timer) }
+  }, [])
   useEffect(() => { call<Record<string, unknown>>('state').then(setState).catch(() => setState(null)) }, [tick])
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
   const layout = useLayout()

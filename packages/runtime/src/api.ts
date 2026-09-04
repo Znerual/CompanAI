@@ -28,7 +28,7 @@ export class CompanaiApi {
   constructor(private readonly ctx: Context, private readonly core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
     const s = (v: unknown, name: string): string => { if (typeof v !== 'string' || !v) throw new ProcessError(`${name} required`, 'BAD_REQUEST'); return v }
     const opt = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
-    const num = (v: unknown): number | undefined => (typeof v === 'number' ? v : typeof v === 'string' && v !== '' ? Number(v) : undefined)
+    const num = (v: unknown): number | undefined => { const n = typeof v === 'number' ? v : typeof v === 'string' && v !== '' ? Number(v) : undefined; return n !== undefined && Number.isFinite(n) ? n : undefined }
     const o = (name: string, fn: Op) => this.ops.set(name, fn)
 
     o('state', () => core.snapshot())
@@ -187,8 +187,9 @@ export class CompanaiApi {
       const body = await readJson(req)
       const calls = Array.isArray(body.calls) ? (body.calls as { op?: unknown; params?: unknown }[]) : []
       if (calls.length > 50) return json(res, 400, { ok: false, error: { code: 'BAD_REQUEST', message: 'at most 50 calls per batch' } })
+      // Each entry keeps its own status so the client can map 404/409 per call; the envelope is always 200.
       const results = await Promise.all(calls.map(c => this.invoke(typeof c.op === 'string' ? c.op : '', (c.params as Params | undefined) ?? {})))
-      return json(res, 200, { ok: true, value: results.map(r => r.body) })
+      return json(res, 200, { ok: true, value: results.map(r => ({ status: r.status, ...r.body })) })
     }
     const params: Params = req.method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams.entries())
     const r = await this.invoke(op, params)
@@ -217,9 +218,12 @@ export class CompanaiApi {
     res.write(`retry: 2000\n\n`)
     const since = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('since') ?? '')
     if (Number.isFinite(since)) for (const ev of this.core.store.audit.list({ since_seq: since, limit: 500 })) res.write(`event: companai\ndata: ${JSON.stringify({ ...ev, replay: true })}\n\n`)
-    const off = this.core.hub.subscribe(ev => { res.write(`event: companai\ndata: ${JSON.stringify(ev)}\n\n`) })
-    const ping = setInterval(() => res.write(': ping\n\n'), 25_000)
-    req.on('close', () => { off(); clearInterval(ping) })
+    // Slow consumers: once the socket buffer holds more than ~1 MB, drop ephemeral deltas (durable events still queue).
+    const write = (chunk: string, ephemeral = false) => { if (res.writableEnded || res.destroyed) return; if (ephemeral && res.writableLength > 1_000_000) return; res.write(chunk) }
+    const off = this.core.hub.subscribe(ev => write(`event: companai\ndata: ${JSON.stringify(ev)}\n\n`, ev.ephemeral === true))
+    const ping = setInterval(() => write(': ping\n\n'), 25_000)
+    const cleanup = () => { off(); clearInterval(ping) }
+    req.on('close', cleanup); res.on('close', cleanup); res.on('error', cleanup)
   }
 
   private serveUi(req: IncomingMessage, res: ServerResponse, path: string): void {
@@ -342,7 +346,8 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 function readJson(req: IncomingMessage): Promise<Params> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
-    req.on('data', c => chunks.push(c as Buffer))
+    let size = 0
+    req.on('data', c => { size += (c as Buffer).length; if (size > 5_000_000) { req.destroy(); reject(new ProcessError('request body over 5 MB', 'BAD_REQUEST')); return } chunks.push(c as Buffer) })
     req.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8').trim(); if (!raw) return resolve({}); try { resolve(JSON.parse(raw) as Params) } catch (e) { reject(new ProcessError(`invalid JSON body: ${String(e)}`, 'BAD_REQUEST')) } })
     req.on('error', reject)
   })

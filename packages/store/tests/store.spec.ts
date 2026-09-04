@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { CompanaiStore } from '../src/index.ts'
-import { lexicalEmbedding, parseProcessYaml, newId } from '@companai/domain'
+import { JsonRepo } from '../src/repo.ts'
+import { lexicalEmbedding, parseProcessYaml, newId, MeetingTurn } from '@companai/domain'
 
 const root = resolve(import.meta.dirname, '../../..')
 
@@ -62,6 +63,44 @@ describe('CompanaiStore', () => {
     s.ledger.add({ kind: 'actual', run_id: 'r2', provider: 'p', model: 'm', input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 5 })
     expect(s.ledger.sum({ run_id: 'r1' }).cost_usd).toBeCloseTo(0.03)
     expect(s.ledger.total()).toBeCloseTo(5.03)
+    s.close()
+  })
+
+  it('sorts numeric index columns numerically (seq 10 after 9) and counts in SQL', () => {
+    const s = CompanaiStore.memory()
+    const now = Date.now()
+    for (let i = 1; i <= 12; i++) s.turns.put({ id: `turn-${i}`, meeting_id: 'm1', seq: i, kind: 'user', speaker: 'human', private: false, addressed_to: 'all', text: `t${i}`, artefact_ids: [], round: 1, created_at: now + i })
+    expect(s.turns.list({ meeting_id: 'm1' }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq).toBe(12)
+    expect(s.turns.count({ meeting_id: 'm1' })).toBe(12)
+    expect(() => s.turns.list({}, { orderBy: 'seq; DROP TABLE turns' })).toThrow()
+    s.close()
+  })
+
+  it('rebuilds tables that were created with TEXT index columns', () => {
+    const s = CompanaiStore.memory()
+    // Simulate a database written by an older build: recreate the turns table with TEXT-typed index columns.
+    s.db.exec('DROP TABLE meeting_turns; CREATE TABLE meeting_turns (id TEXT PRIMARY KEY, meeting_id TEXT, seq TEXT, round TEXT, created_at TEXT, data TEXT NOT NULL, updated_at REAL NOT NULL)')
+    const now = Date.now()
+    for (let i = 1; i <= 11; i++) s.db.prepare('INSERT INTO meeting_turns (id, meeting_id, seq, round, created_at, data, updated_at) VALUES (?,?,?,?,?,?,?)').run(`t${i}`, 'm1', i, 1, now + i, JSON.stringify({ id: `t${i}`, meeting_id: 'm1', seq: i, kind: 'user', speaker: 'human', private: false, addressed_to: 'all', text: `t${i}`, artefact_ids: [], round: 1, created_at: now + i }), now)
+    expect((s.db.prepare("SELECT typeof(seq) AS t FROM meeting_turns LIMIT 1").get() as { t: string }).t).toBe('text')
+    const migrated = new JsonRepo(s.db, { table: 'meeting_turns', schema: MeetingTurn, indexes: { meeting_id: r => r.meeting_id, seq: r => r.seq, round: r => r.round } })
+    expect((s.db.prepare("SELECT typeof(seq) AS t FROM meeting_turns LIMIT 1").get() as { t: string }).t).not.toBe('text')
+    expect(migrated.list({ meeting_id: 'm1' }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq).toBe(11)
+    s.close()
+  })
+
+  it('transactions nest and audit append joins the enclosing transaction', () => {
+    const s = CompanaiStore.memory()
+    expect(() => s.transaction(() => {
+      s.audit.append({ type: 'x/one', actor: 'test', payload: {} })
+      s.transaction(() => { s.kvSet('k', 1) })
+      throw new Error('boom')
+    })).toThrow('boom')
+    expect(s.audit.count()).toBe(0)
+    expect(s.kvGet('k')).toBeUndefined()
+    const ev = s.audit.append({ type: 'x/two', actor: 'test', payload: {} })
+    expect(ev.seq).toBe(1)
+    expect(s.audit.verify().ok).toBe(true)
     s.close()
   })
 })

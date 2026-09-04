@@ -40,9 +40,15 @@ export class Scheduler {
   /** Schedule the addressee of a message; idempotent per message. */
   onMessage(m: Message): Job | undefined {
     if (!this.core.config.collaboration.autoReply || !this.needsReply(m) || this.scheduled.has(m.id)) return undefined
-    if (this.store.messages.list({ project_id: m.project_id }).some(x => x.in_reply_to === m.id)) return undefined
+    if (this.store.messages.count({ in_reply_to: m.id }) > 0) return undefined
     this.scheduled.add(m.id)
-    const { job } = this.core.startJob('message-reply', `${shortName(m.to!)} answers ${shortName(m.from)}`, 'scheduler', { project_id: m.project_id, message_id: m.id, actor: m.to, from: m.from, run_id: m.run_id ?? null }, () => this.reply(m))
+    const { job } = this.core.startJob('message-reply', `${shortName(m.to!)} answers ${shortName(m.from)}`, 'scheduler', { project_id: m.project_id, message_id: m.id, actor: m.to, from: m.from, run_id: m.run_id ?? null }, async () => {
+      try {
+        const out = await this.reply(m)
+        if (out.action === 'failed') this.scheduled.delete(m.id)
+        return out
+      } catch (error) { this.scheduled.delete(m.id); throw error }
+    })
     this.core.record('schedule/reply-queued', 'scheduler', { job_id: job.id, message_id: m.id, project_id: m.project_id, actor: m.to, from: m.from, kind: m.kind }, { kind: 'project', id: m.project_id })
     return job
   }
@@ -50,7 +56,7 @@ export class Scheduler {
   /** After a restart: requests nobody answered yet. */
   resume(): number {
     let n = 0
-    for (const m of this.store.messages.list({}, { orderBy: 'created_at ASC', limit: 2000 })) if (this.needsReply(m) && this.onMessage(m)) n++
+    for (const m of this.store.messages.list({ kind: ['request', 'handoff'] }, { orderBy: 'created_at DESC', limit: 2000 })) if (this.needsReply(m) && this.onMessage(m)) n++
     return n
   }
 
@@ -60,7 +66,7 @@ export class Scheduler {
     const actor = core.specialists.resolveActor(m.to!, m.project_id)
     return this.actorLock.run(actor.actor, async () => {
       const fresh = this.store.messages.get(m.id)
-      if (!fresh || this.store.messages.list({ project_id: m.project_id }).some(x => x.in_reply_to === m.id)) return { skipped: 'already answered' }
+      if (!fresh || this.store.messages.count({ in_reply_to: m.id }) > 0) return { skipped: 'already answered' }
       const thread = this.thread(fresh)
       const recall = actor.instance ? core.specialists.renderRecall(await core.specialists.recall(actor.instance.id, fresh.text, core.config.memory.maxPerScope), core.config.memory.promptChars) : ''
       const run = fresh.run_id ? this.store.runs.get(fresh.run_id) : undefined
@@ -114,7 +120,7 @@ export class Scheduler {
       } else if (action === 'reply' && !answered && r.text.trim()) {
         collab.send({ project_id: fresh.project_id, from: actor.actor, to: fresh.from, kind: 'answer', text: r.text.trim().slice(0, 2000), in_reply_to: fresh.id, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
       }
-      const replyText = answered ? this.store.messages.list({ project_id: fresh.project_id }).filter(x => x.in_reply_to === fresh.id && x.from === actor.actor).map(x => x.text).join('\n\n') : action === 'reply' ? r.text.trim().slice(0, 2000) : undefined
+      const replyText = answered ? this.store.messages.list({ in_reply_to: fresh.id, from_actor: actor.actor }).map(x => x.text).join('\n\n') : action === 'reply' ? r.text.trim().slice(0, 2000) : undefined
       try { collab.engine?.onForwardOutcome(fresh.id, action as never, replyText, actor.actor, s.reason) } catch (error) { this.ctx.logger.warn('companai forward outcome failed: %o', error) }
       collab.markRead(actor.actor, [fresh], 'tool', { message_id: fresh.id, via_reply_job: true })
       core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
@@ -123,11 +129,10 @@ export class Scheduler {
   }
 
   private thread(m: Message): string {
-    const all = this.store.messages.list({ project_id: m.project_id }, { orderBy: 'created_at ASC' })
     const chain: Message[] = []
     let cur: Message | undefined = m
-    while (cur && chain.length < 8) { chain.unshift(cur); cur = cur.in_reply_to ? all.find(x => x.id === cur!.in_reply_to) : undefined }
-    const replies = all.filter(x => x.in_reply_to === m.id)
+    while (cur && chain.length < 8) { chain.unshift(cur); cur = cur.in_reply_to ? this.store.messages.get(cur.in_reply_to) : undefined }
+    const replies = this.store.messages.list({ in_reply_to: m.id })
     return [...chain, ...replies].map(x => `- ${x.id} [${x.kind}] ${shortName(x.from)}${x.to ? ` → ${shortName(x.to)}` : ''}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
   }
 
@@ -140,11 +145,11 @@ export class Scheduler {
       parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 240' } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
       async execute(args) {
-        const deadline = Date.now() + (args.timeout_seconds ?? 240) * 1000
+        const deadline = Date.now() + Math.min(900, Math.max(5, args.timeout_seconds ?? 240)) * 1000
         for (;;) {
           const m = store.messages.get(args.message_id)
           if (!m) return `message ${args.message_id} not found`
-          const replies = store.messages.list({ project_id: m.project_id }).filter(x => x.in_reply_to === m.id)
+          const replies = store.messages.list({ in_reply_to: m.id })
           if (replies.length) return replies.map(x => `- ${x.id} [${x.kind}] ${x.from}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
           if (Date.now() > deadline) return `no answer yet to ${m.id}; continue and check your messages in your next task`
           await new Promise(r => setTimeout(r, 1500))

@@ -79,7 +79,14 @@ export class DecisionChain {
     try {
       this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury?.votes.filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.rationale}${v.missing?.length ? ` — missing: ${v.missing.join('; ')}` : ''}`) ?? [])
     } catch (error) {
+      // The proposal is decided but the run did not move: mark it so the inbox shows it instead of a silent stall.
+      const message = error instanceof Error ? error.message : String(error)
       this.ctx.logger.warn('companai: resolveGate failed for %s: %o', p.id, error)
+      try {
+        const run = this.core.store.runs.get(p.run_id)
+        if (run) this.core.store.runs.put({ ...run, state: 'failed', last_error: `gate ${p.id} decided (${outcome}) but the run could not move: ${message}`, waiting_proposal_id: undefined as never })
+        this.core.record('process/gate-resolution-failed', decidedBy, { run_id: p.run_id, proposal_id: p.id, outcome, error: message }, { kind: 'run', id: p.run_id })
+      } catch (inner) { this.ctx.logger.warn('companai: could not mark run failed after gate %s: %o', p.id, inner) }
     }
     // Reflection: everyone who worked towards this gate (and the decider) looks back; runs in the background.
     if (this.core.config.memory.reflect) { try { this.core.memory.reflectOnGate(p, rec) } catch (error) { this.ctx.logger.warn('companai: reflection start failed for %s: %o', p.id, error) } }

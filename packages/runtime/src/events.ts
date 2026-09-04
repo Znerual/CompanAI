@@ -34,8 +34,9 @@ export class EventHub {
     return () => { this.listeners.delete(listener) }
   }
 
-  publish(event: Omit<CompanaiEvent, 'ts' | 'seq'>): CompanaiEvent {
-    const full: CompanaiEvent = { ...event, ts: Date.now(), seq: ++this.counter }
+  publish(event: Omit<CompanaiEvent, 'ts' | 'seq'> & { seq?: number }): CompanaiEvent {
+    // Durable events carry the audit seq (clients replay with `?since=`); only ephemeral ones get the local counter.
+    const full: CompanaiEvent = { ...event, ts: Date.now(), seq: (event as CompanaiEvent).seq ?? ++this.counter }
     for (const l of this.listeners) {
       try { l(full) } catch (error) { this.ctx.logger.warn('companai event listener failed: %o', error) }
     }

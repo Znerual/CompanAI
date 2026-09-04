@@ -98,7 +98,7 @@ export class Companai extends Service {
   /** Durable event: written to the audit chain, then fanned out to Cordis + UI subscribers. */
   record(type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }, sessionId?: string): CompanaiEvent {
     const ev = this.store.audit.append({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}) })
-    return this.hub.publish({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}), seq: ev.seq } as never)
+    return this.hub.publish({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}), seq: ev.seq })
   }
   /** Ephemeral event (stream deltas, progress): UI only, no audit row. */
   emitEphemeral(type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }): void {

@@ -33,18 +33,20 @@ export class GuidelineEngine {
 
   /** Store a version and make it current (previous current is kept as history). */
   put(input: { guideline_id: string; version: string; title: string; body_md: string; applies_to: Guideline['applies_to']; tags?: string[]; on_demand?: boolean; source: Guideline['source']; created_by: string; change_summary: string; run_id?: string; source_path?: string }): Guideline {
-    const prev = this.current(input.guideline_id)
-    if (prev && compareSemver(input.version, prev.version) <= 0) throw new ProcessError(`guideline ${input.guideline_id} version ${input.version} must be higher than ${prev.version}`, 'BAD_REQUEST')
     const applies = GuidelineAppliesTo.parse(input.applies_to)
-    const g: Guideline = {
-      id: guidelineRecordId(input.guideline_id, input.version), guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies, tags: input.tags ?? [], on_demand: input.on_demand ?? prev?.on_demand ?? false,
-      current: true, status: 'active', source: input.source, change_summary: input.change_summary, created_by: input.created_by, created_at: Date.now(),
-      content_hash: guidelineContentHash({ guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies }),
-      ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.source_path ? { source_path: input.source_path } : {}),
-    }
-    this.store.transaction(() => {
+    // Version check and demotion of the previous current run in one transaction: two concurrent puts cannot both win.
+    const { g, prev } = this.store.transaction(() => {
+      const prev = this.current(input.guideline_id)
+      if (prev && compareSemver(input.version, prev.version) <= 0) throw new ProcessError(`guideline ${input.guideline_id} version ${input.version} must be higher than ${prev.version}`, 'BAD_REQUEST')
+      const g: Guideline = {
+        id: guidelineRecordId(input.guideline_id, input.version), guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies, tags: input.tags ?? [], on_demand: input.on_demand ?? prev?.on_demand ?? false,
+        current: true, status: 'active', source: input.source, change_summary: input.change_summary, created_by: input.created_by, created_at: Date.now(),
+        content_hash: guidelineContentHash({ guideline_id: input.guideline_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies }),
+        ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.source_path ? { source_path: input.source_path } : {}),
+      }
       if (prev) this.store.guidelines.put({ ...prev, current: false })
       this.store.guidelines.put(g)
+      return { g, prev }
     })
     this.core.record(prev ? 'guideline/updated' : 'guideline/created', input.created_by, { guideline_id: g.guideline_id, version: g.version, previous_version: prev?.version ?? null, title: g.title, applies_to: g.applies_to, source: g.source, change_summary: g.change_summary, content_hash: g.content_hash, run_id: input.run_id ?? null }, { kind: 'guideline', id: g.guideline_id })
     this.core.specialists.reload()

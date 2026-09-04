@@ -34,7 +34,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'guidelines') return <GuidelineLibrary tick={tick} />
   if (top === 'templates') return <TemplateLibrary tick={tick} />
   if (top === 'guideline' && id) return <GuidelineView id={id} tick={tick} />
-  if (top === 'template' && id) return <TemplateView id={id} tick={tick} {...(route.query.project ? { projectId: route.query.project } : {})} />
+  if (top === 'template' && id) return <TemplateView id={id} tick={tick} {...(route.query.project ? { projectId: route.query.project } : {})} {...(route.query.version ? { version: route.query.version } : {})} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
   return <div className="empty">Nothing here. <a href="#/">Back to projects</a></div>

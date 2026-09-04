@@ -18,13 +18,19 @@ export class KeyedMutex {
   isLocked(key: string): boolean { return this.tails.has(key) }
 }
 
-/** Run async tasks with bounded concurrency, preserving result order. */
+/** Run async tasks with bounded concurrency, preserving result order. All tasks settle before the first error is rethrown, so siblings are never abandoned mid-flight. */
 export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length)
   let next = 0
+  let firstError: unknown
+  let failed = false
   const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
-    while (next < items.length) { const i = next++; results[i] = await fn(items[i]!, i) }
+    while (next < items.length) {
+      const i = next++
+      try { results[i] = await fn(items[i]!, i) } catch (error) { if (!failed) { failed = true; firstError = error } }
+    }
   })
   await Promise.all(workers)
+  if (failed) throw firstError
   return results
 }

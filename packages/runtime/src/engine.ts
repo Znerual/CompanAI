@@ -148,6 +148,8 @@ export class ProcessEngine {
   // -- gate effects (registered by createCompanai) -------------------------------------------
   private readonly effects = new Map<string, (run: ProcessRun, decidedBy: string) => void>()
   registerEffect(name: string, fn: (run: ProcessRun, decidedBy: string) => void): void { this.effects.set(name, fn) }
+  /** One abort controller per executing run: `interrupt()` cancels the step agents instead of letting them finish silently. */
+  private readonly aborts = new Map<string, AbortController>()
 
   // -- runs ------------------------------------------------------------------------------
   createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number }): ProcessRun {
@@ -214,6 +216,8 @@ export class ProcessEngine {
       return { run, proc, stage, stageRun }
     })
 
+    const abort = new AbortController()
+    this.aborts.set(runId, abort)
     try {
       // Budget bites first: pessimistic pre-flight for the whole worker batch.
       const promptChars = renderManagementCard(stage).length + (proc.global_context?.length ?? 0) + 4000
@@ -234,16 +238,19 @@ export class ProcessEngine {
       let cost = 0
       let failed: string[] = []
       for (const group of groups) {
-        const results = await mapLimit(group, this.core.config.agents.maxParallel, step => this.executeStep(run, proc, stage, stageRun, step, produced))
+        const results = await mapLimit(group, this.core.config.agents.maxParallel, step => this.executeStep(run, proc, stage, stageRun, step, produced, abort.signal))
         for (const r of results) {
           produced.push(...r.artefact_ids); cost += r.cost_usd
           if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
         }
+        if (abort.signal.aborted) break
       }
       const finished = await this.withRun(runId, async run => {
-        const sr = this.store.stageRuns.put({ ...stageRun, state: failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(failed.length ? { error: failed.join('; ') } : {}) })
-        this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
-        this.core.record(failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed }, { kind: 'run', id: run.id })
+        // A human interrupt (or abort) that arrived while the steps ran wins over the stage outcome.
+        const halted = run.state === 'interrupted' || run.state === 'aborted' || abort.signal.aborted
+        const sr = this.store.stageRuns.put({ ...stageRun, state: halted ? 'cancelled' : failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(halted ? { error: `stage ${run.state} before it finished` } : failed.length ? { error: failed.join('; ') } : {}) })
+        if (!halted) this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
+        this.core.record(halted ? 'process/stage-halted' : failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed, state: halted ? run.state : undefined }, { kind: 'run', id: run.id })
         return sr
       })
       if (this.autonomous(proc) && finished.state === 'done') void this.autoAdvance(runId)
@@ -252,22 +259,26 @@ export class ProcessEngine {
       const message = error instanceof Error ? error.message : String(error)
       return this.withRun(runId, async run => {
         const blocked = error instanceof BudgetExceededError
+        const halted = run.state === 'interrupted' || run.state === 'aborted'
         const sr = this.store.stageRuns.put({ ...stageRun, state: 'failed', ended_at: Date.now(), error: message })
-        this.save({ ...run, state: blocked ? 'blocked_budget' : 'failed', last_error: message })
+        if (!halted) this.save({ ...run, state: blocked ? 'blocked_budget' : 'failed', last_error: message })
         this.core.record(blocked ? 'process/blocked-budget' : 'process/stage-failed', 'system', { run_id: run.id, stage_id: stage.id, error: message, ...(blocked ? (error as BudgetExceededError).details : {}) }, { kind: 'run', id: run.id })
         return sr
       })
+    } finally {
+      if (this.aborts.get(runId) === abort) this.aborts.delete(runId)
     }
   }
 
   /** One persona does one thing at a time: steps of the same persona (and its message replies) serialise on its lock. */
-  private executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
+  private executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id).actor
-    return this.core.scheduler.actorLock.run(actor, () => this.executeStepNow(run, proc, stage, stageRun, step, priorInStage))
+    return this.core.scheduler.actorLock.run(actor, () => this.executeStepNow(run, proc, stage, stageRun, step, priorInStage, signal))
   }
 
-  private async executeStepNow(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[]): Promise<StepRun> {
+  private async executeStepNow(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
+    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
@@ -294,7 +305,7 @@ export class ProcessEngine {
     const result = await this.core.runAgent(
       { label: `${run.id}/${stage.id}/${step.id}`, persona, route, allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
-      { timeoutMs: step.timeout_seconds * 1000, onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
+      { timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}), onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
     )
     const structured = result.structured as { summary?: string; artefact_ids?: string[]; open_questions?: string[] } | undefined
     const spent = this.core.store.ledger.sum({ step_run_id: stepRun.id }).cost_usd - before.cost_usd
@@ -736,8 +747,10 @@ export class ProcessEngine {
           fx(this.run(runId), decidedBy)
           this.core.record('process/effect-applied', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, proposal_id: proposalId }, { kind: 'run', id: run.id })
         } catch (error) {
+          // The stage is already advanced; remember the effect so `resume()` retries it before the run continues.
           const message = error instanceof Error ? error.message : String(error)
-          advanced = this.save({ ...this.run(runId), state: 'failed', last_error: `effect ${stage.on_approve} failed: ${message}` })
+          const cur = this.run(runId)
+          advanced = this.save({ ...cur, state: 'failed', last_error: `effect ${stage.on_approve} failed: ${message}`, run_context: { ...cur.run_context, pending_effect: { effect: stage.on_approve, stage_id: stage.id, decided_by: decidedBy } } })
           this.core.record('process/effect-failed', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, error: message }, { kind: 'run', id: run.id })
           return advanced
         }
@@ -777,13 +790,22 @@ export class ProcessEngine {
     if (run.state === 'waiting_gate') throw new ProcessError('Run is waiting at a gate — decide or steer instead of interrupting', 'WAITING_GATE')
     if (run.state === 'completed' || run.state === 'aborted') throw new ProcessError(`Run is ${run.state}`, 'TERMINAL')
     const updated = this.save({ ...run, state: 'interrupted', run_context: { ...run.run_context, interrupt_reason: reason } })
-    this.core.record('process/interrupted', actor, { run_id: runId, reason }, { kind: 'run', id: runId })
+    this.aborts.get(runId)?.abort()
+    this.core.record('process/interrupted', actor, { run_id: runId, reason, agents_cancelled: this.aborts.has(runId) }, { kind: 'run', id: runId })
     return updated
   }
   resume(runId: string, actor = 'human'): ProcessRun {
     const run = this.run(runId)
     if (run.state !== 'interrupted' && run.state !== 'failed' && run.state !== 'blocked_budget') throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
-    const updated = this.save({ ...run, state: 'running', last_error: undefined as never })
+    const pending = run.run_context.pending_effect as { effect: string; stage_id: string; decided_by: string } | undefined
+    if (pending) {
+      const fx = this.effects.get(pending.effect)
+      if (!fx) throw new ProcessError(`no effect handler registered for ${pending.effect}`, 'BAD_STATE')
+      fx(run, pending.decided_by)
+      this.core.record('process/effect-applied', actor, { run_id: runId, stage_id: pending.stage_id, effect: pending.effect, retried: true }, { kind: 'run', id: runId })
+    }
+    const { pending_effect: _dropped, ...ctx } = run.run_context
+    const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: ctx })
     this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
     return updated
   }

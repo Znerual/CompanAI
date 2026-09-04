@@ -36,8 +36,7 @@ export class CompanaiStore {
   readonly writeRequests: JsonRepo<WriteRequest>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
-  private auditHead = ''
-  private decisionHead = ''
+  private txDepth = 0
 
   constructor(readonly options: StoreOptions) {
     if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true })
@@ -58,7 +57,7 @@ export class CompanaiStore {
     this.jobs = new JsonRepo(this.db, { table: 'jobs', schema: Job, indexes: { status: r => r.status, kind: r => r.kind, created_at: r => r.created_at } })
     this.modelRequests = new JsonRepo(this.db, { table: 'model_requests', schema: ModelChangeRequest, indexes: { instance_id: r => r.instance_id, status: r => r.status, project_id: r => r.project_id, decider: r => r.decider ?? null } })
     this.topologies = new JsonRepo(this.db, { table: 'topologies', schema: Topology, indexes: { project_id: r => r.project_id, version: r => r.version, active: r => r.active ? 1 : 0 } })
-    this.messages = new JsonRepo(this.db, { table: 'messages', schema: Message, indexes: { project_id: r => r.project_id, channel_id: r => r.channel_id, from_actor: r => r.from, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
+    this.messages = new JsonRepo(this.db, { table: 'messages', schema: Message, indexes: { project_id: r => r.project_id, channel_id: r => r.channel_id, from_actor: r => r.from, to_actor: r => r.to ?? null, in_reply_to: r => r.in_reply_to ?? null, kind: r => r.kind, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
     this.guidelines = new JsonRepo(this.db, { table: 'guidelines', schema: Guideline, indexes: { guideline_id: r => r.guideline_id, version: r => r.version, current: r => r.current ? 1 : 0, status: r => r.status } })
     this.templates = new JsonRepo(this.db, { table: 'templates', schema: Template, indexes: { template_id: r => r.template_id, scope_key: r => r.scope === 'company' ? 'company' : r.project_id ?? 'company', version: r => r.version, current: r => r.current ? 1 : 0, status: r => r.status } })
     this.writeRequests = new JsonRepo(this.db, { table: 'write_requests', schema: WriteRequest, indexes: { project_id: r => r.project_id, status: r => r.status, actor: r => r.actor } })
@@ -71,20 +70,23 @@ export class CompanaiStore {
       CREATE TABLE IF NOT EXISTS ledger (id TEXT PRIMARY KEY, ts REAL, kind TEXT, run_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, agent_session_id TEXT, provider TEXT, model TEXT, cost_usd REAL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_ledger_run ON ledger(run_id); CREATE INDEX IF NOT EXISTS idx_ledger_meeting ON ledger(meeting_id); CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger(agent_session_id);
       CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`)
-    const head = this.db.prepare('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').get() as { hash: string } | undefined
-    this.auditHead = head?.hash ?? ''
-    const dhead = this.db.prepare('SELECT data FROM decisions ORDER BY created_at DESC, rowid DESC LIMIT 1').get() as { data: string } | undefined
-    this.decisionHead = dhead ? (JSON.parse(dhead.data) as DecisionRecord).hash : ''
   }
 
   static memory(): CompanaiStore { return new CompanaiStore({ path: ':memory:' }) }
 
   close(): void { this.db.close() }
 
+  /** Reentrant: nested calls become savepoints, so store helpers that transact can be composed by callers. */
   transaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE')
-    try { const r = fn(); this.db.exec('COMMIT'); return r } catch (e) { this.db.exec('ROLLBACK'); throw e }
+    if (this.txDepth > 0) {
+      const sp = `sp_${this.txDepth}`
+      this.db.exec(`SAVEPOINT ${sp}`); this.txDepth++
+      try { const r = fn(); this.db.exec(`RELEASE ${sp}`); return r } catch (e) { this.db.exec(`ROLLBACK TO ${sp}; RELEASE ${sp}`); throw e } finally { this.txDepth-- }
+    }
+    this.db.exec('BEGIN IMMEDIATE'); this.txDepth = 1
+    try { const r = fn(); this.db.exec('COMMIT'); return r } catch (e) { this.db.exec('ROLLBACK'); throw e } finally { this.txDepth = 0 }
   }
+  get inTransaction(): boolean { return this.txDepth > 0 }
 
   // -- kv ----------------------------------------------------------------------
   kvGet<T>(key: string): T | undefined {
@@ -118,10 +120,10 @@ export class CompanaiStore {
   // -- decisions (hash-chained) -------------------------------------------------
   readonly decisions = {
     append: (input: Omit<DecisionRecord, 'id' | 'prev_hash' | 'hash' | 'created_at'>): DecisionRecord => this.transaction(() => {
-      const base = { ...input, id: newId('dec'), created_at: Date.now(), prev_hash: this.decisionHead }
+      // Heads are read inside the transaction, never cached: a rolled-back append must not leave a dangling prev_hash.
+      const base = { ...input, id: newId('dec'), created_at: Date.now(), prev_hash: this.decisionHeadNow() }
       const rec: DecisionRecord = { ...base, hash: computeDecisionHash(base) }
       this.decisionRepo.put(rec)
-      this.decisionHead = rec.hash
       return rec
     }),
     byProposal: (proposalId: string): DecisionRecord[] => this.decisionRepo.list({ proposal_id: proposalId }, { orderBy: 'created_at ASC' }),
@@ -129,7 +131,7 @@ export class CompanaiStore {
     verify: (): { ok: boolean; count: number; error?: string; head: string } => {
       let prev = ''
       let count = 0
-      for (const r of this.decisionRepo.list({}, { orderBy: 'created_at ASC, rowid ASC' })) {
+      for (const r of this.decisionRepo.list({}, { orderBy: 'rowid ASC' })) {
         if (r.prev_hash !== prev) return { ok: false, count, error: `link broken at ${r.id}`, head: prev }
         const { hash, ...rest } = r
         if (computeDecisionHash(rest) !== hash) return { ok: false, count, error: `hash mismatch at ${r.id}`, head: prev }
@@ -140,28 +142,31 @@ export class CompanaiStore {
     },
   }
 
+  private auditHeadNow(): string { return (this.db.prepare('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').get() as { hash: string } | undefined)?.hash ?? '' }
+  private decisionHeadNow(): string { const d = this.db.prepare('SELECT data FROM decisions ORDER BY rowid DESC LIMIT 1').get() as { data: string } | undefined; return d ? (JSON.parse(d.data) as DecisionRecord).hash : '' }
+
   // -- audit chain ---------------------------------------------------------------
   readonly audit = {
-    append: (input: AuditEventInput): AuditEvent => {
+    /** Seq + insert run in one transaction (joining the caller's, if any), so a state change and its event commit together. */
+    append: (input: AuditEventInput): AuditEvent => this.transaction(() => {
       const seqRow = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM audit').get() as { seq: number }
-      const base = { ...input, seq: seqRow.seq, ts: Date.now(), prev_hash: this.auditHead }
+      const base = { ...input, seq: seqRow.seq, ts: Date.now(), prev_hash: this.auditHeadNow() }
       const hash = computeAuditHash(base)
       this.db.prepare('INSERT INTO audit (seq, ts, type, actor, ref_kind, ref_id, session_id, payload, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?,?)')
         .run(base.seq, base.ts, base.type, base.actor, base.ref_kind ?? null, base.ref_id ?? null, base.session_id ?? null, canonicalJson(base.payload), base.prev_hash, hash)
-      this.auditHead = hash
       return { ...base, hash }
-    },
+    }),
     list: (opts: { since_seq?: number; type?: string; ref_id?: string; limit?: number } = {}): AuditEvent[] => {
       const clauses: string[] = []
       const params: (string | number)[] = []
       if (opts.since_seq !== undefined) { clauses.push('seq > ?'); params.push(opts.since_seq) }
       if (opts.type) { clauses.push('type LIKE ?'); params.push(opts.type.replace(/\*/g, '%')) }
       if (opts.ref_id) { clauses.push('ref_id = ?'); params.push(opts.ref_id) }
-      const sql = `SELECT * FROM audit${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY seq ASC LIMIT ${opts.limit ?? 1000}`
+      const sql = `SELECT * FROM audit${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY seq ASC LIMIT ${Math.max(0, Math.floor(Number.isFinite(opts.limit ?? 1000) ? (opts.limit ?? 1000) : 1000))}`
       return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToAudit)
     },
     verify: () => verifyAuditChain((this.db.prepare('SELECT * FROM audit ORDER BY seq ASC').all() as Record<string, unknown>[]).map(rowToAudit)),
-    head: () => this.auditHead,
+    head: () => this.auditHeadNow(),
     count: () => (this.db.prepare('SELECT COUNT(*) AS n FROM audit').get() as { n: number }).n,
   }
 
@@ -169,7 +174,7 @@ export class CompanaiStore {
   readonly knowledge = {
     put: (item: KnowledgeItem, embedding: Float32Array): KnowledgeItem => {
       const parsed = KnowledgeItem.parse(item)
-      this.db.prepare('INSERT INTO knowledge (id, scope, owner, project_id, process_id, kind, created_at, data, embedding, dim) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, embedding=excluded.embedding, dim=excluded.dim, scope=excluded.scope, owner=excluded.owner, project_id=excluded.project_id')
+      this.db.prepare('INSERT INTO knowledge (id, scope, owner, project_id, process_id, kind, created_at, data, embedding, dim) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data, embedding=excluded.embedding, dim=excluded.dim, scope=excluded.scope, owner=excluded.owner, project_id=excluded.project_id, process_id=excluded.process_id, kind=excluded.kind')
         .run(parsed.id, parsed.scope, parsed.owner ?? null, parsed.project_id ?? null, parsed.process_id ?? null, parsed.kind, parsed.created_at, JSON.stringify(parsed), new Uint8Array(embedding.buffer, embedding.byteOffset, embedding.byteLength), embedding.length)
       return parsed
     },
@@ -187,7 +192,7 @@ export class CompanaiStore {
     count: (): number => (this.db.prepare('SELECT COUNT(*) AS n FROM knowledge').get() as { n: number }).n,
     list: (filter: KnowledgeFilter = {}, limit = 200): KnowledgeItem[] => {
       const { sql, params } = knowledgeWhere(filter)
-      return (this.db.prepare(`SELECT data FROM knowledge ${sql} ORDER BY created_at DESC LIMIT ${limit}`).all(...params) as { data: string }[]).map(r => KnowledgeItem.parse(JSON.parse(r.data)))
+      return (this.db.prepare(`SELECT data FROM knowledge ${sql} ORDER BY created_at DESC LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 200))}`).all(...params) as { data: string }[]).map(r => KnowledgeItem.parse(JSON.parse(r.data)))
     },
     /** Cosine search over the filtered subset. Scopes are OR-ed: e.g. instance memory of X + project P + shared pool of role R. */
     search: (query: Float32Array, filter: KnowledgeFilter = {}, topK = 8): KnowledgeHit[] => {
@@ -214,15 +219,18 @@ export class CompanaiStore {
       return parsed
     },
     sum: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}): { cost_usd: number; entries: number; input_tokens: number; output_tokens: number } => {
-      const rows = this.ledger.list(where, 100000)
-      return rows.reduce((acc, e) => ({ cost_usd: acc.cost_usd + (e.kind === 'actual' ? e.cost_usd : 0), entries: acc.entries + 1, input_tokens: acc.input_tokens + e.input_tokens, output_tokens: acc.output_tokens + e.output_tokens }), { cost_usd: 0, entries: 0, input_tokens: 0, output_tokens: 0 })
+      const clauses: string[] = []
+      const params: string[] = []
+      for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
+      const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind = 'actual' THEN cost_usd ELSE 0 END), 0) AS cost_usd, COUNT(*) AS entries, COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens, COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`).get(...params) as { cost_usd: number; entries: number; input_tokens: number; output_tokens: number }
+      return row
     },
     total: (): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual'").get() as { c: number }).c,
     list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}, limit = 1000): LedgerEntry[] => {
       const clauses: string[] = []
       const params: string[] = []
       for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
-      return (this.db.prepare(`SELECT data FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY ts ASC LIMIT ${limit}`).all(...params) as { data: string }[]).map(r => LedgerEntry.parse(JSON.parse(r.data)))
+      return (this.db.prepare(`SELECT data FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY ts ASC LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 1000))}`).all(...params) as { data: string }[]).map(r => LedgerEntry.parse(JSON.parse(r.data)))
     },
   }
 }

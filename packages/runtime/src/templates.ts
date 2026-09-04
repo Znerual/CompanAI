@@ -33,19 +33,20 @@ export class TemplateEngine {
   put(input: { template_id: string; version: string; title: string; kind?: string; purpose?: string; body_md: string; applies_to: Template['applies_to']; scope: 'company' | 'project'; project_id?: string; source: Template['source']; created_by: string; change_summary: string; run_id?: string; source_path?: string }): Template {
     if (input.scope === 'project' && !input.project_id) throw new ProcessError('a project template needs a project_id', 'BAD_REQUEST')
     const scopeKey = input.scope === 'company' ? 'company' : input.project_id!
-    const prev = this.current(input.template_id, input.scope === 'project' ? input.project_id : undefined, true)
-    if (prev && compareSemver(input.version, prev.version) <= 0) throw new ProcessError(`template ${input.template_id} (${scopeKey}) version ${input.version} must be higher than ${prev.version}`, 'BAD_REQUEST')
     const applies = TemplateAppliesTo.parse(input.applies_to)
-    const parent = input.scope === 'project' ? this.current(input.template_id) : undefined
-    const t: Template = {
-      id: templateRecordId(input.template_id, scopeKey, input.version), template_id: input.template_id, scope: input.scope, version: input.version, title: input.title, kind: input.kind ?? parent?.kind ?? 'markdown', purpose: input.purpose ?? parent?.purpose ?? '', body_md: input.body_md, applies_to: applies,
-      current: true, status: 'active', source: input.source, change_summary: input.change_summary, created_by: input.created_by, created_at: Date.now(),
-      content_hash: templateContentHash({ template_id: input.template_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies, kind: input.kind ?? parent?.kind ?? 'markdown' }),
-      ...(input.project_id ? { project_id: input.project_id } : {}), ...(parent ? { parent_id: parent.id } : {}), ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.source_path ? { source_path: input.source_path } : {}),
-    }
-    this.store.transaction(() => {
+    const { t, prev } = this.store.transaction(() => {
+      const prev = this.current(input.template_id, input.scope === 'project' ? input.project_id : undefined, true)
+      if (prev && compareSemver(input.version, prev.version) <= 0) throw new ProcessError(`template ${input.template_id} (${scopeKey}) version ${input.version} must be higher than ${prev.version}`, 'BAD_REQUEST')
+      const parent = input.scope === 'project' ? this.current(input.template_id) : undefined
+      const t: Template = {
+        id: templateRecordId(input.template_id, scopeKey, input.version), template_id: input.template_id, scope: input.scope, version: input.version, title: input.title, kind: input.kind ?? parent?.kind ?? 'markdown', purpose: input.purpose ?? parent?.purpose ?? '', body_md: input.body_md, applies_to: applies,
+        current: true, status: 'active', source: input.source, change_summary: input.change_summary, created_by: input.created_by, created_at: Date.now(),
+        content_hash: templateContentHash({ template_id: input.template_id, version: input.version, title: input.title, body_md: input.body_md, applies_to: applies, kind: input.kind ?? parent?.kind ?? 'markdown' }),
+        ...(input.project_id ? { project_id: input.project_id } : {}), ...(parent ? { parent_id: parent.id } : {}), ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.source_path ? { source_path: input.source_path } : {}),
+      }
       if (prev) this.store.templates.put({ ...prev, current: false })
       this.store.templates.put(t)
+      return { t, prev }
     })
     this.core.record(prev ? 'template/updated' : 'template/created', input.created_by, { template_id: t.template_id, scope: t.scope, project_id: t.project_id ?? null, version: t.version, previous_version: prev?.version ?? null, title: t.title, applies_to: t.applies_to, parent_id: t.parent_id ?? null, change_summary: t.change_summary, content_hash: t.content_hash, run_id: input.run_id ?? null }, { kind: 'template', id: t.template_id })
     return t

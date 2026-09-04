@@ -181,7 +181,8 @@ export class Collaboration {
   markRead(actor: string, messages: Message[], via: 'prompt' | 'tool', context: Record<string, unknown> = {}): void {
     const fresh = messages.filter(m => !m.read_by.includes(actor))
     if (!fresh.length) return
-    for (const m of fresh) this.store.messages.put({ ...m, read_by: [...m.read_by, actor] })
+    // Re-read each row: the caller's copy may be minutes old (a reply job holds it across an agent run).
+    for (const m of fresh) this.store.messages.update(m.id, cur => cur.read_by.includes(actor) ? cur : { ...cur, read_by: [...cur.read_by, actor] })
     this.core.record('message/delivered', actor, { message_ids: fresh.map(m => m.id), via, ...context }, { kind: 'project', id: fresh[0]!.project_id })
   }
 

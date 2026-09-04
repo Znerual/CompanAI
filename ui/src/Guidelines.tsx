@@ -86,8 +86,8 @@ export function TemplateLibrary({ tick, projectId }: { tick: number; projectId?:
   </div>
 }
 
-export function TemplateView({ id, projectId, tick }: { id: string; projectId?: string; tick: number }) {
-  const q = useAsync(() => call<Any>('templates.get', { id, ...(projectId ? { project_id: projectId, strict: '1' } : {}) }), [id, projectId, tick])
+export function TemplateView({ id, projectId, version, tick }: { id: string; projectId?: string; version?: string; tick: number }) {
+  const q = useAsync(() => call<Any>('templates.get', { id, ...(projectId ? { project_id: projectId, strict: '1' } : {}), ...(version ? { version } : {}) }), [id, projectId, version, tick])
   const [diffFrom, setDiffFrom] = useState<string | null>(null)
   const diff = useAsync(() => diffFrom && q.data ? call<Any>('templates.diff', { from: diffFrom, to: q.data.id }) : Promise.resolve(null), [diffFrom, q.data?.id])
   const [editing, setEditing] = useState(false)
