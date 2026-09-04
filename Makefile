@@ -21,7 +21,7 @@ export DSH_HOME
 start: setup check-env
 	@mkdir -p $(DSH_HOME); : > $(LOG)
 	@echo ">> dsh web on http://127.0.0.1:$(PORT)  — CompanAI console at /companai/  (log: $(LOG))"
-	@if [ "$(OPEN)" != "0" ]; then ( for i in $$(seq 1 180); do t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) 2>/dev/null | head -1); [ -n "$$t" ] && { u="http://127.0.0.1:$(PORT)/companai/?$$t"; echo ">> opening $$u"; $(BROWSER) "$$u" >/dev/null 2>&1 || echo ">> open $$u in your browser"; break; }; sleep 1; done ) & fi
+	@if [ "$(OPEN)" != "0" ]; then ( for i in $$(seq 1 300); do t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) 2>/dev/null | head -1); if [ -n "$$t" ]; then u="http://127.0.0.1:$(PORT)/companai/?$$t"; c=$$(curl -s -o /dev/null -w '%{http_code}' "$$u"); if [ "$$c" = "303" ]; then echo ">> opening $$u"; $(BROWSER) "$$u" >/dev/null 2>&1 || echo ">> open $$u in your browser"; break; fi; fi; sleep 0.5; done ) & fi
 	@bash scripts/dsh.sh -- --port $(PORT) --no-open 2>&1 | tee $(LOG)
 
 ## start-bg: run detached; `make logs` to follow, `make stop` to stop
@@ -29,7 +29,7 @@ start-bg: setup check-env stop
 	@mkdir -p $(DSH_HOME)
 	@nohup setsid bash scripts/dsh.sh -- --no-open --port $(PORT) > $(LOG) 2>&1 < /dev/null & echo $$! > $(PIDFILE)
 	@for i in $$(seq 1 120); do grep -aq "dsh web: http" $(LOG) 2>/dev/null && break; grep -aqiE "plugin tree failed|host preparation failed|ELIFECYCLE" $(LOG) 2>/dev/null && { echo "BOOT FAILED:"; grep -av '^\s*at ' $(LOG) | tail -30; exit 1; }; sleep 1; done
-	@t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) | head -1); u="http://127.0.0.1:$(PORT)/companai/?$$t"; echo ">> console: $$u"; if [ "$(OPEN)" = "1" ] && [ -z "$$NO_OPEN" ]; then $(BROWSER) "$$u" >/dev/null 2>&1 || true; fi
+	@t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) | head -1); u="http://127.0.0.1:$(PORT)/companai/?$$t"; for i in $$(seq 1 120); do [ "$$(curl -s -o /dev/null -w '%{http_code}' "$$u")" = "303" ] && break; sleep 0.5; done; echo ">> console: $$u"; if [ "$(OPEN)" = "1" ] && [ -z "$$NO_OPEN" ]; then $(BROWSER) "$$u" >/dev/null 2>&1 || true; fi
 
 stop:
 	@if [ -f $(PIDFILE) ]; then kill $$(cat $(PIDFILE)) 2>/dev/null && echo ">> stopped" || true; rm -f $(PIDFILE); fi
