@@ -18,6 +18,18 @@ export function go(path: string, query: Record<string, string | undefined> = {})
   location.hash = `#/${path}${qs ? `?${qs}` : ''}`
 }
 
+const TABS = [
+  { id: 'home', label: 'Home' }, { id: 'projects', label: 'Projects' }, { id: 'processes', label: 'Processes' }, { id: 'people', label: 'People' },
+  { id: 'meetings', label: 'Meetings' }, { id: 'communication', label: 'Communication' }, { id: 'guidelines', label: 'Guidelines' }, { id: 'templates', label: 'Templates' }, { id: 'audit', label: 'Audit' },
+]
+/** Routes that open the full-window view (tab roots and the pages that belong to exactly one tab). */
+const TAB_OF: Record<string, string> = {
+  projects: 'projects', processes: 'processes', process: 'processes', people: 'people', persona: 'people', role: 'people',
+  meetings: 'meetings', meeting: 'meetings', communication: 'communication', guidelines: 'guidelines', guideline: 'guidelines',
+  templates: 'templates', template: 'templates', audit: 'audit',
+}
+const FULL_ROOTS = new Set(Object.keys(TAB_OF))
+
 export function App() {
   const [route, setRoute] = useState(parseHash())
   const [connected, setConnected] = useState(false)
@@ -30,17 +42,19 @@ export function App() {
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
   const layout = useLayout()
   const top = route.path[0] ?? ''
+  // Home is the two-pane console (inbox, work, calendar). A tab opens its area in the full window; a detail page
+  // (project, run, proposal, artefact) keeps the mode it was opened from, so the inbox drill-down stays at home and a
+  // project opened from the Projects tab stays full-window.
+  const full = useRef(false)
+  if (top === '') full.current = false
+  else if (FULL_ROOTS.has(top)) full.current = true
+  const tab = TAB_OF[top] ?? (full.current ? 'projects' : 'home')
   const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
     <div className="shell">
       <header className="topbar">
         <span className="brand">CompanAI</span>
-        <a href="#/" className={top === '' || top === 'projects' || top === 'project' || top === 'run' || top === 'proposal' ? 'active' : ''}>Projects</a>
-        <a href="#/processes" className={top === 'processes' || top === 'process' ? 'active' : ''}>Processes</a>
-        <a href="#/people" className={top === 'people' || top === 'persona' ? 'active' : ''}>People</a>
-        <a href="#/meetings" className={top === 'meetings' || top === 'meeting' ? 'active' : ''}>Meetings</a>
-        <a href="#/communication" className={top === 'communication' ? 'active' : ''}>Communication</a>
-        <a href="#/audit" className={top === 'audit' ? 'active' : ''}>Audit</a>
+        {TABS.map(t => <a key={t.id} href={`#/${t.id === 'home' ? '' : t.id}`} className={tab === t.id ? 'active' : ''}>{t.label}</a>)}
         <div className="right">
           <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
           {state ? <span>spent ${Number(state.spent_usd ?? 0).toFixed(2)}</span> : null}
@@ -48,8 +62,8 @@ export function App() {
           <a href="/">Harness chat</a>
         </div>
       </header>
-      {top === 'meeting' || top === 'communication' ? <div className="focus"><div className="ops focusops">
-        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Back to the console</a>}</div>
+      {full.current ? <div className="focus"><div className="ops focusops">
+        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
         <Ops route={route} tick={tick} onEvent={onEvent} />
       </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
         {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show inbox and projects"><span>Inbox · Projects</span></div>

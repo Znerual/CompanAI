@@ -30,7 +30,9 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />
   if (top === 'artefact' && id) return <ArtefactView id={id} tick={tick} />
-  if (top === 'guidelines') return <GuidelinesView hash={id} tick={tick} />
+  if (top === 'guidelines' && id) return <GuidelinesView hash={id} tick={tick} />
+  if (top === 'guidelines') return <GuidelineLibrary tick={tick} />
+  if (top === 'templates') return <TemplateLibrary tick={tick} />
   if (top === 'guideline' && id) return <GuidelineView id={id} tick={tick} />
   if (top === 'template' && id) return <TemplateView id={id} tick={tick} {...(route.query.project ? { projectId: route.query.project } : {})} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
@@ -434,8 +436,6 @@ function ProcessLibrary({ tick }: { tick: number }) {
     <div className="filter"><input placeholder="Filter processes" value={filter} onChange={e => setFilter(e.target.value)} /></div>
     {renderFolder(tree, 0)}
     {list.length === 0 ? <div className="empty">No process definitions match.</div> : null}
-    <GuidelineLibrary tick={tick} />
-    <TemplateLibrary tick={tick} />
   </div>
 }
 function label(s: string): string { return s.replace(/[-_]/g, ' ').replace(/^\w/, c => c.toUpperCase()) }
