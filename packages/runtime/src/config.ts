@@ -10,6 +10,7 @@ export interface Config {
   /** Repo-level definition folders. */
   processesDir: string
   guidelinesDir: string
+  templatesDir: string
   specialistsDir: string
   pricingPath: string
   /** Built React UI (served at /companai/). */
@@ -31,6 +32,8 @@ export interface Config {
   autonomy: boolean
   /** How often a blocked gate may send a stage back for rework before the run stops for the human. */
   maxReworks: number
+  /** The secretary joins every project-process jury to check templates and guidelines. */
+  secretaryReviews: boolean
   agents: { maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number }
   /** Seconds between SLA scans. */
   slaTickSeconds: number
@@ -47,6 +50,7 @@ export const Config: z<Config> = z.object({
   dataDir: z.string().required(),
   processesDir: z.string().default('processes'),
   guidelinesDir: z.string().default('guidelines'),
+  templatesDir: z.string().default(''),
   specialistsDir: z.string().default('specialists_configs'),
   pricingPath: z.string().default('pricing.yaml'),
   uiDist: z.string().default('ui/dist'),
@@ -68,6 +72,7 @@ export const Config: z<Config> = z.object({
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(180_000) }).default({} as never),
   autonomy: z.boolean().default(true),
   maxReworks: z.number().default(3),
+  secretaryReviews: z.boolean().default(true),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192) }).default({} as never),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),

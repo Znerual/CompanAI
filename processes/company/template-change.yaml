@@ -1,0 +1,33 @@
+id: template-change
+version: 1.0.0
+display_name: Create, update or retire a company template
+kind: company
+auto_execute: true
+guidelines: [template-deviation]
+mission: Keep the company's templates consistent, short and current; upper management gates every change.
+description: >
+  Started by the secretary, any persona or the human with a rationale (and, for updates, the template id). The
+  secretary drafts the full new version with companai_propose_template (or a retirement); the jury of management and
+  the chairman gates it; approval makes the version current company-wide.
+stages:
+  - id: draft
+    display_name: Draft the template version
+    owner: secretary
+    metadata:
+      description: Turn the request into a complete template with placeholders, scope and change summary.
+      expected_artefacts: [template draft]
+      checklist:
+        - sections are the minimum the next reader needs; one line of guidance per section
+        - version bumped; change summary says what changed and why
+    steps:
+      - id: draft
+        name: Draft
+        description: >
+          Read the request in the brief and, for an update, the current template (companai_read_template). Submit the
+          complete new version with companai_propose_template; publish a memo with the draft and the rationale.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      reviewers: [management, chairman]
+      decided_by: jury
+    on_approve: apply_template

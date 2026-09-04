@@ -164,9 +164,11 @@ export function synthesizeVotes(votes: JuryVote[], notes = ''): JurySynthesis {
   const tallies = { approve: 0, block: 0, reject: 0, needs_discussion: 0, abstain: 0 }
   for (const v of votes) tallies[v.vote]++
   const voting = votes.length - tallies.abstain
+  // The secretary (form) does not count towards the abort majority.
+  const substantive = votes.filter(v => v.role !== 'secretary' && v.vote !== 'abstain')
   let recommendation: JurySynthesis['recommendation'] = 'needs_discussion'
-  // A rejecting majority aborts; a single reject or any block sends the stage back for rework; a clear majority of approvals passes.
-  if (voting > 0 && tallies.reject > voting / 2) recommendation = 'reject'
+  // A rejecting majority (of substantive jurors) aborts; a single reject or any block sends the stage back for rework; a clear majority of approvals passes.
+  if (substantive.length > 0 && substantive.filter(v => v.vote === 'reject').length > substantive.length / 2) recommendation = 'reject'
   else if (voting > 0 && (tallies.block > 0 || tallies.reject > 0)) recommendation = 'block'
   else if (voting > 0 && tallies.approve > voting / 2) recommendation = 'approve'
   let budget_veto = false

@@ -54,6 +54,10 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   engine.registerEffect('retire_guideline', core.guidelines.retireGuidelineEffect)
   engine.registerEffect('commit_workspace', core.workspace.commitEffect)
   engine.registerEffect('escalate_questions', engine.escalateQuestionsEffect)
+  core.templates.engine = engine
+  engine.registerEffect('apply_template', core.templates.applyTemplateEffect)
+  const seededTemplates = core.templates.loadDir(core.paths.templatesDir)
+  if (seededTemplates.loaded.length) ctx.logger.info('companai: templates loaded %s', seededTemplates.loaded.join(', '))
   // Seed/upgrade guidelines from the repo folder, then rebuild role prompts with the versioned set.
   const seeded = core.guidelines.loadDir(core.paths.guidelinesDir)
   core.specialists.reload()

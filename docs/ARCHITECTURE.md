@@ -166,6 +166,14 @@ requirement kinds `workspace`, `git` and `file` check it at gates; step agents g
 persona workspace as cwd and a tool guard that holds writes outside the folder for management's approval. See
 `GUIDELINES.md` and `WORKSPACE.md`.
 
+## 13b. Templates and the secretary (`templates.ts`)
+
+Company templates (seeded from `templates/*.md`) and project adaptations, resolved per project; changed through the
+`template-change` (management + chairman jury) and `project-template-change` (project management jury) processes by
+the secretary — a company-wide persona (`scope: company` in the role file, like chairman and psychiatrist) that also
+joins every project-process jury as the consistency check. Step prompts list the applicable templates; artefacts tag
+the template they follow. See `TEMPLATES.md`.
+
 ## 14. Testing
 
 `pnpm test` — `packages/domain/tests` (DSL, policy, jury, hashing, embeddings), `packages/store/tests` (repos,

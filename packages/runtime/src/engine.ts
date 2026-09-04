@@ -46,7 +46,7 @@ export class ProcessEngine {
     const errors: { file: string; error: string }[] = []
     if (!existsSync(dir)) return { loaded, errors }
     const files: string[] = []
-    const walk = (d: string) => { for (const f of readdirSync(d).sort()) { const path = join(d, f); if (statSync(path).isDirectory()) walk(path); else if (/\.ya?ml$/.test(f) && !f.startsWith('template')) files.push(path) } }
+    const walk = (d: string) => { for (const f of readdirSync(d).sort()) { const path = join(d, f); if (statSync(path).isDirectory()) walk(path); else if (/\.ya?ml$/.test(f) && f !== 'template.yaml' && !f.startsWith('_template')) files.push(path) } }
     walk(dir)
     for (const path of files) {
       const f = relative(dir, path)
@@ -281,6 +281,7 @@ export class ProcessEngine {
       { title: 'Current stage (management card)', text: renderManagementCard(stage) },
       ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
       ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
+      ...(this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) ? [{ title: 'Templates', text: this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) }] : []),
       ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\`. Your cwd is your personal workspace (or the root before it exists). Working files, data, code and results live there per the project-folder-structure guideline; writes outside the project folder are held for management.` }] : []),
     ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
     const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
@@ -334,12 +335,14 @@ export class ProcessEngine {
       : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
       : proc.id === 'process-change' ? memory.processChangeTools(run, actor)
       : proc.id === 'guideline-change' || proc.id === 'guideline-retire' ? this.core.guidelines.tools(run, actor)
-      : proc.id === 'human-question' ? this.triageTools(run, actor) : []
+      : proc.id === 'human-question' ? this.triageTools(run, actor)
+      : proc.id === 'template-change' || proc.id === 'project-template-change' ? this.core.templates.tools(run, actor) : []
     const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
     return [
       ...companyTools,
       ...workspaceTools,
       this.core.guidelines.readTool(),
+      ...this.core.templates.readTools(projectId),
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
@@ -348,10 +351,14 @@ export class ProcessEngine {
           title: { type: 'string', required: true, description: 'Short human title, e.g. "Problem canvas".' },
           content: { type: 'string', required: true, description: 'Full content. Markdown for reports; a markdown table for kind=table; mermaid source for kind=mermaid.' },
           lineage: { type: 'array', items: { type: 'string' }, description: 'Ids of artefacts this one builds on.' },
+          template_id: { type: 'string', description: 'The template this artefact follows (from the Templates section), or "none" with a reason in the content.' },
+          deviation: { type: 'string', description: 'If you deviated from the template: what and why (one line).' },
         },
         output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, hash: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published artefact ${v.artefact_id} (hash ${v.hash}).` }] },
         async execute(args, exec) {
-          const art = core.publishArtefact({ process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
+          const tpl = args.template_id && args.template_id !== 'none' ? core.templates.current(args.template_id, run.project_id) : undefined
+          const tags = [...(tpl ? [`template:${tpl.template_id}@${tpl.version}${tpl.scope === 'project' ? `@${tpl.project_id}` : ''}`] : args.template_id === 'none' ? ['template:none'] : []), ...(args.deviation ? [`deviation:${String(args.deviation).slice(0, 200)}`] : [])]
+          const art = core.publishArtefact({ tags, process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           published.push(art.id)
           return { artefact_id: art.id, hash: art.content_hash }
         },
@@ -637,7 +644,7 @@ export class ProcessEngine {
       const payload = {
         process_id: proc.id, process_version: proc.version, project_id: run.project_id, stage_id: stage.id, stage_display: stage.display_name, run_id: run.id,
         management_card: renderManagementCard(stage), process_overview: renderProcessOverview(proc), artefact_pack: renderArtefactPack(stage.id, stageArtefacts),
-        artefact_ids: stageArtefacts.map(a => a.id), artefacts: stageArtefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, hash: a.content_hash, created_by: a.created_by, session_id: a.agent_session_id })),
+        artefact_ids: stageArtefacts.map(a => a.id), artefacts: stageArtefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, hash: a.content_hash, created_by: a.created_by, session_id: a.agent_session_id, tags: a.tags })),
         requirements: evaluated, advisory_missing: evaluated.filter(e => !e.blocking && !e.satisfied).map(e => e.id),
         step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd })),
         open_questions: normalizeQuestions(run.run_context.open_questions).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: normalizeQuestions(run.run_context.open_questions).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},

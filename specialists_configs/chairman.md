@@ -1,6 +1,7 @@
 ---
 display_name: Chairman (CEO)
 tools: [read]
+scope: company
 ---
 # Chairman (CEO)
 

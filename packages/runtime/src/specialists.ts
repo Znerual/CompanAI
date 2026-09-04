@@ -43,6 +43,7 @@ function parseRoleFile(role: string, text: string): RoleSpec {
     tools,
     ...(typeof meta.provider === 'string' ? { provider: meta.provider } : {}),
     ...(typeof meta.model === 'string' ? { model: meta.model } : {}),
+    scope: meta.scope === 'company' ? 'company' : 'project',
   }
 }
 
@@ -87,7 +88,7 @@ export class Specialists {
       }
     }
     for (const role of Object.keys(DEFAULT_ROLE_TOOLS)) {
-      if (!this.roles.has(role)) this.roles.set(role, { role, display_name: DISPLAY_NAMES[role] ?? role, persona_md: `You are the ${DISPLAY_NAMES[role] ?? role}. Be rigorous, auditable and concise.`, tools: DEFAULT_ROLE_TOOLS[role] ?? [] })
+      if (!this.roles.has(role)) this.roles.set(role, { role, display_name: DISPLAY_NAMES[role] ?? role, persona_md: `You are the ${DISPLAY_NAMES[role] ?? role}. Be rigorous, auditable and concise.`, tools: DEFAULT_ROLE_TOOLS[role] ?? [], scope: 'project' })
     }
     if (this.guidelineSource) {
       this.guidelines = this.guidelineSource.render(this.guidelineSource.active())
@@ -182,6 +183,14 @@ export class Specialists {
       return { actor: inst.id, role: this.role(inst.role), instance: inst }
     }
     const role = this.role(parsed.role)
+    // Company-wide roles live once, in the pseudo project `company`, whatever project asks for them.
+    const home = role.scope === 'company' ? 'company' : projectId
+    if (home === 'company') this.ensureProject('company')
+    if (home) {
+      const inst = this.listInstances({ project_id: home, role: role.role })[0]
+        ?? this.createInstance({ role: role.role, project_id: home, character_id: 'default', display_name: role.display_name, created_by: 'system' })
+      return { actor: inst.id, role, instance: inst }
+    }
     if (projectId) {
       const inst = this.listInstances({ project_id: projectId, role: role.role })[0]
         ?? this.createInstance({ role: role.role, project_id: projectId, character_id: 'default', display_name: role.display_name, created_by: 'system' })

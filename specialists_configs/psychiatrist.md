@@ -1,6 +1,7 @@
 ---
 display_name: Psychiatrist (Memory & Reflection)
 tools: [read]
+scope: company
 ---
 # Psychiatrist (Memory & Reflection)
 

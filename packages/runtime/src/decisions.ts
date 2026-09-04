@@ -3,7 +3,7 @@
  * short interactive Q&A at the gate, and SLA escalation. Every outcome is a hash-chained DecisionRecord.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
   DEFAULT_POLICY, JURY_VOTE_JSON_SCHEMA, JuryVote, deltaDiff, evaluatePolicy, isAuthorizedDecider, newId, proposalPromptHash, synthesizeVotes, violatesAuthorReviewer,
   type DecisionOutcome, type DecisionRecord, type Process, type ProcessRun, type Proposal, type RiskLevel, type Stage,
@@ -103,12 +103,24 @@ export class DecisionChain {
     const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate))
     const summary = votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 160)}`).join(' | ')
     if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
-    const voting = votes.filter(v => v.vote !== 'abstain').length
+    // The secretary judges form; substance (and the abort decision) belongs to the other jurors.
+    const substantive = votes.filter(v => v.role !== 'secretary' && v.vote !== 'abstain')
     if (votes.length && votes.every(v => v.vote === 'approve')) return this.decide(proposalId, 'approved', decider, `jury unanimous: ${summary}`)
-    if (voting && votes.filter(v => v.vote === 'reject').length > voting / 2) return this.decide(proposalId, 'rejected', decider, `jury rejected — the process cannot continue: ${summary}`)
+    if (substantive.length && substantive.filter(v => v.vote === 'reject').length > substantive.length / 2) return this.decide(proposalId, 'rejected', decider, `jury rejected — the process cannot continue: ${summary}`)
     if (votes.some(v => v.vote === 'block' || v.vote === 'reject')) return this.decide(proposalId, 'blocked', decider, `jury blocked — rework required: ${summary}`)
     this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'jury not unanimous; waits for the human', votes: summary }, { kind: 'proposal', id: p.id })
     return undefined
+  }
+
+  private artefactReadTool(): ToolDefinition[] {
+    const core = this.core
+    return [defineTool({
+      name: 'companai_read_artefact',
+      description: 'Read an artefact by id in full.',
+      parameters: { artefact_id: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}] by ${a.created_by} · tags ${a.tags.join(', ') || '-'}\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
+    })]
   }
 
   // -- jury -----------------------------------------------------------------------------------
@@ -118,20 +130,27 @@ export class DecisionChain {
     if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is ${p.status}`, 'ALREADY_DECIDED')
     const run = this.engine.run(p.run_id)
     const gate = p.payload.gate as Stage['gate']
-    const roster = actors?.length ? actors : gate.jury.length ? gate.jury : ['budget', 'scientific', 'engineering', 'business']
+    const proc = this.store.processes.get(run.process_id, run.process_version)
+    const base = actors?.length ? actors : gate.jury.length ? gate.jury : ['budget', 'scientific', 'engineering', 'business']
+    // The secretary checks every project-process gate for template and guideline consistency (justified deviations pass).
+    const roster = this.core.config.secretaryReviews && proc?.kind === 'project' && !base.some(r => r === 'secretary' || r.startsWith('secretary:')) ? [...base, 'secretary'] : base
     this.core.record('jury/started', requestedBy, { proposal_id: p.id, actors: roster }, { kind: 'proposal', id: p.id })
     const votes = await mapLimit(roster, this.core.config.agents.maxParallel, async ref => {
       const actor = this.core.specialists.resolveActor(ref, run.project_id)
       const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${p.payload.stage_display} ${p.payload.management_card}`.slice(0, 2000))) : ''
+      const templateNote = actor.role.role === 'secretary' ? `\n\nYou are the consistency check: compare each artefact with the template it names (tag template:…; read templates with companai_read_template) and with the guidelines that apply. A stated, sensible deviation is fine — approve and note it. Block only for unjustified inconsistency that costs the reader, naming the section or rule. Never reject on form.` : ''
       const persona = this.core.specialists.prompt(actor, [
-        { title: 'Your task', text: 'You sit on the jury of a stage gate. Read the management card and the artefact pack, then vote. Vote `needs_discussion` when evidence is missing and name exactly what artefact would fix it. Vote `reject` only for a fundamental flaw.' },
+        { title: 'Your task', text: 'You sit on the jury of a stage gate. Read the management card and the artefact pack, then vote. Vote `needs_discussion` when evidence is missing and name exactly what artefact would fix it. Vote `reject` only for a fundamental flaw.' + templateNote },
         ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
-      ])
+        ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
+      ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(actor.role.role === 'secretary' ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
-      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
-      const parsed = JuryVote.safeParse({ ...(result.structured as object ?? {}), role: actor.role.role, instance_id: actor.actor, agent_session_id: result.sessionId, cost_usd: cost })
+      const raw = (result.structured as { vote?: string } | undefined) ?? {}
+      if (actor.role.role === 'secretary' && raw.vote === 'reject') raw.vote = 'block'
+      const parsed = JuryVote.safeParse({ ...(raw as object), role: actor.role.role, instance_id: actor.actor, agent_session_id: result.sessionId, cost_usd: cost })
       const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], agent_session_id: result.sessionId, cost_usd: cost }
       this.core.record('jury/vote', actor.actor, { proposal_id: p.id, vote: vote.vote, rationale: vote.rationale, missing: vote.missing, cost_usd: cost, ms: Date.now() - started }, { kind: 'proposal', id: p.id }, result.sessionId)
       return vote

@@ -1,0 +1,32 @@
+id: project-template-change
+version: 1.0.0
+display_name: Adapt a template for a project
+kind: company
+auto_execute: true
+guidelines: [template-deviation]
+mission: Let a project adapt company templates to its needs without touching the company's version.
+description: >
+  Started with the project, the company template id and the reason. The secretary drafts the project adaptation
+  (inherits the company template, changes only what the project needs) with companai_propose_template; the project's
+  management gates it as a jury; approval makes the adaptation the template for that project.
+stages:
+  - id: adapt
+    display_name: Draft the project adaptation
+    owner: secretary
+    metadata:
+      description: Adapt the company template for this project; keep the inheritance visible.
+      expected_artefacts: [adaptation memo]
+      checklist:
+        - every change to the company template is listed with its reason
+    steps:
+      - id: adapt
+        name: Adapt
+        description: >
+          Read the company template (companai_read_template) and the project's charter. Submit the project adaptation
+          with companai_propose_template (scope project); publish a memo listing the differences and why.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      reviewers: [management]
+      decided_by: jury
+    on_approve: apply_template

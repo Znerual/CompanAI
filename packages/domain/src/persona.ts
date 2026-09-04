@@ -24,6 +24,8 @@ export const RoleSpec = z.object({
   /** Preferred model route for this role, else the runtime default. */
   provider: z.string().optional(),
   model: z.string().optional(),
+  /** `company`: one persistent persona across all projects (chairman, secretary, psychiatrist); `project` (default): one per project. */
+  scope: z.enum(['project', 'company']).default('project'),
 })
 export type RoleSpec = z.infer<typeof RoleSpec>
 

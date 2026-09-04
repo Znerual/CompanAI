@@ -22,6 +22,7 @@ import { MemoryEngine } from './memory.ts'
 import { GuidelineEngine } from './guidelines.ts'
 import { Workspace } from './workspace.ts'
 import { Scheduler } from './scheduler.ts'
+import { TemplateEngine } from './templates.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
@@ -31,7 +32,7 @@ export interface Attribution {
   run_id?: string; stage_id?: string; stage_run_id?: string; step_run_id?: string; meeting_id?: string; proposal_id?: string; actor?: string
 }
 
-export interface ResolvedPaths { projectsDir: string; rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
+export interface ResolvedPaths { templatesDir: string; projectsDir: string; rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
 
 export class BudgetExceededError extends Error {
   constructor(message: string, readonly details: Record<string, unknown>) { super(message); this.name = 'BudgetExceededError' }
@@ -51,6 +52,7 @@ export class Companai extends Service {
   readonly guidelines: GuidelineEngine
   readonly workspace: Workspace
   readonly scheduler: Scheduler
+  readonly templates: TemplateEngine
   pricing: PricingTable
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
@@ -66,6 +68,7 @@ export class Companai extends Service {
       processesDir: abs(config.processesDir), guidelinesDir: abs(config.guidelinesDir), specialistsDir: abs(config.specialistsDir),
       pricingPath: abs(config.pricingPath), uiDist: abs(config.uiDist), workspaceDir: config.workspaceDir ? abs(config.workspaceDir) : join(dataDir, 'workspace'),
       projectsDir: config.projectsDir ? abs(config.projectsDir) : join(dataDir, 'projects'),
+      templatesDir: config.templatesDir ? abs(config.templatesDir) : join(abs(config.guidelinesDir), '..', 'templates'),
     }
     mkdirSync(this.paths.projectsDir, { recursive: true })
     mkdirSync(this.paths.artefactsDir, { recursive: true })
@@ -83,6 +86,7 @@ export class Companai extends Service {
     this.guidelines = new GuidelineEngine(ctx, this)
     this.workspace = new Workspace(ctx, this)
     this.scheduler = new Scheduler(ctx, this)
+    this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir })
     for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)

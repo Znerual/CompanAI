@@ -62,3 +62,40 @@ export function WorkspacePanel({ projectId, tick }: { projectId: string; tick: n
     </div>
   </details>
 }
+
+
+/** Templates: company-wide set with project adaptations; the secretary owns them. */
+export function TemplateLibrary({ tick, projectId }: { tick: number; projectId?: string }) {
+  const q = useAsync(() => call<Any[]>('templates.list', projectId ? { project_id: projectId } : {}), [tick, projectId])
+  const act = useAction()
+  const [draft, setDraft] = useState<{ id: string; change: string } | null>(null)
+  const list = (q.data ?? []).filter(t => t.current && t.status === 'active')
+  const scope = (t: Any) => [t.scope === 'project' ? `adapted for ${t.project_id}` : 'company', t.kind, t.applies_to.processes.length ? `processes: ${t.applies_to.processes.join(', ')}` : null, t.applies_to.stages.length ? `stages: ${t.applies_to.stages.join(', ')}` : null, t.applies_to.artefact_kinds.length ? `for ${t.applies_to.artefact_kinds.join('/')}` : null].filter(Boolean).join(' · ')
+  const body = <>
+    {draft ? <div className="form" style={{ marginBottom: 10 }}><input placeholder={projectId ? 'Company template id to adapt for this project' : 'Template id to update (empty = new template)'} value={draft.id} onChange={e => setDraft({ ...draft, id: e.target.value })} /><textarea rows={3} placeholder="What the template should contain, and why" value={draft.change} onChange={e => setDraft({ ...draft, change: e.target.value })} /><div className="row"><button className="primary" disabled={act.busy || !draft.change.trim() || (Boolean(projectId) && !draft.id)} onClick={() => act.run(() => call('templates.request_change', { ...(draft.id ? { template_id: draft.id } : {}), ...(projectId ? { project_id: projectId } : {}), rationale: draft.change.split('\n')[0], change: draft.change }), () => setDraft(null))}>{projectId ? 'Start the project adaptation (management gates)' : 'Start the template change (management + chairman gate)'}</button></div>{act.error ? <div className="error">{act.error}</div> : null}</div> : null}
+    <div className="rows">{list.map(t => <div key={t.id} className="rowitem" onClick={() => go(`template/${t.template_id}${t.scope === 'project' ? `?project=${t.project_id}` : ''}`)}><div><div className="t">{t.title} <span className="faint">{t.template_id} v{t.version}</span></div><div className="d">{scope(t)}{t.purpose ? ` — ${t.purpose}` : ''}</div></div><div className="small muted">{fmtDate(t.created_at)}</div></div>)}</div>
+  </>
+  if (projectId) return <details className="disclosure"><summary>Templates <span className="faint">{list.filter(t => t.scope === 'project').length} adapted · {list.filter(t => t.scope === 'company').length} inherited</span></summary><div><div className="row small" style={{ marginBottom: 6 }}><span className="muted">Company templates apply here unless the project adapted them. The secretary drafts adaptations; this project's management gates them.</span><button className="quiet" onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Adapt a template</button></div>{body}</div></details>
+  return <div style={{ marginTop: 22 }}>
+    <div className="row between"><h2>Templates</h2><button onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Propose a template</button></div>
+    <p className="small muted">What deliverables look like. Company templates are seeded from <code>templates/*.md</code> and changed by the secretary through template-change (management + chairman jury); projects adapt them through project-template-change (their management). Agents see the templates for their step and record which one an artefact follows; the secretary checks consistency at every project gate, allowing justified deviations.</p>
+    {body}
+  </div>
+}
+
+export function TemplateView({ id, projectId, tick }: { id: string; projectId?: string; tick: number }) {
+  const q = useAsync(() => call<Any>('templates.get', { id, ...(projectId ? { project_id: projectId, strict: '1' } : {}) }), [id, projectId, tick])
+  const [diffFrom, setDiffFrom] = useState<string | null>(null)
+  const diff = useAsync(() => diffFrom && q.data ? call<Any>('templates.diff', { from: diffFrom, to: q.data.id }) : Promise.resolve(null), [diffFrom, q.data?.id])
+  if (q.error) return <div className="error">{q.error}</div>
+  const t = q.data
+  if (!t) return <div className="muted">Loading…</div>
+  const scopeKey = t.scope === 'project' ? t.project_id : 'company'
+  return <div>
+    <div className="crumbs"><span><a href="#/processes">Processes</a></span><span>Templates</span><span>{t.template_id}</span>{t.scope === 'project' ? <span>{t.project_id}</span> : null}</div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{t.title}</div><div className="meta">{t.template_id} · v{t.version} · {t.scope === 'project' ? <>adapted for <a href={`#/project/${t.project_id}`}>{t.project_id}</a></> : 'company'} · {t.kind} · <State v={t.status} /> · {t.source} · {fmtTime(t.created_at)} by {t.created_by}{t.run_id ? <> · <a href={`#/run/${t.run_id}`}>run</a></> : null}</div></div></div>
+    <p className="small muted">{t.purpose}{t.company ? <> · inherits from the company version v{t.company.version} (<a onClick={() => setDiffFrom(diffFrom ? null : t.company.id)}>{diffFrom ? 'hide' : 'show'} differences</a>)</> : null}{t.adaptations?.length ? <> · adapted by {t.adaptations.map((a: Any) => <a key={a.project_id} href={`#/template/${t.template_id}?project=${a.project_id}`} style={{ marginLeft: 6 }}>{a.project_id} v{a.version}</a>)}</> : null}{t.change_summary ? ` — ${t.change_summary}` : ''}</p>
+    <div className="row small" style={{ marginBottom: 8 }}>Versions: {t.versions.map((v: Any) => <a key={v.version} className={v.version === t.version ? 'sel' : ''} href={`#/template/${t.template_id}?${t.scope === 'project' ? `project=${t.project_id}&` : ''}version=${v.version}`} title={`${v.change_summary} · ${fmtDate(v.created_at)}`}>v{v.version}{v.current ? ' (current)' : ''}</a>)}{t.versions.length > 1 ? <span className="muted">· compare with {t.versions.filter((v: Any) => v.version !== t.version).map((v: Any) => <a key={v.version} onClick={() => setDiffFrom(diffFrom === `${t.template_id}@${scopeKey}@${v.version}` ? null : `${t.template_id}@${scopeKey}@${v.version}`)} style={{ marginLeft: 6 }}>v{v.version}</a>)}</span> : null}</div>
+    {diff.data ? <pre className="diff">{diff.data.lines.map((l: [string, string], i: number) => <div key={i} className={l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : ''}>{l[0]} {l[1]}</div>)}</pre> : <div className="doc"><pre className="tpl">{t.body_md}</pre></div>}
+  </div>
+}

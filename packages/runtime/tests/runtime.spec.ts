@@ -44,6 +44,13 @@ const cooperative: Script = async (call, tools) => {
     const id = /Retire guideline `([\w-]+)`/.exec(call.prompt)![1]!
     await callTool(tools, 'companai_propose_guideline_retirement', { guideline_id: id, replacement: 'artefact-standards' })
   }
+  if (tools.has('companai_propose_template') && call.prompt.includes('# Template')) {
+    const upd = /`([\w-]+)` \(current (?:project|company) v(\d+)\.(\d+)\.(\d+)\)/.exec(call.prompt)
+    const isProject = call.prompt.includes('adaptation for project')
+    const id = upd?.[1] ?? 'decision-memo'
+    const version = upd && !isProject ? `${upd[2]}.${upd[3]}.${Number(upd[4]) + 1}` : upd && isProject && call.prompt.includes('current project') ? `${upd[2]}.${upd[3]}.${Number(upd[4]) + 1}` : '1.0.0'
+    await callTool(tools, 'companai_propose_template', { template_id: id, version, title: isProject ? 'Decision memo (project)' : 'Decision memo', body_md: isProject ? '# Decision memo\n\n## Context (project specific)\n<…>' : '# Decision memo\n\n## Context\n<…>\n## Options\n<…>\n## Decision\n<…>', artefact_kinds: ['markdown'], change_summary: 'test' })
+  }
   if (tools.has('companai_propose_process_version')) {
     const m = /companai_read_process\("([\w-]+)"\)/.exec(call.prompt)
     const yaml = String(await callTool(tools, 'companai_read_process', { process_id: m![1] }))
@@ -67,7 +74,8 @@ const cooperative: Script = async (call, tools) => {
     await callTool(tools, 'companai_remember', { title: `Lesson from ${call.spec.label.split('/').pop()}`, content: 'Name the metric before the experiment.', scope: 'personal', specificity: 'stage', significance: 0.7 })
   }
   if (tools.has('companai_publish_artefact')) {
-    const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\nEvidence for ${call.spec.label}. qwen benchmark shows 12% lift.` }) as { artefact_id: string }
+    const tpl = /^- `([\w-]+)` v[\d.]+/m.exec(call.prompt)?.[1]
+    const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\nEvidence for ${call.spec.label}. qwen benchmark shows 12% lift.`, ...(tpl ? { template_id: tpl } : {}) }) as { artefact_id: string }
     return { structured: { summary: `Did ${call.spec.label}`, artefact_ids: [r.artefact_id], open_questions: [] } }
   }
   return { text: 'ok' }
@@ -108,7 +116,8 @@ describe('process engine end-to-end (scripted agents)', () => {
       expect(engine.run(run.id).state).toBe('waiting_gate')
       if (stageId === 'exploitation') {
         const jury = await decisions.runJury(proposal!.id)
-        expect(jury.votes.length).toBe(4)
+        expect(jury.votes.length).toBe(5)
+        expect(jury.votes.some(v => v.role === 'secretary')).toBe(true)
         expect(jury.synthesis.recommendation).toBe('approve')
         const ask = await decisions.ask(proposal!.id, 'Is the threshold falsifiable?', 'scientific')
         expect(ask.answer.length).toBeLessThanOrEqual(400)
@@ -319,8 +328,9 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(t1.run_id).toBe(start.id)
     expect(events).toEqual(expect.arrayContaining(['project/start-scheduled', 'project/staffed', 'topology/proposed', 'jury/vote', 'decision/approved', 'process/effect-applied', 'topology/initialized', 'process/released']))
     const decision = core.store.decisions.list({ run_id: start.id }).find(d => d.stage_id === 'plan')!
-    expect(decision.decided_by).toBe('chairman:collab-p:default')
-    expect(core.specialists.listInstances({ project_id: 'collab-p' }).map(i => i.role).sort()).toEqual(expect.arrayContaining(['scientific', 'engineering', 'business', 'budget', 'management', 'chairman']))
+    expect(decision.decided_by).toBe('chairman:company:default')
+    expect(core.specialists.listInstances({ project_id: 'collab-p' }).map(i => i.role).sort()).toEqual(expect.arrayContaining(['scientific', 'engineering', 'business', 'budget', 'management']))
+    expect(core.specialists.listInstances({ project_id: 'company' }).map(i => i.role)).toContain('chairman')
     // workspace: layout per the guideline, git initialised and committed at the gates, PM documents present, artefacts mirrored
     const ws = core.workspace.check('collab-p')
     expect(ws.ok).toBe(true)
@@ -495,6 +505,50 @@ describe('gate verdicts: block reworks the stage, reject aborts', () => {
     await until(() => s2.engine.run(r2.id).state === 'aborted', 'aborted run', 30000)
     expect(s2.engine.run(r2.id).last_error).toMatch(/rejected/)
   }, 120_000)
+})
+
+describe('templates and the secretary', () => {
+  it('seeds company templates, adapts one per project via the gated processes, and the secretary sits on project juries', async () => {
+    const jurors: string[] = []
+    const script: Script = async (call, tools) => { if (call.spec.label.startsWith('jury/')) jurors.push(call.spec.label.split('/').pop()!); return cooperative(call, tools) }
+    const { services } = makeServices(script, { json: () => ({ speakers: [] }) })
+    const { engine, core } = services
+    // seeded from templates/*.md, resolved per project (company set when no adaptation exists)
+    expect(core.templates.current('artefact-report')?.version).toBe('1.0.0')
+    expect(core.templates.resolved('tpl-p').some(t => t.template_id === 'pm-project-charter')).toBe(true)
+    expect(core.templates.forStep({ project_id: 'tpl-p', process_id: 'project-start', stage_id: 'plan', step_id: 'charter' }).map(t => t.template_id)).toEqual(expect.arrayContaining(['pm-project-charter', 'artefact-report']))
+    expect(core.templates.forStep({ process_id: 'reflection', stage_id: 'reflect' }).map(t => t.template_id)).not.toContain('pm-project-charter')
+    // secretary is one persona for the whole company
+    expect(core.specialists.resolveActor('secretary', 'tpl-p').actor).toBe('secretary:company:default')
+    expect(core.specialists.resolveActor('secretary', 'other').actor).toBe('secretary:company:default')
+    // company template change: secretary drafts, management + chairman jury approve
+    const change = core.templates.requestChange({ requested_by: 'human', rationale: 'we need decision memos', change: 'create a decision-memo template' })
+    await until(() => engine.run(change.id).state === 'completed', 'template change', 15000)
+    expect(core.templates.current('decision-memo')?.version).toBe('1.0.0')
+    expect(core.templates.current('decision-memo')?.scope).toBe('company')
+    // project adaptation: inherits, overrides only for that project, gated by the project's management
+    const adapt = core.templates.requestChange({ template_id: 'decision-memo', project_id: 'tpl-p', requested_by: 'management:tpl-p:default', rationale: 'our decisions need the customer context', change: 'add a project-specific context section' })
+    expect(adapt.process_id).toBe('project-template-change')
+    await until(() => ['completed', 'failed', 'waiting_gate'].includes(engine.run(adapt.id).state), 'adaptation run', 15000)
+    if (engine.run(adapt.id).state === 'waiting_gate') { const p = core.store.proposals.list({ run_id: adapt.id })[0]!; await services.decisions.decide(p.id, 'approved', 'human', 'ok') }
+    await until(() => engine.run(adapt.id).state === 'completed', 'adaptation applied', 15000)
+    const mine = core.templates.current('decision-memo', 'tpl-p')!
+    expect(mine.scope).toBe('project')
+    expect(mine.parent_id).toBe(core.templates.current('decision-memo')!.id)
+    expect(core.templates.current('decision-memo', 'other')!.scope).toBe('company')
+    expect(core.templates.resolved('tpl-p').find(t => t.template_id === 'decision-memo')!.scope).toBe('project')
+    // the secretary joins project-process juries (not company-process ones)
+    const run = await projectReady(services, engine.createRun({ process_id: 'research-to-product', project_id: 'tpl-p', run_context: { topic: 'templates' } }).id)
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id, { confidence: 0.5 })
+    const prop = core.store.proposals.list({ run_id: run.id })[0]!
+    await services.decisions.runJury(prop.id)
+    expect(core.store.proposals.require(prop.id).jury!.votes.some(v => v.role === 'secretary')).toBe(true)
+    // artefacts record the template they follow
+    const arts = core.store.artefacts.list({ run_id: run.id })
+    expect(arts.length).toBeGreaterThan(0)
+    expect(core.store.audit.list({ type: 'template/created' }).length).toBeGreaterThan(5)
+  }, 60_000)
 })
 
 describe('model tiers and staffing', () => {

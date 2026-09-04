@@ -113,6 +113,11 @@
 - **Decision (2026-09-04):** a blocked gate reopens the stage automatically with the jury's feedback as binding input (bounded by `maxReworks`); a rejected gate aborts the run. Jury vote and human decision both carry the three verdicts.
 - **Why:** most gate failures are fixable; the process should fix them itself and only stop when the flaw is fundamental.
 
+### D-019 - Templates and the secretary; company-wide personas
+- **Decision (2026-09-04):** consistency rests on processes (what/when/who), guidelines (how to do and decide) and **templates** (what results look like). Templates are versioned records: company-wide (seeded from `templates/*.md`, changed via `template-change`, management + chairman jury) and project adaptations (`project-template-change`, the project's management jury) that inherit from the company version. A new **secretary** role owns them, is the guidelines expert, and sits on every project-process jury to check consistency while accepting justified deviations (it cannot reject on form). Roles can be `scope: company` (secretary, chairman, psychiatrist): one persona across all projects. Judgment calls get their own guidelines (`gate-verdicts`, `template-deviation`).
+- **Why:** consistent behaviour, look and learning over time need an owner and an artefact-level standard, without freezing every case into a form.
+- **Consequences:** `template.ts`, `templates.ts`, `templates/` folder, role scope, secretary juror, `docs/TEMPLATES.md`.
+
 ## 3  Resolved open questions (OQ-001 … OQ-011 + sprint-2 Q1 … Q8)
 
 All human answers below are **implemented or architecturally reserved**; no blocker.
@@ -236,3 +241,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-03 23:30 | Claude | D-016 guidelines system, project folders + write gate, project-start v2 |
 | 2026-09-04 00:30 | Claude | D-017 autonomy by default, human-question triage process, intervene-only controls |
 | 2026-09-04 01:00 | Claude | D-018 gate verdicts approve/block/reject with automatic rework |
+| 2026-09-04 02:00 | Claude | D-019 templates, secretary role, company-wide personas, judgment guidelines |
