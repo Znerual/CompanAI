@@ -224,6 +224,21 @@ export class CompanaiApi {
       return
     }
     // SPA index — goes through the connection's index authorization (token exchange → cookie).
+    // The harness exchanges the launch token only on `/` and redirects there; `/companai/?token=…` does the same
+    // exchange but lands on the console, so `make start` can open the console directly.
+    const url = new URL(req.url ?? '/', 'http://x')
+    if (url.searchParams.has('token')) {
+      let head: { status: number; headers: Record<string, string | string[]> } | undefined
+      const probe = { writeHead(status: number, headers?: Record<string, string | string[]>) { head = { status, headers: headers ?? {} }; return probe }, end() { /* captured */ } }
+      const ok = this.ctx.connection.authorizeIndex({ method: req.method, headers: req.headers, url: `/${url.search}` } as never, probe as never)
+      if (ok || (head && head.status === 303)) {
+        const setCookie = head?.headers['set-cookie']
+        res.writeHead(303, { 'cache-control': 'no-store', location: '/companai/', 'referrer-policy': 'no-referrer', ...(setCookie ? { 'set-cookie': setCookie } : {}) })
+        res.end()
+        return
+      }
+      res.writeHead(head?.status ?? 401, head?.headers ?? {}); res.end(); return
+    }
     if (!this.ctx.connection.authorizeIndex(req, res)) return
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' })
     res.end(readFileSync(index, 'utf8').replace(/<head(?:\s[^>]*)?>/i, open => `${open}<base href="/companai/">`))

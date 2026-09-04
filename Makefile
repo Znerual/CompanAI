@@ -1,13 +1,14 @@
 # CompanAI — one-command start of DeepSeek Harness with the CompanAI plugin.
 #   make start            # setup (harness build, deps, UI) if needed, then run dsh web on :3080
-#   make start PORT=3090  # other port      make start OPEN=1   # open browser
+#   make start PORT=3090  # other port      make start OPEN=0   # do not open the console in the browser
 #   make stop | logs | status | dump-config | test | build | ui | clean | reset-data
 SHELL := /bin/bash
 .ONESHELL:
 ROOT      := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 HARNESS   ?= $(ROOT)/../deepseek-harness
 PORT      ?= 3080
-OPEN      ?= 0
+OPEN      ?= 1
+BROWSER   ?= $(shell command -v xdg-open || command -v open || command -v sensible-browser)
 DSH_HOME  ?= $(ROOT)/dsh_home
 LOG       := $(DSH_HOME)/dsh.log
 PIDFILE   := $(DSH_HOME)/dsh.pid
@@ -16,22 +17,27 @@ export DSH_HOME
 
 .PHONY: start start-bg stop restart status logs setup harness deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
 
-## start: run in the foreground (Ctrl-C stops)
+## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
+	@mkdir -p $(DSH_HOME); : > $(LOG)
 	@echo ">> dsh web on http://127.0.0.1:$(PORT)  — CompanAI console at /companai/  (log: $(LOG))"
-	@bash scripts/dsh.sh -- --port $(PORT) $(if $(filter 0,$(OPEN)),--no-open,) 2>&1 | tee $(LOG)
+	@if [ "$(OPEN)" != "0" ]; then ( for i in $$(seq 1 180); do t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) 2>/dev/null | head -1); [ -n "$$t" ] && { u="http://127.0.0.1:$(PORT)/companai/?$$t"; echo ">> opening $$u"; $(BROWSER) "$$u" >/dev/null 2>&1 || echo ">> open $$u in your browser"; break; }; sleep 1; done ) & fi
+	@bash scripts/dsh.sh -- --port $(PORT) --no-open 2>&1 | tee $(LOG)
 
 ## start-bg: run detached; `make logs` to follow, `make stop` to stop
 start-bg: setup check-env stop
 	@mkdir -p $(DSH_HOME)
 	@nohup setsid bash scripts/dsh.sh -- --no-open --port $(PORT) > $(LOG) 2>&1 < /dev/null & echo $$! > $(PIDFILE)
 	@for i in $$(seq 1 120); do grep -aq "dsh web: http" $(LOG) 2>/dev/null && break; grep -aqiE "plugin tree failed|host preparation failed|ELIFECYCLE" $(LOG) 2>/dev/null && { echo "BOOT FAILED:"; grep -av '^\s*at ' $(LOG) | tail -30; exit 1; }; sleep 1; done
-	@grep -ao "http://127.0.0.1:$(PORT)/?token=[A-Za-z0-9_-]*" $(LOG) | head -1 | sed 's|^|>> open: |; s|$$|  (console: /companai/)|'
+	@t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) | head -1); u="http://127.0.0.1:$(PORT)/companai/?$$t"; echo ">> console: $$u"; if [ "$(OPEN)" = "1" ] && [ -z "$$NO_OPEN" ]; then $(BROWSER) "$$u" >/dev/null 2>&1 || true; fi
 
 stop:
 	@if [ -f $(PIDFILE) ]; then kill $$(cat $(PIDFILE)) 2>/dev/null && echo ">> stopped" || true; rm -f $(PIDFILE); fi
 	@pkill -f "bin[.]ts --profile web --patch $(ROOT)/companai" 2>/dev/null || true
+	@for i in $$(seq 1 50); do (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -q ":$(PORT) " || break; sleep 0.2; done
 
+## restart: used by the dev loop; does not open a browser tab
+restart: export NO_OPEN=1
 restart: stop start-bg
 
 status:
