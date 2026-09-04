@@ -276,7 +276,8 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
     else if (e.type === 'meeting/round') setThinking((e.payload.speakers as string[]) ?? [])
     else if (e.type === 'meeting/round-done') setThinking([])
   }), [id, onEvent])
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }) }, [d.data, live])
+  // Scroll the transcript itself, not the page: the input under it must stay where it is.
+  useEffect(() => { const el = bottom.current?.parentElement; if (el) el.scrollTop = el.scrollHeight }, [d.data, live])
   if (d.error) return <div className="error">{d.error}</div>
   if (!d.data) return <div className="muted">Loading…</div>
   const { meeting: m, turns, deltas, artefacts, jobs } = d.data as { meeting: Any; turns: Any[]; deltas: Any[]; artefacts: Any[]; jobs: Any[] }

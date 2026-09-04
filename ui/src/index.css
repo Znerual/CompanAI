@@ -107,7 +107,7 @@ th { color: var(--ink-2); font-weight: 500; }
 .bar { height: 6px; background: var(--rule-2); border-radius: 3px; overflow: hidden; }
 .bar > div { height: 100%; background: var(--accent); }
 
-.chat { display: flex; flex-direction: column; gap: 10px; max-height: 58vh; overflow: auto; padding: 4px 0; }
+.chat { display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 160px; overflow: auto; padding: 4px 0; }
 .turn { display: grid; grid-template-columns: 150px 1fr; gap: 12px; font-size: 13.5px; padding: 6px 0; border-bottom: 1px solid var(--rule-2); }
 .turn .who { color: var(--ink-2); font-size: 12.5px; padding-top: 2px; }
 .turn.user .who { color: var(--ink); font-weight: 500; }
@@ -320,3 +320,9 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .tpl { white-space: pre-wrap; font-size: 12.5px; background: #fff; border: 1px solid var(--rule-2); padding: 10px 12px; }
 .turn .text .markdown { max-width: none; line-height: 1.5; } .turn .text .markdown p { margin: 0 0 6px; } .turn .text .markdown p:last-child { margin-bottom: 0; } .turn .text .markdown ul, .turn .text .markdown ol { margin: 4px 0; } .turn .text .markdown h1, .turn .text .markdown h2, .turn .text .markdown h3 { font-size: 13.5px; margin: 6px 0 4px; }
 .turn .text.streaming .markdown p:last-child::after { content: '▍'; opacity: .6; }
+/* The meeting room fills its pane: transcript scrolls inside, the input stays visible under it, details fold below. */
+.focus .focusops:has(.room), .ops:has(.room) { display: flex; flex-direction: column; min-height: 0; height: 100%; box-sizing: border-box; }
+.room { flex: 1 1 auto; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+.roommain { display: flex; flex-direction: column; min-height: 0; }
+.roommain > .disclosure { flex: 0 0 auto; }
+.people { align-self: start; max-height: 100%; overflow: auto; }
