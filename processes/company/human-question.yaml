@@ -1,7 +1,10 @@
 id: human-question
-version: 1.0.1
+version: 1.0.2
 display_name: Ask the human?
 kind: company
+company_role: human_question
+trigger: when a run has a question nobody inside can answer
+reflect: false
 tool_sets: [triage]
 human_start: false
 auto_execute: true

@@ -1,7 +1,9 @@
 id: project-start
-version: 2.1.1
+version: 2.1.2
 display_name: Project start — team, workspace, plan and topology
 kind: company
+company_role: project_start
+trigger: when a project gets its first run
 tool_sets: [topology, project_templates]
 auto_execute: true
 guidelines: [project-folder-structure, version-control, persona-initialization, project-management, template-deviation]

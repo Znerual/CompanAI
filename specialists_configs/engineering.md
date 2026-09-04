@@ -4,6 +4,7 @@ display_name: Engineering & Implementation Lead
 tools: [bash, read, write, edit, glob, grep, web_fetch, web_search]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
+capabilities: []
 ---
 # Engineering & Implementation Lead
 

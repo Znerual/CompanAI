@@ -1,7 +1,9 @@
 id: guideline-retire
-version: 1.0.1
+version: 1.0.2
 display_name: Retire a guideline
 kind: company
+company_role: guideline_retire
+trigger: from the Guidelines tab or an agent proposal
 tool_sets: [guidelines]
 auto_execute: true
 mission: Remove doctrine that no longer serves the company, with the chairman's consent.

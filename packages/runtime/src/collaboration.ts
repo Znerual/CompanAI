@@ -40,7 +40,7 @@ export class Collaboration {
 
   /** Persona instances the process needs on this project (stage owners and step roles), created on demand. */
   processMembers(proc: Process, projectId: string): string[] {
-    const roles = new Set<string>(['management'])
+    const roles = new Set<string>(this.core.specialists.rolesWith('topology_core'))
     for (const st of proc.stages) { roles.add(st.owner); for (const step of st.steps) if (step.agent_role && !step.agent_role.includes(':')) roles.add(step.agent_role) }
     const known = new Set(this.core.specialists.listRoles().map(r => r.role))
     return [...roles].filter(r => known.has(r)).map(r => this.core.specialists.resolveActor(r, projectId).actor)
@@ -49,8 +49,8 @@ export class Collaboration {
   /** Deterministic starting point management can edit in the project-start process. */
   suggestedChannels(projectId: string, proc?: Process): Channel[] {
     const members = [...new Set([...(proc ? this.processMembers(proc, projectId) : []), ...this.core.specialists.listInstances({ project_id: projectId }).map(i => i.id)])]
-    const management = members.find(m => m.startsWith('management:'))
-    return fallbackTopology(members, management)
+    const hub = members.find(m => this.core.specialists.hasCapability(m, 'topology_core'))
+    return fallbackTopology(members, hub)
   }
 
   /** Activate a channel set as the next topology version (effect of an approved gate, or the human directly). */
@@ -79,7 +79,7 @@ export class Collaboration {
     const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
     if (!projectId) throw new ProcessError(`run ${run.id} has no project for the topology`, 'BAD_STATE')
     if (!proposed) throw new ProcessError(`run ${run.id} approved without a proposed topology (call companai_propose_topology in the stage)`, 'BAD_STATE')
-    this.apply(projectId, proposed.channels, proposed.by, `${proposed.rationale} (approved by ${decidedBy})`, run.process_id === 'project-start' ? 'project_start' : 'topology_change', run.id)
+    this.apply(projectId, proposed.channels, proposed.by, `${proposed.rationale} (approved by ${decidedBy})`, this.engine.runHasRole(run, 'project_start') ? 'project_start' : 'topology_change', run.id)
   }
 
   /** Start the `topology-change` company process (from a step tool, the console, or the human). */
@@ -88,7 +88,7 @@ export class Collaboration {
     const channels = input.channels.map(c => Channel.parse(c))
     if (!channels.length) throw new ProcessError('a topology needs at least one channel', 'BAD_REQUEST')
     const brief = [`# Topology change requested by ${input.requested_by}`, '', `**Rationale:** ${input.rationale}`, '', `## Current topology (v${t?.version ?? 0})`, t ? renderTopology(t) : '(none)', '', '## Requested channels (id | name | kind | members | purpose)', ...channels.map(c => `- ${c.id} | ${c.name} | ${c.kind} | ${c.members.join(', ')} | ${c.purpose}`)].join('\n')
-    const run = this.engine.createRun({ process_id: 'topology-change', project_id: input.project_id, initiator: input.requested_by, run_context: { topic: brief, request: { rationale: input.rationale, channels, base_version: t?.version ?? 0 } } })
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('topology_change'), project_id: input.project_id, initiator: input.requested_by, run_context: { topic: brief, request: { rationale: input.rationale, channels, base_version: t?.version ?? 0 } } })
     this.core.record('topology/change-requested', input.requested_by, { run_id: run.id, project_id: input.project_id, rationale: input.rationale, base_version: t?.version ?? 0, channels: channels.map(c => ({ id: c.id, name: c.name, kind: c.kind, members: c.members })) }, { kind: 'project', id: input.project_id })
     return run
   }
@@ -106,7 +106,7 @@ export class Collaboration {
         async execute(args) {
           if (!projectId) return 'this run has no project'
           const known = new Set(self.core.specialists.listRoles().map(r => r.role))
-          const wanted = [...new Set(['management', ...args.roles])].filter(r => known.has(r))
+          const wanted = [...new Set([...self.core.specialists.rolesWith('topology_core'), ...args.roles])].filter(r => known.has(r))
           const team = wanted.map(r => self.core.specialists.resolveActor(r, projectId).actor)
           self.core.record('project/staffed', actor, { project_id: projectId, run_id: run.id, roles: wanted, personas: team, rationale: args.rationale, unknown_roles: args.roles.filter(r => !known.has(r)) }, { kind: 'project', id: projectId })
           return `team: ${team.join(', ')}${args.roles.some(r => !known.has(r)) ? ` (unknown roles ignored: ${args.roles.filter(r => !known.has(r)).join(', ')})` : ''}`
@@ -123,7 +123,7 @@ export class Collaboration {
         async execute(args) {
           if (!projectId) return 'this run has no project'
           const members = new Set(self.core.specialists.listInstances({ project_id: projectId }).map(i => i.id))
-          const management = [...members].find(m => m.startsWith('management:'))
+          const management = [...members].find(m => self.core.specialists.hasCapability(m, 'topology_core'))
           const channels = (args.channels as Channel[]).map(c => Channel.parse({ ...c, purpose: c.purpose ?? '', cross_project: c.members.some(m => m !== 'human' && !members.has(m)) }))
           const problems: string[] = []
           for (const c of channels) for (const m of c.members) if (m !== 'human' && !self.store.personas.has(m)) problems.push(`unknown member ${m} in ${c.id}`)

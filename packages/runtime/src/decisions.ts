@@ -45,6 +45,8 @@ export class DecisionChain {
   }
 
   proposal(id: string): Proposal { return this.store.proposals.require(id) }
+  /** Gate-type policy from config plus roles with final authority (front matter). */
+  private authority() { return { types: this.core.gateTypes, final_authority: this.core.specialists.rolesWith('final_authority') } }
   pending(): Proposal[] { return this.store.proposals.list({ status: 'pending' }, { orderBy: 'created_at ASC' }) }
 
   /** Human or management decision. Idempotent guard: only a pending proposal can be decided. */
@@ -55,7 +57,7 @@ export class DecisionChain {
       if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is already ${p.status}`, 'ALREADY_DECIDED')
       if (violatesAuthorReviewer(p.proposer, decidedBy)) throw new ProcessError(`Author≠Reviewer: ${decidedBy} cannot decide a proposal made by ${p.proposer}`, 'AUTHOR_IS_REVIEWER')
       const gate = p.payload.gate as Stage['gate']
-      if (!isAuthorizedDecider(decidedBy, gate)) throw new ProcessError(`${decidedBy} is not authorized to decide a ${gate.type} gate (reviewers: ${gate.reviewers.join(', ') || 'ladder only'})`, 'NOT_AUTHORIZED')
+      if (!isAuthorizedDecider(decidedBy, gate, this.authority())) throw new ProcessError(`${decidedBy} is not authorized to decide a ${gate.type} gate (reviewers: ${gate.reviewers.join(', ') || 'ladder only'})`, 'NOT_AUTHORIZED')
       let delta: DecisionRecord['delta'] = []
       if (outcome === 'amended') {
         if (!amendedPayload) throw new ProcessError('amended outcome requires amended_payload', 'BAD_REQUEST')
@@ -101,17 +103,17 @@ export class DecisionChain {
     const p = this.proposal(proposalId)
     if (p.status !== 'pending') return undefined
     const gate = p.payload.gate as Stage['gate']
-    const byType: Record<string, string[]> = { management: ['management'], chairman: ['chairman'], budget_check: ['budget', 'management'], peer_review: ['scientific', 'engineering'] }
-    const reviewers = gate.reviewers.length ? gate.reviewers : gate.jury.length ? gate.jury : byType[gate.type] ?? []
+    const reviewers = gate.reviewers.length ? gate.reviewers : gate.jury.length ? gate.jury : this.core.gateTypes[gate.type]?.jury ?? []
     if (!reviewers.length) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'gate has no reviewers' }, { kind: 'proposal', id: p.id }); return undefined }
     const jury = await this.runJury(proposalId, reviewers, 'system')
     if (this.proposal(proposalId).status !== 'pending') return undefined
     const votes = jury.votes
-    const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate))
+    const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate, this.authority()))
     const summary = votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 160)}`).join(' | ')
     if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
     // The secretary judges form; substance (and the abort decision) belongs to the other jurors.
-    const substantive = votes.filter(v => v.role !== 'secretary' && v.vote !== 'abstain')
+    const formRoles = new Set(this.core.specialists.rolesWith('form_review'))
+    const substantive = votes.filter(v => !formRoles.has(v.role) && v.vote !== 'abstain')
     if (votes.length && votes.every(v => v.vote === 'approve')) return this.decide(proposalId, 'approved', decider, `jury unanimous: ${summary}`)
     if (substantive.length && substantive.filter(v => v.vote === 'reject').length > substantive.length / 2) return this.decide(proposalId, 'rejected', decider, `jury rejected — the process cannot continue: ${summary}`)
     if (votes.some(v => v.vote === 'block' || v.vote === 'reject')) return this.decide(proposalId, 'blocked', decider, `jury blocked — rework required: ${summary}`)
@@ -138,31 +140,33 @@ export class DecisionChain {
     const run = this.engine.run(p.run_id)
     const gate = p.payload.gate as Stage['gate']
     const proc = this.store.processes.get(run.process_id, run.process_version)
-    const base = actors?.length ? actors : gate.jury.length ? gate.jury : ['budget', 'scientific', 'engineering', 'business']
-    // The secretary checks every project-process gate for template and guideline consistency (justified deviations pass).
-    const roster = this.core.config.secretaryReviews && proc?.kind === 'project' && !base.some(r => r === 'secretary' || r.startsWith('secretary:')) ? [...base, 'secretary'] : base
+    const base = actors?.length ? actors : gate.jury.length ? gate.jury : this.core.config.defaultJury
+    // Form reviewers (capability `form_review`, the secretary) check every project-process gate for template and guideline consistency.
+    const formRoles = this.core.specialists.rolesWith('form_review')
+    const roster = this.core.config.secretaryReviews && proc?.kind === 'project' ? [...base, ...formRoles.filter(fr => !base.some(r => r === fr || r.startsWith(`${fr}:`)))] : base
     this.core.record('jury/started', requestedBy, { proposal_id: p.id, actors: roster }, { kind: 'proposal', id: p.id })
     const votes = await mapLimit(roster, this.core.config.agents.maxParallel, async ref => {
       const actor = this.core.specialists.resolveActor(ref, run.project_id)
       const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${p.payload.stage_display} ${p.payload.management_card}`.slice(0, 2000))) : ''
-      const templateNote = actor.role.role === 'secretary' ? `\n\nYou are the consistency check: compare each artefact with the template it names (tag template:…; read templates with companai_read_template) and with the guidelines that apply. A stated, sensible deviation is fine — approve and note it. Block only for unjustified inconsistency that costs the reader, naming the section or rule. Never reject on form.` : ''
+      const isForm = actor.role.capabilities.includes('form_review')
+      const templateNote = isForm ? `\n\nYou are the consistency check: compare each artefact with the template it names (tag template:…; read templates with companai_read_template) and with the guidelines that apply. A stated, sensible deviation is fine — approve and note it. Block only for unjustified inconsistency that costs the reader, naming the section or rule. Never reject on form.` : ''
       const persona = this.core.specialists.prompt(actor, [
         { title: 'Your task', text: 'You sit on the jury of a stage gate. Read the management card and the artefact pack, then vote. Vote `needs_discussion` when evidence is missing and name exactly what artefact would fix it. Vote `reject` only for a fundamental flaw.' + templateNote },
         ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
         ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
-      ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(actor.role.role === 'secretary' ? ['template-deviation'] : [])] })
+      ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(isForm ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
       const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
-      if (actor.role.role === 'secretary' && raw.vote === 'reject') raw.vote = 'block'
+      if (isForm && raw.vote === 'reject') raw.vote = 'block'
       const parsed = JuryVote.safeParse({ ...(raw as object), role: actor.role.role, instance_id: actor.actor, agent_session_id: result.sessionId, cost_usd: cost })
       const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], agent_session_id: result.sessionId, cost_usd: cost }
       this.core.record('jury/vote', actor.actor, { proposal_id: p.id, vote: vote.vote, rationale: vote.rationale, missing: vote.missing, cost_usd: cost, ms: Date.now() - started }, { kind: 'proposal', id: p.id }, result.sessionId)
       return vote
     })
-    const synthesis = synthesizeVotes(votes)
+    const synthesis = synthesizeVotes(votes, '', { form_roles: this.core.specialists.rolesWith('form_review') })
     const jury = { votes, synthesis, ran_at: Date.now() }
     this.store.proposals.put({ ...this.proposal(proposalId), jury, updated_at: Date.now() })
     this.core.record('jury/completed', 'system', { proposal_id: p.id, recommendation: synthesis.recommendation, tallies: synthesis.tallies, budget_veto: synthesis.budget_veto }, { kind: 'proposal', id: p.id })

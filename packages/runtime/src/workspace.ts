@@ -172,7 +172,7 @@ export class Workspace {
     const rec = this.store.writeRequests.require(id)
     if (rec.status !== 'pending') throw new ProcessError(`write request ${id} is ${rec.status}`, 'ALREADY_DECIDED')
     const role = by.split(':')[0]!
-    if (!['human', 'management', 'chairman'].includes(role)) throw new ProcessError(`${by} may not approve writes outside the project; management decides`, 'NOT_AUTHORIZED')
+    if (role !== 'human' && !this.core.specialists.hasCapability(role, 'approve_writes')) throw new ProcessError(`${by} may not approve writes outside the project; ${this.core.specialists.rolesWith('approve_writes').join('/') || 'nobody'} decides`, 'NOT_AUTHORIZED')
     const next = this.store.writeRequests.put({ ...rec, status: outcome, decided_by: by, decision_reason: reason, updated_at: Date.now() })
     this.core.record(outcome === 'approved' ? 'workspace/write-approved' : 'workspace/write-rejected', by, { request_id: rec.id, project_id: rec.project_id, path: rec.path, actor: rec.actor, reason }, { kind: 'project', id: rec.project_id })
     return next
@@ -217,14 +217,14 @@ export class Workspace {
         async execute(args) { if (!projectId) return 'this run has no project'; const g = self.commit(projectId, args.message, actor, run.id); return g.initialised ? `committed; ${g.commits} commit(s), head ${g.head ?? '-'}` : 'git is not initialised in the project folder' },
       }),
     ]
-    if (run.process_id === 'project-start') list.push(defineTool({
+    if (this.core.collaboration.engine.runHasRole(run, 'project_start')) list.push(defineTool({
       name: 'companai_init_workspace',
       description: 'Create the required project folder layout (per the project-folder-structure guideline), personal workspaces for the team, README/.gitignore templates, and initialise git with a first commit. Idempotent; adapt the result afterwards.',
       parameters: {},
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
       async execute() { return projectId ? fmt(self.init(projectId, actor, run.id)) : 'this run has no project' },
     }))
-    if (actor.startsWith('management:') || actor.startsWith('chairman:')) list.push(defineTool({
+    if (this.core.specialists.hasCapability(actor, 'approve_writes')) list.push(defineTool({
       name: 'companai_decide_write',
       description: 'Approve or reject a held write outside the project folder (management only). Approval allows that path from now on.',
       parameters: { request_id: { type: 'string', required: true }, outcome: { type: 'string', enum: ['approved', 'rejected'], required: true }, reason: { type: 'string', required: true } },

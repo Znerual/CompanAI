@@ -111,7 +111,7 @@ export class GuidelineEngine {
     const brief = [`# Guideline ${current ? `update: \`${current.guideline_id}\` (current v${current.version})` : `creation${input.guideline_id ? `: \`${input.guideline_id}\`` : ''}`}`, '', `**Requested by:** ${input.requested_by}`, `**Rationale:** ${input.rationale}`, '', '## Requested change', input.change, '',
       current ? `Read the current text with companai_read_guideline("${current.guideline_id}") and submit the complete new version (higher than ${current.version}) with companai_propose_guideline.` : 'Submit the complete guideline with companai_propose_guideline (version 1.0.0).',
       '', `Existing guideline ids: ${this.active().map(g => g.guideline_id).join(', ')}.`].join('\n')
-    const run = this.engine.createRun({ process_id: 'guideline-change', initiator: input.requested_by, ...(input.project_id ? { project_id: input.project_id } : {}), run_context: { topic: brief, guideline_id: input.guideline_id ?? null, base_version: current?.version ?? null, source_run_id: input.source_run_id ?? null } })
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('guideline_change'), initiator: input.requested_by, ...(input.project_id ? { project_id: input.project_id } : {}), run_context: { topic: brief, guideline_id: input.guideline_id ?? null, base_version: current?.version ?? null, source_run_id: input.source_run_id ?? null } })
     this.core.record('guideline/change-requested', input.requested_by, { run_id: run.id, guideline_id: input.guideline_id ?? null, base_version: current?.version ?? null, rationale: input.rationale, change: input.change }, { kind: 'run', id: run.id })
     return run
   }
@@ -121,7 +121,7 @@ export class GuidelineEngine {
     if (!current) throw new ProcessError(`guideline ${input.guideline_id} not found`, 'NOT_FOUND')
     const refs = this.references(input.guideline_id)
     const brief = [`# Retire guideline \`${current.guideline_id}\` (v${current.version}: ${current.title})`, '', `**Requested by:** ${input.requested_by}`, `**Reason:** ${input.reason}`, '', `Referenced by: ${refs.length ? refs.map(r => `${r.process_id}${r.stage_id ? `/${r.stage_id}` : ''}`).join(', ') : 'no process'}.`, '', 'Assess dependencies and replacement, then call companai_propose_guideline_retirement.'].join('\n')
-    const run = this.engine.createRun({ process_id: 'guideline-retire', initiator: input.requested_by, run_context: { topic: brief, guideline_id: input.guideline_id, references: refs } })
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('guideline_retire'), initiator: input.requested_by, run_context: { topic: brief, guideline_id: input.guideline_id, references: refs } })
     this.core.record('guideline/retirement-requested', input.requested_by, { run_id: run.id, guideline_id: input.guideline_id, reason: input.reason, references: refs }, { kind: 'run', id: run.id })
     return run
   }

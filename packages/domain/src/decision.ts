@@ -121,29 +121,25 @@ export function evaluatePolicy(p: Pick<Proposal, 'risk' | 'confidence' | 'gate_t
   return { action: 'needs_review', reason: 'route to gate reviewers' }
 }
 
-export function inferRisk(gate: GateType): RiskLevel {
-  switch (gate) {
-    case 'none': return 'low'
-    case 'peer_review': return 'medium'
-    case 'budget_check': return 'medium'
-    case 'management': return 'high'
-    case 'chairman': return 'critical'
-  }
+/** Per gate type: default jury, who may decide (escalation ladder), risk. The runtime overrides this from config `gates`. */
+export interface GateTypePolicy { jury: string[]; deciders: string[]; risk: RiskLevel }
+export const DEFAULT_GATE_TYPES: Record<GateType, GateTypePolicy> = {
+  none: { jury: [], deciders: [], risk: 'low' },
+  peer_review: { jury: ['scientific', 'engineering'], deciders: ['management', 'chairman'], risk: 'medium' },
+  budget_check: { jury: ['budget', 'management'], deciders: ['budget', 'management', 'chairman'], risk: 'medium' },
+  management: { jury: ['management'], deciders: ['management', 'chairman'], risk: 'high' },
+  chairman: { jury: ['chairman'], deciders: ['chairman'], risk: 'critical' },
 }
 
-/** Who may decide this gate: reviewers from the gate, plus the escalation ladder above the gate type. */
-export const DECISION_LADDER: Record<GateType, string[]> = {
-  none: [],
-  peer_review: ['management', 'chairman'],
-  budget_check: ['budget', 'management', 'chairman'],
-  management: ['management', 'chairman'],
-  chairman: ['chairman'],
+export function inferRisk(gate: GateType, types: Record<GateType, GateTypePolicy> = DEFAULT_GATE_TYPES): RiskLevel {
+  return types[gate]?.risk ?? 'medium'
 }
 
-export function isAuthorizedDecider(decidedBy: string, gate: Pick<Stage['gate'], 'type' | 'reviewers'>): boolean {
+/** Who may decide this gate: reviewers from the gate, the gate type's deciders, the human, and roles with final authority. */
+export function isAuthorizedDecider(decidedBy: string, gate: Pick<Stage['gate'], 'type' | 'reviewers'>, opts: { types?: Record<GateType, GateTypePolicy>; final_authority?: string[] } = {}): boolean {
   const role = decidedBy.split(':')[0] ?? decidedBy
-  if (role === 'human' || role === 'chairman') return true
-  const allowed = new Set<string>([...gate.reviewers, ...gate.reviewers.map(r => r.split(':')[0] ?? r), ...DECISION_LADDER[gate.type]])
+  if (role === 'human' || (opts.final_authority ?? ['chairman']).includes(role)) return true
+  const allowed = new Set<string>([...gate.reviewers, ...gate.reviewers.map(r => r.split(':')[0] ?? r), ...((opts.types ?? DEFAULT_GATE_TYPES)[gate.type]?.deciders ?? [])])
   return allowed.has(decidedBy) || allowed.has(role)
 }
 
@@ -160,12 +156,13 @@ export function violatesAuthorReviewer(proposer: string, decidedBy: string): boo
 // Jury synthesis (deterministic; the management specialist reads it).
 // ---------------------------------------------------------------------------
 
-export function synthesizeVotes(votes: JuryVote[], notes = ''): JurySynthesis {
+export function synthesizeVotes(votes: JuryVote[], notes = '', opts: { form_roles?: string[] } = {}): JurySynthesis {
   const tallies = { approve: 0, block: 0, reject: 0, needs_discussion: 0, abstain: 0 }
   for (const v of votes) tallies[v.vote]++
   const voting = votes.length - tallies.abstain
-  // The secretary (form) does not count towards the abort majority.
-  const substantive = votes.filter(v => v.role !== 'secretary' && v.vote !== 'abstain')
+  // Form reviewers (the secretary by default) do not count towards the abort majority.
+  const formRoles = new Set(opts.form_roles ?? ['secretary'])
+  const substantive = votes.filter(v => !formRoles.has(v.role) && v.vote !== 'abstain')
   let recommendation: JurySynthesis['recommendation'] = 'needs_discussion'
   // A rejecting majority (of substantive jurors) aborts; a single reject or any block sends the stage back for rework; a clear majority of approvals passes.
   if (substantive.length > 0 && substantive.filter(v => v.vote === 'reject').length > substantive.length / 2) recommendation = 'reject'

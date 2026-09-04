@@ -13,14 +13,12 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { parseProcessYaml, compareSemver, serializeProcessYaml, type DecisionRecord, type ProcessRun, type Proposal } from '@companai/domain'
+import { parseProcessYaml, compareSemver, serializeProcessYaml, type DecisionRecord, type ProcessRun, type Proposal, hasCompanyRole } from '@companai/domain'
 import type { KnowledgeItem } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 
-/** Housekeeping processes never reflect: the reflection itself, memory review, and the human-question triage. */
-const NO_REFLECTION = new Set(['reflection', 'memory-review', 'human-question'])
 
 export class MemoryEngine {
   engine!: ProcessEngine
@@ -32,8 +30,10 @@ export class MemoryEngine {
   reflectOnGate(p: Proposal, rec: DecisionRecord): ProcessRun | undefined {
     const run = this.store.runs.get(p.run_id)
     if (!run) return undefined
-    if (NO_REFLECTION.has(p.process_id)) {
-      if (p.process_id !== 'reflection') this.core.record('memory/reflection-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, reason: `housekeeping process ${p.process_id}` }, { kind: 'run', id: run.id })
+    // Processes declare `reflect: false` (housekeeping: the reflection itself, memory review, question triage).
+    const sourceProc = this.store.processes.get(p.process_id, run.process_version)
+    if (sourceProc && !sourceProc.reflect) {
+      if (!hasCompanyRole(sourceProc, 'reflection')) this.core.record('memory/reflection-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, reason: `process ${p.process_id} does not reflect` }, { kind: 'run', id: run.id })
       return undefined
     }
     const stageRuns = this.store.stageRuns.list({ run_id: run.id, stage_id: p.stage_id })
@@ -65,7 +65,7 @@ export class MemoryEngine {
     ].join('\n')
     // Created at the gate, executed when the company is idle: reflection must not take a persona's lock ahead of real work.
     const reflection = this.engine.createRun({
-      process_id: 'reflection', initiator: 'system', deferred: true, ...(run.project_id ? { project_id: run.project_id } : {}),
+      process_id: this.engine.companyProcessId('reflection'), initiator: 'system', deferred: true, ...(run.project_id ? { project_id: run.project_id } : {}),
       run_context: { topic: brief, participants, mode, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, proposal_id: p.id, decision_id: rec.id, outcome: rec.outcome, decided_by: rec.decided_by } },
     })
     this.core.record('memory/reflection-started', 'system', { reflection_run_id: reflection.id, source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, participants, mode, stage_cost_usd: cost }, { kind: 'run', id: run.id })
@@ -108,7 +108,7 @@ export class MemoryEngine {
   proposeProcessChange(input: { process_id: string; requested_by: string; rationale: string; change: string; project_id?: string; source_run_id?: string }): ProcessRun {
     const proc = this.engine.process(input.process_id)
     const brief = [`# Process change requested for \`${proc.id}\` (current version ${proc.version})`, '', `**Requested by:** ${input.requested_by}`, `**Rationale:** ${input.rationale}`, '', '## Requested change', input.change, '', `Read the current definition with companai_read_process("${proc.id}") and submit the full new YAML with companai_propose_process_version.`].join('\n')
-    const run = this.engine.createRun({ process_id: 'process-change', initiator: input.requested_by, ...(input.project_id ? { project_id: input.project_id } : {}), run_context: { topic: brief, target_process_id: proc.id, base_version: proc.version, source_run_id: input.source_run_id ?? null } })
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('process_change'), initiator: input.requested_by, ...(input.project_id ? { project_id: input.project_id } : {}), run_context: { topic: brief, target_process_id: proc.id, base_version: proc.version, source_run_id: input.source_run_id ?? null } })
     this.core.record('process/change-requested', input.requested_by, { run_id: run.id, process_id: proc.id, base_version: proc.version, rationale: input.rationale, change: input.change, source_run_id: input.source_run_id ?? null }, { kind: 'run', id: run.id })
     return run
   }
@@ -184,7 +184,7 @@ export class MemoryEngine {
   }
 
   private reviewActive(projectId: string): boolean {
-    return this.store.runs.list({ process_id: 'memory-review', project_id: projectId }).some(r => !['completed', 'aborted', 'failed'].includes(r.state))
+    return this.store.runs.list({ process_id: this.engine.companyProcessId('memory_review'), project_id: projectId }).some(r => !['completed', 'aborted', 'failed'].includes(r.state))
   }
 
   /** Called on the timer: start at most one review, only while the company is idle. */
@@ -205,7 +205,7 @@ export class MemoryEngine {
     if (this.reviewActive(projectId)) throw new ProcessError(`a memory review for ${projectId} is already running`, 'BAD_STATE')
     const items = this.cohortMemories(projectId)
     const brief = [`# Memory review for project ${projectId}`, '', `**Why now:** ${reasons.join('; ')}`, '', `${items.length} active memories in the cohort (personal, role, project). Use companai_list_memories to see them with age and significance, decide with companai_memory_action, nominate global candidates with companai_nominate_global_memory.`].join('\n')
-    const run = this.engine.createRun({ process_id: 'memory-review', initiator: requestedBy, project_id: projectId, run_context: { topic: brief, reasons } })
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('memory_review'), initiator: requestedBy, project_id: projectId, run_context: { topic: brief, reasons } })
     this.core.record('memory/review-started', requestedBy, { run_id: run.id, project_id: projectId, reasons, memories: items.length }, { kind: 'project', id: projectId })
     return run
   }

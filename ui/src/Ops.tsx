@@ -208,9 +208,14 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
   const [processId, setProcessId] = useState(query.process ?? '')
   const [agenda, setAgenda] = useState(query.agenda ?? '')
   const [when, setWhen] = useState(query.at ? toLocalInput(Number(query.at)) : '')
-  const [parts, setParts] = useState<string[]>(query.purpose === 'new_project' ? ['management', 'business', 'budget'] : query.purpose === 'process_change' ? ['management', 'scientific', 'engineering'] : query.purpose === 'guideline_change' ? ['management', 'scientific', 'secretary'] : query.purpose === 'template_change' ? ['secretary', 'management'] : ['scientific', 'business'])
+  const purposes = useAsync(() => call<{ id: string; label: string; participants: string[]; agenda: string; needs: string | null }[]>('meetings.purposes'), [])
+  const purposeDef = (id: string) => (purposes.data ?? []).find(x => x.id === id)
+  const [parts, setParts] = useState<string[]>([])
+  const [partsFor, setPartsFor] = useState('')
+  // Default participants come from the purpose registry once it is loaded; the user's own edits are kept.
+  useEffect(() => { const d = purposeDef(purpose); if (d && partsFor !== purpose) { setParts(d.participants); setPartsFor(purpose) } }, [purpose, purposes.data]) // eslint-disable-line react-hooks/exhaustive-deps
   const act = useAction()
-  useEffect(() => { if (!agenda) setAgenda(defaultAgenda(purpose, processId, project)) }, [purpose, processId, project]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!agenda) setAgenda(defaultAgenda(purposeDef(purpose)?.agenda ?? '', processId, project)) }, [purpose, processId, project, purposes.data]) // eslint-disable-line react-hooks/exhaustive-deps
   const toggle = (a: string) => setParts(p => p.includes(a) ? p.filter(x => x !== a) : [...p, a])
   const payload = () => ({ agenda_md: agenda, participants: parts, purpose, ...(project ? { project_id: project } : {}), ...(query.run ? { linked_run_id: query.run } : {}), ...(query.proposal ? { linked_proposal_id: query.proposal } : {}), ...(processId ? { linked_process_id: processId } : {}), ...(query.guideline ? { linked_guideline_id: query.guideline } : {}), ...(query.template ? { linked_template_id: query.template } : {}), ...(when ? { scheduled_at: new Date(when).getTime() } : {}) })
   const projectPersonas = (personas.data ?? []).filter(p => p.project_id !== 'company' && (!project || p.project_id === project))
@@ -218,10 +223,10 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
     <div className="crumbs"><span><a href="#/meetings">Meetings</a></span><span>New meeting</span></div>
     <h2>New meeting</h2>
     <div className="form" style={{ marginTop: 10 }}>
-      <label>Purpose<select value={purpose} onChange={e => setPurpose(e.target.value)}><option value="general">General discussion</option><option value="status">Status review of a run</option><option value="gate">Gate decision</option><option value="process_change">Change a process definition</option><option value="new_project">Plan a new project</option><option value="guideline_change">Change a guideline</option><option value="template_change">Change a template</option></select></label>
+      <label>Purpose<select value={purpose} onChange={e => setPurpose(e.target.value)}>{(purposes.data ?? [{ id: purpose, label: purpose }]).map(x => <option key={x.id} value={x.id}>{x.label}</option>)}</select></label>
       <div className="row">
-        <label style={{ flex: 1 }}>Project<input list="projects3" value={project} onChange={e => setProject(e.target.value)} placeholder={purpose === 'new_project' ? 'new project id' : 'optional'} /><datalist id="projects3">{(projects.data ?? []).map(p => <option key={p.id} value={p.id} />)}</datalist></label>
-        {purpose === 'process_change' ? <label style={{ flex: 1 }}>Process<select value={processId} onChange={e => setProcessId(e.target.value)}><option value="">choose</option>{(processes.data ?? []).map(p => <option key={p.id} value={p.id}>{p.display_name} v{p.version}</option>)}</select></label> : null}
+        <label style={{ flex: 1 }}>Project<input list="projects3" value={project} onChange={e => setProject(e.target.value)} placeholder={purposeDef(purpose)?.needs === 'project' ? 'new project id' : 'optional'} /><datalist id="projects3">{(projects.data ?? []).map(p => <option key={p.id} value={p.id} />)}</datalist></label>
+        {(purposeDef(purpose)?.needs ?? (purpose === 'process_change' ? 'process' : null)) === 'process' ? <label style={{ flex: 1 }}>Process<select value={processId} onChange={e => setProcessId(e.target.value)}><option value="">choose</option>{(processes.data ?? []).map(p => <option key={p.id} value={p.id}>{p.display_name} v{p.version}</option>)}</select></label> : null}
         <label style={{ width: 230 }}>When (empty = now)<input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} /></label>
       </div>
       {query.guideline ? <div className="small muted">Linked to guideline {query.guideline} — the participants receive its current text.</div> : null}{query.template ? <div className="small muted">Linked to template {query.template} — the participants receive its current text.</div> : null}
@@ -242,16 +247,8 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
   </div>
 }
 
-function defaultAgenda(purpose: string, processId: string, project: string): string {
-  switch (purpose) {
-    case 'status': return 'Status review: where does the run stand, what blocks the next gate, what do you need from me?'
-    case 'gate': return 'Gate decision: walk through the key questions of the management card, name the evidence, and recommend approve, amend or reject.'
-    case 'process_change': return `Process change${processId ? ` for ${processId}` : ''}: which stage, gate or step should change, why, and what is the risk of the change? End with a concrete list of edits.`
-    case 'guideline_change': return 'Guideline change: which paragraph is wrong or missing, what should it say instead, and which roles, processes or stages it applies to. End with the exact new wording.'
-    case 'template_change': return 'Template change: which section of the deliverable should change, what structure should it have instead, and why. End with the exact new template text.'
-    case 'new_project': return `New project${project ? ` "${project}"` : ''}: goal, which process to run, the brief for the first stage, budget cap, and who should staff it.`
-    default: return ''
-  }
+function defaultAgenda(template: string, processId: string, project: string): string {
+  return template.replace(' for {process}', processId ? ` for ${processId}` : '').replace(' "{project}"', project ? ` "${project}"` : '').replace('{process}', processId).replace('{project}', project)
 }
 function toLocalInput(ts: number): string { const d = new Date(ts); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16) }
 
@@ -446,7 +443,8 @@ function ProcessLibrary({ tick }: { tick: number }) {
     {list.length === 0 ? <div className="empty">No process definitions match.</div> : null}
   </div>
 }
-function companyTrigger(id: string): string {
+function companyTrigger(id: string, trigger?: string): string {
+  if (trigger) return trigger
   switch (id) {
     case 'project-start': return 'when a project gets its first run'
     case 'reflection': return 'after every gate'
@@ -477,7 +475,7 @@ function ProcessDefinition({ id, tick, stage, version }: { id: string; tick: num
   const active = (runs.data ?? []).filter(r => !['completed', 'aborted'].includes(r.state))
   return <div>
     <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.human_start === false ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
+    <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.human_start === false ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id, p.trigger)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
     <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}{(p.tool_sets?.length || p.stages.some((st: Any) => st.tool_sets?.length)) ? ` · tool sets ${[...new Set([...(p.tool_sets ?? []), ...p.stages.flatMap((st: Any) => st.tool_sets ?? [])])].join(', ')}` : ''}</span></div>
     <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
     <StageGraph process={p} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`) }} />

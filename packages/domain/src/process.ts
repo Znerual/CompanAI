@@ -123,6 +123,12 @@ export type Stage = z.infer<typeof Stage>
 
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 
+export const CompanyRole = z.enum(['project_start', 'topology_change', 'reflection', 'memory_review', 'process_change', 'guideline_change', 'guideline_retire', 'human_question', 'template_change', 'project_template_change'])
+export type CompanyRole = z.infer<typeof CompanyRole>
+/** Definitions from before `company_role` existed are recognised by their historical id. */
+export function legacyCompanyProcessId(role: CompanyRole): string { return role.replace(/_/g, '-') }
+export function hasCompanyRole(proc: { id: string; company_role?: CompanyRole | undefined }, role: CompanyRole): boolean { return proc.company_role ? proc.company_role === role : proc.id === legacyCompanyProcessId(role) }
+
 export const Process = z.object({
   id: kebab,
   version: z.string().regex(SEMVER_RE, 'version must be semver x.y.z').default('1.0.0'),
@@ -142,6 +148,16 @@ export const Process = z.object({
   auto_execute: z.boolean().default(false),
   /** false: only the company starts this process (an event, a gate, a tool); it is not offered under "Start a process". */
   human_start: z.boolean().default(true),
+  /**
+   * Which company event this process answers: the engine looks processes up by role, never by id, so a renamed or
+   * re-versioned definition keeps its job (`project_start` runs when a project gets its first run, `reflection` after a
+   * gate, `human_question` when a run asks the human, ...). One current process per role.
+   */
+  company_role: CompanyRole.optional(),
+  /** Human sentence: when does the company start this process (shown in the library). */
+  trigger: z.string().optional(),
+  /** false: gates of this process do not start a reflection (housekeeping). */
+  reflect: z.boolean().default(true),
   /** Guideline ids every step of this process must follow (injected into prompts, shown in the process view). */
   guidelines: z.array(z.string()).default([]),
   /** Named tool sets every step of this process gets (registered in code, listed by `processes.tool_sets`; e.g. `topology`, `guidelines`). */

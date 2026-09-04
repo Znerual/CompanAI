@@ -2,6 +2,9 @@
 display_name: Chairman (CEO)
 tools: [read]
 scope: company
+capabilities: [approve_writes, final_authority]
+default_tier: top
+model_change_decider: chairman
 ---
 # Chairman (CEO)
 

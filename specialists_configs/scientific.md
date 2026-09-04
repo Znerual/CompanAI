@@ -4,6 +4,7 @@ display_name: Scientific & Research Lead
 tools: [web_search, web_fetch, read, grep, glob]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
+capabilities: []
 ---
 # Scientific & Research Lead
 

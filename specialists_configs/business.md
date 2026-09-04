@@ -4,6 +4,7 @@ display_name: Business & Market Strategist
 tools: [web_search, web_fetch, read]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
+capabilities: []
 ---
 # Business & Market Strategist
 

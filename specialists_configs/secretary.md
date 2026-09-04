@@ -2,6 +2,7 @@
 display_name: Secretary (Templates & Consistency)
 tools: [read]
 scope: company
+capabilities: [form_review]
 ---
 # Secretary (Templates & Consistency)
 

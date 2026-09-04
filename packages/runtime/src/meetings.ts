@@ -127,23 +127,51 @@ export class MeetingEngine {
     })
   }
 
+  /**
+   * Meeting purposes: default participants, agenda template (placeholders `{project}`, `{process}`) and the context the
+   * participants receive. One registry for the console form (`meetings.purposes`) and the brief; adding a purpose is one
+   * entry here plus the enum value in the domain.
+   */
+  readonly purposeRegistry: Record<MeetingPurpose, { label: string; participants: string[]; agenda: string; needs?: 'process' | 'guideline' | 'template' | 'project'; context: (m: Meeting) => string[] }> = {
+    general: { label: 'General discussion', participants: ['management'], agenda: '', context: () => [] },
+    status: { label: 'Status review of a run', participants: ['management'], agenda: 'Status review: where does the run stand, what blocks the next gate, what do you need from me?', context: () => [] },
+    gate: { label: 'Gate decision', participants: ['management'], agenda: 'Gate decision: walk through the key questions of the management card, name the evidence, and recommend approve, amend or reject.', context: () => [] },
+    process_change: {
+      label: 'Change a process definition', participants: ['management', 'scientific', 'engineering'], needs: 'process',
+      agenda: 'Process change for {process}: which stage, gate or step should change, why, and what is the risk of the change? End with a concrete list of edits.',
+      context: m => {
+        const proc = m.linked_process_id ? this.store.processes.get(m.linked_process_id) : undefined
+        return ['Purpose of this meeting: decide changes to the process definition below. Proposed changes must name the stage/gate/step and the exact field; the minutes become a new process version.', ...(proc ? [`### Current process definition (${proc.id} v${proc.version})\n\`\`\`yaml\n${serializeProcessYaml(proc).slice(0, 12000)}\n\`\`\``] : [])]
+      },
+    },
+    guideline_change: {
+      label: 'Change a guideline', participants: ['management', 'scientific', 'secretary'], needs: 'guideline',
+      agenda: 'Guideline change: which paragraph is wrong or missing, what should it say instead, and which roles, processes or stages it applies to. End with the exact new wording.',
+      context: m => {
+        const g = m.linked_guideline_id ? this.core.guidelines.get(m.linked_guideline_id) : undefined
+        return ['Purpose of this meeting: decide changes to the guideline below (or a new guideline). Name the exact paragraph and the new wording, and why; the minutes end with a concrete list of edits, which go to management as a guideline change.', ...(g ? [`### Current guideline ${g.guideline_id} v${g.version} — ${g.title}\nApplies to: roles ${g.applies_to.roles.join(', ') || 'all'}; processes ${g.applies_to.processes.join(', ') || 'all'}; stages ${g.applies_to.stages.join(', ') || 'all'}${g.on_demand ? '; read on demand' : ''}\n\n${g.body_md.slice(0, 12000)}`] : [])]
+      },
+    },
+    template_change: {
+      label: 'Change a template', participants: ['secretary', 'management'], needs: 'template',
+      agenda: 'Template change: which section of the deliverable should change, what structure should it have instead, and why. End with the exact new template text.',
+      context: m => {
+        const t = m.linked_template_id ? this.core.templates.current(m.linked_template_id, m.project_id) : undefined
+        return ['Purpose of this meeting: decide changes to the template below (or a new template). Name the section and the new structure, and why; the minutes end with a concrete list of edits that the human can apply directly or that the secretary files through template-change.', ...(t ? [`### Current template ${t.template_id} v${t.version} (${t.scope}) — ${t.title}\n${t.purpose}\n\n\`\`\`${t.kind}\n${t.body_md.slice(0, 12000)}\n\`\`\``] : [])]
+      },
+    },
+    new_project: {
+      label: 'Plan a new project', participants: ['management', 'business', 'budget'], needs: 'project',
+      agenda: 'New project "{project}": goal, which process to run, the brief for the first stage, budget cap, and who should staff it.',
+      context: () => ['Purpose of this meeting: define a new project — its goal, the process to run, the brief for the first stage, budget cap and the personas to staff it. End with a concrete proposal the human can approve.', `### Available processes\n${this.store.processes.list().map(p => `- ${p.id} v${p.version}: ${p.display_name} — ${p.mission ?? ''}`).join('\n')}`],
+    },
+  }
+  purposes(): { id: MeetingPurpose; label: string; participants: string[]; agenda: string; needs: string | null }[] {
+    return (Object.keys(this.purposeRegistry) as MeetingPurpose[]).map(id => { const p = this.purposeRegistry[id]; return { id, label: p.label, participants: p.participants, agenda: p.agenda, needs: p.needs ?? null } })
+  }
+
   private linkedContext(m: Meeting): string {
-    const parts: string[] = []
-    if (m.purpose === 'process_change') {
-      const proc = m.linked_process_id ? this.store.processes.get(m.linked_process_id) : undefined
-      parts.push('Purpose of this meeting: decide changes to the process definition below. Proposed changes must name the stage/gate/step and the exact field; the minutes become a new process version.')
-      if (proc) parts.push(`### Current process definition (${proc.id} v${proc.version})\n\`\`\`yaml\n${serializeProcessYaml(proc).slice(0, 12000)}\n\`\`\``)
-    } else if (m.purpose === 'guideline_change') {
-      const g = m.linked_guideline_id ? this.core.guidelines.get(m.linked_guideline_id) : undefined
-      parts.push('Purpose of this meeting: decide changes to the guideline below (or a new guideline). Name the exact paragraph and the new wording, and why; the minutes end with a concrete list of edits that the human can apply directly or file through the guideline-change process.')
-      if (g) parts.push(`### Current guideline ${g.guideline_id} v${g.version} — ${g.title}\nApplies to: roles ${g.applies_to.roles.join(', ') || 'all'}; processes ${g.applies_to.processes.join(', ') || 'all'}; stages ${g.applies_to.stages.join(', ') || 'all'}${g.on_demand ? '; read on demand' : ''}\n\n${g.body_md.slice(0, 12000)}`)
-    } else if (m.purpose === 'template_change') {
-      const t = m.linked_template_id ? this.core.templates.current(m.linked_template_id, m.project_id) : undefined
-      parts.push('Purpose of this meeting: decide changes to the template below (or a new template). Name the section and the new structure, and why; the minutes end with a concrete list of edits that the human can apply directly or that the secretary files through template-change.')
-      if (t) parts.push(`### Current template ${t.template_id} v${t.version} (${t.scope}) — ${t.title}\n${t.purpose}\n\n\`\`\`${t.kind}\n${t.body_md.slice(0, 12000)}\n\`\`\``)
-    } else if (m.purpose === 'new_project') {
-      parts.push('Purpose of this meeting: define a new project — its goal, the process to run, the brief for the first stage, budget cap and the personas to staff it. End with a concrete proposal the human can approve.', `### Available processes\n${this.store.processes.list().map(p => `- ${p.id} v${p.version}: ${p.display_name} — ${p.mission ?? ''}`).join('\n')}`)
-    }
+    const parts: string[] = [...(this.purposeRegistry[m.purpose]?.context(m) ?? [])]
     if (m.linked_run_id && this.store.runs.has(m.linked_run_id)) {
       const d = this.engine.runDetail(m.linked_run_id)
       parts.push(`Linked run ${d.run.id} (${d.process.display_name} v${d.process.version}) — state ${d.run.state}, stage ${d.run.current_stage_id ?? 'completed'}.`)

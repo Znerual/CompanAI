@@ -26,6 +26,16 @@ model: deepseek/deepseek-v4-flash
 Unknown roles referenced by a process (`research`, `general`, `chairman`) get a generic persona. Add a role by adding a
 file; `roles.reload` (console: Personas → reload) re-reads files and guidelines without a restart.
 
+## Capabilities and defaults (front matter)
+
+What a role may do beyond its steps is declared in its file, not in code: `capabilities: [approve_writes, topology_core,
+form_review, final_authority]` (registry with descriptions: `roles.capabilities` in the console) — approve writes outside a
+project folder, always sit in a project team and its topology, act as the form reviewer on juries (reject counts as block,
+not towards the abort majority), decide any gate or model request. `default_tier: top|mid|<tier>` is where a fresh
+persona starts; `model_change_decider: <role>` says who approves its promotions. Gate types (default jury, deciders, risk)
+and the roles the console human speaks as live in the runtime config (`gates`, `defaultJury`, `roles`; `gates.types`
+lists the effective values).
+
 ## Prompt assembly (`buildPersonaPrompt`)
 
 role doctrine → character (name, seniority, flavour) → **company guidelines** (`guidelines/*.md`, binding) → operating

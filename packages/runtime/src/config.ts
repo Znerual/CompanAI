@@ -39,6 +39,12 @@ export interface Config {
     /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
     maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
   }
+  /** Gate types: default jury, who may decide, risk. Keys are the DSL gate types; values override the domain defaults. */
+  gates: Record<string, { jury: string[]; deciders: string[]; risk: string }>
+  /** Jury roster when a gate names none. */
+  defaultJury: string[]
+  /** Which role the console human speaks as when a call needs a role (deciding a gate, asking the jury). */
+  roles: { humanDecidesAs: string; defaultAddressee: string; staffer: string }
   /** After a restart, re-fire pending jury decisions and re-execute autonomous runs the restart interrupted. `COMPANAI_RESUME_ON_RESTART=0` overrides (dev restarts). */
   resumeOnRestart: boolean
   /** Providers whose tokens cost nothing (local models): no budget metering, output cap `agents.maxTokensFree`. */
@@ -83,6 +89,9 @@ export const Config: z<Config> = z.object({
   secretaryReviews: z.boolean().default(true),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(240_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2) }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
+  gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),
+  defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']),
+  roles: z.object({ humanDecidesAs: z.string().default('chairman'), defaultAddressee: z.string().default('management'), staffer: z.string().default('budget') }).default({} as never),
   freeProviders: z.array(z.string()).default(['lmstudio']),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),

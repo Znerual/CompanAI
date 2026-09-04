@@ -136,6 +136,15 @@ Checklist for each stage:
 
 The console renders the management card exactly as the gate proposal carries it (`runs.get` → `management_card`).
 
+## Company roles
+
+A company process says which company event it answers: `company_role: project_start | topology_change | reflection |
+memory_review | process_change | guideline_change | guideline_retire | human_question | template_change |
+project_template_change`. The engine looks processes up by role (`engine.companyProcess`), never by id, so a renamed or
+re-versioned definition keeps its job; `processes.company_roles` shows the mapping. `trigger:` is the sentence the
+library shows for when the company starts it; `reflect: false` marks housekeeping processes whose gates do not start a
+reflection. Definitions from before these fields are recognised by their historical id.
+
 ## Tool sets
 
 Steps get the harness tools their role allows plus, for company processes, **tool sets**: named bundles registered in

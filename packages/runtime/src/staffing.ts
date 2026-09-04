@@ -15,7 +15,6 @@ import type { ModelTier } from './config.ts'
 import type { Companai } from './core.ts'
 import { ProcessError } from './engine.ts'
 
-const LADDER: Record<string, string> = { scientific: 'management', engineering: 'management', business: 'management', research: 'management', general: 'management', budget: 'management', management: 'chairman', chairman: 'chairman' }
 const Pick = z.object({ tier: z.string(), rationale: z.string() })
 
 export class Staffing {
@@ -40,7 +39,7 @@ export class Staffing {
       if (t) { chosen = t; rationale = value.rationale }
     } catch (error) { this.ctx.logger.debug('companai staffing decision failed, using default: %s', String(error)) }
     const updated = this.core.specialists.setTier(inst.id, chosen.name, 'staffing')
-    this.core.record('persona/staffed', 'budget', { instance_id: inst.id, role: inst.role, project_id: inst.project_id, tier: chosen.name, provider: chosen.provider, model: chosen.model, rationale, run_id: run?.id ?? null }, { kind: 'persona', id: inst.id })
+    this.core.record('persona/staffed', this.core.config.roles.staffer, { instance_id: inst.id, role: inst.role, project_id: inst.project_id, tier: chosen.name, provider: chosen.provider, model: chosen.model, rationale, run_id: run?.id ?? null }, { kind: 'persona', id: inst.id })
     return updated
   }
 
@@ -73,7 +72,8 @@ export class Staffing {
       this.core.record('persona/model-demoted', requestedBy, { request_id: rec.id, instance_id: inst.id, from: rec.from_tier, to: rec.to_tier, reason, run_id: runId ?? null }, { kind: 'persona', id: inst.id })
       return rec
     }
-    const decider = LADDER[inst.role] ?? 'management'
+    // Who decides a role's model changes comes from the role file (`model_change_decider`), default the company's default addressee.
+    const decider = this.core.specialists.role(inst.role)?.model_change_decider ?? this.core.config.roles.defaultAddressee
     const rec = this.store.modelRequests.put({ ...base, status: 'pending', decider })
     this.core.record('persona/model-promotion-requested', requestedBy, { request_id: rec.id, instance_id: inst.id, from: rec.from_tier, to: rec.to_tier, reason, decider, budget_view: rec.budget_view, run_id: runId ?? null }, { kind: 'persona', id: inst.id })
     return rec
@@ -83,7 +83,7 @@ export class Staffing {
     const rec = this.store.modelRequests.require(requestId)
     if (rec.status !== 'pending') throw new ProcessError(`request ${requestId} is ${rec.status}`, 'ALREADY_DECIDED')
     const role = decidedBy.split(':')[0]!
-    if (!['human', 'chairman'].includes(role) && role !== rec.decider && !(rec.decider === 'management' && role === 'chairman')) throw new ProcessError(`${decidedBy} may not decide this request; it waits for ${rec.decider}`, 'NOT_AUTHORIZED')
+    if (role !== 'human' && !this.core.specialists.hasCapability(role, 'final_authority') && role !== rec.decider) throw new ProcessError(`${decidedBy} may not decide this request; it waits for ${rec.decider}`, 'NOT_AUTHORIZED')
     if (outcome === 'approved') this.core.specialists.setTier(rec.instance_id, rec.to_tier, 'promotion')
     const updated = this.store.modelRequests.put({ ...rec, status: outcome, decided_by: decidedBy, decision_reason: reason, updated_at: Date.now() })
     this.core.record(outcome === 'approved' ? 'persona/model-promoted' : 'persona/model-promotion-rejected', decidedBy, { request_id: rec.id, instance_id: rec.instance_id, from: rec.from_tier, to: rec.to_tier, reason, request_reason: rec.reason }, { kind: 'persona', id: rec.instance_id })

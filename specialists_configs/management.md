@@ -4,6 +4,10 @@ display_name: Management & Strategy Council
 tools: [read]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
+# What this role may do beyond its steps (see roles.capabilities in the console).
+capabilities: [approve_writes, topology_core]
+default_tier: top
+model_change_decider: chairman
 ---
 # Management & Strategy Council
 

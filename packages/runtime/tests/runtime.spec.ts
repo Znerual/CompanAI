@@ -304,6 +304,32 @@ describe('meetings (scripted agents)', () => {
     core.store.processes.put({ ...base, id: 'bad-tools', tool_sets: ['nope'] })
     expect(() => engine.createRun({ process_id: 'bad-tools', initiator: 'human', run_context: { topic: 'x', participants: ['scientific:auto-p:default'] } })).toThrow(/unknown tool set\(s\) nope/)
   })
+
+  it('resolves company processes by role, role capabilities from front matter, gate types from config', async () => {
+    const { services } = makeServices({ replies: [] }, {}, { gates: { peer_review: { jury: ['scientific'], deciders: [], risk: 'high' } }, defaultJury: ['budget'] })
+    const { core, engine } = services
+    // company roles: looked up by role, not id; a renamed definition keeps its job
+    expect(engine.companyProcess('reflection')?.id).toBe('reflection')
+    const base = core.store.processes.require('human-question')
+    core.store.processes.put({ ...base, id: 'ask-the-boss', company_role: 'human_question', version: '9.0.0' })
+    core.store.processes.put({ ...base, company_role: undefined as never, version: '9.0.1' }) // the old id no longer claims the role
+    expect(engine.companyProcessId('human_question')).toBe('ask-the-boss')
+    expect(engine.listCompanyRoles().find(r => r.role === 'project_start')?.process_id).toBe('project-start')
+    // role capabilities come from specialists_configs front matter
+    expect(core.specialists.rolesWith('approve_writes').sort()).toEqual(['chairman', 'management'])
+    expect(core.specialists.rolesWith('form_review')).toEqual(['secretary'])
+    expect(core.specialists.hasCapability('chairman:x:y', 'final_authority')).toBe(true)
+    expect(core.specialists.role('management').model_change_decider).toBe('chairman')
+    expect(core.specialists.listCapabilities().map(c => c.name)).toContain('topology_core')
+    // gate types: config overrides the domain defaults field by field
+    expect(core.gateTypes.peer_review).toEqual({ jury: ['scientific'], deciders: ['management', 'chairman'], risk: 'high' })
+    expect(core.gateTypes.chairman.deciders).toEqual(['chairman'])
+    expect(core.config.defaultJury).toEqual(['budget'])
+    // meeting purposes registry feeds the console form
+    const purposes = services.meetings.purposes()
+    expect(purposes.find(p => p.id === 'new_project')?.participants).toEqual(['management', 'business', 'budget'])
+    expect(purposes.find(p => p.id === 'process_change')?.needs).toBe('process')
+  })
 })
 
 async function waitJob(services: ReturnType<typeof makeServices>['services'], id: string) {

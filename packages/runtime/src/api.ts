@@ -63,9 +63,9 @@ export class CompanaiApi {
     o('proposals.pending', () => decisions.pending())
     o('proposals.get', p => decisions.proposal(s(p.id, 'id')))
     o('proposals.list', p => core.store.proposals.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
-    o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? 'chairman', opt(p.reason) ?? '', p.amended_payload as Params | undefined))
+    o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? core.config.roles.humanDecidesAs, opt(p.reason) ?? '', p.amended_payload as Params | undefined))
     o('proposals.jury', p => decisions.runJury(s(p.id, 'id'), Array.isArray(p.actors) ? (p.actors as string[]) : undefined, opt(p.actor) ?? 'human'))
-    o('proposals.ask', p => decisions.ask(s(p.id, 'id'), s(p.question, 'question'), opt(p.to) ?? 'management', { from: opt(p.from) ?? 'human', ...(opt(p.spawn_worker) ? { spawnWorker: opt(p.spawn_worker) as never } : {}) }))
+    o('proposals.ask', p => decisions.ask(s(p.id, 'id'), s(p.question, 'question'), opt(p.to) ?? core.config.roles.defaultAddressee, { from: opt(p.from) ?? 'human', ...(opt(p.spawn_worker) ? { spawnWorker: opt(p.spawn_worker) as never } : {}) }))
     o('proposals.withdraw', p => decisions.withdraw(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('proposals.tick', () => decisions.tick())
     o('decisions.list', p => core.store.decisions.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, num(p.limit) ?? 200))
@@ -87,7 +87,7 @@ export class CompanaiApi {
     o('personas.peers', p => core.specialists.peers(s(p.id, 'id')))
     o('personas.recall', p => core.specialists.recall(s(p.id, 'id'), s(p.query, 'query'), num(p.top_k) ?? 5))
     o('personas.remember', p => core.specialists.remember(s(p.id, 'id'), { title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! } : {}), tags: Array.isArray(p.tags) ? (p.tags as string[]) : [] }))
-    o('collab.topology', p => { const pid = s(p.project_id, 'project_id'); return { topology: core.collaboration.topology(pid) ?? null, versions: core.collaboration.versions(pid).map(v => ({ id: v.id, version: v.version, source: v.source, created_by: v.created_by, created_at: v.created_at, active: v.active, rationale: v.rationale, channels: v.channels, run_id: v.run_id ?? null })), runs: [...core.store.runs.list({ process_id: 'project-start', project_id: pid }), ...core.store.runs.list({ process_id: 'topology-change', project_id: pid })].sort((a, b) => b.created_at - a.created_at) } })
+    o('collab.topology', p => { const pid = s(p.project_id, 'project_id'); return { topology: core.collaboration.topology(pid) ?? null, versions: core.collaboration.versions(pid).map(v => ({ id: v.id, version: v.version, source: v.source, created_by: v.created_by, created_at: v.created_at, active: v.active, rationale: v.rationale, channels: v.channels, run_id: v.run_id ?? null })), runs: [...core.store.runs.list({ process_id: engine.companyProcessId('project_start'), project_id: pid }), ...core.store.runs.list({ process_id: engine.companyProcessId('topology_change'), project_id: pid })].sort((a, b) => b.created_at - a.created_at) } })
     o('collab.start_project', p => engine.ensureProjectStart(s(p.project_id, 'project_id')))
     o('collab.set', p => core.collaboration.set(s(p.project_id, 'project_id'), p.channels as never, opt(p.actor) ?? 'human', opt(p.rationale) ?? 'set by the human'))
     o('collab.messages', p => core.collaboration.messages(s(p.project_id, 'project_id'), { ...(opt(p.channel_id) ? { channel_id: opt(p.channel_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}) }))
@@ -123,7 +123,7 @@ export class CompanaiApi {
     o('models.request', p => core.staffing.request(s(p.id, 'id'), s(p.direction, 'direction') as 'up' | 'down', opt(p.reason) ?? '', opt(p.actor) ?? 'human', opt(p.run_id)))
     o('models.decide', p => core.staffing.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.decided_by) ?? 'human', opt(p.reason) ?? ''))
     o('models.requests', p => core.store.modelRequests.list({ ...(opt(p.instance_id) ? { instance_id: opt(p.instance_id)! } : {}), ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 100 }))
-    o('personas.promote', p => core.specialists.promote(s(p.knowledge_id, 'knowledge_id'), opt(p.actor) ?? 'management'))
+    o('personas.promote', p => core.specialists.promote(s(p.knowledge_id, 'knowledge_id'), opt(p.actor) ?? core.config.roles.defaultAddressee))
     o('meetings.list', p => meetings.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }))
     o('meetings.get', p => ({ meeting: meetings.meeting(s(p.id, 'id')), turns: meetings.turns(s(p.id, 'id')), deltas: meetings.deltas(s(p.id, 'id')), artefacts: core.store.artefacts.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at ASC' }).map(a => ({ ...a, content: a.content.slice(0, 20000) })), jobs: core.store.jobs.list({}, { orderBy: 'created_at DESC', limit: 100 }).filter(j => j.ref.meeting_id === s(p.id, 'id')) }))
     o('meetings.meet_now', p => meetings.meetNow({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}) }))
@@ -144,6 +144,10 @@ export class CompanaiApi {
     o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500 }))
     o('audit.verify', () => core.store.audit.verify())
     o('processes.tool_sets', () => engine.listToolSets())
+    o('processes.company_roles', () => engine.listCompanyRoles())
+    o('roles.capabilities', () => core.specialists.listCapabilities())
+    o('gates.types', () => ({ types: core.gateTypes, default_jury: core.config.defaultJury, human: core.config.roles }))
+    o('meetings.purposes', () => meetings.purposes())
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
     o('inbox.list', () => inbox(core, engine, decisions, meetings))
@@ -269,7 +273,7 @@ export class CompanaiApi {
 }
 
 type Json = Record<string, unknown>
-const READ_OPS = /^(state|store\.doctor|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets)|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|store\.doctor|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

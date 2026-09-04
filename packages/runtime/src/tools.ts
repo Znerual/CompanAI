@@ -89,9 +89,9 @@ export function registerCompanaiTools(ctx: Context, core: Companai, engine: Proc
           return `${String(p.payload.management_card)}\n\n${String(p.payload.artefact_pack).slice(0, 6000)}\n\nRequirements: ${JSON.stringify(p.payload.requirements)}\nJury: ${p.jury ? p.jury.synthesis.rationale : 'not run'}\nStatus: ${p.status}`
         }
         case 'jury': { const j = await decisions.runJury(args.proposal_id!, undefined, 'human:chat'); return `${j.synthesis.rationale}\n${j.votes.map(v => `- ${v.instance_id ?? v.role}: ${v.vote} — ${v.rationale}`).join('\n')}` }
-        case 'ask': { const r = await decisions.ask(args.proposal_id!, args.question ?? '', args.to ?? 'management', { from: 'human:chat' }); return r.answer }
+        case 'ask': { const r = await decisions.ask(args.proposal_id!, args.question ?? '', args.to ?? core.config.roles.defaultAddressee, { from: 'human:chat' }); return r.answer }
         case 'decide': {
-          const rec = await decisions.decide(args.proposal_id!, args.outcome === 'approve' ? 'approved' : 'rejected', args.decided_by ?? 'chairman', args.reason ?? '')
+          const rec = await decisions.decide(args.proposal_id!, args.outcome === 'approve' ? 'approved' : 'rejected', args.decided_by ?? core.config.roles.humanDecidesAs, args.reason ?? '')
           return `Decision ${rec.id}: ${rec.outcome} (hash ${rec.hash.slice(0, 12)}). Run state: ${engine.run(rec.run_id).state}, stage ${engine.run(rec.run_id).current_stage_id ?? 'completed'}.`
         }
       }
@@ -110,10 +110,10 @@ export function registerCompanaiTools(ctx: Context, core: Companai, engine: Proc
       switch (args.action) {
         case 'list': return meetings.list().slice(0, 20).map(m => `${m.id} [${m.status}] ${m.title} (${m.participants.map(p => p.display_name).join(', ')})`).join('\n') || 'no meetings'
         case 'schedule': {
-          const { meeting, job } = meetings.schedule({ agenda_md: args.agenda ?? 'Untitled', participants: (args.participants ?? 'management').split(','), created_by: 'human:chat', ...(args.run_id ? { linked_run_id: args.run_id } : {}) })
+          const { meeting, job } = meetings.schedule({ agenda_md: args.agenda ?? 'Untitled', participants: (args.participants ?? core.config.roles.defaultAddressee).split(','), created_by: 'human:chat', ...(args.run_id ? { linked_run_id: args.run_id } : {}) })
           return `Scheduled ${meeting.id} "${meeting.title}" (${meeting.template}); participants ${meeting.participants.map(p => p.actor).join(', ')}. Briefs are being prepared${job ? ` (job ${job.id})` : ''}; then companai_meeting start.`
         }
-        case 'meet_now': { const { meeting } = await meetings.meetNow({ agenda_md: args.agenda ?? 'Untitled', participants: (args.participants ?? 'management').split(','), created_by: 'human:chat', ...(args.run_id ? { linked_run_id: args.run_id } : {}) }); return `Meeting ${meeting.id} is live now; briefs are being prepared in the background. Use companai_meeting say.` }
+        case 'meet_now': { const { meeting } = await meetings.meetNow({ agenda_md: args.agenda ?? 'Untitled', participants: (args.participants ?? core.config.roles.defaultAddressee).split(','), created_by: 'human:chat', ...(args.run_id ? { linked_run_id: args.run_id } : {}) }); return `Meeting ${meeting.id} is live now; briefs are being prepared in the background. Use companai_meeting say.` }
         case 'start': { const m = await meetings.start(args.meeting_id!, 'human:chat'); return `Meeting ${m.id} is live with ${m.participants.map(p => `@${p.display_name}`).join(', ')}.` }
         case 'say': {
           const { done } = meetings.say(args.meeting_id!, args.text ?? '', 'human')

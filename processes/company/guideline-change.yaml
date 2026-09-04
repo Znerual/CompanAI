@@ -1,7 +1,9 @@
 id: guideline-change
-version: 1.0.1
+version: 1.0.2
 display_name: Create or update a guideline
 kind: company
+company_role: guideline_change
+trigger: from the Guidelines tab, an agent proposal or a meeting outcome
 tool_sets: [guidelines]
 auto_execute: true
 mission: Keep company doctrine explicit, versioned and gated instead of hard-coded.

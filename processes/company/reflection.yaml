@@ -1,7 +1,10 @@
 id: reflection
-version: 1.0.1
+version: 1.0.2
 display_name: Gate reflection
 kind: company
+company_role: reflection
+trigger: after every decided gate (executed when the company is idle)
+reflect: false
 tool_sets: [reflection]
 human_start: false
 auto_execute: true

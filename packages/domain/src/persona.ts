@@ -28,6 +28,12 @@ export const RoleSpec = z.object({
   model: z.string().optional(),
   /** `company`: one persistent persona across all projects (chairman, secretary, psychiatrist); `project` (default): one per project. */
   scope: z.enum(['project', 'company']).default('project'),
+  /** What this role may do beyond its steps: `approve_writes`, `topology_core`, `form_review`, `final_authority` (see runtime ROLE_CAPABILITIES). */
+  capabilities: z.array(z.string()).default([]),
+  /** Model tier a fresh persona of this role starts on: `top`, `mid` (default) or a tier name. */
+  default_tier: z.string().optional(),
+  /** Role that decides this role's model promotions (default management). */
+  model_change_decider: z.string().optional(),
 })
 export type RoleSpec = z.infer<typeof RoleSpec>
 

@@ -31,3 +31,9 @@ A meeting is a conversation between you and the specialists involved in a proces
 
 `companai_meeting schedule|start|say|transcript|close` — the harness chat agent can hold the meeting for you; `say`
 returns the replies of the round.
+
+## Purposes
+
+Meeting purposes are a registry in the meeting engine (`purposeRegistry`): label, default participants, agenda template
+and the context the participants receive (current process, guideline or template text; available processes). The console
+form reads it through `meetings.purposes`; adding a purpose is one entry plus the enum value in the domain.

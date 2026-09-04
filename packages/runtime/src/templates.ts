@@ -123,7 +123,7 @@ export class TemplateEngine {
       `**Requested by:** ${input.requested_by}`, `**Rationale:** ${input.rationale}`, '', '## Requested change', input.change, '',
       current ? `Read the current text with companai_read_template("${current.template_id}") and submit the complete new version with companai_propose_template${scope === 'project' ? ' (scope project; version higher than the current project adaptation if one exists, else 1.0.0)' : ` (version higher than ${current.version})`}.` : 'Submit the complete template with companai_propose_template (version 1.0.0).',
       '', `Existing templates: ${this.resolved(input.project_id).map(t => t.template_id).join(', ')}.`].join('\n')
-    const run = this.engine.createRun({ process_id: scope === 'project' ? 'project-template-change' : 'template-change', initiator: input.requested_by, ...(input.project_id ? { project_id: input.project_id } : {}), run_context: { topic: brief, template_id: input.template_id ?? null, scope, target_project_id: input.project_id ?? null } })
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId(scope === 'project' ? 'project_template_change' : 'template_change'), initiator: input.requested_by, ...(input.project_id ? { project_id: input.project_id } : {}), run_context: { topic: brief, template_id: input.template_id ?? null, scope, target_project_id: input.project_id ?? null } })
     this.core.record('template/change-requested', input.requested_by, { run_id: run.id, template_id: input.template_id ?? null, scope, project_id: input.project_id ?? null, rationale: input.rationale, change: input.change }, { kind: 'run', id: run.id })
     return run
   }
@@ -131,7 +131,7 @@ export class TemplateEngine {
   /** Drafting tools of the template processes. */
   tools(run: ProcessRun, actor: string): ToolDefinition[] {
     const self = this
-    const scope = (run.run_context.scope as 'company' | 'project' | undefined) ?? (run.process_id === 'project-template-change' ? 'project' : 'company')
+    const scope = (run.run_context.scope as 'company' | 'project' | undefined) ?? (this.engine.runHasRole(run, 'project_template_change') ? 'project' : 'company')
     const projectId = scope === 'project' ? (run.run_context.target_project_id as string | null) ?? run.project_id : undefined
     return [
       defineTool({

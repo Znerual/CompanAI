@@ -29,7 +29,19 @@ const DISPLAY_NAMES: Record<string, string> = {
   budget: 'Budget & Resource Controller', management: 'Management Council', chairman: 'Chairman', research: 'Research Assistant', general: 'Generalist',
 }
 
-/** `specialists_configs/<role>.md` may start with YAML front matter: display_name, tools, provider, model. */
+/** Registry of what a role may do beyond its steps. Roles claim them in their front matter (`capabilities: [approve_writes]`). */
+export const ROLE_CAPABILITIES: Record<string, string> = {
+  approve_writes: 'Approve or reject writes outside a project folder (and gets the companai_decide_write tool).',
+  topology_core: 'Always part of a project team and its message topology; the hub of the fallback topology.',
+  form_review: 'Sits on project juries as the consistency check (templates, guidelines); its reject is a block; not counted in the abort majority.',
+  final_authority: 'May decide any gate and any model-change request.',
+}
+/** Roles whose file names no capabilities keep the ones the code used to hard-code for them. */
+const LEGACY_CAPABILITIES: Record<string, string[]> = { management: ['approve_writes', 'topology_core'], chairman: ['approve_writes', 'final_authority'], secretary: ['form_review'] }
+const LEGACY_TOP_TIER = new Set(['management', 'budget', 'chairman'])
+const LEGACY_MODEL_DECIDER: Record<string, string> = { management: 'chairman', chairman: 'chairman' }
+
+/** `specialists_configs/<role>.md` may start with YAML front matter: display_name, tools, provider, model, scope, capabilities, default_tier, model_change_decider. */
 function parseRoleFile(role: string, text: string): RoleSpec {
   let body = text
   let meta: Record<string, unknown> = {}
@@ -44,6 +56,9 @@ function parseRoleFile(role: string, text: string): RoleSpec {
     ...(typeof meta.provider === 'string' ? { provider: meta.provider } : {}),
     ...(typeof meta.model === 'string' ? { model: meta.model } : {}),
     scope: meta.scope === 'company' ? 'company' : 'project',
+    capabilities: Array.isArray(meta.capabilities) ? (meta.capabilities as string[]).filter(c => c in ROLE_CAPABILITIES) : LEGACY_CAPABILITIES[role] ?? [],
+    ...(typeof meta.default_tier === 'string' ? { default_tier: meta.default_tier } : LEGACY_TOP_TIER.has(role) ? { default_tier: 'top' } : {}),
+    ...(typeof meta.model_change_decider === 'string' ? { model_change_decider: meta.model_change_decider } : LEGACY_MODEL_DECIDER[role] ? { model_change_decider: LEGACY_MODEL_DECIDER[role]! } : {}),
   }
 }
 
@@ -75,8 +90,17 @@ export class Specialists {
   defaultTierFor(role: string): ModelTier | undefined {
     if (!this.tiers.length) return undefined
     const mid = this.tiers[Math.floor((this.tiers.length - 1) / 2)]!
-    return ['management', 'budget', 'chairman'].includes(role) ? this.tiers[0]! : mid
+    const want = this.roles.get(role)?.default_tier
+    if (want === 'top') return this.tiers[0]!
+    if (want && want !== 'mid') return this.tiers.find(t => t.name === want) ?? mid
+    return mid
   }
+
+  /** Roles that claim a capability (front matter), e.g. `rolesWith('approve_writes')`. */
+  rolesWith(capability: string): string[] { return [...this.roles.values()].filter(r => r.capabilities.includes(capability)).map(r => r.role) }
+  /** Does this actor (`role:project:instance` or bare role) hold the capability? */
+  hasCapability(actor: string, capability: string): boolean { return this.roles.get(actor.split(':')[0]!)?.capabilities.includes(capability) ?? false }
+  listCapabilities(): { name: string; description: string; roles: string[] }[] { return Object.entries(ROLE_CAPABILITIES).map(([name, description]) => ({ name, description, roles: this.rolesWith(name) })) }
 
   /** Re-read role files + guidelines (called after meeting deltas are applied). */
   reload(): { roles: string[]; guidelines: string[] } {
@@ -88,7 +112,7 @@ export class Specialists {
       }
     }
     for (const role of Object.keys(DEFAULT_ROLE_TOOLS)) {
-      if (!this.roles.has(role)) this.roles.set(role, { role, display_name: DISPLAY_NAMES[role] ?? role, persona_md: `You are the ${DISPLAY_NAMES[role] ?? role}. Be rigorous, auditable and concise.`, tools: DEFAULT_ROLE_TOOLS[role] ?? [], scope: 'project' })
+      if (!this.roles.has(role)) this.roles.set(role, { role, display_name: DISPLAY_NAMES[role] ?? role, persona_md: `You are the ${DISPLAY_NAMES[role] ?? role}. Be rigorous, auditable and concise.`, tools: DEFAULT_ROLE_TOOLS[role] ?? [], scope: 'project' , capabilities: LEGACY_CAPABILITIES[role] ?? [], ...(LEGACY_TOP_TIER.has(role) ? { default_tier: 'top' } : {}), ...(LEGACY_MODEL_DECIDER[role] ? { model_change_decider: LEGACY_MODEL_DECIDER[role]! } : {}) })
     }
     if (this.guidelineSource) {
       this.guidelines = this.guidelineSource.render(this.guidelineSource.active())

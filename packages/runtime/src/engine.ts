@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -97,7 +97,7 @@ export class ProcessEngine {
 
   /** One `project-start` run per project; it staffs the team and proposes the topology the chairman gates. */
   ensureProjectStart(projectId: string, forProcess?: Process): ProcessRun {
-    const existing = this.store.runs.list({ process_id: 'project-start', project_id: projectId }).find(r => !['completed', 'aborted'].includes(r.state))
+    const existing = this.store.runs.list({ process_id: this.companyProcessId('project_start'), project_id: projectId }).find(r => !['completed', 'aborted'].includes(r.state))
     if (existing) return existing
     const suggested = this.core.collaboration.suggestedChannels(projectId, forProcess)
     const brief = [
@@ -106,7 +106,7 @@ export class ProcessEngine {
       '', `Roles available in the company: ${this.core.specialists.listRoles().map(r => `${r.role} (${r.display_name})`).join(', ')}.`,
       '', '## Suggested starting topology (edit freely)', ...suggested.map(c => `- ${c.id} | ${c.name} | ${c.kind} | ${c.members.join(', ')} | ${c.purpose}`),
     ].join('\n')
-    const run = this.createRun({ process_id: 'project-start', initiator: 'system', project_id: projectId, run_context: { topic: brief, project_id: projectId, for_process: forProcess?.id ?? null } })
+    const run = this.createRun({ process_id: this.companyProcessId('project_start'), initiator: 'system', project_id: projectId, run_context: { topic: brief, project_id: projectId, for_process: forProcess?.id ?? null } })
     this.core.record('project/start-scheduled', 'system', { run_id: run.id, project_id: projectId, for_process: forProcess?.id ?? null }, { kind: 'project', id: projectId })
     return run
   }
@@ -202,6 +202,23 @@ export class ProcessEngine {
     if (unknown.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknown.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
     return names
   }
+  // -- company roles: which process answers which company event (declared in YAML as `company_role`) --------------
+  /** The current process holding a company role; older definitions are matched by their historical id. */
+  companyProcess(role: CompanyRole): Process | undefined {
+    const all = this.store.processes.list()
+    return all.find(p => p.company_role === role) ?? all.find(p => !p.company_role && p.id === legacyCompanyProcessId(role))
+  }
+  /** Process id for a role; falls back to the historical id so a missing definition fails loudly at run creation, not here. */
+  companyProcessId(role: CompanyRole): string { return this.companyProcess(role)?.id ?? legacyCompanyProcessId(role) }
+  /** Is this run an instance of the process holding the role? */
+  runHasRole(run: Pick<ProcessRun, 'process_id' | 'process_version'>, role: CompanyRole): boolean {
+    const proc = this.store.processes.get(run.process_id, run.process_version)
+    return proc ? hasCompanyRole(proc, role) : run.process_id === legacyCompanyProcessId(role)
+  }
+  listCompanyRoles(): { role: CompanyRole; process_id: string | null; version: string | null; trigger: string | null }[] {
+    return CompanyRole.options.map(role => { const p = this.companyProcess(role); return { role, process_id: p?.id ?? null, version: p?.version ?? null, trigger: p?.trigger ?? null } })
+  }
+
   /** Names a definition uses that nothing registered (checked when loading and when a run starts). */
   unknownToolSets(proc: Process): string[] {
     const names = new Set([...proc.tool_sets, ...proc.stages.flatMap(st => st.tool_sets)])
@@ -228,7 +245,7 @@ export class ProcessEngine {
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
     // Project processes wait until the project has a message topology, which the `project-start` company process produces.
     if (proc.kind === 'project' && projectId && !this.core.collaboration.topology(projectId)) {
-      const startable = this.store.processes.list().some(x => x.id === 'project-start')
+      const startable = Boolean(this.companyProcess('project_start'))
       if (startable) {
         const waiting = this.save({ ...run, state: 'waiting_project_start' })
         this.core.record('process/waiting-project-start', 'system', { run_id: run.id, project_id: projectId }, { kind: 'run', id: run.id })
@@ -415,7 +432,7 @@ export class ProcessEngine {
       const asked = structured.open_questions.map(q => ({ id: newId('job').replace('job_', 'q_'), text: q, stage_id: stage.id, step_id: step.id, actor: actor.actor, asked_at: Date.now() }))
       this.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, open_questions: [...normalizeQuestions(r.run_context.open_questions), ...asked] } }))
       this.core.record('process/questions-asked', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, questions: asked.map(q => ({ id: q.id, text: q.text })) }, { kind: 'run', id: run.id })
-      if (proc.id !== 'human-question') { try { this.triageQuestions(run, asked, actor.actor) } catch (error) { this.ctx.logger.warn('companai: question triage failed: %o', error) } }
+      if (!hasCompanyRole(proc, 'human_question')) { try { this.triageQuestions(run, asked, actor.actor) } catch (error) { this.ctx.logger.warn('companai: question triage failed: %o', error) } }
     }
     this.core.record(error ? 'process/step-failed' : 'process/step-done', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, artefact_ids: artefactIds, cost_usd: spent, tokens: result.usage, tool_calls: result.toolCalls.length, turn_end: result.turnEnd, error: error ?? null, summary: done.summary }, { kind: 'run', id: run.id }, result.sessionId)
     return done
@@ -567,7 +584,7 @@ export class ProcessEngine {
           if (!actor.includes(':')) return 'memory requires a persona instance (role-level actors have no private memory)'
           // Memories written during a reflection are about the source stage, not about the reflection process itself.
           const src = (run.run_context.source as { process_id?: string; stage_id?: string; run_id?: string } | undefined) ?? {}
-          const about = proc.id === 'reflection' ? { process_id: src.process_id ?? proc.id, stage_id: src.stage_id ?? stage.id, run_id: src.run_id ?? run.id } : { process_id: proc.id, stage_id: stage.id, run_id: run.id }
+          const about = hasCompanyRole(proc, 'reflection') ? { process_id: src.process_id ?? proc.id, stage_id: src.stage_id ?? stage.id, run_id: src.run_id ?? run.id } : { process_id: proc.id, stage_id: stage.id, run_id: run.id }
           const scope = args.scope === 'role' ? 'shared' : args.scope === 'project' ? 'project' : 'instance'
           const item = await core.specialists.remember(actor, { title: args.title, content: args.content, tags: args.tags ?? [], ...about, scope, ...(args.significance !== undefined ? { significance: args.significance } : {}), specificity: (args.specificity as never) ?? 'general', source: proc.id === 'reflection' ? 'reflection' : 'tool', origin: { run_id: run.id, stage_id: stage.id, step_id: step.id, ...(proc.id === 'reflection' ? { reflection_of: src } : {}) } })
           core.record('memory/created', actor, { memory_id: item.id, scope: item.scope, specificity: item.specificity, significance: item.significance, title: item.title, source: item.source, run_id: run.id, about }, { kind: 'persona', id: actor })
@@ -644,12 +661,12 @@ export class ProcessEngine {
 
   /** Open questions go through the `human-question` company process before they reach the human. */
   private triageQuestions(run: ProcessRun, asked: OpenQuestion[], askedBy: string): ProcessRun | undefined {
-    if (!this.store.processes.list().some(p => p.id === 'human-question')) return undefined
+    if (!this.companyProcess('human_question')) return undefined
     const brief = [`# Questions from ${askedBy} in ${run.process_id} / ${asked[0]!.stage_id} / ${asked[0]!.step_id} (run ${run.id})`, '',
       'Answer inside the company where possible (companai_answer_question); mark the rest for the human (companai_needs_human).', '',
       ...asked.map(q => `- \`${q.id}\` ${q.text}`), '',
       run.run_context.topic ? `## Run brief\n${String(run.run_context.topic).slice(0, 1500)}` : ''].join('\n')
-    const triage = this.createRun({ process_id: 'human-question', initiator: askedBy, ...(run.project_id ? { project_id: run.project_id } : {}), run_context: { topic: brief, source_run_id: run.id, question_ids: asked.map(q => q.id), participants: [] } })
+    const triage = this.createRun({ process_id: this.companyProcessId('human_question'), initiator: askedBy, ...(run.project_id ? { project_id: run.project_id } : {}), run_context: { topic: brief, source_run_id: run.id, question_ids: asked.map(q => q.id), participants: [] } })
     this.core.record('process/question-triage-started', 'system', { triage_run_id: triage.id, source_run_id: run.id, question_ids: asked.map(q => q.id) }, { kind: 'run', id: run.id })
     return triage
   }
@@ -790,7 +807,7 @@ export class ProcessEngine {
         participants: this.participantSnapshots(run), stage_cost_usd: stageRuns.reduce((s, r) => s + r.cost_usd, 0), run_cost_usd: this.core.runSpend(run.id), budget_cap_usd: this.core.runCap(run.id),
         notes: input.notes ?? '', gate: stage.gate,
       }
-      const proposal = this.decisions.propose({ run, proc, stage, payload, confidence: input.confidence ?? 0.9, risk: inferRisk(stage.gate.type), proposer })
+      const proposal = this.decisions.propose({ run, proc, stage, payload, confidence: input.confidence ?? 0.9, risk: inferRisk(stage.gate.type, this.core.gateTypes), proposer })
       if (proposal.status === 'pending') {
         this.save({ ...run, state: 'waiting_gate', waiting_proposal_id: proposal.id })
         this.core.record('process/waiting-gate', proposer, { run_id: run.id, stage_id: stage.id, proposal_id: proposal.id, gate: stage.gate.type, decided_by: stage.gate.decided_by, deadline_at: proposal.deadline_at }, { kind: 'run', id: run.id })
@@ -821,7 +838,7 @@ export class ProcessEngine {
       if (!tooMany && this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
       return run
     }
-    if (outcome === 'rejected' && proc.id === 'guideline-change') this.core.meetings?.settleDeltas(run.id, 'rejected', decidedBy)
+    if (outcome === 'rejected' && hasCompanyRole(proc, 'guideline_change')) this.core.meetings?.settleDeltas(run.id, 'rejected', decidedBy)
     if (outcome === 'approved') {
       let advanced = this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
       if (stage.on_approve) {

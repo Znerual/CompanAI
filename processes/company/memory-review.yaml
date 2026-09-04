@@ -1,7 +1,10 @@
 id: memory-review
-version: 1.0.1
+version: 1.0.2
 display_name: Memory review with the psychiatrist
 kind: company
+company_role: memory_review
+trigger: when the company is idle and a cohort has many or stale memories
+reflect: false
 human_start: false
 auto_execute: true
 mission: Keep every persona's memory lean, current and prioritised; promote the rare company-wide lesson.

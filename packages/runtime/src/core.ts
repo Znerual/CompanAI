@@ -7,8 +7,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
   ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
-  type Artefact, type ArtefactKind, type ParticipantSnapshot, type PricingTable, type Usage,
-} from '@companai/domain'
+  type Artefact, type ArtefactKind, type ParticipantSnapshot, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
@@ -39,6 +38,12 @@ export class BudgetExceededError extends Error {
 }
 
 export class Companai extends Service {
+  /** Gate-type policy: domain defaults overridden by config `gates`. */
+  get gateTypes(): Record<GateType, GateTypePolicy> {
+    const out = { ...DEFAULT_GATE_TYPES } as Record<GateType, GateTypePolicy>
+    for (const [k, v] of Object.entries(this.config.gates ?? {})) if (k in out) out[k as GateType] = { jury: v.jury.length ? v.jury : out[k as GateType].jury, deciders: v.deciders.length ? v.deciders : out[k as GateType].deciders, risk: (v.risk as GateTypePolicy['risk']) || out[k as GateType].risk }
+    return out
+  }
   /** Set by the wiring; the guideline effect uses it to settle meeting deltas. */
   meetings?: { settleDeltas(runId: string, status: 'applied' | 'rejected', actor: string): void }
   readonly paths: ResolvedPaths

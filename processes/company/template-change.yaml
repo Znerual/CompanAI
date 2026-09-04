@@ -1,7 +1,9 @@
 id: template-change
-version: 1.0.1
+version: 1.0.2
 display_name: Create, update or retire a company template
 kind: company
+company_role: template_change
+trigger: from the Templates tab or the secretary
 tool_sets: [templates]
 auto_execute: true
 guidelines: [template-deviation]

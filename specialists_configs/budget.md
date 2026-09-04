@@ -4,6 +4,8 @@ display_name: Budget & Resource Controller
 tools: [read]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
+capabilities: []
+default_tier: top
 ---
 # Budget & Resource Controller
 

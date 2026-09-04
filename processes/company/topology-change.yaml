@@ -1,7 +1,9 @@
 id: topology-change
-version: 1.0.1
+version: 1.0.2
 display_name: Change the message topology
 kind: company
+company_role: topology_change
+trigger: when a persona or the human requests a new channel
 tool_sets: [topology]
 human_start: false
 auto_execute: true
