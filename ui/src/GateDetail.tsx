@@ -56,7 +56,8 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
             <div className="row"><select style={{ width: 130 }} value={by} onChange={e => setBy(e.target.value)}>{['chairman', 'management', 'budget', 'scientific', 'engineering', 'business', 'human:you'].map(r => <option key={r}>{r}</option>)}</select><input placeholder="Reason (recorded in the audit chain)" value={reason} onChange={e => setReason(e.target.value)} /></div>
             <div className="row" style={{ marginTop: 8 }}>
               <button className="primary" disabled={act.busy || !reason} onClick={() => act.run(() => call('proposals.decide', { id: p.id, outcome: 'approved', decided_by: by, reason }), () => { reload(); onDecided?.(p.run_id) })}>Approve</button>
-              <button className="danger" disabled={act.busy || !reason} onClick={() => act.run(() => call('proposals.decide', { id: p.id, outcome: 'rejected', decided_by: by, reason }), reload)}>Reject</button>
+              <button disabled={act.busy || !reason} title="Not yet: the stage is reworked with your feedback and proposed again" onClick={() => act.run(() => call('proposals.decide', { id: p.id, outcome: 'blocked', decided_by: by, reason }), reload)}>Block — rework with feedback</button>
+              <button className="danger" disabled={act.busy || !reason} title="Fundamental flaw: the whole process is aborted" onClick={() => { if (confirm('Reject aborts the whole process run. Block instead if the stage can be fixed. Continue?')) act.run(() => call('proposals.decide', { id: p.id, outcome: 'rejected', decided_by: by, reason }), reload) }}>Reject — abort the process</button>
               <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('proposals.withdraw', { id: p.id, reason: reason || 'withdrawn' }), reload)}>Withdraw</button>
               <a href={`#/meetings/new:${p.run_id}:${p.id}`}>Discuss in a meeting</a>
             </div>

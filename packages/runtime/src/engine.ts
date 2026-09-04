@@ -656,14 +656,26 @@ export class ProcessEngine {
   }
 
   /** Called by the DecisionChain once a proposal is settled. Must run inside the run lock held by the caller or acquire it. */
-  resolveGate(runId: string, proposalId: string, approved: boolean, reason: string, amended: boolean, decidedBy: string): ProcessRun {
+  resolveGate(runId: string, proposalId: string, verdict: 'approved' | 'blocked' | 'rejected' | boolean, reason: string, amended: boolean, decidedBy: string, feedback: string[] = []): ProcessRun {
+    const outcome = verdict === true ? 'approved' : verdict === false ? 'rejected' : verdict
     let run = this.run(runId)
     const proc = this.process(run.process_id, run.process_version)
     const stage = getStage(proc, run.current_stage_id!)
     if (run.waiting_proposal_id && run.waiting_proposal_id !== proposalId) throw new ProcessError(`Run ${runId} waits on ${run.waiting_proposal_id}, not ${proposalId}`, 'PROPOSAL_MISMATCH')
     run = this.save({ ...run, waiting_proposal_id: undefined as never })
     const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
-    if (approved) {
+    if (outcome === 'blocked') {
+      // Rework: the stage stays current, the feedback becomes binding for the rerun, and the stage executes again on its own.
+      const prior = ((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {})[stage.id] ?? []
+      const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1 }
+      const reworks = prior.length + 1
+      const tooMany = reworks > this.core.config.maxReworks
+      run = this.save({ ...run, state: tooMany ? 'failed' : 'running', run_context: { ...run.run_context, gate_feedback: { ...((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {}), [stage.id]: [...prior, entry] } }, ...(tooMany ? { last_error: `gate blocked ${reworks} times at ${stage.id}; stopped for the human (steer to continue)` } : {}) })
+      this.core.record('process/gate-blocked', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks, stopped: tooMany }, { kind: 'run', id: run.id })
+      if (!tooMany && this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
+      return run
+    }
+    if (outcome === 'approved') {
       let advanced = this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
       if (stage.on_approve) {
         const fx = this.effects.get(stage.on_approve)
@@ -681,8 +693,9 @@ export class ProcessEngine {
       if (this.autonomous(proc) && advanced.state === 'running' && advanced.current_stage_id) setTimeout(() => this.autoExecute(runId), 0)
       return advanced
     }
-    run = this.save({ ...run, state: 'failed', last_error: `gate rejected by ${decidedBy}: ${reason}` })
-    this.core.record('process/gate-rejected', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason }, { kind: 'run', id: run.id })
+    // Rejected: the flaw is fundamental; the whole process stops.
+    run = this.save({ ...run, state: 'aborted', last_error: `gate rejected by ${decidedBy}: ${reason}` })
+    this.core.record('process/gate-rejected', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, aborted: true }, { kind: 'run', id: run.id })
     return run
   }
 
@@ -771,6 +784,11 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   if (topic) lines.push(`## Run brief`, String(topic), '')
   const steers = (run.run_context.steers as { text: string; by: string }[] | undefined) ?? []
   if (steers.length) lines.push('## Human steering (binding, latest last)', ...steers.map(s => `- (${s.by}) ${s.text}`), '')
+  const fb = ((run.run_context.gate_feedback as Record<string, { at: number; by: string; reason: string; feedback: string[]; attempt: number }[]> | undefined) ?? {})[stage.id] ?? []
+  if (fb.length) {
+    const last = fb[fb.length - 1]!
+    lines.push(`## Gate feedback to work in (rework ${fb.length}; this stage was BLOCKED at its gate — fix these points, then it is proposed again)`, `- Decision by ${last.by}: ${last.reason}`, ...last.feedback.map(f => `- ${f}`), fb.length > 1 ? `- Earlier rounds: ${fb.slice(0, -1).map(x => x.reason.slice(0, 160)).join(' | ')}` : '', 'Build on the existing artefacts of this stage (read them); publish corrected versions and say what changed.', '')
+  }
   const qs = normalizeQuestions(run.run_context.open_questions)
   const answered = qs.filter(q => q.answer).slice(-10)
   if (answered.length) lines.push('## Answers to earlier questions (binding)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${q.text}\n  A (${q.answered_by ?? 'human'}): ${q.answer}`), '')

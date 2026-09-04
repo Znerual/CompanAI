@@ -48,7 +48,7 @@ export class DecisionChain {
   pending(): Proposal[] { return this.store.proposals.list({ status: 'pending' }, { orderBy: 'created_at ASC' }) }
 
   /** Human or management decision. Idempotent guard: only a pending proposal can be decided. */
-  async decide(proposalId: string, outcome: 'approved' | 'rejected' | 'amended', decidedBy: string, reason: string, amendedPayload?: Record<string, unknown>): Promise<DecisionRecord> {
+  async decide(proposalId: string, outcome: 'approved' | 'blocked' | 'rejected' | 'amended', decidedBy: string, reason: string, amendedPayload?: Record<string, unknown>): Promise<DecisionRecord> {
     const p0 = this.proposal(proposalId)
     return this.engine.withRun(p0.run_id, async () => {
       const p = this.proposal(proposalId)
@@ -68,15 +68,16 @@ export class DecisionChain {
 
   private settle(p: Proposal, outcome: DecisionOutcome, decidedBy: string, reason: string, delta: DecisionRecord['delta'] = []): DecisionRecord {
     const approved = outcome === 'approved' || outcome === 'amended' || outcome === 'auto_approved'
+    const blocked = outcome === 'blocked'
     const status = outcome === 'aborted' ? 'rejected' : outcome
     this.store.proposals.put({ ...p, status: status as Proposal['status'], updated_at: Date.now() })
     const rec = this.store.decisions.append({
       proposal_id: p.id, run_id: p.run_id, process_id: p.process_id, stage_id: p.stage_id, outcome, decided_by: decidedBy, reason, delta,
       approved_payload_hash: approved ? proposalPromptHash(p.payload, p.confidence, p.risk) : undefined as never, jury: p.jury ?? undefined as never,
     })
-    this.core.record(approved ? 'decision/approved' : 'decision/rejected', decidedBy, { proposal_id: p.id, run_id: p.run_id, stage_id: p.stage_id, outcome, reason, decision_id: rec.id, hash: rec.hash, delta_ops: delta.length, jury: p.jury?.synthesis.recommendation ?? null }, { kind: 'proposal', id: p.id })
+    this.core.record(approved ? 'decision/approved' : blocked ? 'decision/blocked' : 'decision/rejected', decidedBy, { proposal_id: p.id, run_id: p.run_id, stage_id: p.stage_id, outcome, reason, decision_id: rec.id, hash: rec.hash, delta_ops: delta.length, jury: p.jury?.synthesis.recommendation ?? null }, { kind: 'proposal', id: p.id })
     try {
-      this.engine.resolveGate(p.run_id, p.id, approved, reason, outcome === 'amended', decidedBy)
+      this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury?.votes.filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.rationale}${v.missing?.length ? ` — missing: ${v.missing.join('; ')}` : ''}`) ?? [])
     } catch (error) {
       this.ctx.logger.warn('companai: resolveGate failed for %s: %o', p.id, error)
     }
@@ -102,8 +103,10 @@ export class DecisionChain {
     const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate))
     const summary = votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 160)}`).join(' | ')
     if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
+    const voting = votes.filter(v => v.vote !== 'abstain').length
     if (votes.length && votes.every(v => v.vote === 'approve')) return this.decide(proposalId, 'approved', decider, `jury unanimous: ${summary}`)
-    if (votes.some(v => v.vote === 'reject')) return this.decide(proposalId, 'rejected', decider, `jury rejected: ${summary}`)
+    if (voting && votes.filter(v => v.vote === 'reject').length > voting / 2) return this.decide(proposalId, 'rejected', decider, `jury rejected — the process cannot continue: ${summary}`)
+    if (votes.some(v => v.vote === 'block' || v.vote === 'reject')) return this.decide(proposalId, 'blocked', decider, `jury blocked — rework required: ${summary}`)
     this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'jury not unanimous; waits for the human', votes: summary }, { kind: 'proposal', id: p.id })
     return undefined
   }

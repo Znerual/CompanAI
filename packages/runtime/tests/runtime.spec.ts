@@ -466,6 +466,37 @@ describe('autonomy and human questions', () => {
   })
 })
 
+describe('gate verdicts: block reworks the stage, reject aborts', () => {
+  it('a blocked gate reruns the stage with the feedback in the prompt; a rejected gate aborts the run', async () => {
+    let round = 0
+    const prompts: string[] = []
+    const script: Script = async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) {
+        if (!call.prompt.includes('research-to-product')) return { structured: { vote: 'approve', rationale: 'ok', confidence: 0.9, missing: [] } }
+        round++; return { structured: { vote: round <= 2 ? 'block' : 'approve', rationale: round <= 2 ? 'the canvas lacks a kill criterion' : 'fixed', confidence: 0.9, missing: round <= 2 ? ['kill criterion with a number'] : [] } }
+      }
+      if (!call.spec.label.startsWith('jury/')) prompts.push(call.prompt)
+      return cooperative(call, tools)
+    }
+    const { services } = makeServices(script, { json: () => ({ speakers: [] }) }, { autonomy: true })
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', project_id: 'gate-p', run_context: { topic: 'gate verdicts' } })
+    // the first gate the policy does not auto-approve is blocked twice, reworked, then approved
+    await until(() => Object.values((engine.run(run.id).run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {}).some(f => f.length >= 1), 'a blocked gate', 30000)
+    await until(() => engine.run(run.id).state === 'completed', 'run completes after rework', 40000)
+    const fb = Object.values(engine.run(run.id).run_context.gate_feedback as Record<string, unknown[]>).flat()
+    expect(fb.length).toBeGreaterThanOrEqual(1)
+    expect(core.store.audit.list({ type: 'process/gate-blocked' }).length).toBeGreaterThanOrEqual(1)
+    expect(prompts.some(p => p.includes('Gate feedback to work in') && p.includes('kill criterion'))).toBe(true)
+    expect(core.store.decisions.list({ run_id: run.id }).some(d => d.outcome === 'blocked')).toBe(true)
+    // reject aborts
+    const { services: s2 } = makeServices(async (call, tools) => call.spec.label.startsWith('jury/') && call.prompt.includes('research-to-product') ? { structured: { vote: 'reject', rationale: 'no market at all', confidence: 0.95, missing: [] } } : cooperative(call, tools), { json: () => ({ speakers: [] }) }, { autonomy: true })
+    const r2 = s2.engine.createRun({ process_id: 'research-to-product', project_id: 'gate-q', run_context: { topic: 'reject' } })
+    await until(() => s2.engine.run(r2.id).state === 'aborted', 'aborted run', 30000)
+    expect(s2.engine.run(r2.id).last_error).toMatch(/rejected/)
+  }, 120_000)
+})
+
 describe('model tiers and staffing', () => {
   it('staffs personas on a tier, demotes self-service, promotes via the next level', async () => {
     const { services } = makeServices(cooperative, { json: (system) => system.includes('Assign a model tier') ? { tier: 'medium', rationale: 'analysis role' } : { speakers: [] } })

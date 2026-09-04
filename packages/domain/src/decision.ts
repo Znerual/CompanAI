@@ -7,14 +7,15 @@ import { nextStageId } from './process.ts'
 export const RiskLevel = z.enum(['low', 'medium', 'high', 'critical'])
 export type RiskLevel = z.infer<typeof RiskLevel>
 
-export const ProposalStatus = z.enum(['pending', 'approved', 'rejected', 'amended', 'escalated', 'auto_approved', 'auto_rejected', 'withdrawn'])
+export const ProposalStatus = z.enum(['pending', 'approved', 'blocked', 'rejected', 'amended', 'escalated', 'auto_approved', 'auto_rejected', 'withdrawn'])
 export type ProposalStatus = z.infer<typeof ProposalStatus>
 
-export const DecisionOutcome = z.enum(['approved', 'rejected', 'amended', 'escalated', 'auto_approved', 'auto_rejected', 'aborted'])
+/** `blocked`: feedback must be worked in and the stage reruns; `rejected`: the process cannot continue and aborts. */
+export const DecisionOutcome = z.enum(['approved', 'blocked', 'rejected', 'amended', 'escalated', 'auto_approved', 'auto_rejected', 'aborted'])
 export type DecisionOutcome = z.infer<typeof DecisionOutcome>
 
 export const JuryVote = z.object({
-  vote: z.enum(['approve', 'reject', 'needs_discussion', 'abstain']),
+  vote: z.enum(['approve', 'block', 'reject', 'needs_discussion', 'abstain']),
   rationale: z.string(),
   role: z.string(),
   instance_id: z.string().optional(),
@@ -31,7 +32,7 @@ export const JURY_VOTE_JSON_SCHEMA = {
   additionalProperties: false,
   required: ['vote', 'rationale'],
   properties: {
-    vote: { type: 'string', enum: ['approve', 'reject', 'needs_discussion', 'abstain'], description: 'Your verdict on this gate.' },
+    vote: { type: 'string', enum: ['approve', 'block', 'reject', 'needs_discussion', 'abstain'], description: 'approve = pass. block = not yet: name what must be fixed; the stage is reworked with your feedback and comes back. reject = the process cannot continue at all (fundamental flaw); it is aborted. needs_discussion = you cannot judge without more evidence.' },
     rationale: { type: 'string', description: 'One paragraph, evidence-backed. Name the artefact (by title or hash) you base it on.' },
     confidence: { type: 'number', description: '0..1 confidence in your verdict.' },
     missing: { type: 'array', items: { type: 'string' }, description: 'Concrete artefacts/evidence that would change your vote.' },
@@ -39,8 +40,8 @@ export const JURY_VOTE_JSON_SCHEMA = {
 } as const
 
 export const JurySynthesis = z.object({
-  recommendation: z.enum(['approve', 'reject', 'needs_discussion']),
-  tallies: z.object({ approve: z.number(), reject: z.number(), needs_discussion: z.number(), abstain: z.number() }),
+  recommendation: z.enum(['approve', 'block', 'reject', 'needs_discussion']),
+  tallies: z.object({ approve: z.number(), reject: z.number(), needs_discussion: z.number(), abstain: z.number(), block: z.number().int().default(0) }),
   rationale: z.string(),
   budget_veto: z.boolean().default(false),
 })
@@ -160,17 +161,19 @@ export function violatesAuthorReviewer(proposer: string, decidedBy: string): boo
 // ---------------------------------------------------------------------------
 
 export function synthesizeVotes(votes: JuryVote[], notes = ''): JurySynthesis {
-  const tallies = { approve: 0, reject: 0, needs_discussion: 0, abstain: 0 }
+  const tallies = { approve: 0, block: 0, reject: 0, needs_discussion: 0, abstain: 0 }
   for (const v of votes) tallies[v.vote]++
   const voting = votes.length - tallies.abstain
   let recommendation: JurySynthesis['recommendation'] = 'needs_discussion'
-  if (voting > 0 && tallies.approve > voting / 2) recommendation = 'approve'
-  else if (voting > 0 && tallies.reject > voting / 2) recommendation = 'reject'
+  // A rejecting majority aborts; a single reject or any block sends the stage back for rework; a clear majority of approvals passes.
+  if (voting > 0 && tallies.reject > voting / 2) recommendation = 'reject'
+  else if (voting > 0 && (tallies.block > 0 || tallies.reject > 0)) recommendation = 'block'
+  else if (voting > 0 && tallies.approve > voting / 2) recommendation = 'approve'
   let budget_veto = false
   const budget = votes.find(v => v.role === 'budget')
-  if (budget && budget.vote === 'reject' && recommendation === 'approve') { recommendation = 'needs_discussion'; budget_veto = true }
+  if (budget && (budget.vote === 'reject' || budget.vote === 'block') && recommendation !== 'reject') { recommendation = 'block'; budget_veto = true }
   const parts = votes.map(v => `${v.instance_id ?? v.role}: ${v.vote}`)
-  const rationale = `Jury of ${votes.length} (${parts.join('; ')}) → ${recommendation}.${budget_veto ? ' Budget veto downgraded approve → needs_discussion.' : ''}${notes ? ` ${notes}` : ''}`
+  const rationale = `Jury of ${votes.length} (${parts.join('; ')}) → ${recommendation}.${budget_veto ? ' Budget veto: rework required.' : ''}${notes ? ` ${notes}` : ''}`
   return { recommendation, tallies, rationale, budget_veto }
 }
 

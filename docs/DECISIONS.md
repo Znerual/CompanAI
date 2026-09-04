@@ -109,6 +109,10 @@
 - **Why:** the process definition already says what is done, by whom and when; a human click adds nothing but latency, and every human question is a cost the company should try to avoid first.
 - **Consequences:** `config.autonomy`, `processes/company/human-question.yaml`, guideline `human-input`, effect `escalate_questions`, tests run with `autonomy: false` for determinism plus one autonomous end-to-end test.
 
+### D-018 - Three gate verdicts: approve, block (rework), reject (abort)
+- **Decision (2026-09-04):** a blocked gate reopens the stage automatically with the jury's feedback as binding input (bounded by `maxReworks`); a rejected gate aborts the run. Jury vote and human decision both carry the three verdicts.
+- **Why:** most gate failures are fixable; the process should fix them itself and only stop when the flaw is fundamental.
+
 ## 3  Resolved open questions (OQ-001 … OQ-011 + sprint-2 Q1 … Q8)
 
 All human answers below are **implemented or architecturally reserved**; no blocker.
@@ -231,3 +235,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-03 22:30 | Claude | D-015 company processes (project-start, reflection, memory-review, topology-change, process-change), memory model, chairman + psychiatrist roles |
 | 2026-09-03 23:30 | Claude | D-016 guidelines system, project folders + write gate, project-start v2 |
 | 2026-09-04 00:30 | Claude | D-017 autonomy by default, human-question triage process, intervene-only controls |
+| 2026-09-04 01:00 | Claude | D-018 gate verdicts approve/block/reject with automatic rework |

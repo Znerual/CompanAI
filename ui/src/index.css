@@ -67,6 +67,7 @@ th { color: var(--ink-2); font-weight: 500; }
 .state.running, .state.executing, .state.live, .state.preparing, .state.done, .state.completed, .state.approved, .state.auto_approved, .state.amended, .state.approve, .state.applied, .state.ready { background: var(--ok-soft); color: var(--ok); }
 .state.waiting_gate, .state.pending, .state.scheduled, .state.queued, .state.needs_discussion, .state.escalated, .state.blocked_budget, .state.interrupted { background: var(--warn-soft); color: var(--warn); }
 .state.failed, .state.rejected, .state.aborted, .state.auto_rejected, .state.cancelled, .state.reject { background: var(--bad-soft); color: var(--bad); }
+.state.blocked, .state.block { background: var(--warn-soft); color: var(--warn); }
 
 .menu { display: flex; gap: 18px; border-bottom: 1px solid var(--rule); margin-bottom: 14px; }
 .menu button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 6px 0 8px; color: var(--ink-2); margin-bottom: -1px; }

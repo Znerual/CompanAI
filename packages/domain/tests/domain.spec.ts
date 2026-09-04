@@ -53,8 +53,9 @@ describe('decision policy + jury', () => {
       { vote: 'approve', rationale: 'ok', role: 'engineering', missing: [] },
       { vote: 'reject', rationale: 'too expensive', role: 'budget', missing: [] },
     ])
-    expect(s.recommendation).toBe('needs_discussion')
+    expect(s.recommendation).toBe('block')
     expect(s.budget_veto).toBe(true)
+    expect(synthesizeVotes([{ vote: 'reject', rationale: '', role: 'a', missing: [] }, { vote: 'reject', rationale: '', role: 'b', missing: [] }, { vote: 'approve', rationale: '', role: 'c', missing: [] }]).recommendation).toBe('reject')
     expect(synthesizeVotes([{ vote: 'approve', rationale: '', role: 'a', missing: [] }, { vote: 'abstain', rationale: '', role: 'b', missing: [] }]).recommendation).toBe('approve')
   })
   it('enforces author ≠ reviewer and decider authorization', () => {

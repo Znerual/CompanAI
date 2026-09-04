@@ -141,6 +141,14 @@ gate themselves (unanimous), and `on_approve` names an effect the engine runs (`
 
 See `COLLABORATION.md` and `MEMORY.md`.
 
+## 12a. Gate verdicts
+
+A gate has three outcomes. **Approve** advances. **Block** (`blocked`) sends the stage back: the jury's feedback
+(rationales and "missing" items) is stored in `run_context.gate_feedback[stage]`, injected into the rerun's prompts
+("Gate feedback to work in"), and the stage executes again on its own; after `maxReworks` (default 3) the run stops
+for the human. **Reject** (`rejected`) means the flaw is fundamental: the run is `aborted`. Jurors vote
+`approve | block | reject | needs_discussion`; any reject → reject, else any block → block, else majority approve.
+
 ## 12b. Autonomy
 
 With `autonomy: true` (default) every run executes its stages and proposes its gates on its own; gates are decided by
