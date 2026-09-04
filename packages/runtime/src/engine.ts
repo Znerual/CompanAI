@@ -94,6 +94,23 @@ export class ProcessEngine {
     return run
   }
 
+  /** After a restart: runs that should be progressing continue on their own. */
+  resumeAutonomous(): number {
+    let n = 0
+    for (const r of this.store.runs.list({ state: 'running' })) {
+      if (r.waiting_proposal_id || !r.current_stage_id) continue
+      const proc = this.store.processes.get(r.process_id, r.process_version)
+      if (!proc || !this.autonomous(proc)) continue
+      // a stage with artefacts but no gate yet → propose; otherwise execute
+      const hasArtefacts = this.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id && a.step_id !== 'reflection')
+      const done = this.store.stageRuns.list({ run_id: r.id, stage_id: r.current_stage_id }).some(sr => sr.state === 'done')
+      setTimeout(() => { if (hasArtefacts && done) void this.autoAdvance(r.id); else this.autoExecute(r.id) }, 0)
+      n++
+    }
+    for (const r of this.store.runs.list({ state: 'waiting_project_start' })) if (r.project_id && this.core.collaboration.topology(r.project_id)) this.releaseWaitingRuns(r.project_id, 'topology present at restart')
+    return n
+  }
+
   /** Company processes always run on their own; project processes do unless `autonomy` is switched off. */
   private autonomous(proc: Process): boolean { return proc.auto_execute || this.core.config.autonomy }
 

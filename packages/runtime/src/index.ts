@@ -82,6 +82,8 @@ export function apply(ctx: Context, config: Config): void {
   for (const m of core.store.meetings.list({ status: 'live' })) core.store.meetings.put({ ...m, status: 'ready', updated_at: Date.now() })
   for (const run of core.store.runs.list({ state: 'executing' })) core.store.runs.put({ ...run, state: 'failed', last_error: 'stage execution interrupted by restart — resume to retry', updated_at: Date.now() })
   const resumed = core.scheduler.resume()
+  const continued = engine.resumeAutonomous()
+  if (continued) ctx.logger.info('companai: %d run(s) continue on their own after the restart', continued)
   if (resumed) ctx.logger.info('companai: %d unanswered request(s) re-scheduled', resumed)
 
   // Console API + UI when a web server is present (web profile); headless/sdk profiles skip it.
