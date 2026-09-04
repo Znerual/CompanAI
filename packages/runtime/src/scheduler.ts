@@ -3,7 +3,7 @@
  *
  * - One persona does one thing at a time: steps and message replies of the same persona serialise on a per-actor
  *   lock; different personas run in parallel (bounded by the harness agent pool and `agents.maxParallel`).
- * - A `request` or `handoff` message (or any message the human addresses to someone) schedules the addressee: a
+ * - A `request` or `handoff` message (from a persona or the human) schedules the addressee: a
  *   `message-reply` job runs a short one-shot agent for that persona with the thread, its memory and the project
  *   context. The persona may **reply**, **decline** (with a reason the requester sees) or **defer** (answer in its
  *   next step, where the message is in its inbox anyway). Every outcome is a message or an audit event.
@@ -34,7 +34,7 @@ export class Scheduler {
   /** Does this message need the addressee to act? */
   needsReply(m: Message): boolean {
     if (!m.to || m.to === 'human' || !m.to.includes(':')) return false
-    return m.kind === 'request' || m.kind === 'handoff' || m.from === 'human'
+    return m.kind === 'request' || m.kind === 'handoff'
   }
 
   /** Schedule the addressee of a message; idempotent per message. */

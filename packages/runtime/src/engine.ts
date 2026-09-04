@@ -26,7 +26,7 @@ const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
   properties: {
     summary: { type: 'string', description: '2-4 sentences: what you did, what you found, what remains uncertain.' },
     artefact_ids: { type: 'array', items: { type: 'string' }, description: 'Ids returned by companai_publish_artefact for every artefact you published.' },
-    open_questions: { type: 'array', items: { type: 'string' }, description: 'Questions for management or peers.' },
+    open_questions: { type: 'array', items: { type: 'string' }, description: 'Questions you need the HUMAN to answer before later work (clarifications, missing facts, decisions). They land in the human inbox; the answer comes back in your next task. Do not use this for questions to colleagues — message them.' },
   },
 } as unknown as ObjectJsonSchema
 
@@ -290,7 +290,11 @@ export class ProcessEngine {
     }
     this.store.stepRuns.put(done)
     if (actor.instance && !run.participants.includes(actor.actor)) this.store.runs.update(run.id, r => ({ ...r, participants: [...r.participants, actor.actor] }))
-    if (structured?.open_questions?.length) this.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, open_questions: [...((r.run_context.open_questions as string[] | undefined) ?? []), ...structured.open_questions!.map(q => `[${stage.id}/${step.id}] ${q}`)] } }))
+    if (structured?.open_questions?.length) {
+      const asked = structured.open_questions.map(q => ({ id: newId('job').replace('job_', 'q_'), text: q, stage_id: stage.id, step_id: step.id, actor: actor.actor, asked_at: Date.now() }))
+      this.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, open_questions: [...normalizeQuestions(r.run_context.open_questions), ...asked] } }))
+      this.core.record('process/questions-asked', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, questions: asked.map(q => ({ id: q.id, text: q.text })) }, { kind: 'run', id: run.id })
+    }
     this.core.record(error ? 'process/step-failed' : 'process/step-done', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, artefact_ids: artefactIds, cost_usd: spent, tokens: result.usage, tool_calls: result.toolCalls.length, turn_end: result.turnEnd, error: error ?? null, summary: done.summary }, { kind: 'run', id: run.id }, result.sessionId)
     return done
   }
@@ -508,6 +512,20 @@ export class ProcessEngine {
     }
   }
 
+  /** The human answers a question an agent asked; the answer is binding for later steps and is also messaged to the asker. */
+  answerQuestion(runId: string, questionId: string, answer: string, actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    const qs = normalizeQuestions(run.run_context.open_questions)
+    const q = qs.find(x => x.id === questionId)
+    if (!q) throw new ProcessError(`question ${questionId} not found on run ${runId}`, 'NOT_FOUND')
+    const next = this.save({ ...run, run_context: { ...run.run_context, open_questions: qs.map(x => x.id === questionId ? { ...x, answer, answered_by: actor, answered_at: Date.now() } : x) } })
+    this.core.record('process/question-answered', actor, { run_id: runId, question_id: q.id, stage_id: q.stage_id, step_id: q.step_id, asked_by: q.actor, question: q.text, answer }, { kind: 'run', id: runId })
+    if (run.project_id && q.actor.includes(':')) {
+      try { this.core.collaboration.send({ project_id: run.project_id, from: actor, to: q.actor, kind: 'answer', text: `Answer to your question from ${q.stage_id}/${q.step_id} ("${q.text.slice(0, 120)}"): ${answer}`, run_id: runId, stage_id: q.stage_id }) } catch (error) { this.ctx.logger.debug('companai: could not message the asker: %s', String(error)) }
+    }
+    return next
+  }
+
   tickRequirement(runId: string, reqId: string, kind: 'checklist' | 'manual' | 'web_search', actor: string, done = true): ProcessRun {
     const key = `${kind}_done`
     const run = this.store.runs.update(runId, r => ({ ...r, run_context: { ...r.run_context, [key]: { ...((r.run_context[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } } }))
@@ -547,7 +565,7 @@ export class ProcessEngine {
         artefact_ids: stageArtefacts.map(a => a.id), artefacts: stageArtefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, hash: a.content_hash, created_by: a.created_by, session_id: a.agent_session_id })),
         requirements: evaluated, advisory_missing: evaluated.filter(e => !e.blocking && !e.satisfied).map(e => e.id),
         step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd })),
-        open_questions: run.run_context.open_questions ?? [], previous_abstracts: run.run_context.abstracts ?? {},
+        open_questions: normalizeQuestions(run.run_context.open_questions).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: normalizeQuestions(run.run_context.open_questions).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},
         participants: this.participantSnapshots(run), stage_cost_usd: stageRuns.reduce((s, r) => s + r.cost_usd, 0), run_cost_usd: this.core.runSpend(run.id), budget_cap_usd: this.core.runCap(run.id),
         notes: input.notes ?? '', gate: stage.gate,
       }
@@ -675,6 +693,11 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   if (topic) lines.push(`## Run brief`, String(topic), '')
   const steers = (run.run_context.steers as { text: string; by: string }[] | undefined) ?? []
   if (steers.length) lines.push('## Human steering (binding, latest last)', ...steers.map(s => `- (${s.by}) ${s.text}`), '')
+  const qs = normalizeQuestions(run.run_context.open_questions)
+  const answered = qs.filter(q => q.answer).slice(-10)
+  if (answered.length) lines.push('## Answers from the human to earlier questions (binding)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${q.text}\n  A: ${q.answer}`), '')
+  const open = qs.filter(q => !q.answer).slice(-10)
+  if (open.length) lines.push('## Questions to the human still unanswered (do not re-ask; proceed with stated assumptions)', ...open.map(q => `- (${q.stage_id}/${q.step_id}) ${q.text}`), '')
   const abstracts = (run.run_context.abstracts as Record<string, string> | undefined) ?? {}
   if (Object.keys(abstracts).length) lines.push('## Abstracts from completed stages', ...Object.entries(abstracts).map(([k, v]) => `### ${k}\n${v}`), '')
   if (prior.length) {
@@ -696,3 +719,13 @@ function lexicalQuery(q: string): Float32Array {
   return lexicalEmbed(q)
 }
 import { lexicalEmbedding as lexicalEmbed } from '@companai/domain'
+
+export interface OpenQuestion { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number }
+/** Older runs stored questions as `[stage/step] text` strings; read both shapes. */
+export function normalizeQuestions(raw: unknown): OpenQuestion[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((q, i) => {
+    if (typeof q === 'string') { const m = /^\[([^/\]]+)\/([^\]]+)\]\s*(.*)$/s.exec(q); return { id: `legacy_${i}`, text: m?.[3] ?? q, stage_id: m?.[1] ?? '?', step_id: m?.[2] ?? '?', actor: 'unknown', asked_at: 0 } }
+    return q as OpenQuestion
+  })
+}

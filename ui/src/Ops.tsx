@@ -200,7 +200,7 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
   const [purpose, setPurpose] = useState(query.purpose ?? (query.proposal ? 'gate' : query.run ? 'status' : 'general'))
   const [project, setProject] = useState(query.project ?? '')
   const [processId, setProcessId] = useState(query.process ?? '')
-  const [agenda, setAgenda] = useState('')
+  const [agenda, setAgenda] = useState(query.agenda ?? '')
   const [when, setWhen] = useState(query.at ? toLocalInput(Number(query.at)) : '')
   const [parts, setParts] = useState<string[]>(query.purpose === 'new_project' ? ['management', 'business', 'budget'] : query.purpose === 'process_change' ? ['management', 'scientific', 'engineering'] : ['scientific', 'business'])
   const act = useAction()

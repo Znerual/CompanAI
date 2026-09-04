@@ -309,3 +309,8 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .commgraph .node text { font-size: 11.5px; fill: var(--ink); } .commgraph .node a text { fill: var(--accent); } .commgraph .node .pid { font-size: 9.5px; fill: var(--ink-3); }
 .commside { border-left: 1px solid var(--rule-2); padding-left: 16px; min-height: 200px; }
 .kindtoggle { margin-right: 8px; }
+
+/* agent questions */
+.qrow { padding: 8px 0; border-bottom: 1px solid var(--rule-2); }
+.qrow .qtext { font-size: 14px; margin: 2px 0 4px; }
+.qrow .qanswer { font-size: 13px; padding: 4px 8px; background: var(--ok-soft); border-radius: 4px; }

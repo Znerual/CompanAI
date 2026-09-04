@@ -57,7 +57,7 @@ export class MemoryEngine {
       ...steps.map(s => `- step \`${s.step_id}\` by ${s.actor}: ${s.state}${s.error ? ` (${s.error})` : ''} — ${s.summary?.slice(0, 300) ?? 'no summary'} · $${s.cost_usd.toFixed(3)}`),
       '', '## Artefacts', ...(artefacts.length ? artefacts.map(a => `- \`${a.id}\` ${a.title} [${a.kind}] by ${a.created_by}`) : ['- none']),
       '', '## Jury', jury,
-      '', p.payload.open_questions && (p.payload.open_questions as string[]).length ? `## Open questions\n${(p.payload.open_questions as string[]).map(q => `- ${q}`).join('\n')}` : '',
+      '', Array.isArray(p.payload.open_questions) && (p.payload.open_questions as unknown[]).length ? `## Open questions to the human\n${(p.payload.open_questions as unknown[]).map(q => `- ${typeof q === 'string' ? q : JSON.stringify(q)}`).join('\n')}` : '',
     ].join('\n')
     const reflection = this.engine.createRun({
       process_id: 'reflection', initiator: 'system', ...(run.project_id ? { project_id: run.project_id } : {}),
