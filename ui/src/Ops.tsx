@@ -310,8 +310,8 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
     {dmPartner ? <div className="dmbar"><span>Direct message with <b>{dmPartner.display_name}</b>. The other participants do not see this.</span><button className="quiet" onClick={() => setDm(null)}>Back to the meeting</button></div> : null}
     <div className="chat">
       {dm && !shown.length ? <div className="turn system"><div className="who" /><div className="text">No messages yet. Whatever you write here goes only to {dmPartner?.display_name}.</div></div> : null}
-      {shown.map(t => <div key={t.id} className={`turn ${t.kind}`}><div className="who">{t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text wrap"><LinkedText text={t.text} artefacts={artefactTitles} />{t.artefact_ids?.length ? <div className="small muted">Artefacts: {t.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" title="Opens in a new tab so the meeting stays open">{artefactTitles.get(a) ?? short(a, 16)}</a></span>)}</div> : null}</div></div>)}
-      {shownLive.map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className={`text wrap ${t.streaming ? 'streaming' : ''}`}>{t.text}</div></div>)}
+      {shown.map(t => <div key={t.id} className={`turn ${t.kind}`}><div className="who">{t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text"><Markdown text={linkArtefacts(t.text, artefactTitles)} />{t.artefact_ids?.length ? <div className="small muted">Artefacts: {t.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" title="Opens in a new tab so the meeting stays open">{artefactTitles.get(a) ?? short(a, 16)}</a></span>)}</div> : null}</div></div>)}
+      {shownLive.map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className={`text ${t.streaming ? 'streaming' : ''}`}><Markdown text={t.text} /></div></div>)}
       {!dm && thinking.length && !Object.keys(live).length ? <div className="turn system"><div className="who" /><div className="text">{thinking.map(name).join(', ')} preparing an answer</div></div> : null}
       <div ref={bottom} />
     </div>
@@ -336,10 +336,9 @@ function participantHandle(p: Any): string {
 }
 
 /** Turn text with artefact ids turned into links that open the artefact in a new tab. */
-function LinkedText({ text, artefacts }: { text: string; artefacts: Map<string, string> }) {
-  const parts = text.split(/(\bart_[0-9a-f]{6,}\b)/g)
-  if (parts.length === 1) return <>{text}</>
-  return <>{parts.map((s, i) => /^art_[0-9a-f]{6,}$/.test(s) ? <a key={i} href={`#/artefact/${s}`} target="_blank" rel="noreferrer" title={artefacts.get(s) ?? s}>{artefacts.get(s) ?? s}</a> : s)}</>
+/** Artefact ids in free text become markdown links (title as label) so the Markdown renderer shows them clickable. */
+function linkArtefacts(text: string, artefacts: Map<string, string>): string {
+  return (text ?? '').replace(/(^|[^\w/[(])(art_[0-9a-f]{6,})\b(?![^\]]*\]\()/g, (_m, pre: string, id: string) => `${pre}[${(artefacts.get(id) ?? id).replace(/[[\]]/g, '')}](#/artefact/${id})`)
 }
 
 interface MentionCandidate { kind: 'person' | 'artefact'; insert: string; label: string; detail: string }

@@ -108,7 +108,9 @@ export class MeetingEngine {
         if (wasLive) {
           const fresh = this.meeting(meetingId)
           if (fresh.status === 'live') {
-            this.addTurn(fresh, 'worker', actor.actor, `Brief ready: ${briefMd.slice(0, 300).replace(/\s+/g, ' ')}${briefMd.length > 300 ? '…' : ''}`, this.currentRound(m.id), [art.id], r.sessionId)
+            // The turn points at the brief (linked below the message); the full text is never shortened with an ellipsis.
+            const briefTitle = (/^#+\s*(.+)$/m.exec(briefMd)?.[1] ?? briefMd.split('\n').find(l => l.trim()) ?? 'brief').trim()
+            this.addTurn(fresh, 'worker', actor.actor, `Brief ready: ${briefTitle} (artefact ${art.id})`, this.currentRound(m.id), [art.id], r.sessionId)
             for (const [id, ag] of this.live.get(m.id) ?? []) ag.inject(`[brief from ${id === actor.actor ? 'you' : part.display_name}] ${briefMd.slice(0, 1500)}`)
           }
         }

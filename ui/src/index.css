@@ -318,3 +318,5 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .qrow .qanswer { font-size: 13px; padding: 4px 8px; background: var(--ok-soft); border-radius: 4px; }
 
 .tpl { white-space: pre-wrap; font-size: 12.5px; background: #fff; border: 1px solid var(--rule-2); padding: 10px 12px; }
+.turn .text .markdown { max-width: none; line-height: 1.5; } .turn .text .markdown p { margin: 0 0 6px; } .turn .text .markdown p:last-child { margin-bottom: 0; } .turn .text .markdown ul, .turn .text .markdown ol { margin: 4px 0; } .turn .text .markdown h1, .turn .text .markdown h2, .turn .text .markdown h3 { font-size: 13.5px; margin: 6px 0 4px; }
+.turn .text.streaming .markdown p:last-child::after { content: '▍'; opacity: .6; }
