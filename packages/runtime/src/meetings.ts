@@ -502,7 +502,8 @@ export class MeetingEngine {
       const transcript = renderTranscript(turns)
       const deltas: GuidelineDelta[] = []
       const known = new Set(this.core.guidelines.active().map(g => g.guideline_id))
-      const mk = (kind: DeltaKind, content: string, targets: string[] = [], guidelineId?: string | null) => deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now(), ...(guidelineId && known.has(guidelineId) ? { guideline_id: guidelineId } : {}) })
+      const earlier = new Set(this.deltas(meetingId).map(d => d.content))
+      const mk = (kind: DeltaKind, content: string, targets: string[] = [], guidelineId?: string | null) => { if (earlier.has(content)) return; deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now(), ...(guidelineId && known.has(guidelineId) ? { guideline_id: guidelineId } : {}) }) }
       for (const d of extractMarkedDeltas(transcript)) mk(d.kind, d.content, m.participants.map(p => p.role))
       let summaryMd = `# ${m.title} — summary\n\n${turns.length} turns, ${m.participants.length} participants.\n\n## Transcript\n\n${transcript}`
       if (turns.some(t => t.kind !== 'system')) {
@@ -528,6 +529,26 @@ export class MeetingEngine {
       // Guideline outcomes go straight to management: one guideline-change run per target (new guidelines one each); the jury decides, not the human.
       const submitted = this.submitDeltas(done, deltas.filter(d => d.kind === 'guideline' || d.kind === 'adaptation'), art.id)
       return { meeting: done, deltas: submitted.length ? this.deltas(meetingId) : deltas, summary_artefact_id: art.id }
+    })
+  }
+
+  /**
+   * Reopen a closed or cancelled meeting: fresh participant agents (the old ones were disposed) briefed with the shared
+   * transcript so far, status back to live. Earlier minutes stay linked until the next close writes new ones; deltas
+   * already handed to management are kept and not resubmitted.
+   */
+  async reopen(meetingId: string, actor = 'human'): Promise<Meeting> {
+    return this.locks.run(meetingId, async () => {
+      const m = this.meeting(meetingId)
+      if (!['done', 'cancelled'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}; only closed or cancelled meetings can be reopened`, 'BAD_STATE')
+      await this.disposeAgents(meetingId)
+      const agents = await this.ensureAgents(m)
+      const history = this.publicTurns(meetingId).filter(t => t.kind !== 'system').slice(-40)
+      if (history.length) for (const ag of agents.values()) ag.inject(`This meeting was ${m.status === 'done' ? 'closed' : 'cancelled'} and has been reopened. What was said before:\n${history.map(t => `- ${this.name(m, t.speaker)}: ${t.text.slice(0, 400)}`).join('\n')}`)
+      const live = this.save({ ...m, status: 'live', participants: m.participants.map(p => ({ ...p, agent_session_id: agents.get(p.actor)?.sessionId ?? p.agent_session_id })) })
+      this.addTurn(live, 'system', 'facilitator', `Meeting reopened${m.summary_artefact_id ? '; earlier minutes are kept as an artefact' : ''}. Participants: ${live.participants.map(p => `${p.display_name} (@${handle(p)})`).join(', ')}.`, this.currentRound(meetingId))
+      this.core.record('meeting/reopened', actor, { meeting_id: meetingId, from: m.status, sessions: live.participants.map(p => ({ actor: p.actor, session_id: p.agent_session_id })) }, { kind: 'meeting', id: meetingId })
+      return live
     })
   }
 

@@ -137,6 +137,7 @@ export class CompanaiApi {
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
     o('meetings.turns', p => meetings.turns(s(p.id, 'id'), num(p.since_seq) ?? 0))
     o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? 'human'))
+    o('meetings.reopen', p => meetings.reopen(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.cancel', p => meetings.cancel(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('deltas.reject', p => meetings.rejectDelta(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('deltas.list', p => core.store.deltas.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 200 }))

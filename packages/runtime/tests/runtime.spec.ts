@@ -291,6 +291,19 @@ describe('meetings (scripted agents)', () => {
     expect(gl.length).toBeGreaterThan(0)
     for (const d of gl) { expect(d.status).toBe('submitted'); expect(core.store.runs.require(d.run_id!).process_id).toBe('guideline-change') }
     expect(core.store.audit.list({ type: 'guideline/delta-submitted' }).length).toBeGreaterThan(0)
+    // reopen: back to live with fresh agents briefed on the transcript; closing again does not duplicate deltas
+    const deltasBefore = meetings.deltas(meeting.id).length
+    const reopened = await meetings.reopen(meeting.id)
+    expect(reopened.status).toBe('live')
+    expect(reopened.participants.every(p => p.agent_session_id)).toBe(true)
+    expect(meetings.turns(meeting.id).some(t => t.kind === 'system' && t.text.includes('reopened'))).toBe(true)
+    expect(core.store.audit.list({ type: 'meeting/reopened' }).length).toBe(1)
+    await expect(meetings.reopen(meeting.id)).rejects.toThrow(/only closed or cancelled/)
+    const closedAgain = await meetings.close(meeting.id)
+    expect(closedAgain.meeting.status).toBe('done')
+    expect(closedAgain.meeting.summary_artefact_id).not.toBe(closed.summary_artefact_id)
+    expect(meetings.deltas(meeting.id).filter(d => d.kind === 'action').length).toBe(closed.deltas.filter(d => d.kind === 'action').length)
+    expect(meetings.deltas(meeting.id).length).toBe(deltasBefore)
     expect(core.store.audit.verify().ok).toBe(true)
   })
 
