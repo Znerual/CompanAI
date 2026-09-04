@@ -181,19 +181,33 @@ export class CompanaiApi {
   private async rpc(req: IncomingMessage, res: ServerResponse, op: string, url: URL): Promise<void> {
     const rejection = this.ctx.connection.requestRejection(req)
     if (rejection !== undefined) return json(res, rejection, { ok: false, error: { code: rejection === 401 ? 'UNAUTHENTICATED' : 'FORBIDDEN', message: 'open the console through the harness URL first' } })
+    // `batch`: several ops in one HTTP request. Browsers allow six connections per host and every console tab holds
+    // one for the event stream, so a page that fires five reads at once would otherwise queue behind other tabs.
+    if (op === 'batch' && req.method === 'POST') {
+      const body = await readJson(req)
+      const calls = Array.isArray(body.calls) ? (body.calls as { op?: unknown; params?: unknown }[]) : []
+      if (calls.length > 50) return json(res, 400, { ok: false, error: { code: 'BAD_REQUEST', message: 'at most 50 calls per batch' } })
+      const results = await Promise.all(calls.map(c => this.invoke(typeof c.op === 'string' ? c.op : '', (c.params as Params | undefined) ?? {})))
+      return json(res, 200, { ok: true, value: results.map(r => r.body) })
+    }
+    const params: Params = req.method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams.entries())
+    const r = await this.invoke(op, params)
+    return json(res, r.status, r.body)
+  }
+
+  private async invoke(op: string, params: Params): Promise<{ status: number; body: Json }> {
     const fn = this.ops.get(op)
-    if (!fn) return json(res, 404, { ok: false, error: { code: 'UNKNOWN_OP', message: `unknown op ${op}`, ops: [...this.ops.keys()] } })
+    if (!fn) return { status: 404, body: { ok: false, error: { code: 'UNKNOWN_OP', message: `unknown op ${op}`, ops: [...this.ops.keys()] } } }
     try {
-      const params: Params = req.method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams.entries())
       // Every mutating console action is audited as a user action (in addition to the domain events it causes).
       if (!READ_OPS.test(op)) this.core.record('user/action', typeof params.actor === 'string' ? params.actor : typeof params.decided_by === 'string' ? params.decided_by : 'human', { op, params: truncateParams(params) }, refOf(params))
       const value = await fn(params)
-      return json(res, 200, { ok: true, value: value ?? null })
+      return { status: 200, body: { ok: true, value: value ?? null } }
     } catch (error) {
       const status = error instanceof NotFoundError ? 404 : error instanceof ProcessError ? (error.code === 'BAD_REQUEST' ? 400 : 409) : 500
       const code = error instanceof ProcessError ? error.code : error instanceof NotFoundError ? 'NOT_FOUND' : 'INTERNAL'
       if (status === 500) this.ctx.logger.warn('companai api %s failed: %o', op, error)
-      return json(res, status, { ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } })
+      return { status, body: { ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } } }
     }
   }
 
@@ -245,6 +259,7 @@ export class CompanaiApi {
   }
 }
 
+type Json = Record<string, unknown>
 const READ_OPS = /^(state|inbox\.list|timeline\.list|audit\.|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff)|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
