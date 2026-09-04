@@ -137,7 +137,7 @@ export class Companai extends Service {
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
     const attempt = async (route: ModelRoute): Promise<TurnResult> => {
       const result = await this.runner.runOnce({
-        ...spec, route, onUsage: r => this.meter(r, attribution),
+        ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), onUsage: r => this.meter(r, attribution),
         onIncident: i => {
           this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail)
           this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref)
@@ -163,7 +163,7 @@ export class Companai extends Service {
   async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
     const ref = attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined
     const make = (route: ModelRoute) => this.runner.create({
-      ...spec, route, onUsage: r => this.meter(r, attribution),
+      ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), onUsage: r => this.meter(r, attribution),
       onIncident: i => { this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail); this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref) },
     })
     let route = spec.route && this.isHealthy(spec.route.provider) ? spec.route : this.route()
@@ -194,13 +194,16 @@ export class Companai extends Service {
   // -- budget ---------------------------------------------------------------------------
   meter(report: UsageReport, attribution: Attribution): number {
     const u: Usage = { input_tokens: report.usage.inputTokens, output_tokens: report.usage.outputTokens, cache_read_tokens: report.usage.cacheReadTokens ?? 0, cache_write_tokens: report.usage.cacheWriteTokens ?? 0 }
-    const cost = costUsd(this.pricing, report.provider, report.model, u)
+    const cost = this.isFree(report.provider) ? 0 : costUsd(this.pricing, report.provider, report.model, u)
     this.store.ledger.add({ kind: 'actual', provider: report.provider, model: report.model, ...u, cache_read_tokens: u.cache_read_tokens ?? 0, cache_write_tokens: u.cache_write_tokens ?? 0, cost_usd: cost, agent_session_id: report.sessionId, ...strip(attribution) })
     this.emitEphemeral('budget/usage', attribution.actor ?? 'agent', { ...strip(attribution), provider: report.provider, model: report.model, ...u, cost_usd: cost, session_id: report.sessionId })
     return cost
   }
   /** Input+output list price per 1k tokens for a route (0 when unpriced). */
-  tokenPrice(route: ModelRoute): number { const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
+  isFree(provider: string): boolean { return this.config.freeProviders.includes(provider) }
+  tokenPrice(route: ModelRoute): number { if (this.isFree(route.provider)) return 0; const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
+  /** Output cap per turn: local models cost nothing, so they get the large cap; paid routes keep the budgeted one. */
+  maxTokensFor(route: ModelRoute): number { return this.isFree(route.provider) ? this.config.agents.maxTokensFree : this.config.agents.maxTokens }
   runSpend(runId: string): number { return this.store.ledger.sum({ run_id: runId }).cost_usd }
   runCap(runId: string): number { return this.store.runs.get(runId)?.budget_cap_usd ?? this.config.budget.defaultRunCapUsd }
   /** Pessimistic pre-flight: throws BudgetExceededError when the worst-case stage cost cannot fit the remaining run budget. */

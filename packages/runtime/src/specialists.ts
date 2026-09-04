@@ -130,10 +130,10 @@ export class Specialists {
   // -- projects / instances --------------------------------------------------------
   createProject(input: { id: string; display_name: string; description?: string; process_ids?: string[]; created_by?: string }): Project {
     if (this.store.projects.has(input.id)) throw new Error(`Project ${input.id} already exists`)
-    return this.store.projects.put({ id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), process_ids: input.process_ids ?? [], created_by: input.created_by ?? 'human', created_at: Date.now() })
+    return this.store.projects.put({ id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), process_ids: input.process_ids ?? [], template_review: {}, created_by: input.created_by ?? 'human', created_at: Date.now() })
   }
   ensureProject(id: string): Project {
-    return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, process_ids: [], created_by: 'system', created_at: Date.now() })
+    return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, process_ids: [], template_review: {}, created_by: 'system', created_at: Date.now() })
   }
 
   createInstance(input: { role: string; project_id: string; character_id: string; display_name?: string; seniority?: number; character_md?: string; provider?: string; model?: string; tier?: string; tier_source?: PersonaInstance['tier_source']; created_by?: string }): PersonaInstance {

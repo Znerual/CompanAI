@@ -24,6 +24,14 @@ derives from), `current`, `status`, `source`, `change_summary`, `content_hash`. 
   what the project needs, lists the differences); the project's management gates; the adaptation becomes that
   project's version.
 
+## At project start
+
+`project-start` stage `staff_team` has a second step, owned by the **secretary**: decide the project's templates —
+adapt what the project needs with `companai_set_project_template` (applied directly; the management gate that follows
+reviews it), record `inherit` / `not-needed` with a reason for the rest (`companai_confirm_project_templates`).
+Gate 1 carries a `templates` requirement: every company template relevant to the project's processes has a decision.
+The decisions live on the project record (`template_review`) and are audited (`template/project-reviewed`).
+
 ## In the work
 
 Every step prompt lists the templates that apply to it (process/stage/step-specific first, general ones after) with

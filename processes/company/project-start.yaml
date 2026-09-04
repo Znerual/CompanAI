@@ -1,9 +1,9 @@
 id: project-start
-version: 2.0.0
+version: 2.1.0
 display_name: Project start — team, workspace, plan and topology
 kind: company
 auto_execute: true
-guidelines: [project-folder-structure, version-control, persona-initialization, project-management]
+guidelines: [project-folder-structure, version-control, persona-initialization, project-management, template-deviation]
 mission: Give a new project a fitting team, a correctly initialised project folder under version control, its first project-management documents and a lean message topology before real work begins.
 description: >
   Runs automatically when a project gets its first run. Project runs wait in `waiting_project_start` until the
@@ -27,6 +27,17 @@ stages:
           guideline. Use companai_staff_team to instantiate the personas the processes need. Publish a short team plan
           (who, why, expected load).
         expected_artefact_kinds: [markdown]
+        parallel_group: start
+      - id: templates
+        name: Project templates
+        agent_role: secretary
+        description: >
+          Decide the project's templates: list the company templates (companai_list_templates), read the ones relevant
+          to the processes this project will run, adapt those that need it with companai_set_project_template (change
+          only what the project needs, say why), and record inherit / not-needed for the rest with
+          companai_confirm_project_templates. Publish a one-page template memo (what is adapted and why).
+        expected_artefact_kinds: [markdown]
+        parallel_group: start
     gate:
       type: none
   - id: setup_workspace
@@ -60,6 +71,9 @@ stages:
         - id: git
           kind: git
           description: The project folder is a git repository with at least one commit.
+        - id: templates
+          kind: templates
+          description: The secretary decided every relevant company template for this project (adapted or inherited with a reason).
     on_approve: commit_workspace
   - id: plan
     display_name: Project management and message topology

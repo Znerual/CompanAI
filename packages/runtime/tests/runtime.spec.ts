@@ -16,6 +16,12 @@ const cooperative: Script = async (call, tools) => {
   if (call.spec.label.startsWith('ask/')) return { text: 'One point: the threshold is falsifiable because it names a number. Other facets: budget, timeline.' }
   if (tools.has('companai_staff_team') && call.prompt.includes('Project start')) await callTool(tools, 'companai_staff_team', { roles: ['scientific', 'engineering', 'business', 'budget'], rationale: 'roles of the first process' })
   if (tools.has('companai_init_workspace')) await callTool(tools, 'companai_init_workspace', {})
+  if (tools.has('companai_confirm_project_templates') && call.spec.label.includes('/templates')) {
+    const listing = String(await callTool(tools, 'companai_list_templates', {}))
+    const ids = [...listing.matchAll(/^- ([\w-]+) v/gm)].map(m => m[1]!)
+    if (ids.includes('artefact-report')) await callTool(tools, 'companai_set_project_template', { template_id: 'artefact-report', version: '1.0.0', title: 'Report artefact (project)', body_md: '# <Title>\n\n## Result\n<…>\n## Method\n<…>', change_summary: 'shorter for this project' })
+    await callTool(tools, 'companai_confirm_project_templates', { decisions: ids.filter(i => i !== 'artefact-report').map(i => ({ template_id: i, action: 'inherit', reason: 'fits as is' })) })
+  }
   // PM documents of the project-start plan stage: written straight into the project folder (real agents use the file tools)
   const root = /Project root: `([^`]+)`/.exec(call.spec.persona + call.prompt)?.[1]
   if (root && call.prompt.includes('PM/') && call.spec.label.includes('/plan/')) {
@@ -345,6 +351,10 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(core.store.audit.list({ type: 'guideline/created' }).length).toBeGreaterThan(5)
     // guidelines: seeded from files, selected per role/process; the staffing step saw the persona-initialization guideline
     expect(core.guidelines.current('project-folder-structure')?.version).toBe('1.0.0')
+    // the secretary decided the project's templates in project-start; gate 1 checked it
+    expect(core.templates.reviewStatus('collab-p').ok).toBe(true)
+    expect(core.templates.current('artefact-report', 'collab-p')?.scope).toBe('project')
+    expect(core.store.audit.list({ type: 'template/project-reviewed' }).length).toBeGreaterThan(3)
     expect(core.guidelines.select({ role: 'management', process_id: 'project-start' }).map(g => g.guideline_id)).toEqual(expect.arrayContaining(['persona-initialization', 'project-management', 'mission']))
     expect(core.guidelines.select({ role: 'scientific', process_id: 'research-to-product' }).map(g => g.guideline_id)).not.toContain('persona-initialization')
     expect(core.guidelines.references('project-folder-structure').some(r => r.process_id === 'project-start')).toBe(true)

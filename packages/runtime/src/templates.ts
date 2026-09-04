@@ -159,6 +159,59 @@ export class TemplateEngine {
     ]
   }
 
+  /** Company templates that matter for a project: those applying to any process the project runs (or general ones). */
+  relevantFor(projectId: string): Template[] {
+    const procs = new Set(this.store.runs.list({ project_id: projectId }).map(r => r.process_id))
+    return this.resolved(projectId).filter(t => !t.applies_to.processes.length || t.applies_to.processes.some(pid => procs.has(pid)))
+  }
+
+  /** Project-start review: every relevant template is either inherited (with reason) or adapted. */
+  reviewStatus(projectId: string): { ok: boolean; total: number; decided: number; missing: string[]; review: Record<string, { action: string; reason: string; by: string; at: number }> } {
+    const project = this.core.specialists.ensureProject(projectId)
+    const review = project.template_review
+    const relevant = this.relevantFor(projectId)
+    const missing = relevant.filter(t => !review[t.template_id] && t.scope !== 'project').map(t => t.template_id)
+    return { ok: relevant.length > 0 && missing.length === 0, total: relevant.length, decided: relevant.length - missing.length, missing, review }
+  }
+
+  /** Tools for the secretary's step in project-start: the gate that follows is management's, so adaptations are written directly. */
+  projectStartTools(run: ProcessRun, actor: string): ToolDefinition[] {
+    const self = this
+    const projectId = run.project_id ?? (run.run_context.project_id as string)
+    return [
+      defineTool({
+        name: 'companai_set_project_template',
+        description: 'Create or update this project\'s adaptation of a company template (or a project-only template). Applied at once; the management gate of this stage reviews it. Changes only what the project needs.',
+        parameters: { template_id: { type: 'string', required: true }, version: { type: 'string', required: true, description: 'semver; 1.0.0 for the first adaptation' }, title: { type: 'string', required: true }, body_md: { type: 'string', required: true }, kind: { type: 'string' }, purpose: { type: 'string' }, artefact_kinds: { type: 'array', items: { type: 'string' } }, processes: { type: 'array', items: { type: 'string' } }, stages: { type: 'array', items: { type: 'string' } }, steps: { type: 'array', items: { type: 'string' } }, change_summary: { type: 'string', required: true, description: 'What differs from the company template and why.' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          try {
+            const parent = self.current(args.template_id)
+            const t = self.put({ template_id: args.template_id, version: args.version, title: args.title, body_md: args.body_md, ...(args.kind ? { kind: args.kind } : {}), ...(args.purpose ? { purpose: args.purpose } : {}), applies_to: { artefact_kinds: args.artefact_kinds ?? parent?.applies_to.artefact_kinds ?? [], processes: args.processes ?? parent?.applies_to.processes ?? [], stages: args.stages ?? parent?.applies_to.stages ?? [], steps: args.steps ?? parent?.applies_to.steps ?? [] }, scope: 'project', project_id: projectId, source: 'process', created_by: actor, change_summary: `${args.change_summary} (project start, gate 1 reviews)`, run_id: run.id })
+            self.recordReview(projectId, args.template_id, 'adapted', args.change_summary, actor)
+            return `project template ${t.template_id}@${t.version} set for ${projectId}${parent ? ` (adapted from company v${parent.version})` : ' (project-only)'}`
+          } catch (error) { return error instanceof Error ? error.message : String(error) }
+        },
+      }),
+      defineTool({
+        name: 'companai_confirm_project_templates',
+        description: 'Record your review of the company templates for this project: for each relevant template say inherit (used as-is, with a one-line reason) — adapted ones are recorded by companai_set_project_template. The first gate checks that every relevant template has a decision.',
+        parameters: { decisions: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { template_id: { type: 'string', required: true }, action: { type: 'string', enum: ['inherit', 'adapted', 'not-needed'], required: true }, reason: { type: 'string', required: true } } } } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          for (const d of args.decisions as { template_id: string; action: string; reason: string }[]) self.recordReview(projectId, d.template_id, d.action, d.reason, actor)
+          const st = self.reviewStatus(projectId)
+          return `${st.decided}/${st.total} relevant templates decided${st.missing.length ? `; still undecided: ${st.missing.join(', ')}` : ' — complete'}`
+        },
+      }),
+    ]
+  }
+  private recordReview(projectId: string, templateId: string, action: string, reason: string, by: string): void {
+    const project = this.core.specialists.ensureProject(projectId)
+    this.store.projects.put({ ...project, template_review: { ...project.template_review, [templateId]: { action, reason, by, at: Date.now() } } })
+    this.core.record('template/project-reviewed', by, { project_id: projectId, template_id: templateId, action, reason }, { kind: 'project', id: projectId })
+  }
+
   applyTemplateEffect = (run: ProcessRun, decidedBy: string): void => {
     const p = run.run_context.proposed_template as { template_id: string; version: string; title: string; kind: string; purpose: string; body_md: string; applies_to: Template['applies_to']; change_summary: string; retire: boolean; scope: 'company' | 'project'; project_id: string | null; by: string } | undefined
     if (!p) throw new ProcessError(`run ${run.id} approved without a proposed template (call companai_propose_template)`, 'BAD_STATE')

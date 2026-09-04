@@ -12,7 +12,7 @@ export type GateType = z.infer<typeof GateType>
 export const Escalation = z.enum(['escalate', 'auto_approve', 'auto_reject'])
 export type Escalation = z.infer<typeof Escalation>
 
-export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual', 'workspace', 'git', 'file'])
+export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual', 'workspace', 'git', 'file', 'templates'])
 export type RequirementKind = z.infer<typeof RequirementKind>
 
 export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general', 'secretary'] as const

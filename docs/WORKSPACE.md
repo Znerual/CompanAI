@@ -10,8 +10,8 @@ the required paths from the guideline's table and checks them at the gate.
 1. `project-start` stage `setup_workspace` (owner engineering): `companai_init_workspace` creates the required
    layout, README, .gitignore, `Data/README.md`, `Results/artefacts/`, one `Personas/<role>--<character>/` per team
    member, and `git init` with a first commit; the agent adapts README and extra folders, commits.
-2. **Gate 1** (management jury): requirements `workspace` (layout per guideline version) and `git` (initialised, ≥ 1
-   commit). Effect `commit_workspace` commits.
+2. **Gate 1** (management jury): requirements `workspace` (layout per guideline version), `git` (initialised, ≥ 1
+   commit) and `templates` (the secretary decided every relevant template, see TEMPLATES.md). Effect `commit_workspace` commits.
 3. Stage `plan`: management writes `PM/project-charter.md` and proposes the topology; budget writes
    `PM/financial-plan.md`; business writes `PM/market-analysis.md` and `PM/risk-register.md` — in parallel.
 4. **Gate 2** (chairman jury): requirement `file` (the four PM documents) and `git`; effect `apply_topology`.

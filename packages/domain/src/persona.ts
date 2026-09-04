@@ -9,6 +9,8 @@ export const Project = z.object({
   process_ids: z.array(z.string()).default([]),
   /** Absolute path of the project folder (`<projectsDir>/<id>--<slug>`), set when the project is created. */
   root_dir: z.string().optional(),
+  /** Secretary's decision per company template at project start: inherit / adapted / not-needed. */
+  template_review: z.record(z.string(), z.object({ action: z.string(), reason: z.string(), by: z.string(), at: z.number() })).default({}),
   created_by: z.string().default('human'),
   created_at: z.number(),
 })

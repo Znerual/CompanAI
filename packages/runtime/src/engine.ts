@@ -330,7 +330,7 @@ export class ProcessEngine {
     const memory = this.core.memory
     const projectId = run.project_id
     const stepRunId = stepRun?.id ?? 'meeting-worker'
-    const companyTools: ToolDefinition[] = proc.id === 'project-start' || proc.id === 'topology-change' ? collab.topologyTools(run, actor)
+    const companyTools: ToolDefinition[] = proc.id === 'project-start' || proc.id === 'topology-change' ? [...collab.topologyTools(run, actor), ...(proc.id === 'project-start' ? this.core.templates.projectStartTools(run, actor) : [])]
       : proc.id === 'reflection' ? memory.reflectionTools(run, actor)
       : proc.id === 'memory-review' && stage.id === 'curate' ? memory.reviewTools(run, actor)
       : proc.id === 'process-change' ? memory.processChangeTools(run, actor)
@@ -529,6 +529,12 @@ export class ProcessEngine {
           if (!projectId) return { ...base, satisfied: false, evidence: 'run has no project' }
           const g = this.core.workspace.git(this.core.workspace.rootFor(projectId))
           return { ...base, satisfied: g.initialised && g.commits > 0 && !g.error, evidence: g.initialised ? `${g.commits} commit(s)${g.head ? ` at ${g.head}` : ''}${g.dirty ? ', uncommitted changes' : ''}${g.error ? `; ${g.error}` : ''}` : 'git not initialised' }
+        }
+        case 'templates': {
+          const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
+          if (!projectId) return { ...base, satisfied: false, evidence: 'run has no project' }
+          const st = this.core.templates.reviewStatus(projectId)
+          return { ...base, satisfied: st.ok, evidence: st.ok ? `${st.total} relevant templates decided (${Object.values(st.review).filter(r => r.action === 'adapted').length} adapted, ${Object.values(st.review).filter(r => r.action === 'inherit').length} inherited)` : st.total === 0 ? 'no templates exist' : `undecided: ${st.missing.join(', ')}` }
         }
         case 'file': {
           const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
