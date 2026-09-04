@@ -149,6 +149,7 @@ export class CompanaiApi {
     o('roles.capabilities', () => core.specialists.listCapabilities())
     o('gates.types', () => ({ types: core.gateTypes, default_jury: core.config.defaultJury, human: core.config.roles }))
     o('meetings.purposes', () => meetings.purposes())
+    o('jobs.trace', p => core.jobTrace(s(p.id, 'id')))
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
     o('inbox.list', () => inbox(core, engine, decisions, meetings))

@@ -256,6 +256,53 @@ function toLocalInput(ts: number): string { const d = new Date(ts); d.setMinutes
 
 interface LiveTurn { id: string; speaker: string; display_name?: string; text: string; streaming: boolean; private?: boolean }
 
+interface TraceEvent { ts: number; label: string; kind: 'tool' | 'result'; name: string; detail: string }
+interface JobTrace { streams: Record<string, string>; events: TraceEvent[]; sessions: Record<string, string> }
+
+/** One background worker: who started it, the task, and on click exactly what it is doing right now. */
+function WorkerRow({ job, who, onEvent }: { job: Any; who: string; onEvent: EventSink }) {
+  const [open, setOpen] = useState(false)
+  return <div className="worker">
+    <div className="small" style={{ padding: '5px 0' }}>
+      <b>{who}</b> <span className="muted">{job.kind === 'meeting-prepare' ? 'is preparing' : 'delegated'} · started {fmtTime(job.created_at)}</span>
+      <div>{job.title}</div>
+      {job.ref?.task && job.ref.task !== job.title ? <div className="muted wrap">{job.ref.task}</div> : null}
+      <a onClick={() => setOpen(o => !o)}>{open ? 'Hide what it is doing' : 'Show what it is doing'}</a>
+      {job.agent_session_id ? <> · <a href={`/?session=${job.agent_session_id}`} target="_blank" rel="noreferrer">harness session</a></> : null}
+    </div>
+    {open ? <WorkerTrace jobId={job.id} onEvent={onEvent} /> : null}
+  </div>
+}
+
+/** Live view of a worker: streamed text per agent, tool calls with arguments, tool results. Loads the history, then follows `job/trace` events. */
+function WorkerTrace({ jobId, onEvent }: { jobId: string; onEvent: EventSink }) {
+  const [trace, setTrace] = useState<JobTrace>({ streams: {}, events: [], sessions: {} })
+  const [status, setStatus] = useState('')
+  const [loaded, setLoaded] = useState(false)
+  useEffect(() => {
+    let alive = true
+    void call<{ job: Any; trace: JobTrace | null }>('jobs.trace', { id: jobId }).then(r => { if (!alive) return; setTrace(r.trace ?? { streams: {}, events: [], sessions: {} }); setStatus(r.job?.status ?? ''); setLoaded(true) }).catch(() => setLoaded(true))
+    return () => { alive = false }
+  }, [jobId])
+  useEffect(() => onEvent(e => {
+    if (e.type === 'job/trace' && e.payload.job_id === jobId) {
+      const label = String(e.payload.label ?? 'worker')
+      if (typeof e.payload.delta === 'string') setTrace(t => ({ ...t, streams: { ...t.streams, [label]: (t.streams[label] ?? '') + e.payload.delta } }))
+      else if (e.payload.event) setTrace(t => ({ ...t, events: [...t.events, e.payload.event as TraceEvent].slice(-400) }))
+    } else if ((e.type === 'job/done' || e.type === 'job/failed') && e.payload.job_id === jobId) setStatus(e.type === 'job/done' ? 'done' : 'failed')
+  }), [jobId, onEvent])
+  const labels = [...new Set([...Object.keys(trace.streams), ...trace.events.map(ev => ev.label)])]
+  if (!loaded) return <div className="small muted">Loading…</div>
+  if (!labels.length) return <div className="small muted" style={{ padding: '4px 0 8px' }}>Nothing yet: the worker has not produced text or called a tool.</div>
+  return <div className="tracebox">
+    {labels.map(label => <div key={label} className="tracelane">
+      <div className="small muted">{label}{trace.sessions[label] ? <> · <a href={`/?session=${trace.sessions[label]}`} target="_blank" rel="noreferrer">session</a></> : null}{status && status !== 'running' ? ` · ${status}` : ''}</div>
+      {trace.events.filter(ev => ev.label === label).map((ev, i) => <div key={i} className={`traceev ${ev.kind}`}><span className="state">{ev.kind === 'tool' ? 'calls' : 'got'}</span> <b>{ev.name}</b> <span className="mono wrap">{ev.detail}</span></div>)}
+      {trace.streams[label] ? <div className={`text ${status === 'running' || !status ? 'streaming' : ''}`}><Markdown text={trace.streams[label]!} /></div> : null}
+    </div>)}
+  </div>
+}
+
 function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent: EventSink }) {
   const d = useAsync(() => call<Any>('meetings.get', { id }), [id, tick])
   const [live, setLive] = useState<Record<string, LiveTurn>>({})
@@ -307,7 +354,7 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
       {!['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('meetings.cancel', { id }), d.reload)}>Cancel meeting</button> : null}
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
-    {activeJobs.length ? <details className="disclosure workers"><summary><span className="pulse" />{activeJobs.length === 1 ? 'One background worker running' : `${activeJobs.length} background workers running`}</summary><div>{activeJobs.map(j => <div key={j.id} className="small" style={{ padding: '5px 0', borderBottom: '1px solid var(--rule-2)' }}><b>{name(j.requested_by)}</b> <span className="muted">{j.kind === 'meeting-prepare' ? 'is preparing' : 'delegated'} · started {fmtTime(j.created_at)}</span><div>{j.title}</div>{j.agent_session_id ? <a className="small" href={`/?session=${j.agent_session_id}`} target="_blank" rel="noreferrer">watch the worker session</a> : null}</div>)}</div></details> : null}
+    {activeJobs.length ? <details className="disclosure workers"><summary><span className="pulse" />{activeJobs.length === 1 ? 'One background worker running' : `${activeJobs.length} background workers running`}</summary><div>{activeJobs.map(j => <WorkerRow key={j.id} job={j} who={name(j.requested_by)} onEvent={onEvent} />)}</div></details> : null}
     {dmPartner ? <div className="dmbar"><span>Direct message with <b>{dmPartner.display_name}</b>. The other participants do not see this.</span><button className="quiet" onClick={() => setDm(null)}>Back to the meeting</button></div> : null}
     <div className="chat">
       {dm && !shown.length ? <div className="turn system"><div className="who" /><div className="text">No messages yet. Whatever you write here goes only to {dmPartner?.display_name}.</div></div> : null}

@@ -216,7 +216,8 @@ export class Collaboration {
         { label: `worker/${input.run.id}/${input.step_id}/${job.id}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: input.allowTools, outputSchema: WORKER_SCHEMA as never, scopedTools: this.workerTools(input, published) },
         `# Sub-task: ${input.title}\n\n${input.brief}\n\nFinish by calling companai_submit with a summary (and artefact ids if you published any).`,
         { run_id: input.run.id, stage_id: input.stage_id, stage_run_id: input.stage_run_id, step_run_id: input.step_run_id, actor: input.actor },
-        { timeoutMs: core.config.agents.stepTimeoutMs })
+        { timeoutMs: core.config.agents.stepTimeoutMs, ...core.traceHooks(job.id, { kind: 'run', id: input.run.id }, a.actor) })
+      core.noteJobSession(job.id, a.actor, r.sessionId)
       const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
       const ids = [...new Set([...published, ...(s?.artefact_ids ?? []).filter(id => core.store.artefacts.has(id))])]
       const summary = s?.summary ?? r.text.slice(0, 1500)

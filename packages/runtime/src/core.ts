@@ -37,6 +37,14 @@ export class BudgetExceededError extends Error {
   constructor(message: string, readonly details: Record<string, unknown>) { super(message); this.name = 'BudgetExceededError' }
 }
 
+export interface JobTrace {
+  /** Streamed assistant text per agent label. */
+  streams: Record<string, string>
+  events: { ts: number; label: string; kind: 'tool' | 'result'; name: string; detail: string }[]
+  sessions: Record<string, string>
+  started_at: number
+}
+
 export class Companai extends Service {
   /** Gate-type policy: domain defaults overridden by config `gates`. */
   get gateTypes(): Record<GateType, GateTypePolicy> {
@@ -272,6 +280,47 @@ export class Companai extends Service {
     })()
     return { job, done }
   }
+
+  // -- job traces: what a background worker is doing right now (streamed text, tool calls, sessions) -----------------
+  private readonly traces = new Map<string, JobTrace>()
+  private trace(jobId: string): JobTrace {
+    let t = this.traces.get(jobId)
+    if (!t) {
+      t = { streams: {}, events: [], sessions: {}, started_at: Date.now() }
+      this.traces.set(jobId, t)
+      if (this.traces.size > 300) { const oldest = [...this.traces.entries()].sort((a, b) => a[1].started_at - b[1].started_at)[0]; if (oldest) this.traces.delete(oldest[0]) }
+    }
+    return t
+  }
+  /**
+   * Turn hooks that record a worker's progress under its job id and stream it to the console (`job/trace` ephemeral
+   * events). `label` separates several agents working under one job (the briefs of a meeting).
+   */
+  traceHooks(jobId: string, ref: { kind: string; id: string } | undefined, label = 'worker'): TurnHooks {
+    const t = this.trace(jobId)
+    const emit = (payload: Record<string, unknown>) => this.emitEphemeral('job/trace', 'system', { job_id: jobId, label, ...payload }, ref)
+    return {
+      onText: delta => { t.streams[label] = (t.streams[label] ?? '') + delta; if (t.streams[label]!.length > 60_000) t.streams[label] = t.streams[label]!.slice(-50_000); emit({ delta }) },
+      onToolCall: (name, args) => { const ev = { ts: Date.now(), label, kind: 'tool' as const, name, detail: args.slice(0, 600) }; t.events.push(ev); if (t.events.length > 400) t.events.shift(); emit({ event: ev }) },
+      onEvent: event => {
+        const e = event as unknown as { type: string; data?: Record<string, unknown> }
+        if (e.type === 'tool/result') {
+          const d = e.data ?? {}
+          const out = typeof d.output === 'string' ? d.output : typeof d.result === 'string' ? d.result : JSON.stringify(d.output ?? d.result ?? d.content ?? '').slice(0, 600)
+          const ev = { ts: Date.now(), label, kind: 'result' as const, name: String(d.name ?? d.toolName ?? ''), detail: String(out).slice(0, 600) }
+          t.events.push(ev); if (t.events.length > 400) t.events.shift(); emit({ event: ev })
+        }
+      },
+    }
+  }
+  /** Remember which harness session a worker ran in, so the console can link to it. */
+  noteJobSession(jobId: string, label: string, sessionId: string | undefined): void {
+    if (!sessionId) return
+    this.trace(jobId).sessions[label] = sessionId
+    const job = this.store.jobs.get(jobId)
+    if (job && !job.agent_session_id) this.store.jobs.put({ ...job, agent_session_id: sessionId, updated_at: Date.now() })
+  }
+  jobTrace(jobId: string): { job: Job | undefined; trace: JobTrace | null } { return { job: this.store.jobs.get(jobId), trace: this.traces.get(jobId) ?? null } }
 
   snapshot(): Record<string, unknown> {
     return {

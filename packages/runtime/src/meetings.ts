@@ -95,13 +95,14 @@ export class MeetingEngine {
     if (!['scheduled', 'ready', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
     const wasLive = m.status === 'live'
     if (!wasLive) this.save({ ...m, status: 'preparing' })
-    return this.core.startJob('meeting-prepare', `Prepare ${m.title}`, requestedBy, { meeting_id: meetingId }, async () => {
+    return this.core.startJob('meeting-prepare', `Prepare ${m.title}`, requestedBy, { meeting_id: meetingId }, async job => {
       const context = this.linkedContext(m)
       const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
         const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
         const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
         const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, 12000) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
-        const r = await this.core.runAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: BRIEF_SCHEMA }, `Prepare your pre-read for this meeting.\n\n# Agenda\n${m.agenda_md}\n\nTemplate: ${m.template}. Then call companai_submit.`, { meeting_id: m.id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+        const r = await this.core.runAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: BRIEF_SCHEMA }, `Prepare your pre-read for this meeting.\n\n# Agenda\n${m.agenda_md}\n\nTemplate: ${m.template}. Then call companai_submit.`, { meeting_id: m.id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs, ...this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name) })
+        this.core.noteJobSession(job.id, part.display_name, r.sessionId)
         const s = r.structured as { brief_md?: string; questions?: string[] } | undefined
         const briefMd = s?.brief_md ?? r.text ?? `(no brief: ${r.error ?? 'empty'})`
         const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Briefing — ${part.display_name}`, content: `# Briefing — ${part.display_name} (${actor.actor})\n\n${briefMd}${s?.questions?.length ? `\n\n## Questions\n${s.questions.map(q => `- ${q}`).join('\n')}` : ''}`, created_by: actor.actor, meeting_id: m.id, agent_session_id: r.sessionId, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
@@ -314,7 +315,7 @@ export class MeetingEngine {
         parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const { job } = core.startJob('meeting-worker', args.task.slice(0, 80), actor, { meeting_id: m.id, actor }, async () => {
+          const { job } = core.startJob('meeting-worker', args.task.slice(0, 80), actor, { meeting_id: m.id, actor, task: args.task.slice(0, 2000) }, async job => {
             const a = core.specialists.resolveActor(actor, m.project_id)
             const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
             const proc = run ? engine.process(run.process_id, run.process_version) : undefined
@@ -322,7 +323,8 @@ export class MeetingEngine {
             const published: string[] = []
             const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: args.task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
             const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
-            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${args.task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor })
+            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${args.task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor }, core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor))
+            core.noteJobSession(job.id, a.actor, r.sessionId)
             const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
             const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
             const summary = s?.summary ?? r.text.slice(0, 400) ?? ''
