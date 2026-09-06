@@ -206,12 +206,27 @@ export class MeetingEngine {
     })
   }
 
-  private async ensureAgents(m: Meeting): Promise<Map<string, PersonaAgent>> {
+  /** Meetings whose agents died with the process: the next `ensureAgents` briefs the fresh agents with the transcript. */
+  private readonly rejoin = new Set<string>()
+  markRejoin(meetingId: string): void { this.rejoin.add(meetingId) }
+
+  /**
+   * The meeting's agents, created on demand. Fresh agents of a meeting that already has a conversation (after a restart,
+   * or a reopen) are briefed with the last public turns so they can continue rather than start over.
+   */
+  private async ensureAgents(m: Meeting, briefing?: string): Promise<Map<string, PersonaAgent>> {
     let agents = this.live.get(m.id)
     if (agents) return agents
     agents = new Map()
     this.live.set(m.id, agents)
     for (const part of m.participants) agents.set(part.actor, await this.createParticipantAgent(m, part))
+    const history = this.publicTurns(m.id).filter(t => t.kind !== 'system').slice(-40)
+    const rejoining = this.rejoin.delete(m.id)
+    if (history.length && (briefing || rejoining)) {
+      const text = `${briefing ?? 'You rejoin this meeting in progress (the company was restarted).'} What was said before:\n${history.map(t => `- ${this.name(m, t.speaker)}: ${t.text.slice(0, 400)}`).join('\n')}`
+      for (const ag of agents.values()) ag.inject(text)
+      if (rejoining) this.addTurn(m, 'system', 'facilitator', 'The company was restarted; the participants rejoined with the conversation so far.', this.currentRound(m.id))
+    }
     return agents
   }
 
@@ -334,7 +349,6 @@ export class MeetingEngine {
 
   private participantTools(m: Meeting, actor: string): ToolDefinition[] {
     const core = this.core
-    const engine = this.engine
     const self = this
     return [
       core.catalogue.searchTool(),
@@ -344,26 +358,7 @@ export class MeetingEngine {
         parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const { job } = core.startJob('meeting-worker', args.task.slice(0, 80), actor, { meeting_id: m.id, actor, task: args.task.slice(0, 2000) }, async job => {
-            const a = core.specialists.resolveActor(actor, m.project_id)
-            const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
-            const proc = run ? engine.process(run.process_id, run.process_version) : undefined
-            const stage = run ? engine.currentStage(run) : undefined
-            const published: string[] = []
-            const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: args.task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
-            const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
-            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${args.task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor }, core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor))
-            core.noteJobSession(job.id, a.actor, r.sessionId)
-            const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
-            const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
-            const summary = s?.summary ?? r.text.slice(0, 400) ?? ''
-            const fresh = self.meeting(m.id)
-            if (fresh.status === 'live') {
-              const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${summary}${ids.length ? ` Artefacts: ${ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), ids, r.sessionId)
-              for (const [id, ag] of self.live.get(m.id) ?? []) if (id !== a.actor) ag.inject(`[worker result from ${a.actor}] ${turn.text}`)
-            }
-            return { summary, artefact_ids: ids, session_id: r.sessionId }
-          })
+          const { job } = self.spawnWorker(m.id, actor, args.task, actor)
           return `worker started (job ${job.id}); its result will appear in the meeting when done`
         },
       }),
@@ -375,6 +370,38 @@ export class MeetingEngine {
         async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
       }),
     ]
+  }
+
+  /**
+   * A background worker for a meeting participant: does one task, publishes an artefact into the meeting and reports as a
+   * worker turn. Separate from the tool so a restart can spawn interrupted workers again with the same task.
+   */
+  spawnWorker(meetingId: string, actor: string, task: string, requestedBy: string, extraRef: Record<string, unknown> = {}): { job: Job; done: Promise<Job> } {
+    const core = this.core
+    const engine = this.engine
+    const self = this
+    const m = this.meeting(meetingId)
+    task = task.slice(0, 2000)
+    return core.startJob('meeting-worker', task.slice(0, 80), requestedBy, { meeting_id: m.id, actor, task, ...extraRef }, async job => {
+            const a = core.specialists.resolveActor(actor, m.project_id)
+            const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
+            const proc = run ? engine.process(run.process_id, run.process_version) : undefined
+            const stage = run ? engine.currentStage(run) : undefined
+            const published: string[] = []
+            const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
+            const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
+            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor }, core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor))
+            core.noteJobSession(job.id, a.actor, r.sessionId)
+            const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
+            const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
+            const summary = s?.summary ?? r.text.slice(0, 400) ?? ''
+            const fresh = self.meeting(m.id)
+            if (fresh.status === 'live') {
+              const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${summary}${ids.length ? ` Artefacts: ${ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), ids, r.sessionId)
+              for (const [id, ag] of self.live.get(m.id) ?? []) if (id !== a.actor) ag.inject(`[worker result from ${a.actor}] ${turn.text}`)
+            }
+            return { summary, artefact_ids: ids, session_id: r.sessionId }
+    })
   }
 
   private standaloneWorkerTools(m: Meeting, actor: string, published: string[]): ToolDefinition[] {
@@ -571,9 +598,7 @@ export class MeetingEngine {
       const m = this.meeting(meetingId)
       if (!['done', 'cancelled'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}; only closed or cancelled meetings can be reopened`, 'BAD_STATE')
       await this.disposeAgents(meetingId)
-      const agents = await this.ensureAgents(m)
-      const history = this.publicTurns(meetingId).filter(t => t.kind !== 'system').slice(-40)
-      if (history.length) for (const ag of agents.values()) ag.inject(`This meeting was ${m.status === 'done' ? 'closed' : 'cancelled'} and has been reopened. What was said before:\n${history.map(t => `- ${this.name(m, t.speaker)}: ${t.text.slice(0, 400)}`).join('\n')}`)
+      const agents = await this.ensureAgents(m, `This meeting was ${m.status === 'done' ? 'closed' : 'cancelled'} and has been reopened.`)
       const live = this.save({ ...m, status: 'live', participants: m.participants.map(p => ({ ...p, agent_session_id: agents.get(p.actor)?.sessionId ?? p.agent_session_id })) })
       this.addTurn(live, 'system', 'facilitator', `Meeting reopened${m.summary_artefact_id ? '; earlier minutes are kept as an artefact' : ''}. Participants: ${live.participants.map(p => `${p.display_name} (@${handle(p)})`).join(', ')}.`, this.currentRound(meetingId))
       this.core.record('meeting/reopened', actor, { meeting_id: meetingId, from: m.status, sessions: live.participants.map(p => ({ actor: p.actor, session_id: p.agent_session_id })) }, { kind: 'meeting', id: meetingId })

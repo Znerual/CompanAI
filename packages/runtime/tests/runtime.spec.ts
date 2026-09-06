@@ -830,3 +830,78 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(core.store.audit.verify().ok).toBe(true)
   })
 })
+
+describe('restart recovery', () => {
+  it('re-executes interrupted stages, keeps live meetings and respawns their workers, re-prepares, caps crash loops', async () => {
+    const { recoverAfterRestart } = await import('../src/recovery.ts')
+    // Process A: the librarian and a meeting worker hang forever, as if the process died mid-step.
+    const never = new Promise<never>(() => {})
+    const lib: Script = async (call, tools) => {
+      const label = call.spec.label
+      if (label.startsWith('worker/')) { await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Memo', content: '# Memo' }); return { structured: { summary: 'memo written', artefact_ids: [] } } }
+      if (label.includes('/survey/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'table', title: 'Survey report', content: '| root | kind | n |\n|---|---|---|' }) as { artefact_id: string }; return { structured: { summary: 'scanned', artefact_ids: [a.artefact_id], open_questions: [] } } }
+      if (label.includes('/annotate/') || label.includes('/index/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: label.includes('/index/') ? 'Standing questions' : 'Catalogue additions', content: '# ok' }) as { artefact_id: string }; return { structured: { summary: 'done', artefact_ids: [a.artefact_id], open_questions: [] } } }
+      return cooperative(call, tools)
+    }
+    const hanging: Script = async (call, tools) => { if (call.spec.label.includes('/annotate/') || call.spec.label.startsWith('worker/')) await never; return lib(call, tools) }
+    const injected: string[] = []
+    const stubAgents = (svc: ReturnType<typeof makeServices>['services']) => { svc.core.createPersistentAgent = (async (spec) => ({ sessionId: `ses_${spec.label}`, agent: {} as never, route: spec.route, async send() { return { sessionId: 's', text: 'Yes, we are back.', usage: { input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls: [], retries: 0, turnEnd: 'completed', route: spec.route, startSeq: 0, endSeq: 1 } }, inject(t: string) { injected.push(t) }, cancel() {}, async dispose() {} })) as never }
+    const A = makeServices(hanging, { json: () => ({ speakers: [] }) }, { autonomy: true })
+    stubAgents(A.services)
+    A.services.core.specialists.createProject({ id: 'lib2', display_name: 'Library 2', kind: 'leit', charter: { roots: [] } })
+    const run = A.services.engine.createRun({ process_id: 'knowledge-index', project_id: 'lib2', run_context: { topic: 'restart test' } })
+    await until(() => A.services.engine.run(run.id).state === 'executing' && A.services.engine.run(run.id).completed_stages.includes('survey'), 'annotate stage hanging', 20000)
+    const { meeting } = await A.services.meetings.meetNow({ agenda_md: 'restart test', participants: ['management'], project_id: 'lib2' })
+    await until(() => A.services.meetings.meeting(meeting.id).status === 'live', 'meeting live')
+    const { job: worker } = A.services.meetings.spawnWorker(meeting.id, 'management:lib2:default', 'write a memo', 'human')
+    const prep = A.services.meetings.schedule({ agenda_md: 'prepare me', participants: ['management'], project_id: 'lib2', prepare: false }).meeting
+    A.services.core.store.meetings.put({ ...prep, status: 'preparing', updated_at: Date.now() })
+    const looping = A.services.engine.createRun({ process_id: 'knowledge-index', project_id: 'lib2', run_context: { topic: 'crash loop', restart_recoveries: 3 }, deferred: true })
+    A.services.core.store.runs.put({ ...A.services.engine.run(looping.id), state: 'executing', updated_at: Date.now() })
+    await until(() => A.services.core.store.jobs.list({ status: 'running' }).length >= 2, 'jobs running')
+
+    // Process B: same database, fresh memory, agents that finish their work.
+    const B = makeServices(lib, { json: () => ({ speakers: [] }) }, { autonomy: true, dataDir: A.dir })
+    stubAgents(B.services)
+    const rec = recoverAfterRestart(B.services, { recover: true })
+    const { core, engine, meetings } = B.services
+    expect(rec.jobs_interrupted).toBeGreaterThanOrEqual(2)
+    expect(core.store.jobs.list({ status: ['queued', 'running'] }).filter(j => j.created_at < rec.jobs_interrupted)).toHaveLength(0)
+    expect(core.store.jobs.get(worker.id)?.status).toBe('failed')
+    expect(core.store.jobs.get(worker.id)?.error).toBe('interrupted by restart')
+    // the interrupted stage runs again and the run finishes; the crash-looping run is parked with a reason
+    expect(rec.runs_reexecuted).toContain(run.id)
+    expect(rec.runs_given_up).toContain(looping.id)
+    expect(engine.run(looping.id).state).toBe('failed')
+    expect(engine.run(looping.id).last_error).toMatch(/3 restarts in a row/)
+    expect(engine.run(run.id).run_context.restart_recoveries).toBe(1)
+    await until(() => engine.run(run.id).state === 'completed', 'recovered run completes', 40000)
+    expect(core.store.audit.list({ type: 'process/resumed' }).some(e => e.payload.run_id === run.id)).toBe(true)
+    // the live meeting stayed live; its worker was spawned again and reported into the meeting
+    expect(rec.meetings_kept_live).toContain(meeting.id)
+    expect(meetings.meeting(meeting.id).status).toBe('live')
+    expect(rec.workers_respawned).toHaveLength(1)
+    const again = core.store.jobs.get(rec.workers_respawned[0]!)!
+    expect(again.ref.restarted_from).toBe(worker.id)
+    expect(again.ref.task).toBe('write a memo')
+    await until(() => core.store.jobs.get(again.id)?.status === 'done', 'respawned worker done')
+    expect(meetings.turns(meeting.id).some(t => t.kind === 'worker' && t.text.includes('memo written'))).toBe(true)
+    // the participants rejoin with the transcript on the next turn
+    const said = meetings.say(meeting.id, 'are we back?')
+    await said.done
+    expect(meetings.turns(meeting.id).some(t => t.kind === 'system' && t.text.includes('restarted'))).toBe(true)
+    expect(injected.some(t => t.includes('You rejoin this meeting in progress') && t.includes('memo written'))).toBe(true)
+    // the preparing meeting is prepared again
+    expect(rec.meetings_reprepared).toContain(prep.id)
+    await until(() => ['ready', 'scheduled'].includes(meetings.meeting(prep.id).status) && Boolean(meetings.meeting(prep.id).deck_artefact_id), 'meeting re-prepared', 20000)
+    expect(core.store.audit.list({ type: 'system/recovered' })).toHaveLength(1)
+    expect(core.store.audit.verify().ok).toBe(true)
+
+    // Recovery off: interrupted work is parked, not re-entered.
+    core.store.runs.put({ ...engine.run(run.id), state: 'executing', updated_at: Date.now() })
+    const off = recoverAfterRestart(B.services, { recover: false })
+    expect(off.runs_reexecuted).toHaveLength(0)
+    expect(engine.run(run.id).state).toBe('failed')
+    expect(engine.run(run.id).last_error).toMatch(/resume to retry/)
+  })
+})

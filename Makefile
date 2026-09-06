@@ -36,9 +36,9 @@ stop:
 	@pkill -f "bin[.]ts --profile web --patch $(ROOT)/companai" 2>/dev/null || true
 	@for i in $$(seq 1 50); do (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null) | grep -q ":$(PORT) " || break; sleep 0.2; done
 
-## restart: used by the dev loop; does not open a browser tab
+## restart: used by the dev loop; does not open a browser tab. Interrupted work resumes on its own; NO_RESUME=1 parks it for a human instead.
 restart: export NO_OPEN=1
-restart: export COMPANAI_RESUME_ON_RESTART=0
+restart: export COMPANAI_RESUME_ON_RESTART=$(if $(NO_RESUME),0,1)
 restart: stop start-bg
 
 status:

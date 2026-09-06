@@ -1,0 +1,117 @@
+/**
+ * Restart recovery — the company picks up where it was when the process died.
+ *
+ * Everything durable lives in SQLite (projects, Leitprojekte and their catalogue, runs, meetings, turns, jobs, ledger,
+ * audit); what dies with the process is in-flight work: agent sessions, background jobs, the meeting agents in memory.
+ * On boot this module puts each of those back to work instead of parking it for a human:
+ *
+ * - jobs that were queued or running are closed as `interrupted by restart` (audited) — their work is re-entered below;
+ * - runs that were `executing` a stage execute it again (any process, autonomous or not: the human had already asked
+ *   for it); a step re-run keeps whatever the tool sets persisted (catalogue rows, memories, artefacts) and the engine's
+ *   continuation checks let a persona resume mid-way. A run is recovered at most `MAX_RUN_RECOVERIES` times in a row so
+ *   a crash loop ends in `failed` with a reason instead of burning budget;
+ * - live meetings stay live: their agents are recreated lazily on the next turn and briefed with the transcript;
+ *   interrupted meeting workers are spawned again with the same task; a meeting that was `preparing` is prepared again
+ *   and one that was `closing` is closed again;
+ * - pending jury gates are re-fired and unanswered requests re-scheduled (engine and scheduler), autonomous runs that
+ *   were between stages continue (`ProcessEngine.resumeAutonomous`).
+ *
+ * `COMPANAI_RESUME_ON_RESTART=0` (or `resumeOnRestart: false`) turns the re-entry off: interrupted work is then only
+ * closed and audited, and waits for a human.
+ */
+import type { Job } from '@companai/store'
+import type { CompanaiServices } from './index.ts'
+
+export const MAX_RUN_RECOVERIES = 3
+
+export interface RecoveryReport {
+  recover: boolean
+  jobs_interrupted: number
+  runs_reexecuted: string[]
+  runs_given_up: string[]
+  runs_continued: number
+  meetings_kept_live: string[]
+  meetings_reprepared: string[]
+  meetings_reclosed: string[]
+  workers_respawned: string[]
+  requests_rescheduled: number
+}
+
+export function recoverAfterRestart(services: CompanaiServices, opts: { recover: boolean }): RecoveryReport {
+  const { core, engine, meetings } = services
+  const report: RecoveryReport = { recover: opts.recover, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
+  const now = Date.now()
+
+  // 1. In-flight jobs are over; remember them so their work can be re-entered.
+  const interrupted: Job[] = []
+  for (const job of core.store.jobs.list({ status: ['queued', 'running'] })) {
+    core.store.jobs.put({ ...job, status: 'failed', error: 'interrupted by restart', updated_at: now })
+    core.record('job/failed', 'system', { job_id: job.id, kind: job.kind, title: job.title, error: 'interrupted by restart', ref: job.ref }, job.ref.run_id ? { kind: 'run', id: String(job.ref.run_id) } : job.ref.meeting_id ? { kind: 'meeting', id: String(job.ref.meeting_id) } : undefined)
+    interrupted.push(job)
+    report.jobs_interrupted++
+  }
+
+  // 2. Runs caught mid-stage: back to `running`, and — when recovering — the stage is executed again.
+  for (const run of core.store.runs.list({ state: 'executing' })) {
+    const recoveries = Number(run.run_context.restart_recoveries ?? 0) + 1
+    if (!opts.recover) {
+      core.store.runs.put({ ...run, state: 'failed', last_error: 'stage execution interrupted by restart — resume to retry', updated_at: now })
+      core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: 'interrupted by restart' }, { kind: 'run', id: run.id })
+      continue
+    }
+    if (recoveries > MAX_RUN_RECOVERIES) {
+      core.store.runs.put({ ...run, state: 'failed', last_error: `interrupted by ${MAX_RUN_RECOVERIES} restarts in a row while executing a stage; not re-executed automatically — resume to retry`, run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
+      core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: `interrupted by restart ${recoveries} times; not re-executed automatically` }, { kind: 'run', id: run.id })
+      report.runs_given_up.push(run.id)
+      continue
+    }
+    core.store.runs.put({ ...run, state: 'running', run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
+    core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
+    report.runs_reexecuted.push(run.id)
+  }
+  // The stage executions start after the rest of the bookkeeping, so their step runs see a consistent store.
+  const toExecute = [...report.runs_reexecuted]
+
+  // 3. Meetings.
+  for (const m of core.store.meetings.list({ status: ['live', 'preparing', 'closing'] })) {
+    if (m.status === 'live') {
+      // Agents are recreated on the next turn (MeetingEngine.ensureAgents briefs them with the transcript).
+      meetings.markRejoin(m.id)
+      core.record('meeting/kept-live', 'system', { meeting_id: m.id, reason: 'restart: participants rejoin on the next turn' }, { kind: 'meeting', id: m.id })
+      report.meetings_kept_live.push(m.id)
+      continue
+    }
+    if (m.status === 'preparing') {
+      core.store.meetings.put({ ...m, status: 'scheduled', updated_at: now })
+      core.record('meeting/reset', 'system', { meeting_id: m.id, from: 'preparing', to: 'scheduled', reason: 'restart' }, { kind: 'meeting', id: m.id })
+      if (opts.recover) { try { meetings.prepare(m.id, 'system'); report.meetings_reprepared.push(m.id) } catch { /* not preparable any more */ } }
+      continue
+    }
+    // closing: the summary was being written; write it again from the stored turns.
+    core.store.meetings.put({ ...m, status: 'live', updated_at: now })
+    core.record('meeting/reset', 'system', { meeting_id: m.id, from: 'closing', to: 'live', reason: 'restart: minutes are written again' }, { kind: 'meeting', id: m.id })
+    if (opts.recover) { report.meetings_reclosed.push(m.id); setTimeout(() => { meetings.close(m.id, 'system').catch(() => undefined) }, 0) }
+  }
+
+  // 4. Meeting workers whose meeting is still live get their task again.
+  if (opts.recover) for (const job of interrupted) {
+    if (job.kind !== 'meeting-worker') continue
+    const meetingId = String(job.ref.meeting_id ?? '')
+    const actor = String(job.ref.actor ?? '')
+    const task = String(job.ref.task ?? '')
+    const m = core.store.meetings.get(meetingId)
+    if (!m || m.status !== 'live' || !actor || !task) continue
+    try {
+      const { job: again } = meetings.spawnWorker(meetingId, actor, task, 'system', { restarted_from: job.id })
+      report.workers_respawned.push(again.id)
+    } catch { /* meeting gone or actor unknown */ }
+  }
+
+  // 5. Unanswered requests, pending jury gates, autonomous runs between stages.
+  report.requests_rescheduled = core.scheduler.resume()
+  report.runs_continued = engine.resumeAutonomous({ recover: opts.recover, skip: new Set(toExecute) })
+  for (const runId of toExecute) { try { engine.executeStage(runId, 'system') } catch (error) { core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) } }
+
+  core.record('system/recovered', 'system', { ...report })
+  return report
+}

@@ -15,6 +15,7 @@ import { ProcessEngine } from './engine.ts'
 import { MeetingEngine } from './meetings.ts'
 import { registerCompanaiTools } from './tools.ts'
 import { CompanaiApi } from './api.ts'
+import { recoverAfterRestart } from './recovery.ts'
 
 export { Config } from './config.ts'
 export type { Config as CompanaiConfig, ModelRoute } from './config.ts'
@@ -85,27 +86,12 @@ export function apply(ctx: Context, config: Config): void {
     // Memory reviews run only when the company is idle (no stage executing, no live meeting).
     timerCtx.interval(() => { core.memory.scheduleIfIdle().catch(e => ctx.logger.warn('companai memory review tick failed: %o', e)) }, Math.max(30, config.slaTickSeconds) * 1000)
   })
-  // Whatever was in flight when the process died is put into a state a human (or the schedulers below) can act on; every reset is audited.
-  for (const job of core.store.jobs.list({ status: ['queued', 'running'] })) {
-    core.store.jobs.put({ ...job, status: 'failed', error: 'interrupted by restart', updated_at: Date.now() })
-    core.record('job/failed', 'system', { job_id: job.id, kind: job.kind, title: job.title, error: 'interrupted by restart', ref: job.ref }, job.ref.run_id ? { kind: 'run', id: String(job.ref.run_id) } : job.ref.meeting_id ? { kind: 'meeting', id: String(job.ref.meeting_id) } : undefined)
-  }
-  for (const m of core.store.meetings.list({ status: ['live', 'preparing', 'closing'] })) {
-    const status = m.status === 'preparing' ? 'scheduled' : 'ready'
-    core.store.meetings.put({ ...m, status, updated_at: Date.now() })
-    core.record('meeting/reset', 'system', { meeting_id: m.id, from: m.status, to: status, reason: 'restart' }, { kind: 'meeting', id: m.id })
-  }
-  for (const run of core.store.runs.list({ state: 'executing' })) {
-    core.store.runs.put({ ...run, state: 'failed', last_error: 'stage execution interrupted by restart — resume to retry', updated_at: Date.now() })
-    core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: 'interrupted by restart' }, { kind: 'run', id: run.id })
-  }
-  const resumed = core.scheduler.resume()
+  // Whatever was in flight when the process died is put back to work (or, with recovery off, parked for a human); every step is audited.
   const envResume = process.env.COMPANAI_RESUME_ON_RESTART
   const recover = envResume !== undefined ? envResume !== '0' && envResume !== 'false' : config.resumeOnRestart
-  if (!recover) ctx.logger.info('companai: restart recovery off (COMPANAI_RESUME_ON_RESTART / resumeOnRestart) — interrupted runs and jury gates wait for a human')
-  const continued = engine.resumeAutonomous({ recover })
-  if (continued) ctx.logger.info('companai: %d run(s) continue on their own after the restart', continued)
-  if (resumed) ctx.logger.info('companai: %d unanswered request(s) re-scheduled', resumed)
+  if (!recover) ctx.logger.info('companai: restart recovery off (COMPANAI_RESUME_ON_RESTART / resumeOnRestart) — interrupted runs, meetings and jury gates wait for a human')
+  const rec = recoverAfterRestart(services, { recover })
+  if (rec.jobs_interrupted || rec.runs_reexecuted.length || rec.meetings_kept_live.length || rec.runs_continued || rec.requests_rescheduled) ctx.logger.info('companai: restart recovery — %d job(s) interrupted, %d run(s) re-executed, %d run(s) continue, %d meeting(s) kept live, %d worker(s) respawned, %d request(s) re-scheduled%s', rec.jobs_interrupted, rec.runs_reexecuted.length, rec.runs_continued, rec.meetings_kept_live.length, rec.workers_respawned.length, rec.requests_rescheduled, rec.runs_given_up.length ? `; given up on ${rec.runs_given_up.join(', ')}` : '')
 
   // Console API + UI when a web server is present (web profile); headless/sdk profiles skip it.
   ctx.inject(['webServer', 'connection'], webCtx => { new CompanaiApi(webCtx, core, engine, decisions, meetings).mount() })

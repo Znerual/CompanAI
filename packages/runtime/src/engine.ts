@@ -114,7 +114,7 @@ export class ProcessEngine {
   }
 
   /** After a restart: runs that should be progressing continue on their own. */
-  resumeAutonomous(opts: { recover?: boolean } = {}): number {
+  resumeAutonomous(opts: { recover?: boolean; skip?: Set<string> } = {}): number {
     let n = 0
     if (opts.recover) {
       // Runs the restart itself marked failed go straight back to work; jury gates that were being voted on are re-fired.
@@ -134,7 +134,7 @@ export class ProcessEngine {
       }
     }
     for (const r of this.store.runs.list({ state: 'running' })) {
-      if (r.waiting_proposal_id || !r.current_stage_id || r.run_context.deferred === true) continue
+      if (opts.skip?.has(r.id) || r.waiting_proposal_id || !r.current_stage_id || r.run_context.deferred === true) continue
       const proc = this.store.processes.get(r.process_id, r.process_version)
       if (!proc || !this.autonomous(proc)) continue
       // a stage with artefacts but no gate yet → propose; otherwise execute

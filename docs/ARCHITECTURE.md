@@ -26,7 +26,7 @@ One Loader row (`id: companai`) with a schemastery `Config` (`config.ts`). `appl
 2. loads `processes/*.yaml` into the versioned process table (`process/definition-loaded` audit events),
 3. registers the model-facing tools (`tools.ts`),
 4. starts the SLA scanner on `ctx.timer` (every `slaTickSeconds`),
-5. restart hygiene: queued/running jobs → failed, live meetings → ready, executing runs → failed (steerable),
+5. restart recovery (`recovery.ts`): queued/running jobs → failed and re-entered (interrupted stages execute again, at most 3 times in a row; live meetings stay live and their agents rejoin with the transcript; interrupted meeting workers are spawned again; preparing/closing meetings are prepared/closed again; jury gates re-fired, unanswered requests re-scheduled). `COMPANAI_RESUME_ON_RESTART=0` parks the work for a human instead,
 6. `ctx.inject(['webServer','connection'])` mounts the HTTP API + console when a web server exists (web profile only).
 
 `inject = ['tools','agents','sessions','systemPrompt','llm']` so the Loader waits for the harness core.
