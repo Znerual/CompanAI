@@ -445,15 +445,17 @@ export class ProcessEngine {
       // is done (deterministic check). While the check reports progress the step is run again — same step, same persona,
       // the message in the prompt, its own step run — bounded by the step's max_continuations. A step run that moved the
       // check but published nothing is progress, not a failure: the tool set's rows are the work product.
-      const check = () => this.toolSetsFor(proc, stage).map(name => this.toolSets.get(name)!.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
+      const sets = this.toolSetsFor(proc, stage).map(name => this.toolSets.get(name)!)
+      const hasCheck = sets.some(t => t.check)
+      const check = () => sets.map(t => t.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
       let before = check()
       let done = await this.executeStepBody(run, proc, stage, stageRun, step, priorInStage, actor, signal)
       for (let n = 1; !signal?.aborted; n++) {
         const after = check()
-        const checked = before !== undefined || after !== undefined
         // Any failure after real progress (no artefact, a model or provider error mid-way) keeps what was done and continues;
-        // a failure with no progress stays a failure for the human to resume.
-        if (done.state === 'failed' && checked && (after !== before || done.tool_calls > 0)) {
+        // a failure with no progress stays a failure for the human to resume. Progress is judged only where a tool set can
+        // judge it (a check exists): the check moved, or the agent worked the tools.
+        if (done.state === 'failed' && hasCheck && (after !== before || done.tool_calls > 0)) {
           done = this.store.stepRuns.put({ ...done, state: 'done', error: undefined as never, summary: `${done.summary ? `${done.summary} ` : ''}(progress despite: ${done.error ?? 'no artefact'}; ${after ?? 'the tool set reports the work complete'})` })
           this.core.record('process/step-progress', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, before, after: after ?? null, error: done.error ?? null }, { kind: 'run', id: run.id })
         }

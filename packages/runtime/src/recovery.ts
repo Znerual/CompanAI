@@ -51,6 +51,10 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
     report.jobs_interrupted++
   }
 
+  // 1b. Step and stage runs the dead process left `running` are closed, so the run detail shows what really happened.
+  for (const stepRun of core.store.stepRuns.list({ state: 'running' })) core.store.stepRuns.put({ ...stepRun, state: 'cancelled', error: 'interrupted by restart', ended_at: now })
+  for (const stageRun of core.store.stageRuns.list({ state: 'running' })) core.store.stageRuns.put({ ...stageRun, state: 'cancelled', error: 'interrupted by restart', ended_at: now })
+
   // 2. Runs caught mid-stage: back to `running`, and — when recovering — the stage is executed again.
   for (const run of core.store.runs.list({ state: 'executing' })) {
     const recoveries = Number(run.run_context.restart_recoveries ?? 0) + 1

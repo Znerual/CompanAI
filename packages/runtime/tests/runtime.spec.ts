@@ -867,6 +867,8 @@ describe('restart recovery', () => {
     const { core, engine, meetings } = B.services
     expect(rec.jobs_interrupted).toBeGreaterThanOrEqual(2)
     expect(core.store.jobs.list({ status: ['queued', 'running'] }).filter(j => j.created_at < rec.jobs_interrupted)).toHaveLength(0)
+    expect(core.store.stepRuns.list({ run_id: run.id }).some(sr => sr.state === 'running')).toBe(false)
+    expect(core.store.stepRuns.list({ run_id: run.id }).some(sr => sr.state === 'cancelled' && sr.error === 'interrupted by restart')).toBe(true)
     expect(core.store.jobs.get(worker.id)?.status).toBe('failed')
     expect(core.store.jobs.get(worker.id)?.error).toBe('interrupted by restart')
     // the interrupted stage runs again and the run finishes; the crash-looping run is parked with a reason
