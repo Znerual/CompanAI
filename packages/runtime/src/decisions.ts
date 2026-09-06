@@ -111,6 +111,7 @@ export class DecisionChain {
     if (!reviewers.length) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'gate has no reviewers' }, { kind: 'proposal', id: p.id }); return undefined }
     const jury = await this.runJury(proposalId, reviewers, 'system')
     if (this.proposal(proposalId).status !== 'pending') return undefined
+    { const fresh = this.proposal(proposalId); if (fresh.payload.jury_inflight !== undefined) this.store.proposals.put({ ...fresh, payload: { ...fresh.payload, jury_inflight: null }, updated_at: Date.now() }) }
     const votes = jury.votes
     // Jurors that crashed (provider error, timeout) did not vote: the jury is run again with backoff instead of waiting for the human.
     const crashed = votes.filter(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed:'))
@@ -148,6 +149,8 @@ export class DecisionChain {
     if (p.status !== 'pending' || !p.jury) return false
     const gate = p.payload.gate as { decided_by?: string } | undefined
     if (gate?.decided_by !== 'jury') return false
+    const inflight = p.payload.jury_inflight
+    if (typeof inflight === 'number' && now - inflight < this.core.config.agents.juryTimeoutMs + 60_000) return false
     const failures = Number(p.payload.jury_failures ?? 0)
     if (failures > MAX_JURY_RETRIES) return false
     const crashed = p.jury.votes.some(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed:'))
@@ -247,7 +250,8 @@ export class DecisionChain {
     for (const p of this.pending()) {
       if (this.juryRetryDue(p, now)) {
         const n = Number(p.payload.jury_failures ?? 0)
-        this.store.proposals.put({ ...p, payload: { ...p.payload, jury_failures: Math.max(n, 1), jury_retry_at: now + JURY_RETRY_BACKOFF_MS * 2 ** Math.max(n, 1) }, updated_at: now })
+        // `jury_inflight` keeps the next ticks from firing a second jury while this one is still voting (a jury may take up to juryTimeoutMs).
+        this.store.proposals.put({ ...p, payload: { ...p.payload, jury_failures: Math.max(n, 1), jury_retry_at: now + JURY_RETRY_BACKOFF_MS * 2 ** Math.max(n, 1), jury_inflight: now }, updated_at: now })
         this.core.record('decision/jury-refired', 'policy:sla', { proposal_id: p.id, run_id: p.run_id, attempt: Math.max(n, 1) + 1, reason: 'jurors crashed last time' }, { kind: 'proposal', id: p.id })
         actions.push({ proposal_id: p.id, action: `jury-refired:${Math.max(n, 1) + 1}` })
         this.juryDecide(p.id).catch(error => this.ctx.logger.warn('companai jury retry failed for %s: %o', p.id, error))

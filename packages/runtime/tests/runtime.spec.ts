@@ -928,7 +928,10 @@ describe('jury retry', () => {
     // before the backoff nothing happens; after it the tick re-fires the jury (still crashing → second failure)
     expect((await decisions.tick(Date.now())).some(a => a.action.startsWith('jury-refired'))).toBe(false)
     expect((await decisions.tick(Date.now() + 61_000)).some(a => a.action.startsWith('jury-refired'))).toBe(true)
+    // while that jury is voting a later tick must not fire a second one
+    expect((await decisions.tick(Date.now() + 62_000)).some(a => a.action.startsWith('jury-refired'))).toBe(false)
     await until(() => core.store.audit.list({ type: 'decision/jury-failed' }).length === 2, 'second failure')
+    expect(p().payload.jury_inflight).toBeNull()
     expect(p().payload.jury_failures).toBe(2)
     // the model is back: the next retry decides the gate and the run finishes without a human
     crash = false
