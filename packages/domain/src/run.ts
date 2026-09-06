@@ -60,6 +60,8 @@ export const StepRun = z.object({
   cost_usd: z.number().default(0),
   input_tokens: z.number().default(0),
   output_tokens: z.number().default(0),
+  /** Tool calls the agent made; the engine treats a step run with tool activity but no artefact as progress when a tool set check exists. */
+  tool_calls: z.number().default(0),
   summary: z.string().optional(),
   error: z.string().optional(),
   started_at: z.number(),

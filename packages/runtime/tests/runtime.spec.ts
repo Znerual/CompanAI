@@ -744,12 +744,16 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
       if (label.includes('/annotate/')) {
         // A lazy librarian: annotates at most two entries per attempt; the tool-set check must continue the step until done.
         const listing = String(await callTool(tools, 'companai_catalogue_list', { annotated: false, limit: 60 }))
-        const ids = [...listing.matchAll(/^### (cat_\w+) \[(\w+)\]/gm)].map(m => ({ id: m[1]!, kind: m[2]! })).slice(0, 2)
+        const all = [...listing.matchAll(/^### (cat_\w+) \[(\w+)\]/gm)].map(m => ({ id: m[1]!, kind: m[2]! }))
+        const ids = all.slice(0, 2)
+        const required = all.slice(2).filter(x => ['repo', 'publication', 'dataset'].includes(x.kind))
         if (ids.length) {
           const r = String(await callTool(tools, 'companai_catalogue_annotate', { entries: ids.map(x => ({ id: x.id, summary: `A ${x.kind} we own; useful for testing.`, tags: [x.kind, 'test'], related_projects: ['proj-a'] })) }))
           expect(r).toMatch(/Annotated \d+/)
           annotated.push(...ids.map(x => x.id))
         }
+        // publishes only when no repo/publication/dataset is left: earlier attempts end without an artefact and must count as progress
+        if (required.length) return { structured: { summary: `annotated ${ids.length}, ${required.length} more to do`, artefact_ids: [], open_questions: [] } }
         const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Catalogue additions', content: `# Additions\n\n${ids.length} annotated` }) as { artefact_id: string }
         return { structured: { summary: 'annotated', artefact_ids: [a.artefact_id], open_questions: [] } }
       }
@@ -800,6 +804,7 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(annotated.length).toBe(entries.length)
     // the engine continued the annotate steps (own step runs, audited) until the catalogue check passed
     expect(core.store.audit.list({ type: 'process/step-continued' }).length).toBeGreaterThan(0)
+    expect(core.store.audit.list({ type: 'process/step-progress' }).length).toBeGreaterThan(0)
     expect(core.store.stepRuns.list({ run_id: run.id }).filter(s => s.step_id === 'repos-and-publications').length).toBeGreaterThan(1)
     // the index tool published the artefact itself and the step counted it
     expect(core.store.artefacts.list({ run_id: run.id }).filter(a => a.title === 'Library index')).toHaveLength(1)

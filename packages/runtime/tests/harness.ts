@@ -28,12 +28,14 @@ export function makeServices(script: Script, llm: { json?: (system: string, user
   services.core.runAgent = async (spec, prompt, attribution, hooks: TurnHooks = {}) => {
     const call = { spec, prompt, attribution }
     calls.push(call)
-    const tools = new Map((spec.scopedTools ?? []).map(t => [t.name, t]))
+    // Tool calls the script makes are counted like the harness would report them (the engine reads toolCalls as an activity signal).
+    const toolCalls: { name: string; arguments: string }[] = []
+    const tools = new Map((spec.scopedTools ?? []).map(t => [t.name, { ...t, execute: async (a: unknown, e: unknown) => { toolCalls.push({ name: t.name, arguments: JSON.stringify(a) }); return (t as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }).execute(a, e) } } as unknown as ToolDefinition]))
     const out = await script(call, tools)
     const sessionId = `ses_test_${++n}`
     services.core.meter({ provider: spec.route.provider, model: spec.route.model, usage: { inputTokens: 1000, outputTokens: 200 }, sessionId }, attribution)
     hooks.onText?.(out.text ?? '')
-    return { sessionId, text: out.text ?? '', usage: { input_tokens: 1000, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls: [], retries: 0, turnEnd: out.error ? 'error' : 'completed', route: spec.route, startSeq: 0, endSeq: 1, ...(out.structured !== undefined ? { structured: out.structured } : {}), ...(out.error ? { error: out.error } : {}) }
+    return { sessionId, text: out.text ?? '', usage: { input_tokens: 1000, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls, retries: 0, turnEnd: out.error ? 'error' : 'completed', route: spec.route, startSeq: 0, endSeq: 1, ...(out.structured !== undefined ? { structured: out.structured } : {}), ...(out.error ? { error: out.error } : {}) }
   }
   services.core.llm.json = (async (_route: unknown, system: string, user: string, validate: (v: unknown) => unknown) => ({ value: validate(llm.json ? llm.json(system, user) : {}), raw: '' })) as never
   services.core.llm.text = (async (_route: unknown, system: string, user: string) => ({ text: llm.text ? llm.text(system, user) : 'What should we decide next?', route: { provider: 'test', model: 'fake-model' }, finish: 'stop' })) as never

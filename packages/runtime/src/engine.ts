@@ -435,28 +435,38 @@ export class ProcessEngine {
 
   private async executeStepNow(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
-    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
+    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
     run = this.store.runs.get(run.id) ?? run
     this.core.scheduler.activity.set(actor.actor, { kind: 'step', label: `step ${step.id} of ${run.process_id} (run ${run.id})`, since: Date.now() })
     try {
+      // Continuations: the agent said it was finished (or stopped without publishing), a tool set can see whether the work
+      // is done (deterministic check). While the check reports progress the step is run again — same step, same persona,
+      // the message in the prompt, its own step run — bounded by the step's max_continuations. A step run that moved the
+      // check but published nothing is progress, not a failure: the tool set's rows are the work product.
+      const check = () => this.toolSetsFor(proc, stage).map(name => this.toolSets.get(name)!.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
+      let before = check()
       let done = await this.executeStepBody(run, proc, stage, stageRun, step, priorInStage, actor, signal)
-      // Continuations: the agent said it was finished, a tool set can see it is not (deterministic check). Same step, same
-      // persona, the message in the prompt, its own step run; bounded by the step's max_continuations.
-      for (let n = 1; done.state === 'done' && n <= step.max_continuations && !signal?.aborted; n++) {
-        const unfinished = this.toolSetsFor(proc, stage).map(name => this.toolSets.get(name)!.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
-        if (!unfinished) break
-        this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: unfinished }, { kind: 'run', id: run.id })
+      for (let n = 1; !signal?.aborted; n++) {
+        const after = check()
+        const checked = before !== undefined || after !== undefined
+        if (done.state === 'failed' && checked && (after !== before || done.tool_calls > 0) && /produced no artefact|missing expected artefact kinds/.test(done.error ?? '')) {
+          done = this.store.stepRuns.put({ ...done, state: 'done', error: undefined as never, summary: `${done.summary ? `${done.summary} ` : ''}(progress without artefact: ${after ?? 'the tool set reports the work complete'})` })
+          this.core.record('process/step-progress', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, before, after: after ?? null }, { kind: 'run', id: run.id })
+        }
+        if (done.state !== 'done' || !after || n > step.max_continuations) break
+        this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: after }, { kind: 'run', id: run.id })
         run = this.store.runs.get(run.id) ?? run
-        done = await this.executeStepBody(run, proc, stage, stageRun, step, [...priorInStage, ...done.artefact_ids], actor, signal, { n, reason: unfinished })
+        before = after
+        done = await this.executeStepBody(run, proc, stage, stageRun, step, [...priorInStage, ...done.artefact_ids], actor, signal, { n, reason: after })
       }
       return done
     } finally { this.core.scheduler.activity.delete(actor.actor) }
   }
 
   private async executeStepBody(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }): Promise<StepRun> {
-    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
@@ -496,7 +506,7 @@ export class ProcessEngine {
       if (missing.length) error = `missing expected artefact kinds: ${missing.join(', ')}`
     }
     const done: StepRun = {
-      ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens,
+      ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length,
       agent_session_id: result.sessionId, ended_at: Date.now(), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
     }
     this.store.stepRuns.put(done)
