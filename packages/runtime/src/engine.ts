@@ -451,9 +451,11 @@ export class ProcessEngine {
       for (let n = 1; !signal?.aborted; n++) {
         const after = check()
         const checked = before !== undefined || after !== undefined
-        if (done.state === 'failed' && checked && (after !== before || done.tool_calls > 0) && /produced no artefact|missing expected artefact kinds/.test(done.error ?? '')) {
-          done = this.store.stepRuns.put({ ...done, state: 'done', error: undefined as never, summary: `${done.summary ? `${done.summary} ` : ''}(progress without artefact: ${after ?? 'the tool set reports the work complete'})` })
-          this.core.record('process/step-progress', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, before, after: after ?? null }, { kind: 'run', id: run.id })
+        // Any failure after real progress (no artefact, a model or provider error mid-way) keeps what was done and continues;
+        // a failure with no progress stays a failure for the human to resume.
+        if (done.state === 'failed' && checked && (after !== before || done.tool_calls > 0)) {
+          done = this.store.stepRuns.put({ ...done, state: 'done', error: undefined as never, summary: `${done.summary ? `${done.summary} ` : ''}(progress despite: ${done.error ?? 'no artefact'}; ${after ?? 'the tool set reports the work complete'})` })
+          this.core.record('process/step-progress', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, before, after: after ?? null, error: done.error ?? null }, { kind: 'run', id: run.id })
         }
         if (done.state !== 'done' || !after || n > step.max_continuations) break
         this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: after }, { kind: 'run', id: run.id })
