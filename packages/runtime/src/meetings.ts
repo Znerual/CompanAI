@@ -68,7 +68,7 @@ export class MeetingEngine {
     const cfg = this.core.config.meeting
     const meeting: Meeting = {
       id: newId('mtg'), title: input.title ?? input.agenda_md.split('\n')[0]!.replace(/^#+\s*/, '').slice(0, 80), agenda_md: input.agenda_md, purpose: input.purpose ?? (input.linked_proposal_id ? 'gate' : run ? 'status' : 'general'), template: detectTemplate(input.agenda_md), status: 'scheduled',
-      participants, created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
+      participants, former_participants: [], created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
       cost_usd: 0, created_at: now, updated_at: now,
       ...(input.scheduled_at ? { scheduled_at: input.scheduled_at } : {}), ...(run ? { linked_run_id: run.id, linked_process_id: run.process_id, ...(run.current_stage_id ? { linked_stage_id: run.current_stage_id } : {}) } : {}),
       ...(input.linked_proposal_id ? { linked_proposal_id: input.linked_proposal_id } : {}), ...(projectId ? { project_id: projectId } : {}),
@@ -252,7 +252,7 @@ export class MeetingEngine {
       const a = this.core.specialists.resolveActor(ref.trim(), m.project_id)
       if (m.participants.some(p => p.actor === a.actor)) return m
       const part: MeetingParticipant = { actor: a.actor, display_name: a.instance?.display_name ?? a.role.display_name, role: a.role.role }
-      let next = this.save({ ...m, participants: [...m.participants, part] })
+      let next = this.save({ ...m, participants: [...m.participants, part], former_participants: (m.former_participants ?? []).filter(p => p.actor !== part.actor) })
       if (m.status === 'live') {
         const agents = await this.ensureAgents(next)
         const agent = await this.createParticipantAgent(next, part)
@@ -294,12 +294,40 @@ export class MeetingEngine {
     return { turn, done }
   }
 
+  /**
+   * Remove a participant. Their turns stay in the transcript (the meeting is auditable), their brief stays an artefact, and
+   * they can be invited back later. Live meetings dispose the agent at once and tell the others who left.
+   */
+  async remove(meetingId: string, ref: string, actor = 'human'): Promise<Meeting> {
+    return this.locks.run(meetingId, async () => {
+      const m = this.meeting(meetingId)
+      if (['done', 'cancelled', 'closing'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+      const part = m.participants.find(p => p.actor === ref.trim() || p.role === ref.trim() || handle(p) === ref.trim())
+      if (!part) throw new ProcessError(`${ref} is not in meeting ${meetingId}`, 'NOT_FOUND')
+      if (m.participants.length === 1) throw new ProcessError('a meeting needs at least one participant; cancel or close it instead', 'BAD_REQUEST')
+      const remaining = m.participants.filter(p => p.actor !== part.actor)
+      const next = this.save({ ...m, participants: remaining, former_participants: [...(m.former_participants ?? []).filter(p => p.actor !== part.actor), { ...part, agent_session_id: undefined }] })
+      const agents = this.live.get(meetingId)
+      if (agents) {
+        const gone = agents.get(part.actor)
+        agents.delete(part.actor)
+        if (gone) await gone.dispose().catch(() => undefined)
+        for (const ag of agents.values()) ag.inject(`[${part.display_name} (@${handle(part)}, ${part.role}) left the meeting]`)
+      }
+      if (m.status === 'live') this.addTurn(next, 'system', 'facilitator', `${part.display_name} (@${handle(part)}) left the meeting.`, this.currentRound(meetingId))
+      this.core.record('meeting/removed', actor, { meeting_id: meetingId, actor: part.actor, role: part.role, live: m.status === 'live', session_id: part.agent_session_id ?? null }, { kind: 'meeting', id: meetingId })
+      return next
+    })
+  }
+
   /** Who is here, who else works on the project, and who else exists in the company — for inviting. */
   people(meetingId: string): { present: MeetingParticipant[]; project: { actor: string; display_name: string; role: string; role_name: string }[]; company: { actor: string; display_name: string; role: string }[] } {
     const m = this.meeting(meetingId)
-    const here = new Set(m.participants.map(p => p.actor))
+    // Former participants are listed by the console under their own heading (with "invite back"), so they are left out here.
+    const former = m.former_participants ?? []
+    const here = new Set([...m.participants, ...former].map(p => p.actor))
     const project = m.project_id ? this.core.specialists.listInstances({ project_id: m.project_id }).filter(i => !here.has(i.id)).map(i => ({ actor: i.id, display_name: i.display_name, role: i.role, role_name: this.core.specialists.role(i.role).display_name })) : []
-    const rolesHere = new Set([...m.participants.map(p => p.role), ...project.map(p => p.role)])
+    const rolesHere = new Set([...m.participants.map(p => p.role), ...former.map(p => p.role), ...project.map(p => p.role)])
     const company = this.core.specialists.listRoles().filter(r => !rolesHere.has(r.role)).map(r => ({ actor: r.role, display_name: r.display_name, role: r.role }))
     return { present: m.participants, project, company }
   }
@@ -452,7 +480,7 @@ export class MeetingEngine {
     return lines.join('\n')
   }
 
-  private name(m: Meeting, actor: string): string { return m.participants.find(p => p.actor === actor)?.display_name ?? actor }
+  private name(m: Meeting, actor: string): string { return (m.participants.find(p => p.actor === actor) ?? m.former_participants?.find(p => p.actor === actor))?.display_name ?? actor }
 
   private mentioned(m: Meeting, text: string): MeetingParticipant[] {
     const low = text.toLowerCase()

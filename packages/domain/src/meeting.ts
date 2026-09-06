@@ -29,6 +29,8 @@ export const Meeting = z.object({
   template: MeetingTemplate,
   status: MeetingStatus,
   participants: z.array(MeetingParticipant).default([]),
+  /** Participants removed from the meeting; kept so their earlier turns still show a name and can be re-invited. */
+  former_participants: z.array(MeetingParticipant).default([]),
   created_by: z.string().default('human'),
   scheduled_at: z.number().optional(),
   linked_run_id: z.string().optional(),

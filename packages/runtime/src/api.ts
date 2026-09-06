@@ -132,6 +132,7 @@ export class CompanaiApi {
     o('meetings.prepare', p => { const { job } = meetings.prepare(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
     o('meetings.start', p => meetings.start(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.invite', p => meetings.invite(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? 'human'))
+    o('meetings.remove', p => meetings.remove(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? 'human'))
     o('meetings.dm', p => { const { turn } = meetings.dm(s(p.id, 'id'), s(p.to, 'to'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn } })
     o('meetings.people', p => meetings.people(s(p.id, 'id')))
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
