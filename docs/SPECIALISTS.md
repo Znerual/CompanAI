@@ -12,7 +12,7 @@
 | `business` | `specialists_configs/business.md` | exploitation, market | web_search, web_fetch, read |
 | `budget` | `specialists_configs/budget.md` | budget gates, veto | read |
 | `management` | `specialists_configs/management.md` | synthesis, management gates | bash, read, glob, grep, web_search, web_fetch |
-| `librarian` | `specialists_configs/librarian.md` | the company library: catalogue of repos, publications, documents, datasets, notes; Leitprojekt `knowledge-index` (`docs/LEITPROJEKTE.md`) | bash, read, glob, grep, web_search, web_fetch |
+| `librarian` | `specialists_configs/librarian.md` (tier medium) | the company library: catalogue of repos, publications, documents, datasets, notes; Leitprojekt `knowledge-index` (`docs/LEITPROJEKTE.md`) | bash, read, glob, grep, web_search, web_fetch |
 
 A role file may start with YAML front matter:
 

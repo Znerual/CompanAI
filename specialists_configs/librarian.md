@@ -3,7 +3,7 @@ display_name: Librarian (Knowledge & Library)
 # Harness global tools this role may use (unknown names are ignored). CompanAI tools are always available.
 tools: [bash, read, glob, grep, web_search, web_fetch]
 capabilities: []
-default_tier: small
+default_tier: medium
 ---
 # Librarian (Knowledge & Library)
 
