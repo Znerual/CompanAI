@@ -11,7 +11,7 @@ import {
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
 import { JsonRepo } from './repo.ts'
-import { Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord, WriteRequest } from './types.ts'
+import { CatalogueEntry, Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord, WriteRequest, type CatalogueKind } from './types.ts'
 
 export interface StoreOptions { path: string }
 
@@ -69,7 +69,28 @@ export class CompanaiStore {
       CREATE INDEX IF NOT EXISTS idx_knowledge_scope ON knowledge(scope, owner); CREATE INDEX IF NOT EXISTS idx_knowledge_project ON knowledge(project_id);
       CREATE TABLE IF NOT EXISTS ledger (id TEXT PRIMARY KEY, ts REAL, kind TEXT, run_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, agent_session_id TEXT, provider TEXT, model TEXT, cost_usd REAL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_ledger_run ON ledger(run_id); CREATE INDEX IF NOT EXISTS idx_ledger_meeting ON ledger(meeting_id); CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger(agent_session_id);
-      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`)
+      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS catalogue (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, project_id TEXT, root TEXT, hash TEXT NOT NULL, indexed_at REAL NOT NULL, annotated_at REAL, data TEXT NOT NULL, embedding BLOB, dim INTEGER);
+      CREATE INDEX IF NOT EXISTS idx_catalogue_kind ON catalogue(kind); CREATE INDEX IF NOT EXISTS idx_catalogue_project ON catalogue(project_id); CREATE INDEX IF NOT EXISTS idx_catalogue_root ON catalogue(root);
+      CREATE VIRTUAL TABLE IF NOT EXISTS catalogue_fts USING fts5(id UNINDEXED, path, title, summary, tags, excerpt, tokenize = 'unicode61 remove_diacritics 2');`)
+    this.migrateLedgerProject()
+  }
+
+  /**
+   * The ledger gained `project_id` (Leitprojekt booking). Older rows are backfilled from their run or meeting once; rows
+   * with neither stay unbooked — the default-booking rule applies only to spend metered from then on.
+   */
+  private migrateLedgerProject(): void {
+    const cols = (this.db.prepare('PRAGMA table_info(ledger)').all() as { name: string }[]).map(c => c.name)
+    if (!cols.includes('project_id')) this.db.exec('ALTER TABLE ledger ADD COLUMN project_id TEXT')
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_project ON ledger(project_id)')
+    if (this.kvGet<boolean>('ledger.project_backfill')) return
+    this.transaction(() => {
+      this.db.exec(`UPDATE ledger SET project_id = (SELECT r.project_id FROM runs r WHERE r.id = ledger.run_id) WHERE project_id IS NULL AND run_id IS NOT NULL;
+        UPDATE ledger SET project_id = (SELECT m.project_id FROM meetings m WHERE m.id = ledger.meeting_id) WHERE project_id IS NULL AND meeting_id IS NOT NULL;
+        UPDATE ledger SET data = json_set(data, '$.project_id', project_id) WHERE project_id IS NOT NULL AND json_extract(data, '$.project_id') IS NULL;`)
+      this.kvSet('ledger.project_backfill', true)
+    })
   }
 
   static memory(): CompanaiStore { return new CompanaiStore({ path: ':memory:' }) }
@@ -180,6 +201,79 @@ export class CompanaiStore {
     count: () => (this.db.prepare('SELECT COUNT(*) AS n FROM audit').get() as { n: number }).n,
   }
 
+  // -- catalogue (what the company owns: repos, publications, documents, datasets, notes) ------------
+  readonly catalogue = {
+    /** Insert or update by path. A changed hash drops the annotation; an unchanged one keeps summary, tags and embedding. */
+    upsert: (entry: Omit<CatalogueEntry, 'id' | 'indexed_at'> & { id?: string; indexed_at?: number }): { entry: CatalogueEntry; changed: boolean; created: boolean } => {
+      const prev = this.catalogue.byPath(entry.path)
+      const changed = !prev || prev.hash !== entry.hash
+      const merged = CatalogueEntry.parse({
+        ...(prev ?? {}), ...entry, id: prev?.id ?? entry.id ?? newId('cat'), indexed_at: entry.indexed_at ?? Date.now(),
+        ...(prev && !changed ? { summary: entry.summary || prev.summary, tags: entry.tags?.length ? entry.tags : prev.tags, related_projects: entry.related_projects?.length ? entry.related_projects : prev.related_projects, annotated_at: prev.annotated_at, annotated_by: prev.annotated_by }
+          : { annotated_at: undefined, annotated_by: undefined }),
+      })
+      this.catalogue.write(merged, prev && !changed ? undefined : null)
+      return { entry: merged, changed, created: !prev }
+    },
+    /** Annotation by the librarian: summary, tags, related projects, optional title fix, plus the embedding of the text. */
+    annotate: (id: string, patch: { title?: string; summary: string; tags: string[]; related_projects?: string[]; by: string }, embedding?: Float32Array): CatalogueEntry => {
+      const prev = this.catalogue.get(id)
+      if (!prev) throw new Error(`catalogue entry ${id} not found`)
+      const next = CatalogueEntry.parse({ ...prev, ...(patch.title ? { title: patch.title } : {}), summary: patch.summary, tags: patch.tags, related_projects: patch.related_projects ?? prev.related_projects, annotated_at: Date.now(), annotated_by: patch.by })
+      this.catalogue.write(next, embedding)
+      return next
+    },
+    write: (e: CatalogueEntry, embedding: Float32Array | null | undefined): void => {
+      // undefined = keep the stored embedding; null = clear it.
+      this.transaction(() => {
+        const emb = embedding === undefined ? (this.db.prepare('SELECT embedding, dim FROM catalogue WHERE id = ?').get(e.id) as { embedding: Uint8Array | null; dim: number | null } | undefined) : undefined
+        const blob = embedding ? new Uint8Array(embedding.buffer, embedding.byteOffset, embedding.byteLength) : embedding === undefined ? emb?.embedding ?? null : null
+        const dim = embedding ? embedding.length : embedding === undefined ? emb?.dim ?? null : null
+        this.db.prepare('INSERT INTO catalogue (id, path, kind, project_id, root, hash, indexed_at, annotated_at, data, embedding, dim) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path, kind=excluded.kind, project_id=excluded.project_id, root=excluded.root, hash=excluded.hash, indexed_at=excluded.indexed_at, annotated_at=excluded.annotated_at, data=excluded.data, embedding=excluded.embedding, dim=excluded.dim')
+          .run(e.id, e.path, e.kind, e.project_id ?? null, e.root ?? null, e.hash, e.indexed_at, e.annotated_at ?? null, JSON.stringify(e), blob, dim)
+        this.db.prepare('DELETE FROM catalogue_fts WHERE id = ?').run(e.id)
+        this.db.prepare('INSERT INTO catalogue_fts (id, path, title, summary, tags, excerpt) VALUES (?,?,?,?,?,?)').run(e.id, e.path, e.title, e.summary, e.tags.join(' '), e.excerpt.slice(0, 4000))
+      })
+    },
+    get: (id: string): CatalogueEntry | undefined => { const r = this.db.prepare('SELECT data FROM catalogue WHERE id = ?').get(id) as { data: string } | undefined; return r ? CatalogueEntry.parse(JSON.parse(r.data)) : undefined },
+    byPath: (path: string): CatalogueEntry | undefined => { const r = this.db.prepare('SELECT data FROM catalogue WHERE path = ?').get(path) as { data: string } | undefined; return r ? CatalogueEntry.parse(JSON.parse(r.data)) : undefined },
+    remove: (id: string): boolean => this.transaction(() => { this.db.prepare('DELETE FROM catalogue_fts WHERE id = ?').run(id); return this.db.prepare('DELETE FROM catalogue WHERE id = ?').run(id).changes > 0 }),
+    /** Entries under a root that a fresh scan did not touch (indexed before `scanStartedAt`): gone from disk. */
+    stale: (root: string, scanStartedAt: number): CatalogueEntry[] => (this.db.prepare('SELECT data FROM catalogue WHERE root = ? AND indexed_at < ?').all(root, scanStartedAt) as { data: string }[]).map(r => CatalogueEntry.parse(JSON.parse(r.data))),
+    list: (filter: { kind?: CatalogueKind; project_id?: string; root?: string; annotated?: boolean; path_prefix?: string } = {}, limit = 200, offset = 0): CatalogueEntry[] => {
+      const { sql, params } = catalogueWhere(filter)
+      return (this.db.prepare(`SELECT data FROM catalogue ${sql} ORDER BY kind, path LIMIT ${Math.max(0, Math.floor(limit))} OFFSET ${Math.max(0, Math.floor(offset))}`).all(...params) as { data: string }[]).map(r => CatalogueEntry.parse(JSON.parse(r.data)))
+    },
+    count: (filter: { kind?: CatalogueKind; project_id?: string; root?: string; annotated?: boolean; path_prefix?: string } = {}): number => { const { sql, params } = catalogueWhere(filter); return (this.db.prepare(`SELECT COUNT(*) AS n FROM catalogue ${sql}`).get(...params) as { n: number }).n },
+    stats: (): { total: number; annotated: number; by_kind: Record<string, number>; by_root: Record<string, number> } => {
+      const total = this.catalogue.count()
+      const annotated = this.catalogue.count({ annotated: true })
+      const by_kind = Object.fromEntries((this.db.prepare('SELECT kind, COUNT(*) AS n FROM catalogue GROUP BY kind').all() as { kind: string; n: number }[]).map(r => [r.kind, r.n]))
+      const by_root = Object.fromEntries((this.db.prepare("SELECT COALESCE(root, '') AS root, COUNT(*) AS n FROM catalogue GROUP BY root").all() as { root: string; n: number }[]).map(r => [r.root, r.n]))
+      return { total, annotated, by_kind, by_root }
+    },
+    /** Full-text first (FTS5 over path, title, summary, tags, excerpt), then cosine over annotated entries to fill up to topK. */
+    search: (query: string, embedding: Float32Array | undefined, filter: { kind?: CatalogueKind; project_id?: string } = {}, topK = 10): { entry: CatalogueEntry; score: number; via: 'text' | 'vector' }[] => {
+      const out: { entry: CatalogueEntry; score: number; via: 'text' | 'vector' }[] = []
+      const seen = new Set<string>()
+      const q = ftsQuery(query)
+      if (q) {
+        try {
+          const rows = this.db.prepare(`SELECT c.data AS data, bm25(catalogue_fts, 0, 2.0, 5.0, 4.0, 3.0, 1.0) AS rank FROM catalogue_fts JOIN catalogue c ON c.id = catalogue_fts.id WHERE catalogue_fts MATCH ? ${filter.kind ? 'AND c.kind = ?' : ''} ${filter.project_id ? 'AND c.project_id = ?' : ''} ORDER BY rank LIMIT ?`)
+            .all(q, ...(filter.kind ? [filter.kind] : []), ...(filter.project_id ? [filter.project_id] : []), topK) as { data: string; rank: number }[]
+          for (const r of rows) { const entry = CatalogueEntry.parse(JSON.parse(r.data)); seen.add(entry.id); out.push({ entry, score: -r.rank, via: 'text' }) }
+        } catch { /* a query FTS5 cannot parse falls through to the vector search */ }
+      }
+      if (embedding && out.length < topK) {
+        const { sql, params } = catalogueWhere(filter)
+        const rows = this.db.prepare(`SELECT id, embedding, dim FROM catalogue ${sql}${sql ? ' AND' : ' WHERE'} embedding IS NOT NULL`).all(...params) as { id: string; embedding: Uint8Array; dim: number }[]
+        const scored = rows.filter(r => r.dim === embedding.length && !seen.has(r.id)).map(r => ({ id: r.id, score: cosine(embedding, new Float32Array(r.embedding.buffer, r.embedding.byteOffset, r.dim)) })).sort((a, b) => b.score - a.score)
+        for (const s of scored.slice(0, topK - out.length)) { const entry = this.catalogue.get(s.id); if (entry) out.push({ entry, score: s.score, via: 'vector' }) }
+      }
+      return out
+    },
+  }
+
   // -- knowledge (vectors) -------------------------------------------------------
   readonly knowledge = {
     put: (item: KnowledgeItem, embedding: Float32Array): KnowledgeItem => {
@@ -235,20 +329,26 @@ export class CompanaiStore {
   readonly ledger = {
     add: (entry: Omit<LedgerEntry, 'id' | 'ts'> & { id?: string; ts?: number }): LedgerEntry => {
       const parsed = LedgerEntry.parse({ ...entry, id: entry.id ?? newId('led'), ts: entry.ts ?? Date.now() })
-      this.db.prepare('INSERT INTO ledger (id, ts, kind, run_id, stage_run_id, step_run_id, meeting_id, proposal_id, agent_session_id, provider, model, cost_usd, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(parsed.id, parsed.ts, parsed.kind, parsed.run_id ?? null, parsed.stage_run_id ?? null, parsed.step_run_id ?? null, parsed.meeting_id ?? null, parsed.proposal_id ?? null, parsed.agent_session_id ?? null, parsed.provider, parsed.model, parsed.cost_usd, JSON.stringify(parsed))
+      this.db.prepare('INSERT INTO ledger (id, ts, kind, run_id, stage_run_id, step_run_id, meeting_id, proposal_id, project_id, agent_session_id, provider, model, cost_usd, data) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(parsed.id, parsed.ts, parsed.kind, parsed.run_id ?? null, parsed.stage_run_id ?? null, parsed.step_run_id ?? null, parsed.meeting_id ?? null, parsed.proposal_id ?? null, parsed.project_id ?? null, parsed.agent_session_id ?? null, parsed.provider, parsed.model, parsed.cost_usd, JSON.stringify(parsed))
       return parsed
     },
-    sum: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}): { cost_usd: number; entries: number; input_tokens: number; output_tokens: number } => {
+    /** `since` (ms) restricts to entries booked at or after that time — e.g. the current calendar month of a Leitprojekt. */
+    sum: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id' | 'project_id'>> & { since?: number } = {}): { cost_usd: number; entries: number; input_tokens: number; output_tokens: number } => {
       const clauses: string[] = []
-      const params: string[] = []
-      for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
+      const params: (string | number)[] = []
+      const { since, ...eq } = where
+      for (const [k, v] of Object.entries(eq)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
+      if (since !== undefined) { clauses.push('ts >= ?'); params.push(since) }
       const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind = 'actual' THEN cost_usd ELSE 0 END), 0) AS cost_usd, COUNT(*) AS entries, COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens, COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`).get(...params) as { cost_usd: number; entries: number; input_tokens: number; output_tokens: number }
       return row
     },
     total: (): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual'").get() as { c: number }).c,
     sumActor: (actor: string): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual' AND json_extract(data, '$.actor') = ?").get(actor) as { c: number }).c,
-    list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id'>> = {}, limit = 1000): LedgerEntry[] => {
+    /** Spend per project (actual entries), for the projects overview; `null` project = unbooked. */
+    byProject: (since?: number): { project_id: string | null; cost_usd: number; entries: number }[] =>
+      this.db.prepare(`SELECT project_id, COALESCE(SUM(cost_usd), 0) AS cost_usd, COUNT(*) AS entries FROM ledger WHERE kind = 'actual'${since !== undefined ? ' AND ts >= ?' : ''} GROUP BY project_id`).all(...(since !== undefined ? [since] : [])) as { project_id: string | null; cost_usd: number; entries: number }[],
+    list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id' | 'project_id'>> = {}, limit = 1000): LedgerEntry[] => {
       const clauses: string[] = []
       const params: string[] = []
       for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
@@ -290,4 +390,22 @@ function rowToAudit(r: Record<string, unknown>): AuditEvent {
     ...(r.ref_kind ? { ref_kind: r.ref_kind as string } : {}), ...(r.ref_id ? { ref_id: r.ref_id as string } : {}), ...(r.session_id ? { session_id: r.session_id as string } : {}),
     payload: JSON.parse(r.payload as string) as Record<string, unknown>, prev_hash: r.prev_hash as string, hash: r.hash as string,
   }
+}
+
+function catalogueWhere(filter: { kind?: CatalogueKind; project_id?: string; root?: string; annotated?: boolean; path_prefix?: string }): { sql: string; params: string[] } {
+  const clauses: string[] = []
+  const params: string[] = []
+  if (filter.kind) { clauses.push('kind = ?'); params.push(filter.kind) }
+  if (filter.project_id) { clauses.push('project_id = ?'); params.push(filter.project_id) }
+  if (filter.root) { clauses.push('root = ?'); params.push(filter.root) }
+  if (filter.annotated === true) clauses.push('annotated_at IS NOT NULL')
+  if (filter.annotated === false) clauses.push('annotated_at IS NULL')
+  if (filter.path_prefix) { clauses.push("path LIKE ? ESCAPE '\\'"); params.push(filter.path_prefix.replace(/[\\%_]/g, m => `\\${m}`) + '%') }
+  return { sql: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params }
+}
+
+/** Free text to an FTS5 query: every word a prefix term, OR-ed so partial matches still rank; quotes and operators are stripped. */
+function ftsQuery(text: string): string {
+  const words = text.toLowerCase().replace(/[^\p{L}\p{N}_\-./]+/gu, ' ').split(/\s+/).map(w => w.replace(/^[-./]+|[-./]+$/g, '')).filter(w => w.length >= 2)
+  return [...new Set(words)].slice(0, 12).map(w => `"${w.replace(/"/g, '')}"*`).join(' OR ')
 }

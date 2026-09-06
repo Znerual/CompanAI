@@ -7,7 +7,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
   ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
-  type Artefact, type ArtefactKind, type ParticipantSnapshot, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
+  type Artefact, type ArtefactKind, type ParticipantSnapshot, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
@@ -22,6 +22,7 @@ import { GuidelineEngine } from './guidelines.ts'
 import { Workspace } from './workspace.ts'
 import { Scheduler } from './scheduler.ts'
 import { TemplateEngine } from './templates.ts'
+import { Catalogue } from './catalogue.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
@@ -29,6 +30,8 @@ declare module '@deepseek-ai/cordis' {
 
 export interface Attribution {
   run_id?: string; stage_id?: string; stage_run_id?: string; step_run_id?: string; meeting_id?: string; proposal_id?: string; actor?: string
+  /** Booked project; derived from the run or meeting when absent, else the default-booking Leitprojekt. */
+  project_id?: string
 }
 
 export interface ResolvedPaths { templatesDir: string; projectsDir: string; rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
@@ -68,6 +71,7 @@ export class Companai extends Service {
   readonly workspace: Workspace
   readonly scheduler: Scheduler
   readonly templates: TemplateEngine
+  readonly catalogue: Catalogue
   pricing: PricingTable
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
@@ -94,12 +98,14 @@ export class Companai extends Service {
     this.llm = new DirectLlm(ctx)
     this.embeddings = createEmbeddings(ctx, config.embeddings)
     this.specialists = new Specialists(this.store, this.embeddings, { specialistsDir: this.paths.specialistsDir, guidelinesDir: this.paths.guidelinesDir })
+    this.specialists.audit = (type, actor, payload, ref) => this.record(type, actor, payload, ref)
     this.specialists.tiers = this.models.tiers
     this.staffing = new Staffing(ctx, this)
     this.collaboration = new Collaboration(ctx, this)
     this.memory = new MemoryEngine(ctx, this)
     this.guidelines = new GuidelineEngine(ctx, this)
     this.workspace = new Workspace(ctx, this)
+    this.catalogue = new Catalogue(this)
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
@@ -210,10 +216,26 @@ export class Companai extends Service {
   meter(report: UsageReport, attribution: Attribution): number {
     const u: Usage = { input_tokens: report.usage.inputTokens, output_tokens: report.usage.outputTokens, cache_read_tokens: report.usage.cacheReadTokens ?? 0, cache_write_tokens: report.usage.cacheWriteTokens ?? 0 }
     const cost = this.isFree(report.provider) ? 0 : costUsd(this.pricing, report.provider, report.model, u)
-    this.store.ledger.add({ kind: 'actual', provider: report.provider, model: report.model, ...u, cache_read_tokens: u.cache_read_tokens ?? 0, cache_write_tokens: u.cache_write_tokens ?? 0, cost_usd: cost, agent_session_id: report.sessionId, ...strip(attribution) })
-    this.emitEphemeral('budget/usage', attribution.actor ?? 'agent', { ...strip(attribution), provider: report.provider, model: report.model, ...u, cost_usd: cost, session_id: report.sessionId })
+    const booked = { ...strip(attribution), ...(this.bookingProject(attribution) ? { project_id: this.bookingProject(attribution)! } : {}) }
+    this.store.ledger.add({ kind: 'actual', provider: report.provider, model: report.model, ...u, cache_read_tokens: u.cache_read_tokens ?? 0, cache_write_tokens: u.cache_write_tokens ?? 0, cost_usd: cost, agent_session_id: report.sessionId, ...booked })
+    this.emitEphemeral('budget/usage', attribution.actor ?? 'agent', { ...booked, provider: report.provider, model: report.model, ...u, cost_usd: cost, session_id: report.sessionId })
     return cost
   }
+  /**
+   * Where a ledger entry is booked: the run's project, else the meeting's, else the persona's own project, else the
+   * Leitprojekt flagged `default_booking` — the timesheet rule that unassignable hours go to the Leitprojekt.
+   */
+  bookingProject(attribution: Attribution): string | undefined {
+    if (attribution.project_id) return attribution.project_id
+    if (attribution.run_id) { const r = this.store.runs.get(attribution.run_id); if (r?.project_id) return r.project_id }
+    if (attribution.meeting_id) { const m = this.store.meetings.get(attribution.meeting_id); if (m?.project_id) return m.project_id }
+    if (attribution.actor?.includes(':')) { const inst = this.store.personas.get(attribution.actor); if (inst && inst.project_id !== 'company') return inst.project_id }
+    return this.defaultBookingProject()?.id
+  }
+  defaultBookingProject(): Project | undefined { return this.store.projects.list().find(p => p.kind === 'leit' && p.default_booking) }
+  projectSpend(projectId: string, since?: number): number { return this.store.ledger.sum({ project_id: projectId, ...(since !== undefined ? { since } : {}) }).cost_usd }
+  /** Start of the current calendar month (local time), the window of a Leitprojekt's monthly cap. */
+  static monthStart(now = Date.now()): number { const d = new Date(now); return new Date(d.getFullYear(), d.getMonth(), 1).getTime() }
   /** Input+output list price per 1k tokens for a route (0 when unpriced). */
   isFree(provider: string): boolean { return this.config.freeProviders.includes(provider) }
   tokenPrice(route: ModelRoute): number { if (this.isFree(route.provider)) return 0; const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
@@ -226,6 +248,12 @@ export class Companai extends Service {
     const worst = preflightEstimateUsd(this.pricing, route.provider, route.model, workers, promptChars)
     const remaining = this.runCap(runId) - this.runSpend(runId)
     const global = this.config.budget.globalCapUsd
+    const run = this.store.runs.get(runId)
+    const project = run?.project_id ? this.store.projects.get(run.project_id) : undefined
+    if (project?.kind === 'leit' && project.monthly_cap_usd !== undefined) {
+      const month = this.projectSpend(project.id, Companai.monthStart())
+      if (month + worst > project.monthly_cap_usd) throw new BudgetExceededError(`Leitprojekt ${project.id} monthly cap $${project.monthly_cap_usd.toFixed(2)} would be exceeded (this month $${month.toFixed(4)}, worst case +$${worst.toFixed(4)}); raise the cap or wait for next month`, { worst_case_usd: worst, monthly_cap_usd: project.monthly_cap_usd, month_spent_usd: month, project_id: project.id, stage_id: stageId })
+    }
     if (global !== undefined && this.store.ledger.total() + worst > global) throw new BudgetExceededError(`Global budget cap $${global.toFixed(2)} would be exceeded (worst case +$${worst.toFixed(4)})`, { worst_case_usd: worst, global_cap_usd: global, spent_usd: this.store.ledger.total(), stage_id: stageId })
     if (worst > remaining) throw new BudgetExceededError(`Budget pre-flight blocked stage ${stageId}: worst case $${worst.toFixed(4)} (${workers} worker(s)) > remaining $${remaining.toFixed(4)} of cap $${this.runCap(runId).toFixed(2)}`, { worst_case_usd: worst, remaining_usd: remaining, workers, stage_id: stageId })
     return { worst_case_usd: worst, remaining_usd: remaining }

@@ -1,0 +1,119 @@
+id: knowledge-index
+version: 1.0.0
+display_name: Index the company's knowledge (library survey)
+mission: Know what code, publications, documents, datasets and notes we already have, where they are and what they are good for, so no project starts from scratch on something we own.
+owners: [librarian]
+tags: [leitprojekt, library, knowledge]
+tool_sets: [catalogue]
+description: |
+  Leitprojekt work: the librarian surveys the roots named in the Leitprojekt charter with the deterministic catalogue
+  scanner, annotates what was found (summary, tags, related projects), and writes the human-readable library index into
+  the Leitprojekt folder. Re-running it later is a new run; unchanged entries keep their annotation, so a re-run only
+  costs what changed. Management reviews the result at the end.
+global_context: |
+  Read-only work. The scanner refuses paths outside the charter roots. Sensitive folders come without excerpt: catalogue
+  them by name, do not open them. Never invent a venue, year or author; when the excerpt does not say, the summary says so.
+stages:
+  - id: survey
+    display_name: Survey the roots
+    owner: librarian
+    metadata:
+      description: Run the catalogue scanner over the charter roots and report what the company owns, in numbers.
+      purpose: A complete, cheap inventory before any judgement is spent.
+      key_questions:
+        - How many repositories, publications, documents, datasets and notes are there per root?
+        - Which folders were recorded as a single dataset because they are too wide, and is that right?
+        - What could not be read?
+      expected_artefacts:
+        - "table: Survey report — counts per kind and root, wide folders, errors"
+      checklist:
+        - one scan over all charter roots (or one per root when the time budget truncates)
+        - the report names every truncated or unreadable place
+      budget_hint: small
+    gate:
+      type: none
+    steps:
+      - id: scan
+        name: Scan and report
+        agent_role: librarian
+        description: >
+          Call companai_catalogue_scan once (no arguments scans every charter root). If the report says TRUNCATED, call it
+          again per root. Then publish one table artefact "Survey report": rows per root × kind with counts, a second
+          block listing folders recorded as wide datasets, and the errors. Nothing else in this stage.
+        expected_artefact_kinds: [table]
+        timeout_seconds: 1500
+
+  - id: annotate
+    display_name: Annotate the catalogue
+    owner: librarian
+    metadata:
+      description: Give every repository, publication and dataset a summary and tags; roll notes and document piles up by folder.
+      purpose: Turn a file list into a library someone can ask questions of.
+      key_questions:
+        - What is each repository for, in which language, and is it alive or archived?
+        - What is each publication about, where and when did it appear?
+        - Which entries relate to which existing project?
+      expected_artefacts:
+        - "markdown: Catalogue additions — what was annotated, grouped by kind, with open doubts"
+      checklist:
+        - every repo and publication has a summary and tags
+        - datasets have a summary saying what the files are
+        - notes and large document folders are annotated as folders, not file by file
+        - no invented venues, years or authors
+      budget_hint: moderate — many short reads
+    gate:
+      type: none
+    steps:
+      - id: repos-and-publications
+        name: Repositories and publications
+        agent_role: librarian
+        description: >
+          companai_catalogue_list with kind=repo annotated=false (limit 20), read the excerpts and facts, annotate them in
+          one companai_catalogue_annotate call; repeat until none is left. Then the same for kind=publication. Titles:
+          use the real title from the excerpt when the file name is not one. Then publish the markdown artefact
+          "Catalogue additions" listing what you annotated (one line each) and what stayed unclear.
+        expected_artefact_kinds: [markdown]
+        timeout_seconds: 3000
+      - id: datasets-and-documents
+        name: Datasets, documents and notes
+        agent_role: librarian
+        description: >
+          companai_catalogue_list kind=dataset annotated=false: summarise what the files are from the extension counts and
+          README excerpt. For kind=document and kind=note do not annotate file by file: list with a path_prefix per folder
+          (with_excerpt=false, limit 60), annotate the few that clearly matter (theses, reports, specifications) and leave
+          daily notes unannotated; they are rolled up by folder in the index. Append a section to a new markdown artefact
+          "Catalogue additions (2)".
+        expected_artefact_kinds: [markdown]
+        timeout_seconds: 2400
+
+  - id: index
+    display_name: Write the library index
+    owner: librarian
+    metadata:
+      description: Render Library/INDEX.md into the Leitprojekt folder and publish it; remember the few facts every project should know.
+      purpose: A human opens one file and sees what the company has.
+      key_questions:
+        - Does the index answer "what do we have on X" for the standing questions of the charter?
+        - Which findings deserve a company memory (companai_remember)?
+      expected_artefacts:
+        - "markdown: Library index"
+      checklist:
+        - INDEX.md written into the Leitprojekt folder
+        - the artefact equals the written file
+        - at most five memories, each a fact a project would otherwise rediscover
+      budget_hint: small
+    gate:
+      type: management
+      sla_seconds: 172800
+      escalation: escalate
+    steps:
+      - id: write-index
+        name: Write and publish the index
+        agent_role: librarian
+        description: >
+          Call companai_catalogue_write_index. Publish its markdown as the artefact "Library index". Then answer each
+          standing question of the charter in two lines each in a short markdown artefact "Standing questions", citing
+          catalogue paths. Finish with at most five companai_remember calls for facts every project should know
+          (e.g. "optical-flow datasets live under …", "the sleep papers are in …").
+        expected_artefact_kinds: [markdown]
+        timeout_seconds: 1500

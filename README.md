@@ -26,11 +26,11 @@ console UI and a set of model-facing tools so the harness chat agent can drive p
 | `packages/runtime` | The harness plugin: `Companai` service, `AgentRunner`, `ProcessEngine`, `DecisionChain`, `MeetingEngine`, model tools, HTTP API. |
 | `packages/bundle` | Installable `dsh` bundle (`dsh plugin add …`). |
 | `ui/` | React console (Vite) served by the harness web server at `/companai/`. |
-| `processes/` | Process definitions (YAML). `research-to-product.yaml` is the canonical example, `template.yaml` the starting point. |
+| `processes/` | Process definitions (YAML). `research-to-product.yaml` is the canonical example, `template.yaml` the starting point; `leit/` holds Leitprojekt work such as the library survey. |
 | `specialists_configs/` | Role personas (markdown + front matter: tools, optional model route). |
 | `guidelines/` | Company doctrine injected into every specialist prompt; meeting deltas append to `meeting_deltas.md`. |
 | `pricing.yaml` | List prices per model for the budget governor. |
-| `docs/` | `ARCHITECTURE.md` (how), `PROCESSES.md` (authoring), `SPECIALISTS.md`, `MEETINGS.md`, `DECISIONS.md` (why), `SPEC.md` (original requirement spec + Q&A). |
+| `docs/` | `ARCHITECTURE.md` (how), `PROCESSES.md` (authoring), `SPECIALISTS.md`, `MEETINGS.md`, `LEITPROJEKTE.md` (umbrella work, booking, the catalogue), `DECISIONS.md` (why), `SPEC.md` (original requirement spec + Q&A). |
 | `legacy/` | The previous Python prototype and scaffolds, kept for reference only. |
 
 ## Run (development)

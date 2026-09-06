@@ -47,6 +47,8 @@ export const LedgerEntry = z.object({
   meeting_id: z.string().optional(),
   proposal_id: z.string().optional(),
   artefact_id: z.string().optional(),
+  /** Booked project: the run's or meeting's project, else the default-booking Leitprojekt. */
+  project_id: z.string().optional(),
   agent_session_id: z.string().optional(),
   actor: z.string().optional(),
   provider: z.string(),
@@ -126,3 +128,35 @@ export const WriteRequest = z.object({
   updated_at: z.number(),
 })
 export type WriteRequest = z.infer<typeof WriteRequest>
+
+/** One thing the company owns and may want to find again: a repository, a publication, a document, a dataset, a note. */
+export const CatalogueKind = z.enum(['repo', 'publication', 'document', 'dataset', 'note', 'other'])
+export type CatalogueKind = z.infer<typeof CatalogueKind>
+export const CatalogueEntry = z.object({
+  id: z.string(),
+  /** Absolute path (directory for repo/dataset, file otherwise). Unique. */
+  path: z.string(),
+  kind: CatalogueKind,
+  /** Leitprojekt that maintains this entry. */
+  project_id: z.string().optional(),
+  /** Charter root the path was found under. */
+  root: z.string().optional(),
+  title: z.string(),
+  /** Written by the librarian; empty until annotated. */
+  summary: z.string().default(''),
+  tags: z.array(z.string()).default([]),
+  /** Projects (ids) this thing relates to, as the librarian sees it. */
+  related_projects: z.array(z.string()).default([]),
+  /** Scanner facts: git remote, last commit, languages, page count, pdf title, file counts… */
+  meta: z.record(z.string(), z.unknown()).default({}),
+  /** First lines / first page, for the librarian to summarise from. */
+  excerpt: z.string().default(''),
+  /** Change detector (commit hash for repos, size+mtime otherwise); an entry whose hash changed loses its annotation. */
+  hash: z.string(),
+  size_bytes: z.number().default(0),
+  mtime: z.number().default(0),
+  indexed_at: z.number(),
+  annotated_at: z.number().optional(),
+  annotated_by: z.string().optional(),
+})
+export type CatalogueEntry = z.infer<typeof CatalogueEntry>

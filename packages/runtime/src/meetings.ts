@@ -337,6 +337,7 @@ export class MeetingEngine {
     const engine = this.engine
     const self = this
     return [
+      core.catalogue.searchTool(),
       defineTool({
         name: 'companai_spawn_worker',
         description: 'Delegate real work (analysis, chart, memo, research) to a background worker that publishes an artefact into this meeting. Returns immediately.',

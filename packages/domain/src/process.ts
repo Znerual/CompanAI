@@ -15,7 +15,7 @@ export type Escalation = z.infer<typeof Escalation>
 export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual', 'workspace', 'git', 'file', 'templates'])
 export type RequirementKind = z.infer<typeof RequirementKind>
 
-export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general', 'secretary'] as const
+export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general', 'secretary', 'librarian'] as const
 export const RoleName = z.enum(ROLE_NAMES)
 export type RoleName = z.infer<typeof RoleName>
 

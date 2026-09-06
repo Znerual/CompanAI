@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -299,7 +299,9 @@ export class ProcessEngine {
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
     // Project processes wait until the project has a message topology, which the `project-start` company process produces.
-    if (proc.kind === 'project' && projectId && !this.core.collaboration.topology(projectId)) {
+    // A Leitprojekt has no team to staff and no plan to gate: its runs start at once.
+    const leit = projectId ? this.store.projects.get(projectId)?.kind === 'leit' : false
+    if (proc.kind === 'project' && projectId && !leit && !this.core.collaboration.topology(projectId)) {
       const startable = Boolean(this.companyProcess('project_start'))
       if (startable) {
         const waiting = this.save({ ...run, state: 'waiting_project_start' })
@@ -447,6 +449,7 @@ export class ProcessEngine {
     const tools = this.stepTools(run, proc, stage, step, actor.actor, published, stepRun)
     const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${stage.metadata.description} ${step.name} ${step.description ?? ''}`, this.core.config.memory.maxPerScope, { process_id: proc.id, stage_id: stage.id }), this.core.config.memory.promptChars) : ''
     const priorArtefacts = this.store.artefacts.list({ run_id: run.id }, { orderBy: 'created_at ASC' })
+    const leitCharter = run.project_id ? renderLeitCharter(this.store.projects.get(run.project_id)) : ''
     const persona = this.core.specialists.prompt(actor, [
       { title: 'Process', text: renderProcessOverview(proc) },
       { title: 'Current stage (management card)', text: renderManagementCard(stage) },
@@ -454,6 +457,7 @@ export class ProcessEngine {
       ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
       ...(this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) ? [{ title: 'Templates', text: this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) }] : []),
       ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\`. Your cwd is your personal workspace (or the root before it exists). Working files, data, code and results live there per the project-folder-structure guideline; writes outside the project folder are held for management.` }] : []),
+      ...(leitCharter ? [{ title: 'Leitprojekt charter', text: leitCharter }] : []),
     ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
     const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
     const fileTools = run.project_id ? ['read', 'write', 'edit', 'bash', 'glob', 'grep'] : []
@@ -508,6 +512,7 @@ export class ProcessEngine {
       ...workspaceTools,
       this.core.guidelines.readTool(),
       ...this.core.templates.readTools(projectId),
+      ...(companyTools.some(t => t.name === 'companai_catalogue_search') ? [] : [this.core.catalogue.searchTool()]),
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
@@ -1054,4 +1059,17 @@ export function normalizeQuestions(raw: unknown): OpenQuestion[] {
     if (typeof q === 'string') { const m = /^\[([^/\]]+)\/([^\]]+)\]\s*(.*)$/s.exec(q); return { id: `legacy_${i}`, text: m?.[3] ?? q, stage_id: m?.[1] ?? '?', step_id: m?.[2] ?? '?', actor: 'unknown', asked_at: 0 } }
     return q as OpenQuestion
   })
+}
+
+/** The Leitprojekt's charter as a prompt section: mission, standing questions, the roots it may survey, this month's spend. */
+export function renderLeitCharter(p: Project | undefined): string {
+  if (!p || p.kind !== 'leit') return ''
+  const c = p.charter
+  return [
+    `This run belongs to the Leitprojekt **${p.display_name}** (\`${p.id}\`): umbrella work without a deliverable — strategic knowledge, basic research, keeping the company's library in order. A piece of Leitprojekt work is done when this run is done; whatever must be repeated later is a new run.`,
+    c?.mission ? `Mission: ${c.mission}` : '',
+    c?.standing_questions.length ? `Standing questions:\n${c.standing_questions.map(q => `- ${q}`).join('\n')}` : '',
+    c?.roots.length ? `Roots you may survey (read-only; the catalogue scanner refuses anything else): ${c.roots.map(r => `\`${r}\``).join(', ')}` : 'The charter names no roots to survey.',
+    p.monthly_cap_usd !== undefined ? `Monthly cap: $${p.monthly_cap_usd.toFixed(2)}.` : '',
+  ].filter(Boolean).join('\n')
 }

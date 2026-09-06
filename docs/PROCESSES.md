@@ -156,6 +156,8 @@ list lives in the definition, it is versioned and changed like everything else a
 new set is one `registerToolSet` line. Definitions stored before this field existed fall back to the mapping the engine
 used to hard-code.
 
+Registered sets: `topology`, `project_templates`, `reflection`, `memory_review`, `process_change`, `guidelines`, `triage`, `templates`, `catalogue` (Leitprojekt library survey: scan the charter roots, annotate, write the index; see `docs/LEITPROJEKTE.md`).
+
 ## Execution
 
 Every step is executed by a real specialist agent (harness session) with the role's tool allowlist plus the CompanAI

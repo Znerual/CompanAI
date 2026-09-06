@@ -10,6 +10,7 @@ import { Collaboration, Memories } from './Collaboration.tsx'
 import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, WorkspacePanel } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
+import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -19,6 +20,7 @@ export function Ops({ route, tick, onEvent }: P) {
   const [top, id, sub, subId] = route.path
   if (!top || top === 'projects') return <Projects tick={tick} />
   if (top === 'people') return <People tick={tick} />
+  if (top === 'library') return <Library tick={tick} />
   if (top === 'processes') return <ProcessLibrary tick={tick} />
   if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
@@ -52,16 +54,21 @@ function Projects({ tick }: { tick: number }) {
   const runs = useAsync(() => call<Any[]>('runs.list'), [tick])
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
   const [filter, setFilter] = useState('')
-  const [showNew, setShowNew] = useState(false)
+  const [showNew, setShowNew] = useState<'' | 'run' | 'leit'>('')
   const all = runs.data ?? []
   const orphanRuns = all.filter(r => !r.project_id)
   const list = (projects.data ?? []).filter(p => !filter || p.id.includes(filter) || p.display_name.toLowerCase().includes(filter.toLowerCase()))
+  const row = (p: Any) => { const pr = all.filter(r => r.project_id === p.id); const active = pr.filter(r => !['completed', 'aborted'].includes(r.state)); return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}{p.kind === 'leit' ? <span className="state" style={{ marginLeft: 6 }}>Leitprojekt{p.default_booking ? ' · default booking' : ''}</span> : null}</div><div className="d">{active.length} active run{active.length === 1 ? '' : 's'} · {pr.length} total{p.spent_usd ? ` · spent ${fmtUsd(p.spent_usd)}` : ''}{p.kind === 'leit' && p.monthly_cap_usd !== undefined ? ` · this month ${fmtUsd(p.month_spent_usd)} of ${fmtUsd(p.monthly_cap_usd)}` : ''}{p.description ? ` · ${p.description}` : p.charter?.mission ? ` · ${p.charter.mission}` : ''}</div></div><div className="small muted">{active.map(r => r.current_stage_id).filter(Boolean).slice(0, 2).join(', ')}</div></div> }
+  const leit = list.filter(p => p.kind === 'leit')
+  const delivery = list.filter(p => p.kind !== 'leit')
   return <div>
-    <div className="row between"><h2>Projects</h2><div className="row"><button onClick={() => go('meeting/new', { purpose: 'new_project' })}>Plan a new project in a meeting</button><button className="primary" onClick={() => setShowNew(s => !s)}>{showNew ? 'Cancel' : 'Start a process'}</button></div></div>
-    {showNew && processes.data ? <StartRun processes={processes.data} projects={projects.data ?? []} onDone={id => { setShowNew(false); go(`run/${id}`) }} /> : null}
+    <div className="row between"><h2>Projects</h2><div className="row"><button onClick={() => go('meeting/new', { purpose: 'new_project' })}>Plan a new project in a meeting</button><button onClick={() => setShowNew(s => s === 'leit' ? '' : 'leit')}>{showNew === 'leit' ? 'Cancel' : 'New Leitprojekt'}</button><button className="primary" onClick={() => setShowNew(s => s === 'run' ? '' : 'run')}>{showNew === 'run' ? 'Cancel' : 'Start a process'}</button></div></div>
+    {showNew === 'run' && processes.data ? <StartRun processes={processes.data} projects={projects.data ?? []} onDone={id => { setShowNew(''); go(`run/${id}`) }} /> : null}
+    {showNew === 'leit' ? <NewLeitprojekt onDone={id => { setShowNew(''); go(`project/${id}`) }} /> : null}
     <div className="filter"><input placeholder="Filter projects" value={filter} onChange={e => setFilter(e.target.value)} /></div>
     <div className="rows">
-      {list.map(p => { const pr = all.filter(r => r.project_id === p.id); const active = pr.filter(r => !['completed', 'aborted'].includes(r.state)); return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}</div><div className="d">{active.length} active run{active.length === 1 ? '' : 's'} · {pr.length} total{p.description ? ` · ${p.description}` : ''}</div></div><div className="small muted">{active.map(r => r.current_stage_id).filter(Boolean).slice(0, 2).join(', ')}</div></div> })}
+      {delivery.map(row)}
+      {leit.length ? <><h3 style={{ marginTop: 14 }}>Leitprojekte <span className="faint">umbrella work without a deliverable</span></h3>{leit.map(row)}</> : null}
       {orphanRuns.length ? <div className="rowitem" onClick={() => go('project/-')}><div><div className="t"><span className="swatch" style={{ background: projectColor(null) }} />Runs without a project</div><div className="d">{orphanRuns.length} run{orphanRuns.length === 1 ? '' : 's'}</div></div></div> : null}
       {list.length === 0 && !orphanRuns.length ? <div className="empty">No projects yet. Start a process with a project name, or plan one in a meeting.</div> : null}
     </div>
@@ -69,12 +76,12 @@ function Projects({ tick }: { tick: number }) {
   </div>
 }
 
-function StartRun({ processes: all, projects, onDone }: { processes: Any[]; projects: Any[]; onDone: (id: string) => void }) {
+function StartRun({ processes: all, projects, onDone, defaultProject, defaultProcess }: { processes: Any[]; projects: Any[]; onDone: (id: string) => void; defaultProject?: string; defaultProcess?: string }) {
   // Processes marked human_start: false (reflection, memory review, question triage, topology change) are only ever started by the company itself.
   const processes = all.filter(p => p.human_start !== false)
-  const [pid, setPid] = useState(processes[0]?.id ?? '')
+  const [pid, setPid] = useState(defaultProcess && processes.some(p => p.id === defaultProcess) ? defaultProcess : processes[0]?.id ?? '')
   const [brief, setBrief] = useState('')
-  const [project, setProject] = useState(projects[0]?.id ?? '')
+  const [project, setProject] = useState(defaultProject ?? projects[0]?.id ?? '')
   const [cap, setCap] = useState('10')
   const act = useAction()
   return <div className="form" style={{ margin: '10px 0 16px' }}>
@@ -89,14 +96,19 @@ function Project({ id, tick }: { id: string; tick: number }) {
   const isOrphans = id === '-'
   const act = useAction()
   const q = useAsync(() => isOrphans ? call<Any[]>('runs.list').then(rs => ({ project: { id: '-', display_name: 'Runs without a project' }, runs: rs.filter((r: Any) => !r.project_id), personas: [], meetings: [], pending: [], artefacts: [], spent_usd: 0 })) : call<Any>('projects.overview', { id }), [id, tick])
+  const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
+  const [showStart, setShowStart] = useState(false)
   const d = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!d) return <div className="muted">Loading…</div>
   const active = d.runs.filter((r: Any) => !['completed', 'aborted'].includes(r.state))
   const past = d.runs.filter((r: Any) => ['completed', 'aborted'].includes(r.state))
+  const isLeit = d.project.kind === 'leit'
   return <div>
     <div className="crumbs"><span><a href="#/">Projects</a></span><span>{d.project.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title"><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}</div><div className="meta">{d.project.description ?? ''}{d.runs.length} run{d.runs.length === 1 ? '' : 's'} · {d.personas.length} personas · spent {fmtUsd(d.spent_usd)}</div></div><div className="toolbar"><button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></div></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title"><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}{isLeit ? <span className="state" style={{ marginLeft: 8 }}>Leitprojekt</span> : null}</div><div className="meta">{d.project.description ? `${d.project.description} · ` : ''}{d.runs.length} run{d.runs.length === 1 ? '' : 's'} · {d.personas.length} personas · spent {fmtUsd(d.spent_usd)}</div></div><div className="toolbar">{isLeit ? <button onClick={() => setShowStart(s => !s)}>{showStart ? 'Cancel' : 'Start a process'}</button> : null}<button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></div></div>
+    {isLeit ? <LeitPanel project={d.project} overview={d} reload={q.reload} /> : null}
+    {isLeit && showStart && processes.data ? <StartRun processes={processes.data} projects={[d.project]} defaultProject={id} defaultProcess="knowledge-index" onDone={rid => { setShowStart(false); go(`run/${rid}`) }} /> : null}
     {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}
     <h3>Processes in progress <span className="faint">each runs on its own; open one to steer, interrupt or decide</span></h3>
     <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.run_context.topic ? ` · ${String(r.run_context.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
@@ -104,7 +116,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
     {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} /> : null}
     {!isOrphans ? <TemplateLibrary tick={tick} projectId={id} /> : null}
-    {!isOrphans ? <Collaboration projectId={id} tick={tick} /> : null}
+    {!isOrphans && !isLeit ? <Collaboration projectId={id} tick={tick} /> : null}
     {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
     {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
     {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}

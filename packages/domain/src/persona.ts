@@ -2,10 +2,33 @@
 import { z } from 'zod'
 import { shortHash } from './ids.ts'
 
+/**
+ * A Leitprojekt is the umbrella for work without a deliverable: strategic knowledge creation, basic research, keeping the
+ * company's library in order. Its runs are ordinary finite runs (a piece of Leitprojekt work is done when its run is done;
+ * repeating it later is a new run), it never waits for a project-start topology, and cost that belongs to no run and no
+ * meeting is booked to the Leitprojekt flagged `default_booking` — the way unassignable hours go to a Leitprojekt on a timesheet.
+ */
+export const ProjectKind = z.enum(['delivery', 'leit'])
+export type ProjectKind = z.infer<typeof ProjectKind>
+export const ProjectCharter = z.object({
+  mission: z.string().default(''),
+  /** Standing questions the Leitprojekt keeps answering ("what do we already have on X?"). */
+  standing_questions: z.array(z.string()).default([]),
+  /** Directories the Leitprojekt may survey (absolute paths); the catalogue scanner refuses anything outside. */
+  roots: z.array(z.string()).default([]),
+})
+export type ProjectCharter = z.infer<typeof ProjectCharter>
+
 export const Project = z.object({
   id: z.string(),
   display_name: z.string(),
   description: z.string().optional(),
+  kind: ProjectKind.default('delivery'),
+  charter: ProjectCharter.optional(),
+  /** Leitprojekt: spend cap per calendar month (no deliverable bounds the spend, so the calendar does). */
+  monthly_cap_usd: z.number().optional(),
+  /** Exactly one Leitprojekt may carry this: ledger entries without run or meeting are booked to it. */
+  default_booking: z.boolean().default(false),
   process_ids: z.array(z.string()).default([]),
   /** Absolute path of the project folder (`<projectsDir>/<id>--<slug>`), set when the project is created. */
   root_dir: z.string().optional(),

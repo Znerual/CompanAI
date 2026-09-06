@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
 import { normalizeQuestions } from '../src/engine.ts'
@@ -703,5 +705,117 @@ describe('model tiers and staffing', () => {
     expect(decided.status).toBe('approved'); expect(core.store.personas.require(inst.id).tier).toBe('medium')
     expect(core.specialists.routeFor({ role: core.specialists.role('scientific'), instance: core.store.personas.require(inst.id) }, core.route()).model).toBe('fake-model')
     expect(core.staffing.pending().length).toBe(0)
+  })
+})
+
+describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue', () => {
+  it('creates a Leitprojekt with charter, books unassignable spend to it, runs knowledge-index without project-start and fills the catalogue', async () => {
+    // A small world on disk: a git repo with a README, publications as .tex/.md, a data folder, a sensitive folder.
+    const world = mkdtempSync(join(tmpdir(), 'companai-world-'))
+    const repo = join(world, 'Code', 'FlowDiffusion')
+    mkdirSync(join(repo, 'src'), { recursive: true })
+    writeFileSync(join(repo, 'README.md'), '# FlowDiffusion\n\nOptical flow estimation with diffusion models for UAV footage.\n')
+    writeFileSync(join(repo, 'src', 'train.py'), 'print(1)\n')
+    writeFileSync(join(repo, 'src', 'model.py'), 'print(2)\n')
+    execFileSync('git', ['-C', repo, 'init', '-q'])
+    execFileSync('git', ['-C', repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '.'])
+    execFileSync('git', ['-C', repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'first'])
+    mkdirSync(join(world, 'Documents', 'publications', 'SENSORS 2024'), { recursive: true })
+    writeFileSync(join(world, 'Documents', 'publications', 'SENSORS 2024', 'paper.tex'), '\\title{Sleep staging from wrist actigraphy}\n\\begin{document}Deep learning for sleep.\\end{document}\n')
+    writeFileSync(join(world, 'Documents', 'publications', 'notes.md'), '# Reading notes\n\nOn sleep staging.\n')
+    mkdirSync(join(world, 'Documents', 'Verträge'), { recursive: true })
+    writeFileSync(join(world, 'Documents', 'Verträge', 'contract.md'), '# Secret contract\n\nsalary 1e6\n')
+    mkdirSync(join(world, 'Data', 'flights'), { recursive: true })
+    for (let i = 0; i < 15; i++) writeFileSync(join(world, 'Data', 'flights', `run${i}.csv`), 'a,b\n1,2\n')
+    mkdirSync(join(world, 'Outside'), { recursive: true })
+
+    const annotated: string[] = []
+    const script: Script = async (call, tools) => {
+      const label = call.spec.label
+      if (label.includes('/survey/')) {
+        const r = String(await callTool(tools, 'companai_catalogue_scan', {}))
+        expect(r).toMatch(/repo 1/)
+        expect(r).toMatch(new RegExp(`- ${join(world, 'Code').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: repo 1`))
+        // anything outside the charter is refused
+        expect(String(await callTool(tools, 'companai_catalogue_scan', { roots: [join(world, 'Outside')] }))).toMatch(/outside the charter roots/)
+        const a = await callTool(tools, 'companai_publish_artefact', { kind: 'table', title: 'Survey report', content: `| root | kind | n |\n|---|---|---|\n| x | repo | 1 |\n\n${r}` }) as { artefact_id: string }
+        return { structured: { summary: 'scanned', artefact_ids: [a.artefact_id], open_questions: [] } }
+      }
+      if (label.includes('/annotate/')) {
+        const listing = String(await callTool(tools, 'companai_catalogue_list', { annotated: false, limit: 60 }))
+        const ids = [...listing.matchAll(/^### (cat_\w+) \[(\w+)\]/gm)].map(m => ({ id: m[1]!, kind: m[2]! }))
+        if (ids.length) {
+          const r = String(await callTool(tools, 'companai_catalogue_annotate', { entries: ids.map(x => ({ id: x.id, summary: `A ${x.kind} we own; useful for testing.`, tags: [x.kind, 'test'], related_projects: ['proj-a'] })) }))
+          expect(r).toMatch(/Annotated \d+/)
+          annotated.push(...ids.map(x => x.id))
+        }
+        const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Catalogue additions', content: `# Additions\n\n${ids.length} annotated` }) as { artefact_id: string }
+        return { structured: { summary: 'annotated', artefact_ids: [a.artefact_id], open_questions: [] } }
+      }
+      if (label.includes('/index/')) {
+        const r = String(await callTool(tools, 'companai_catalogue_write_index', {}))
+        expect(r).toContain('Library index')
+        const hit = String(await callTool(tools, 'companai_catalogue_search', { query: 'optical flow' }))
+        expect(hit).toContain('FlowDiffusion')
+        const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Library index', content: r }) as { artefact_id: string }
+        return { structured: { summary: 'index written', artefact_ids: [a.artefact_id], open_questions: [] } }
+      }
+      return cooperative(call, tools)
+    }
+    const { services } = makeServices(script, { json: () => ({ speakers: [] }) }, { autonomy: true })
+    const { core, engine } = services
+    const leit = core.specialists.createProject({ id: 'library', display_name: 'Knowledge & Library', kind: 'leit', charter: { mission: 'Know what we have.', standing_questions: ['What optical-flow code exists?'], roots: [join(world, 'Code'), join(world, 'Documents'), join(world, 'Data')] }, monthly_cap_usd: 50, default_booking: true })
+    expect(leit.kind).toBe('leit')
+    expect(leit.default_booking).toBe(true)
+    expect(() => core.specialists.createProject({ id: 'plain', display_name: 'Plain', charter: { roots: ['/'] } })).toThrow(/Leitprojekt/)
+    expect(core.store.audit.list({ type: 'project/created' }).length).toBe(1)
+    // unassignable spend (no run, no meeting, no persona project) lands on the default-booking Leitprojekt
+    core.meter({ provider: 'test', model: 'fake-model', usage: { inputTokens: 1000, outputTokens: 100 }, sessionId: 'ses_adhoc' }, { actor: 'human:chat' })
+    expect(core.store.ledger.list({ project_id: 'library' })).toHaveLength(1)
+    // a second default-booking Leitprojekt takes the flag over
+    const other = core.specialists.createProject({ id: 'strategy', display_name: 'Strategy', kind: 'leit', default_booking: true })
+    expect(other.default_booking).toBe(true)
+    expect(core.store.projects.get('library')?.default_booking).toBe(false)
+    core.specialists.updateProject('library', { default_booking: true, monthly_cap_usd: 20 })
+    expect(core.store.projects.get('strategy')?.default_booking).toBe(false)
+    expect(core.store.projects.get('library')?.monthly_cap_usd).toBe(20)
+    expect(core.defaultBookingProject()?.id).toBe('library')
+
+    // Leitprojekt runs start at once: no waiting_project_start, no project-start company run
+    const run = engine.createRun({ process_id: 'knowledge-index', project_id: 'library', run_context: { topic: 'first survey' }, budget_cap_usd: 10 })
+    expect(run.state).not.toBe('waiting_project_start')
+    expect(core.store.runs.list({ project_id: 'library' }).some(r => r.process_id === 'project-start')).toBe(false)
+    await until(() => engine.run(run.id).state === 'completed', 'knowledge-index run', 40000)
+    // the catalogue holds the world: repo, tex publication as document, note, dataset, the sensitive file without excerpt
+    const entries = core.store.catalogue.list({ project_id: 'library' }, 100)
+    const byPath = (p: string) => entries.find(e => e.path === p)
+    expect(byPath(repo)?.kind).toBe('repo')
+    expect((byPath(repo)?.meta as { languages: Record<string, number> }).languages.Python).toBe(2)
+    expect(byPath(repo)?.excerpt).toContain('Optical flow')
+    expect(byPath(join(world, 'Documents', 'publications', 'SENSORS 2024', 'paper.tex'))?.title).toBe('Sleep staging from wrist actigraphy')
+    expect(byPath(join(world, 'Data', 'flights'))?.kind).toBe('dataset')
+    expect(byPath(join(world, 'Documents', 'Verträge', 'contract.md'))?.excerpt).toBe('')
+    expect(entries.every(e => e.annotated_at)).toBe(true)
+    expect(annotated.length).toBe(entries.length)
+    // the index was written into the Leitprojekt folder and the prompt carried the charter
+    const indexPath = join(core.workspace.rootFor('library'), 'Library', 'INDEX.md')
+    expect(existsSync(indexPath)).toBe(true)
+    expect(readFileSync(indexPath, 'utf8')).toContain('FlowDiffusion')
+    expect(core.store.audit.list({ type: 'catalogue/scanned' }).length).toBeGreaterThan(0)
+    expect(core.store.audit.list({ type: 'catalogue/index-written' }).length).toBe(1)
+    // every run step got the catalogue search tool; the run's spend is booked to the Leitprojekt
+    expect(core.projectSpend('library')).toBeGreaterThan(0)
+    expect(core.store.ledger.list({ run_id: run.id }).every(e => e.project_id === 'library')).toBe(true)
+    // a re-scan changes nothing and keeps every annotation
+    const again = core.catalogue.scan('library', 'human')
+    expect(again.changed).toBe(0)
+    expect(again.created).toBe(0)
+    expect(core.store.catalogue.count({ project_id: 'library', annotated: false })).toBe(0)
+    // the monthly cap blocks a new run's pre-flight once this month's spend is at the cap
+    core.specialists.updateProject('library', { monthly_cap_usd: 0.0000001 })
+    const run2 = engine.createRun({ process_id: 'knowledge-index', project_id: 'library', run_context: { topic: 'again' } })
+    await until(() => engine.run(run2.id).state === 'blocked_budget', 'monthly cap block', 15000)
+    expect(engine.run(run2.id).last_error).toMatch(/monthly cap/)
+    expect(core.store.audit.verify().ok).toBe(true)
   })
 })

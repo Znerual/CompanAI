@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
 import { compareSemver } from '@companai/domain'
-import type { Companai } from './core.ts'
+import { Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { ProcessError, normalizeQuestions, type ProcessEngine } from './engine.ts'
 import type { MeetingEngine } from './meetings.ts'
@@ -75,9 +75,18 @@ export class CompanaiApi {
     o('artefacts.get', p => core.store.artefacts.require(s(p.id, 'id')))
     o('knowledge.search', async p => core.store.knowledge.search(await core.embeddings.embed(s(p.query, 'query')), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 8))
     o('knowledge.list', p => core.store.knowledge.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.limit) ?? 100))
-    o('projects.list', () => core.store.projects.list())
+    o('projects.list', () => { const spend = new Map(core.store.ledger.byProject().map(r => [r.project_id, r.cost_usd])); const month = new Map(core.store.ledger.byProject(Companai.monthStart()).map(r => [r.project_id, r.cost_usd])); return core.store.projects.list().map(p => ({ ...p, spent_usd: spend.get(p.id) ?? 0, month_spent_usd: month.get(p.id) ?? 0 })) })
     o('projects.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the project id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeProject(id, 'human', opt(p.reason) ?? '') })
-    o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [] }))
+    o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [],
+      ...(opt(p.kind) ? { kind: opt(p.kind) as 'delivery' | 'leit' } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }))
+    o('projects.update', p => core.specialists.updateProject(s(p.id, 'id'), { ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(typeof p.description === 'string' ? { description: p.description } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(p.monthly_cap_usd === null ? { monthly_cap_usd: null } : num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }, opt(p.actor) ?? 'human'))
+    // -- catalogue (the company library, maintained by Leitprojekte) ----------------------------------------------------
+    o('catalogue.search', p => core.catalogue.search(s(p.query, 'query'), { ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 20))
+    o('catalogue.list', p => ({ total: core.store.catalogue.count({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }), entries: core.store.catalogue.list({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }, num(p.limit) ?? 100, num(p.offset) ?? 0) }))
+    o('catalogue.get', p => { const e = core.store.catalogue.get(s(p.id, 'id')); if (!e) throw new ProcessError(`catalogue entry ${p.id} not found`, 'NOT_FOUND'); return e })
+    o('catalogue.stats', () => core.store.catalogue.stats())
+    o('catalogue.scan', p => core.catalogue.scan(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human', Array.isArray(p.roots) ? (p.roots as string[]) : undefined, num(p.max_depth) !== undefined ? { maxDepth: num(p.max_depth)! } : {}))
+    o('catalogue.write_index', p => core.catalogue.writeIndex(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human'))
     o('roles.list', () => core.specialists.listRoles())
     o('roles.reload', () => core.specialists.reload())
     o('roles.get', p => { const r = core.specialists.role(s(p.role, 'role')); return { ...r, prompt: core.specialists.rolePrompt(r.role), guideline_hash: core.specialists.guidelineHash(), instances: core.specialists.listInstances({ role: r.role }).map(i => ({ id: i.id, display_name: i.display_name, project_id: i.project_id, tier: i.tier ?? null })) } })
@@ -161,7 +170,13 @@ export class CompanaiApi {
     o('projects.overview', p => {
       const id = s(p.id, 'id')
       const runs = engine.listRuns({ project_id: id })
-      return { project: core.store.projects.get(id) ?? { id, display_name: id }, runs, personas: core.specialists.listInstances({ project_id: id }), meetings: meetings.list().filter(m => m.project_id === id), pending: decisions.pending().filter(pp => runs.some(r => r.id === pp.run_id)), artefacts: core.store.artefacts.list({ project_id: id }, { orderBy: 'created_at DESC', limit: 50 }).map(a => ({ id: a.id, title: a.title, kind: a.kind, stage_id: a.stage_id, run_id: a.run_id, created_by: a.created_by, created_at: a.created_at })), spent_usd: runs.reduce((acc, r) => acc + core.runSpend(r.id), 0) }
+      const project = core.store.projects.get(id)
+      // Spend is what the ledger booked to the project (runs, meetings, ad hoc chats of its personas); before the ledger
+      // carried project ids only runs were attributable, so old projects fall back to the sum of their runs.
+      const booked = core.projectSpend(id)
+      const spent = booked || runs.reduce((acc, r) => acc + core.runSpend(r.id), 0)
+      return { project: project ?? { id, display_name: id }, runs, personas: core.specialists.listInstances({ project_id: id }), meetings: meetings.list().filter(m => m.project_id === id), pending: decisions.pending().filter(pp => runs.some(r => r.id === pp.run_id)), artefacts: core.store.artefacts.list({ project_id: id }, { orderBy: 'created_at DESC', limit: 50 }).map(a => ({ id: a.id, title: a.title, kind: a.kind, stage_id: a.stage_id, run_id: a.run_id, created_by: a.created_by, created_at: a.created_at })), spent_usd: spent,
+        ...(project?.kind === 'leit' ? { month_spent_usd: core.projectSpend(id, Companai.monthStart()), catalogue: { total: core.store.catalogue.count({ project_id: id }), annotated: core.store.catalogue.count({ project_id: id, annotated: true }) } } : {}) }
     })
     o('personas.activity', p => {
       const id = s(p.id, 'id')
@@ -363,4 +378,10 @@ function readJson(req: IncomingMessage): Promise<Params> {
     req.on('end', () => { const raw = Buffer.concat(chunks).toString('utf8').trim(); if (!raw) return resolve({}); try { resolve(JSON.parse(raw) as Params) } catch (e) { reject(new ProcessError(`invalid JSON body: ${String(e)}`, 'BAD_REQUEST')) } })
     req.on('error', reject)
   })
+}
+
+function charterParam(v: unknown): { mission?: string; standing_questions?: string[]; roots?: string[] } {
+  const c = (v ?? {}) as Record<string, unknown>
+  const strs = (x: unknown) => Array.isArray(x) ? x.map(String) : typeof x === 'string' ? x.split('\n') : undefined
+  return { ...(typeof c.mission === 'string' ? { mission: c.mission } : {}), ...(strs(c.standing_questions) ? { standing_questions: strs(c.standing_questions)!.map(q => q.trim()).filter(Boolean) } : {}), ...(strs(c.roots) ? { roots: strs(c.roots)!.map(r => r.trim()).filter(Boolean) } : {}) }
 }

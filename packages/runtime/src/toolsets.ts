@@ -15,5 +15,6 @@ export function registerCompanyToolSets(engine: ProcessEngine, core: Companai): 
   engine.registerToolSet('process_change', 'Read a process definition and submit a new version of it.', ({ run, actor }) => core.memory.processChangeTools(run, actor))
   engine.registerToolSet('guidelines', 'Read the current guidelines and propose a new version or a retirement.', ({ run, actor }) => core.guidelines.tools(run, actor))
   engine.registerToolSet('triage', 'Answer, forward or escalate the questions a run has for the human.', ({ run, actor }) => engine.triageTools(run, actor))
+  engine.registerToolSet('catalogue', 'Survey the charter roots of a Leitprojekt, annotate what was found and write the library index.', ({ run, actor }) => core.catalogue.tools(run, actor))
   engine.registerToolSet('templates', 'Read the current templates and propose a company or project version.', ({ run, actor }) => core.templates.tools(run, actor))
 }

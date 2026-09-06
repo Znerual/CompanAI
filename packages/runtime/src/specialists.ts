@@ -25,11 +25,12 @@ const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
   chairman: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
   research: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
   general: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
+  librarian: ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch'],
 }
 
 const DISPLAY_NAMES: Record<string, string> = {
   scientific: 'Scientific & Research Lead', engineering: 'Engineering & Implementation Lead', business: 'Business & Exploitation Lead',
-  budget: 'Budget & Resource Controller', management: 'Management Council', chairman: 'Chairman', research: 'Research Assistant', general: 'Generalist',
+  budget: 'Budget & Resource Controller', management: 'Management Council', chairman: 'Chairman', research: 'Research Assistant', general: 'Generalist', librarian: 'Librarian',
 }
 
 /** Registry of what a role may do beyond its steps. Roles claim them in their front matter (`capabilities: [approve_writes]`). */
@@ -84,6 +85,8 @@ export class Specialists {
   /** Ordered model tiers (small → large); set by the core after config resolution. */
   tiers: ModelTier[] = []
 
+  /** Set by the core: audit hook for project changes (the specialists module predates the audit chain's owner). */
+  audit?: (type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }) => unknown
   constructor(private readonly store: CompanaiStore, private readonly embeddings: Embeddings, private readonly dirs: { specialistsDir: string; guidelinesDir: string }) {
     this.reload()
   }
@@ -155,12 +158,42 @@ export class Specialists {
   guidelineHash(): string { return this.gHash }
 
   // -- projects / instances --------------------------------------------------------
-  createProject(input: { id: string; display_name: string; description?: string; process_ids?: string[]; created_by?: string }): Project {
+  createProject(input: { id: string; display_name: string; description?: string; process_ids?: string[]; created_by?: string; kind?: Project['kind']; charter?: Partial<NonNullable<Project['charter']>>; monthly_cap_usd?: number; default_booking?: boolean }): Project {
     if (this.store.projects.has(input.id)) throw new Error(`Project ${input.id} already exists`)
-    return this.store.projects.put({ id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), process_ids: input.process_ids ?? [], template_review: {}, created_by: input.created_by ?? 'human', created_at: Date.now() })
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(input.id)) throw new Error(`Project id ${input.id} must be lowercase letters, digits and dashes`)
+    const kind = input.kind ?? 'delivery'
+    if (kind !== 'leit' && (input.charter || input.monthly_cap_usd !== undefined || input.default_booking)) throw new Error('charter, monthly cap and default booking belong to a Leitprojekt (kind: leit)')
+    const project = this.store.transaction(() => {
+      if (input.default_booking) for (const other of this.store.projects.list()) if (other.default_booking) this.store.projects.put({ ...other, default_booking: false })
+      return this.store.projects.put({
+        id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), kind,
+        ...(kind === 'leit' ? { charter: { mission: input.charter?.mission ?? '', standing_questions: input.charter?.standing_questions ?? [], roots: (input.charter?.roots ?? []).map(r => r.trim()).filter(Boolean) }, default_booking: Boolean(input.default_booking), ...(input.monthly_cap_usd !== undefined ? { monthly_cap_usd: input.monthly_cap_usd } : {}) } : { default_booking: false }),
+        process_ids: input.process_ids ?? [], template_review: {}, created_by: input.created_by ?? 'human', created_at: Date.now(),
+      })
+    })
+    this.audit?.('project/created', input.created_by ?? 'human', { project_id: project.id, kind: project.kind, charter: project.charter ?? null, monthly_cap_usd: project.monthly_cap_usd ?? null, default_booking: project.default_booking }, { kind: 'project', id: project.id })
+    return project
+  }
+  /** Human edits to a project's description, and for a Leitprojekt its charter, monthly cap and default-booking flag. */
+  updateProject(id: string, patch: { display_name?: string; description?: string; charter?: Partial<NonNullable<Project['charter']>>; monthly_cap_usd?: number | null; default_booking?: boolean }, actor = 'human'): Project {
+    const p = this.store.projects.get(id)
+    if (!p) throw new Error(`Project ${id} not found`)
+    if (p.kind !== 'leit' && (patch.charter || patch.monthly_cap_usd !== undefined || patch.default_booking !== undefined)) throw new Error(`${id} is not a Leitprojekt`)
+    const next = this.store.transaction(() => {
+      if (patch.default_booking) for (const other of this.store.projects.list()) if (other.default_booking && other.id !== id) this.store.projects.put({ ...other, default_booking: false })
+      const { monthly_cap_usd: _cap, ...rest } = p
+      return this.store.projects.put({
+        ...rest, ...(patch.display_name ? { display_name: patch.display_name } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}),
+        ...(patch.charter ? { charter: { mission: patch.charter.mission ?? p.charter?.mission ?? '', standing_questions: patch.charter.standing_questions ?? p.charter?.standing_questions ?? [], roots: (patch.charter.roots ?? p.charter?.roots ?? []).map(r => r.trim()).filter(Boolean) } } : {}),
+        ...(patch.monthly_cap_usd === null ? {} : patch.monthly_cap_usd !== undefined ? { monthly_cap_usd: patch.monthly_cap_usd } : p.monthly_cap_usd !== undefined ? { monthly_cap_usd: p.monthly_cap_usd } : {}),
+        ...(patch.default_booking !== undefined ? { default_booking: patch.default_booking } : {}),
+      })
+    })
+    this.audit?.('project/updated', actor, { project_id: id, patch }, { kind: 'project', id })
+    return next
   }
   ensureProject(id: string): Project {
-    return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, process_ids: [], template_review: {}, created_by: 'system', created_at: Date.now() })
+    return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, kind: 'delivery', default_booking: false, process_ids: [], template_review: {}, created_by: 'system', created_at: Date.now() })
   }
 
   createInstance(input: { role: string; project_id: string; character_id: string; display_name?: string; seniority?: number; character_md?: string; provider?: string; model?: string; tier?: string; tier_source?: PersonaInstance['tier_source']; created_by?: string }): PersonaInstance {

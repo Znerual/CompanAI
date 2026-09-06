@@ -336,3 +336,6 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .tracelane + .tracelane { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--rule-2); }
 .traceev { margin: 3px 0; } .traceev .mono { font-size: 11.5px; color: var(--ink-2); } .traceev.result .state { color: var(--ink-3); }
 .tracebox .text .markdown { max-width: none; } .tracebox .text.streaming .markdown p:last-child::after { content: '▍'; opacity: .6; }
+
+/* Library: kind filter chips reuse the quiet button; the selected one gets the accent wash. */
+button.quiet.sel { background: var(--accent-soft); }
