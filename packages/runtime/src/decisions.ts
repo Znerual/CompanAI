@@ -15,6 +15,10 @@ import { mapLimit } from './mutex.ts'
 
 const ASK_MAX_CHARS = 400
 
+/** A crashed jury (provider error, timeout) is re-fired by the SLA tick: 1, 2, 4 minutes later; then it waits for the human. */
+export const MAX_JURY_RETRIES = 3
+export const JURY_RETRY_BACKOFF_MS = 60_000
+
 export class DecisionChain {
   engine!: ProcessEngine
 
@@ -108,6 +112,9 @@ export class DecisionChain {
     const jury = await this.runJury(proposalId, reviewers, 'system')
     if (this.proposal(proposalId).status !== 'pending') return undefined
     const votes = jury.votes
+    // Jurors that crashed (provider error, timeout) did not vote: the jury is run again with backoff instead of waiting for the human.
+    const crashed = votes.filter(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed:'))
+    if (crashed.length && !votes.some(v => v.vote === 'approve' || v.vote === 'reject' || v.vote === 'block')) return this.scheduleJuryRetry(proposalId, crashed.map(v => `${v.role}: ${v.rationale.slice(0, 160)}`))
     const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate, this.authority()))
     const summary = votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 160)}`).join(' | ')
     if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
@@ -119,6 +126,35 @@ export class DecisionChain {
     if (votes.some(v => v.vote === 'block' || v.vote === 'reject')) return this.decide(proposalId, 'blocked', decider, `jury blocked — rework required: ${summary}`)
     this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'jury not unanimous; waits for the human', votes: summary }, { kind: 'proposal', id: p.id })
     return undefined
+  }
+
+  /** A jury whose jurors crashed is re-fired by the SLA tick after a backoff; after MAX_JURY_RETRIES it is left to the human. */
+  private scheduleJuryRetry(proposalId: string, failures: string[]): undefined {
+    const p = this.proposal(proposalId)
+    const n = Number(p.payload.jury_failures ?? 0) + 1
+    if (n > MAX_JURY_RETRIES) {
+      this.store.proposals.put({ ...p, payload: { ...p.payload, jury_failures: n, jury_retry_at: null }, updated_at: Date.now() })
+      this.core.record('decision/jury-given-up', 'system', { proposal_id: p.id, run_id: p.run_id, failures: n, reason: 'jurors kept crashing; waits for the human', last: failures }, { kind: 'proposal', id: p.id })
+      return undefined
+    }
+    const retryAt = Date.now() + JURY_RETRY_BACKOFF_MS * 2 ** (n - 1)
+    this.store.proposals.put({ ...p, payload: { ...p.payload, jury_failures: n, jury_retry_at: retryAt }, updated_at: Date.now() })
+    this.core.record('decision/jury-failed', 'system', { proposal_id: p.id, run_id: p.run_id, failures: n, retry_at: retryAt, reason: 'jurors crashed (provider error or timeout); the jury is re-fired', votes: failures }, { kind: 'proposal', id: p.id })
+    return undefined
+  }
+
+  /** Pending proposals whose jury crashed and whose backoff has passed (also ones stored before retries existed). */
+  private juryRetryDue(p: Proposal, now: number): boolean {
+    if (p.status !== 'pending' || !p.jury) return false
+    const gate = p.payload.gate as { decided_by?: string } | undefined
+    if (gate?.decided_by !== 'jury') return false
+    const failures = Number(p.payload.jury_failures ?? 0)
+    if (failures > MAX_JURY_RETRIES) return false
+    const crashed = p.jury.votes.some(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed:'))
+    const decidedByVotes = p.jury.votes.some(v => v.vote === 'approve' || v.vote === 'reject' || v.vote === 'block')
+    if (!crashed || decidedByVotes) return false
+    const retryAt = p.payload.jury_retry_at
+    return typeof retryAt === 'number' ? retryAt <= now : true
   }
 
   private artefactReadTool(): ToolDefinition[] {
@@ -209,6 +245,14 @@ export class DecisionChain {
   async tick(now = Date.now()): Promise<{ proposal_id: string; action: string }[]> {
     const actions: { proposal_id: string; action: string }[] = []
     for (const p of this.pending()) {
+      if (this.juryRetryDue(p, now)) {
+        const n = Number(p.payload.jury_failures ?? 0)
+        this.store.proposals.put({ ...p, payload: { ...p.payload, jury_failures: Math.max(n, 1), jury_retry_at: now + JURY_RETRY_BACKOFF_MS * 2 ** Math.max(n, 1) }, updated_at: now })
+        this.core.record('decision/jury-refired', 'policy:sla', { proposal_id: p.id, run_id: p.run_id, attempt: Math.max(n, 1) + 1, reason: 'jurors crashed last time' }, { kind: 'proposal', id: p.id })
+        actions.push({ proposal_id: p.id, action: `jury-refired:${Math.max(n, 1) + 1}` })
+        this.juryDecide(p.id).catch(error => this.ctx.logger.warn('companai jury retry failed for %s: %o', p.id, error))
+        continue
+      }
       if (p.deadline_at > now) continue
       await this.engine.withRun(p.run_id, async () => {
         const fresh = this.proposal(p.id)

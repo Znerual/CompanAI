@@ -79,6 +79,8 @@ artefacts, votes, step runs and meeting turns store that `agent_session_id`.
 - `ask` is the interactive, short-answer channel (≤400 chars, one point); `spawnWorker: 'visual'|'deep_think'` starts a background agent that publishes a chart/table or memo artefact while the short answer returns.
 - `tick` applies the gate's escalation to expired proposals: `auto_approve`/`auto_reject` settle; `escalate` doubles the SLA and raises the level.
 
+A jury whose jurors crashed (provider error, timeout — votes read `agent failed: …`) has not voted: the SLA tick re-fires it after 1, 2 and 4 minutes (`decision/jury-failed`, `decision/jury-refired`); after three failures it is left to the human (`decision/jury-given-up`). Jurors get `agents.juryTimeoutMs` (default 600 s) per vote.
+
 ## 7. Meetings (`meetings.ts`)
 
 Lifecycle `scheduled → preparing → ready → live → closing → done`:

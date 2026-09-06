@@ -907,3 +907,44 @@ describe('restart recovery', () => {
     expect(engine.run(run.id).last_error).toMatch(/resume to retry/)
   })
 })
+
+describe('jury retry', () => {
+  it('re-fires a jury whose jurors crashed, with backoff, then decides; gives up after the retries', async () => {
+    let crash = true
+    const script: Script = async (call, tools) => {
+      if (call.spec.label.startsWith('jury/') && crash) return { error: 'SERVER: Engine protocol predict stream returned an error', text: '' }
+      if (call.spec.label.includes('/survey/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'table', title: 'Survey report', content: '| a |\n|---|' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
+      if (call.spec.label.includes('/annotate/') || call.spec.label.includes('/index/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'x', content: '# x' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
+      return cooperative(call, tools)
+    }
+    const { services } = makeServices(script, { json: () => ({ speakers: [] }) }, { autonomy: true })
+    const { core, engine, decisions } = services
+    core.specialists.createProject({ id: 'lib3', display_name: 'Library 3', kind: 'leit', charter: { roots: [] } })
+    const run = engine.createRun({ process_id: 'knowledge-index', project_id: 'lib3', run_context: { topic: 'jury retry' } })
+    await until(() => engine.run(run.id).state === 'waiting_gate' && core.store.audit.list({ type: 'decision/jury-failed' }).length === 1, 'jury crashed once', 30000)
+    const p = () => decisions.pending().find(x => x.run_id === run.id)!
+    expect(p().payload.jury_failures).toBe(1)
+    expect(p().jury?.votes.every(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed'))).toBe(true)
+    // before the backoff nothing happens; after it the tick re-fires the jury (still crashing → second failure)
+    expect((await decisions.tick(Date.now())).some(a => a.action.startsWith('jury-refired'))).toBe(false)
+    expect((await decisions.tick(Date.now() + 61_000)).some(a => a.action.startsWith('jury-refired'))).toBe(true)
+    await until(() => core.store.audit.list({ type: 'decision/jury-failed' }).length === 2, 'second failure')
+    expect(p().payload.jury_failures).toBe(2)
+    // the model is back: the next retry decides the gate and the run finishes without a human
+    crash = false
+    await decisions.tick(Date.now() + 10 * 60_000)
+    await until(() => engine.run(run.id).state === 'completed', 'decided after retry', 30000)
+    expect(core.store.decisions.list({ run_id: run.id }).some(d => d.decided_by.startsWith('management:'))).toBe(true)
+    // a jury that never recovers is left to the human after MAX_JURY_RETRIES
+    crash = true
+    const run2 = engine.createRun({ process_id: 'knowledge-index', project_id: 'lib3', run_context: { topic: 'gives up' } })
+    await until(() => engine.run(run2.id).state === 'waiting_gate' && core.store.audit.list({ type: 'decision/jury-failed' }).length === 3, 'first failure of run 2', 30000)
+    for (let i = 0; i < 4; i++) { await decisions.tick(Date.now() + (i + 1) * 30 * 60_000); await new Promise(r => setTimeout(r, 150)) }
+    await until(() => core.store.audit.list({ type: 'decision/jury-given-up' }).length === 1, 'gave up')
+    const p2 = decisions.pending().find(x => x.run_id === run2.id)!
+    expect(p2.status).toBe('pending')
+    expect(p2.payload.jury_retry_at).toBeNull()
+    expect((await decisions.tick(Date.now() + 60 * 60_000)).filter(a => a.proposal_id === p2.id && a.action.startsWith('jury-refired'))).toHaveLength(0)
+    expect(core.store.audit.verify().ok).toBe(true)
+  })
+})
