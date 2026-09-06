@@ -61,6 +61,15 @@ entry details (facts, excerpt, who annotated when).
 Audit events: `project/created`, `project/updated`, `catalogue/scanned` (report with counts, wide folders, errors),
 `catalogue/annotated`, `catalogue/index-written`.
 
+## Long steps: continuation checks
+
+A persona tends to declare a long step finished early. A tool set may therefore register a **check** next to its tools
+(`registerToolSet(name, description, factory, check)`): after the agent returns, the engine asks every tool set of the
+stage whether work is visibly undone; a message reruns the same step with that message in the prompt (own step run,
+audit event `process/step-continued`), at most `max_continuations` times per step (DSL default 3). The catalogue check
+says how many repositories, publications or datasets of the Leitprojekt still lack a summary; documents and notes may
+stay unannotated (the index rolls them up by folder).
+
 ## Adding another kind of Leitprojekt work
 
 Write a process YAML under `processes/leit/` with `owners` set to the role that does the work. The run gets the charter

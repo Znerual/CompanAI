@@ -742,8 +742,9 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
         return { structured: { summary: 'scanned', artefact_ids: [a.artefact_id], open_questions: [] } }
       }
       if (label.includes('/annotate/')) {
+        // A lazy librarian: annotates at most two entries per attempt; the tool-set check must continue the step until done.
         const listing = String(await callTool(tools, 'companai_catalogue_list', { annotated: false, limit: 60 }))
-        const ids = [...listing.matchAll(/^### (cat_\w+) \[(\w+)\]/gm)].map(m => ({ id: m[1]!, kind: m[2]! }))
+        const ids = [...listing.matchAll(/^### (cat_\w+) \[(\w+)\]/gm)].map(m => ({ id: m[1]!, kind: m[2]! })).slice(0, 2)
         if (ids.length) {
           const r = String(await callTool(tools, 'companai_catalogue_annotate', { entries: ids.map(x => ({ id: x.id, summary: `A ${x.kind} we own; useful for testing.`, tags: [x.kind, 'test'], related_projects: ['proj-a'] })) }))
           expect(r).toMatch(/Annotated \d+/)
@@ -754,10 +755,10 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
       }
       if (label.includes('/index/')) {
         const r = String(await callTool(tools, 'companai_catalogue_write_index', {}))
-        expect(r).toContain('Library index')
+        expect(r).toMatch(/published it as artefact art_/)
         const hit = String(await callTool(tools, 'companai_catalogue_search', { query: 'optical flow' }))
         expect(hit).toContain('FlowDiffusion')
-        const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Library index', content: r }) as { artefact_id: string }
+        const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'Standing questions', content: '# Standing questions\n\nFlowDiffusion.' }) as { artefact_id: string }
         return { structured: { summary: 'index written', artefact_ids: [a.artefact_id], open_questions: [] } }
       }
       return cooperative(call, tools)
@@ -797,6 +798,11 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(byPath(join(world, 'Documents', 'Verträge', 'contract.md'))?.excerpt).toBe('')
     expect(entries.every(e => e.annotated_at)).toBe(true)
     expect(annotated.length).toBe(entries.length)
+    // the engine continued the annotate steps (own step runs, audited) until the catalogue check passed
+    expect(core.store.audit.list({ type: 'process/step-continued' }).length).toBeGreaterThan(0)
+    expect(core.store.stepRuns.list({ run_id: run.id }).filter(s => s.step_id === 'repos-and-publications').length).toBeGreaterThan(1)
+    // the index tool published the artefact itself and the step counted it
+    expect(core.store.artefacts.list({ run_id: run.id }).filter(a => a.title === 'Library index')).toHaveLength(1)
     // the index was written into the Leitprojekt folder and the prompt carried the charter
     const indexPath = join(core.workspace.rootFor('library'), 'Library', 'INDEX.md')
     expect(existsSync(indexPath)).toBe(true)

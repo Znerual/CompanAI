@@ -350,7 +350,7 @@ export class MeetingEngine {
             const proc = run ? engine.process(run.process_id, run.process_version) : undefined
             const stage = run ? engine.currentStage(run) : undefined
             const published: string[] = []
-            const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: args.task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
+            const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: args.task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
             const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
             const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${args.task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor }, core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor))
             core.noteJobSession(job.id, a.actor, r.sessionId)

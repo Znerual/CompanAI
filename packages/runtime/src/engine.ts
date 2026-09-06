@@ -31,7 +31,9 @@ const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
 
 export interface RequirementEvaluation { id: string; kind: string; description: string; blocking: boolean; abort_on_match: boolean; satisfied: boolean; evidence: string }
 
-export type ToolSetFactory = (ctx: { run: ProcessRun; proc: Process; stage: Stage; step: Step; actor: string; stepRun?: StepRun }) => ToolDefinition[]
+export type ToolSetFactory = (ctx: { run: ProcessRun; proc: Process; stage: Stage; step: Step; actor: string; stepRun?: StepRun; onPublished?: (artefactId: string) => void }) => ToolDefinition[]
+/** After a step's agent returns: a sentence naming work the tool set can see is still undone, or undefined when the step is complete. */
+export type ToolSetCheck = (ctx: { run: ProcessRun; proc: Process; stage: Stage; step: Step; actor: string }) => string | undefined
 
 /** Definitions stored before `tool_sets` existed keep working: the mapping the engine used to hard-code, keyed by process id. */
 const LEGACY_TOOL_SETS: Record<string, (stageId: string) => string[]> = {
@@ -188,8 +190,8 @@ export class ProcessEngine {
   registerEffect(name: string, fn: (run: ProcessRun, decidedBy: string) => void): void { this.effects.set(name, fn) }
 
   // -- tool sets: named bundles of step tools a process or stage asks for in its YAML (`tool_sets: [topology]`) ---------
-  private readonly toolSets = new Map<string, { description: string; factory: ToolSetFactory }>()
-  registerToolSet(name: string, description: string, factory: ToolSetFactory): void { this.toolSets.set(name, { description, factory }) }
+  private readonly toolSets = new Map<string, { description: string; factory: ToolSetFactory; check?: ToolSetCheck }>()
+  registerToolSet(name: string, description: string, factory: ToolSetFactory, check?: ToolSetCheck): void { this.toolSets.set(name, { description, factory, ...(check ? { check } : {}) }) }
   listToolSets(): { name: string; description: string; used_by: string[] }[] {
     const procs = this.store.processes.list()
     return [...this.toolSets].map(([name, t]) => ({ name, description: t.description, used_by: procs.filter(p => p.tool_sets.includes(name) || p.stages.some(st => st.tool_sets.includes(name))).map(p => p.id) }))
@@ -381,7 +383,7 @@ export class ProcessEngine {
       const dearest = routes.sort((a, b) => this.core.tokenPrice(b) - this.core.tokenPrice(a))[0] ?? this.core.route()
       this.core.preflight(run.id, dearest, Math.max(1, stage.steps.length), promptChars, stage.id)
 
-      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
+      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
       // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
       const participants = (run.run_context.participants as string[] | undefined) ?? []
       const steps = declared.flatMap(st => st.for_each === 'participants'
@@ -438,10 +440,22 @@ export class ProcessEngine {
     // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
     run = this.store.runs.get(run.id) ?? run
     this.core.scheduler.activity.set(actor.actor, { kind: 'step', label: `step ${step.id} of ${run.process_id} (run ${run.id})`, since: Date.now() })
-    try { return await this.executeStepBody(run, proc, stage, stageRun, step, priorInStage, actor, signal) } finally { this.core.scheduler.activity.delete(actor.actor) }
+    try {
+      let done = await this.executeStepBody(run, proc, stage, stageRun, step, priorInStage, actor, signal)
+      // Continuations: the agent said it was finished, a tool set can see it is not (deterministic check). Same step, same
+      // persona, the message in the prompt, its own step run; bounded by the step's max_continuations.
+      for (let n = 1; done.state === 'done' && n <= step.max_continuations && !signal?.aborted; n++) {
+        const unfinished = this.toolSetsFor(proc, stage).map(name => this.toolSets.get(name)!.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
+        if (!unfinished) break
+        this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: unfinished }, { kind: 'run', id: run.id })
+        run = this.store.runs.get(run.id) ?? run
+        done = await this.executeStepBody(run, proc, stage, stageRun, step, [...priorInStage, ...done.artefact_ids], actor, signal, { n, reason: unfinished })
+      }
+      return done
+    } finally { this.core.scheduler.activity.delete(actor.actor) }
   }
 
-  private async executeStepBody(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal): Promise<StepRun> {
+  private async executeStepBody(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }): Promise<StepRun> {
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
@@ -463,7 +477,7 @@ export class ProcessEngine {
     const fileTools = run.project_id ? ['read', 'write', 'edit', 'bash', 'glob', 'grep'] : []
     const guard = run.project_id ? this.core.workspace.guardFor({ project_id: run.project_id, actor: actor.actor, cwd: cwd!, run_id: run.id, step_run_id: stepRun.id }) : undefined
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
-    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox)
+    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation)
     const route = this.core.specialists.routeFor(actor, this.core.route())
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
@@ -505,7 +519,7 @@ export class ProcessEngine {
     const collab = this.core.collaboration
     const projectId = run.project_id
     const stepRunId = stepRun?.id ?? 'meeting-worker'
-    const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}) }))
+    const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}), onPublished: id => { if (!published.includes(id)) published.push(id) } }))
     const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
     return [
       ...companyTools,
@@ -1011,8 +1025,9 @@ function groupSteps(steps: Step[]): Step[][] {
   return groups
 }
 
-function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = ''): string {
+function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
+  if (continuation) lines.push(`## Continuation ${continuation.n} of ${step.max_continuations}: the work is not finished`, `A check after your previous attempt found: ${continuation.reason}`, 'Continue exactly there. Do not repeat what is done; publish a short artefact for this part when you finish.', '')
   if (step.description) lines.push(step.description, '')
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
   const topic = run.run_context.topic ?? run.run_context.prompt ?? run.run_context.goal

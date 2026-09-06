@@ -88,6 +88,11 @@ export const Step = z.object({
   outputs: z.array(z.string()).default([]),
   timeout_seconds: z.number().int().min(1).default(600),
   retry: z.number().int().min(0).default(0),
+  /**
+   * Long steps: a tool set may report unfinished work after the agent returns (e.g. catalogue entries still without a
+   * summary); the step is then run again with that message, at most this many times. Every continuation is its own step run.
+   */
+  max_continuations: z.number().int().min(0).default(3),
   allowed_tools: z.array(z.string()).default([]),
   /** Artefact kinds this step must publish; empty = at least one artefact of any kind. */
   expected_artefact_kinds: z.array(z.string()).default([]),

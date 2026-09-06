@@ -156,7 +156,7 @@ list lives in the definition, it is versioned and changed like everything else a
 new set is one `registerToolSet` line. Definitions stored before this field existed fall back to the mapping the engine
 used to hard-code.
 
-Registered sets: `topology`, `project_templates`, `reflection`, `memory_review`, `process_change`, `guidelines`, `triage`, `templates`, `catalogue` (Leitprojekt library survey: scan the charter roots, annotate, write the index; see `docs/LEITPROJEKTE.md`).
+Registered sets: `topology`, `project_templates`, `reflection`, `memory_review`, `process_change`, `guidelines`, `triage`, `templates`, `catalogue` (Leitprojekt library survey: scan the charter roots, annotate, write the index; see `docs/LEITPROJEKTE.md`). A set may also register a *check* that names unfinished work after a step; the engine then continues the step (`max_continuations` per step, default 3).
 
 ## Execution
 

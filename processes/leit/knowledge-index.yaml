@@ -1,5 +1,5 @@
 id: knowledge-index
-version: 1.0.0
+version: 1.1.0
 display_name: Index the company's knowledge (library survey)
 mission: Know what code, publications, documents, datasets and notes we already have, where they are and what they are good for, so no project starts from scratch on something we own.
 owners: [librarian]
@@ -38,8 +38,9 @@ stages:
         agent_role: librarian
         description: >
           Call companai_catalogue_scan once (no arguments scans every charter root). If the report says TRUNCATED, call it
-          again per root. Then publish one table artefact "Survey report": rows per root × kind with counts, a second
-          block listing folders recorded as wide datasets, and the errors. Nothing else in this stage.
+          again per root. Then publish one table artefact "Survey report": rows per root × kind with the counts the tool
+          reported under "Per root" (copy them; never estimate), a second block listing folders recorded as wide
+          datasets, and the errors. Nothing else in this stage.
         expected_artefact_kinds: [table]
         timeout_seconds: 1500
 
@@ -68,23 +69,29 @@ stages:
         name: Repositories and publications
         agent_role: librarian
         description: >
-          companai_catalogue_list with kind=repo annotated=false (limit 20), read the excerpts and facts, annotate them in
-          one companai_catalogue_annotate call; repeat until none is left. Then the same for kind=publication. Titles:
-          use the real title from the excerpt when the file name is not one. Then publish the markdown artefact
-          "Catalogue additions" listing what you annotated (one line each) and what stayed unclear.
+          This is a long step with many tool calls. Loop: companai_catalogue_list with kind=repo annotated=false
+          (limit 20), read the excerpts and facts, annotate all of them in one companai_catalogue_annotate call; repeat
+          until the tool reports that no repository lacks a summary. Then the same loop for kind=publication. Titles: give
+          the real title from the excerpt when the stored title is a file name or a README heading like "Installation".
+          A summary must come from the excerpt and facts; when they do not say what the thing is, write that. Finally
+          publish the markdown artefact "Catalogue additions": one line per annotated entry and a list of what stayed
+          unclear. The stage is checked: it continues until every repository and publication has a summary.
         expected_artefact_kinds: [markdown]
         timeout_seconds: 3000
+        max_continuations: 8
       - id: datasets-and-documents
         name: Datasets, documents and notes
         agent_role: librarian
         description: >
           companai_catalogue_list kind=dataset annotated=false: summarise what the files are from the extension counts and
-          README excerpt. For kind=document and kind=note do not annotate file by file: list with a path_prefix per folder
-          (with_excerpt=false, limit 60), annotate the few that clearly matter (theses, reports, specifications) and leave
-          daily notes unannotated; they are rolled up by folder in the index. Append a section to a new markdown artefact
-          "Catalogue additions (2)".
+          README excerpt, until none is left. For kind=document and kind=note do not annotate file by file: list with a
+          path_prefix per folder (with_excerpt=false, limit 60), annotate the few that clearly matter (theses, reports,
+          specifications, papers in progress) and leave daily notes unannotated; they are rolled up by folder in the index.
+          Publish the markdown artefact "Catalogue additions (2)": the datasets with their summaries, then one line per
+          document folder saying what it holds.
         expected_artefact_kinds: [markdown]
         timeout_seconds: 2400
+        max_continuations: 3
 
   - id: index
     display_name: Write the library index
@@ -111,9 +118,11 @@ stages:
         name: Write and publish the index
         agent_role: librarian
         description: >
-          Call companai_catalogue_write_index. Publish its markdown as the artefact "Library index". Then answer each
-          standing question of the charter in two lines each in a short markdown artefact "Standing questions", citing
-          catalogue paths. Finish with at most five companai_remember calls for facts every project should know
+          Call companai_catalogue_write_index once; it writes Library/INDEX.md and publishes it as the artefact "Library
+          index" itself. Then answer each standing question of the charter in a short markdown artefact "Standing
+          questions": two or three lines per question, every claim backed by a companai_catalogue_search call you made,
+          citing the paths; where the catalogue has nothing, say "nothing catalogued". Numbers come from the tools, never
+          from memory. Finish with at most five companai_remember calls for facts every project should know
           (e.g. "optical-flow datasets live under …", "the sleep papers are in …").
         expected_artefact_kinds: [markdown]
         timeout_seconds: 1500

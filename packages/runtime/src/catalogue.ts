@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, type Dirent } from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { ProcessRun } from '@companai/domain'
+import type { ProcessRun, Step } from '@companai/domain'
 import type { CatalogueEntry, CatalogueKind } from '@companai/store'
 import type { Companai } from './core.ts'
 import { ProcessError } from './engine.ts'
@@ -252,6 +252,18 @@ export class Catalogue {
     return { path, bytes: md.length }
   }
 
+  /**
+   * Step check for the engine: a step whose description asks for annotation is not done while repositories, publications or
+   * datasets of the Leitprojekt lack a summary (documents and notes are rolled up by folder and may stay unannotated).
+   */
+  unfinished(run: ProcessRun, step: Step): string | undefined {
+    if (!run.project_id || !/companai_catalogue_annotate/.test(step.description ?? '')) return undefined
+    const kinds = (['repo', 'publication', 'dataset'] as CatalogueKind[]).filter(k => new RegExp(`kind=${k}`).test(step.description ?? '') || !/kind=/.test(step.description ?? ''))
+    const left = kinds.map(k => ({ k, n: this.store.catalogue.count({ project_id: run.project_id!, kind: k, annotated: false }) })).filter(x => x.n > 0)
+    if (!left.length) return undefined
+    return `${left.map(x => `${x.n} ${x.k === 'repo' ? 'repositories' : x.k === 'publication' ? 'publications' : 'datasets'}`).join(', ')} still lack a summary. Call companai_catalogue_list with annotated=false and kind=${left[0]!.k} (limit 20), annotate them with companai_catalogue_annotate, repeat until the tool reports none left.`
+  }
+
   async search(query: string, filter: { kind?: CatalogueKind; project_id?: string } = {}, topK = 10) {
     const emb = await this.core.embeddings.embed(query).catch(() => undefined)
     return this.store.catalogue.search(query, emb, filter, topK)
@@ -275,7 +287,7 @@ export class Catalogue {
   }
 
   /** The librarian's working set for a Leitprojekt run (tool set `catalogue`). */
-  tools(run: ProcessRun, actor: string): ToolDefinition[] {
+  tools(run: ProcessRun, actor: string, onPublished?: (artefactId: string) => void): ToolDefinition[] {
     const self = this
     const projectId = run.project_id
     if (!projectId) return [this.searchTool()]
@@ -343,12 +355,15 @@ export class Catalogue {
       }),
       defineTool({
         name: 'companai_catalogue_write_index',
-        description: 'Render the human-readable library index from the catalogue and write it to Library/INDEX.md in the Leitprojekt folder. Returns the path and the markdown, which you can also publish as an artefact.',
+        description: 'Render the human-readable library index from the catalogue, write it to Library/INDEX.md in the Leitprojekt folder and publish it as the artefact "Library index" (an exact copy, so you do not need to publish it yourself). Returns the path, the artefact id and the first part of the index.',
         parameters: {},
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute() {
+        async execute(_args, exec) {
           const w = self.writeIndex(projectId, actor)
-          return `Wrote ${w.path} (${w.bytes} bytes).\n\n${self.renderIndex(projectId).slice(0, 12_000)}`
+          const md = self.renderIndex(projectId)
+          const art = self.core.publishArtefact({ tags: ['catalogue:index'], process_id: run.process_id, process_version: run.process_version, stage_id: run.current_stage_id ?? 'index', step_id: 'write-index', run_id: run.id, kind: 'markdown', title: 'Library index', content: md, created_by: actor, participants: [], lineage: [], project_id: projectId, ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
+          onPublished?.(art.id)
+          return `Wrote ${w.path} (${w.bytes} bytes) and published it as artefact ${art.id} ("Library index"). Do not publish the index again.\n\n${md.slice(0, 6000)}`
         },
       }),
     ]
