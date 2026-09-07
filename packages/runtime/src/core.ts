@@ -23,6 +23,7 @@ import { Workspace } from './workspace.ts'
 import { Scheduler } from './scheduler.ts'
 import { TemplateEngine } from './templates.ts'
 import { Catalogue } from './catalogue.ts'
+import { Documents } from './documents.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
@@ -72,6 +73,7 @@ export class Companai extends Service {
   readonly scheduler: Scheduler
   readonly templates: TemplateEngine
   readonly catalogue: Catalogue
+  readonly documents: Documents
   pricing: PricingTable
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
@@ -106,6 +108,7 @@ export class Companai extends Service {
     this.guidelines = new GuidelineEngine(ctx, this)
     this.workspace = new Workspace(ctx, this)
     this.catalogue = new Catalogue(this)
+    this.documents = new Documents(ctx)
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines

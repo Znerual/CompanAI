@@ -57,6 +57,8 @@ In `setup(agentCtx)` — before the agent is announced — the runner:
 Because each agent has its own harness session, the harness web UI can open any specialist's full transcript;
 artefacts, votes, step runs and meeting turns store that `agent_session_id`.
 
+Images: personas use the harness `read_image` on image-capable routes (`input: [text, image]` per model in the patch); PDFs: `companai_read_pdf` (`documents.ts`) renders pages with poppler into the harness attachment store and returns them as image blocks beside the text layer.
+
 ## 5. Process engine (`engine.ts`)
 
 `ProcessRun` is mutated only here, under a per-run `KeyedMutex`. Stage execution is a job:

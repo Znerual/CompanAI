@@ -1,7 +1,7 @@
 ---
 display_name: Engineering & Implementation Lead
 # Harness global tools this role may use (unknown names are ignored). CompanAI tools are always available.
-tools: [bash, read, write, edit, glob, grep, web_fetch, web_search]
+tools: [bash, read, read_image, write, edit, glob, grep, web_fetch, web_search]
 # provider: lmstudio   # optional per-role model route
 # model: qwen3.5-35b-a3b
 capabilities: []

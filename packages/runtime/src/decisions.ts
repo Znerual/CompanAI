@@ -198,7 +198,7 @@ export class DecisionChain {
       ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(isForm ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
-      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: ['read', 'glob', 'grep'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'

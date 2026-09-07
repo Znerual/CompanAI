@@ -972,7 +972,7 @@ describe('jury retry', () => {
     expect(core.store.decisions.list({ run_id: run.id }).some(d => d.decided_by.startsWith('management:'))).toBe(true)
     // jurors can read the project folder to verify claims (read-only harness tools, cwd = project root), never write
     expect(jurySpecs.length).toBeGreaterThan(0)
-    for (const j of jurySpecs) { expect(j.allowTools).toEqual(['read', 'glob', 'grep']); expect(j.cwd).toBe(core.workspace.rootFor('lib3')) }
+    for (const j of jurySpecs) { expect(j.allowTools).toEqual(['read', 'glob', 'grep', 'read_image']); expect(j.cwd).toBe(core.workspace.rootFor('lib3')) }
     // a management gate is judged by its own jury (management + the secretary as form reviewer), never by the config-wide default jury
     expect(new Set(jurySpecs.map(j => j.role))).toEqual(new Set(['management', 'secretary']))
     // a jury that never recovers is left to the human after MAX_JURY_RETRIES
@@ -1007,5 +1007,33 @@ describe('workspace guard: bash write intent', () => {
     expect(bashWriteTargets('tar -xzf a.tgz -C /home/me/unpack')).toEqual(['/home/me/unpack'])
     expect(bashWriteTargets('pdftotext -l 1 /home/me/paper.pdf -')).toEqual([])
     expect(bashWriteTargets('pdftotext /home/me/paper.pdf /home/me/paper.txt')).toEqual([])
+  })
+})
+
+describe('documents: companai_read_pdf', () => {
+  it('reads the text layer per page, reports pages without text, and degrades to text when no image store is mounted', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({ speakers: [] }) })
+    const dir = mkdtempSync(join(tmpdir(), 'companai-pdf-test-'))
+    const pdf = join(dir, 'paper.pdf')
+    // two pages: one with text, one blank (as a scanned page would be)
+    execFileSync('gs', ['-q', '-sDEVICE=pdfwrite', `-o${pdf}`, '-c', '/Helvetica findfont 24 scalefont setfont 72 700 moveto (Hello PDF 42 optical flow) show showpage showpage'])
+    const tool = services.core.documents.tools()[0]!
+    const tools = new Map([[tool.name, tool]])
+    const v = await callTool(tools, 'companai_read_pdf', { path: pdf }) as { pages_total: number; text: string; text_pages: number[]; notes: string[]; images: unknown[] }
+    expect(v.pages_total).toBe(2)
+    expect(v.text).toContain('Hello PDF 42 optical flow')
+    expect(v.text_pages).toEqual([1])
+    expect(v.notes.some(n => /no text layer on page 2/.test(n))).toBe(true)
+    // auto mode wanted to render page 2; the test host has no attachment store, so it says so instead of failing
+    expect(v.images).toHaveLength(0)
+    expect(v.notes.some(n => /no image attachment store/.test(n))).toBe(true)
+    const t = await callTool(tools, 'companai_read_pdf', { path: pdf, pages: '2', mode: 'text' }) as { text: string; text_pages: number[] }
+    expect(t.text_pages).toEqual([])
+    const rendered = (tool as unknown as { output: { render: (a: unknown, v: unknown) => { type: string; text?: string }[] } }).output.render({}, v)
+    expect(rendered[0]!.type).toBe('text')
+    expect(rendered[0]!.text).toContain('<pdf pages="2"')
+    await expect(callTool(tools, 'companai_read_pdf', { path: join(dir, 'missing.pdf') })).rejects.toThrow(/file not found/)
+    // every role may look at images; the harness gates the tool on the route's image modality
+    for (const r of services.core.specialists.listRoles()) expect(r.tools).toContain('read_image')
   })
 })

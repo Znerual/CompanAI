@@ -35,6 +35,7 @@
       "@deepseek-ai/cordis": "vendor/cordis",
       "@deepseek-ai/cordis-plugin-timer": "vendor/timer",
       "@deepseek-ai/dsh-agent": "packages/core/agent",
+      "@deepseek-ai/dsh-attachment": "packages/attachment/attachment",
       "@deepseek-ai/dsh-agent-loop": "packages/core/agent-loop",
       "@deepseek-ai/dsh-brand": "packages/util/brand",
       "@deepseek-ai/dsh-client-connection": "packages/client/connection",

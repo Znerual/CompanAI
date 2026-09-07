@@ -1,6 +1,6 @@
 ---
 display_name: Psychiatrist (Memory & Reflection)
-tools: [bash, read, glob, grep, web_search, web_fetch]
+tools: [bash, read, read_image, glob, grep, web_search, web_fetch]
 scope: company
 capabilities: []
 ---

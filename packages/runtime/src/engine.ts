@@ -541,6 +541,7 @@ export class ProcessEngine {
       this.core.guidelines.readTool(),
       ...this.core.templates.readTools(projectId),
       ...(companyTools.some(t => t.name === 'companai_catalogue_search') ? [] : [this.core.catalogue.searchTool()]),
+      ...this.core.documents.tools(),
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',

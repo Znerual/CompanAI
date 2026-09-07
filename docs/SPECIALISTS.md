@@ -40,6 +40,13 @@ host-plane file, search, bash and web tool rows, so `companai.dev.patch.yml` (an
 them back on, raise the glob/grep timeout to 120 s, and route `web_search` through OpenRouter's Perplexity Sonar.
 `tools.available` in the console lists what the harness exposes.
 
+**Images and PDFs.** Every role may call the harness's `read_image` (PNG/JPEG/WebP/GIF as an image the model sees); the harness
+allows it only on routes whose model declares `image` input (in the LM Studio patch: `qwen3.8-27b` and `gemma-4-31b-it`
+carry `input: [text, image]`; `gpt-oss-20b` is text-only and gets a placeholder instead). PDFs go through the CompanAI tool
+`companai_read_pdf(path, pages?, mode?)` (`packages/runtime/src/documents.ts`, poppler on the host): `text` returns the
+text layer of the page range with page markers, `render` attaches the pages as PNG images (cap 4 pages per call, 110 dpi),
+`auto` (default) returns text and renders only pages without a text layer. Available in every step, to meeting participants
+and workers, and to jurors (who also get `read`, `glob`, `grep`, `read_image` read-only with the project root as cwd).
 ## Capabilities and defaults (front matter)
 
 What a role may do beyond its steps is declared in its file, not in code: `capabilities: [approve_writes, topology_core,

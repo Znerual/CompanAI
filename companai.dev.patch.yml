@@ -10,10 +10,10 @@
         # Local 27B models pause for minutes while they think before the first token; 45 s killed jurors mid-thought.
         streamIdleTimeoutMs: 180000
         models:
-          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 16384 }
-          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 16384 }
+          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
+          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
           - { id: gpt-oss-20b, name: GPT-OSS 20B, contextWindow: 131072, maxTokens: 16384 }
-          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 16384 }
+          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 16384, input: [text, image] }
       openrouter:
         displayName: OpenRouter
         api: openai-completions
