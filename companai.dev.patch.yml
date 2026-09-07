@@ -43,15 +43,19 @@
     fetch: true
     searchTimeoutMs: 60000
 # Web search through OpenRouter's Perplexity Sonar (no separate search key needed); web_fetch is plain HTTP.
+# dsh-base ships only `web-search-deepseek`, and the harness's Perplexity provider does not read the OpenAI-style
+# `annotations[].url_citation` OpenRouter relays, so CompanAI brings its own provider (packages/runtime/src/websearch.ts).
 - id: web
   config:
-    searchProvider: perplexity
+    searchProvider: openrouter-sonar
     fetchProvider: http
-- id: web-search-perplexity
-  config:
-    apiKey: !!js process.env.OPENROUTER_API_KEY || ''
-    baseURL: https://openrouter.ai/api/v1
-    model: perplexity/sonar
+- insert:
+    - id: companai-web-search
+      name: './packages/runtime/src/websearch.ts'
+      config:
+        apiKey: !!js process.env.OPENROUTER_API_KEY || ''
+        baseURL: https://openrouter.ai/api/v1
+        model: perplexity/sonar
 - id: agent-default-model
   config:
     provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'

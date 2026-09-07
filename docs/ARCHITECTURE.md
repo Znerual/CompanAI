@@ -118,6 +118,14 @@ signed cookie (`requestRejection`); the SPA index goes through `authorizeIndex` 
 - SQLite in WAL mode with synchronous calls: every write is atomic; multi-row changes use `transaction()`.
 - Long work is always a job (stage execution, meeting prepare, workers); the API returns immediately and the UI follows via SSE.
 - Provider stalls are bounded by pi-ai `streamIdleTimeoutMs` (120 s in the dev patch) and CompanAI's own turn timeouts; providers are marked unhealthy and routes fall back.
+- Web search (`web_search`) runs through CompanAI's own provider plugin `companai-web-search` (`packages/runtime/src/websearch.ts`,
+  inserted by `companai.dev.patch.yml`, selected as `web.searchProvider: openrouter-sonar`): OpenRouter's `perplexity/sonar`
+  with `OPENROUTER_API_KEY`. dsh-base ships only the DeepSeek search provider, and the harness's Perplexity provider reads
+  sources from Perplexity's `search_results`/`citations` only, while OpenRouter relays them as OpenAI-style
+  `annotations[].url_citation`; ours reads all three, so the tool returns URLs, not just citation markers. `web_fetch` is
+  the harness's plain HTTP provider. A misconfigured provider surfaces to the agent as
+  `Error: configured web provider "…" is not registered` on every call — check the boot log and the patch first.
+  The installed-profile mode (`make install-plugin`) drops `insert` rows, so web search is dev-loop only until the bundle carries the plugin.
 
 ## 11. Collaboration (`collaboration.ts`)
 

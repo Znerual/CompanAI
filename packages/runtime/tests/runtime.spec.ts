@@ -1087,3 +1087,20 @@ describe('documents: companai_read_pdf', () => {
     expect(services.core.documents.tools({ projectRoot: dir }).map(t => t.name)).toContain('companai_download')
   })
 })
+
+describe('web search provider (OpenRouter Sonar)', () => {
+  it('reads sources from OpenAI-style annotations, Perplexity search_results and citations, de-duplicated; reports unavailable without a key', async () => {
+    const { mapSonarResponse, SonarSearchProvider } = await import('../src/websearch.ts')
+    const r = mapSonarResponse({
+      choices: [{ message: { content: 'Deadline 28 October 2026.[1]', annotations: [{ type: 'url_citation', url_citation: { url: 'https://eic.ec.europa.eu/pathfinder', title: 'EIC Pathfinder' } }, { type: 'url_citation', url_citation: { url: 'https://eic.ec.europa.eu/pathfinder' } }, { type: 'other' }] } }],
+      search_results: [{ url: 'https://ffg.at/kpass', title: 'K-PASS', date: '2026-08-01' }],
+      citations: ['https://eic.ec.europa.eu/pathfinder', 'https://example.org/x', 'not a url'],
+    })
+    expect(r.content).toBe('Deadline 28 October 2026.[1]')
+    expect(r.sources.map(s => s.url)).toEqual(['https://eic.ec.europa.eu/pathfinder', 'https://ffg.at/kpass', 'https://example.org/x'])
+    expect(r.sources[0]!.title).toBe('EIC Pathfinder')
+    expect(r.sources[1]!.publishedAt).toBe('2026-08-01')
+    expect(new SonarSearchProvider({ id: 'openrouter-sonar', apiKey: '', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024 }).available()).toBe(false)
+    expect(new SonarSearchProvider({ id: 'openrouter-sonar', apiKey: 'k', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024 }).available()).toBe(true)
+  })
+})
