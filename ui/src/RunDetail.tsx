@@ -9,7 +9,7 @@ import { GateDetail } from './GateDetail.tsx'
 type Any = Record<string, any>
 
 /** One run: graph first, then only the selected stage or gate — everything else behind a click. */
-export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep, focusQuestions }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
+export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage, focusStep, focusQuestions }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; proposalId?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
   const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
   // Other runs of the same process in the same project: a newer one supersedes this run, an older one is history. (Hooks before any early return.)
   const sibKey = d.data ? `${d.data.run.process_id}|${d.data.run.project_id ?? ''}` : ''
@@ -37,7 +37,8 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep,
   const { run, process, stage, management_card, requirements, stage_runs, step_runs, artefacts, proposals, budget, jobs } = d.data
   const selection: Selection = sel ?? (run.state === 'waiting_gate' && run.current_stage_id ? { kind: 'gate', id: run.current_stage_id } : { kind: 'stage', id: run.current_stage_id ?? process.stages[process.stages.length - 1].id })
   const selStage: Any = process.stages.find((s: Any) => s.id === selection.id)
-  const selProposal = [...proposals].reverse().find((p: Any) => p.stage_id === selection.id)
+  // The gate shows one proposal: the one asked for in the URL, else the latest of the selected stage.
+  const selProposal = (proposalId ? proposals.find((p: Any) => p.id === proposalId && p.stage_id === selection.id) : undefined) ?? [...proposals].reverse().find((p: Any) => p.stage_id === selection.id)
   const activeJob = jobs.find((j: Any) => j.status === 'running' || j.status === 'queued')
   const pct = Math.min(100, (budget.spent_usd / (budget.cap_usd || 1)) * 100)
   const refresh = () => d.reload()
@@ -68,7 +69,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep,
       {act.error ? <div className="error">{act.error}</div> : null}
       {activeJob || live.length ? <details className="disclosure" open={Boolean(activeJob)}><summary>{activeJob ? 'Agents working — live activity' : 'Activity log'}</summary><div className="log">{live.slice(-80).map((l, i) => <div key={i}>{l}</div>)}</div></details> : null}
 
-      {selection.kind === 'gate' ? (selProposal ? <><h2 style={{ margin: '14px 0 4px' }}>Gate after {selStage.display_name}</h2><GateDetail proposal={selProposal} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
+      {selection.kind === 'gate' ? (selProposal ? <><div className="row between" style={{ margin: '14px 0 4px' }}><h2 style={{ margin: 0 }}>Gate after {selStage.display_name}</h2><State v={selProposal.status} /></div><GateDetail proposal={selProposal} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
         <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>
         <p className="muted">{selStage.metadata.description} <span className="faint">— {summary}</span></p>
         <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
@@ -101,7 +102,7 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
   const ordered = [...decisions].sort((a, b) => b.created_at - a.created_at)
   return <div>{ordered.map((x, i) => { const prop = proposals.find((p: Any) => p.id === x.proposal_id); const votes: Any[] = prop?.jury?.votes ?? []; const isOpen = open === x.id; return <div key={x.id} className={`decision-row ${i === 0 ? 'latest' : ''}`}>
     <div className="row" style={{ cursor: 'pointer', gap: 8 }} onClick={() => setOpen(isOpen ? null : x.id)}><State v={x.outcome} /><span><b>{x.stage_id}</b> · {x.decided_by.split(':')[0]}{votes.length ? ` · ${votes.filter(v => !v.crashed).map(v => `${v.role} ${v.vote.replace('_', ' ')}`).join(', ')}` : ''}</span><span className="faint">{fmtDate(x.created_at)}</span></div>
-    {isOpen ? <div className="small" style={{ padding: '4px 0 8px 14px' }}>{votes.length ? votes.map((v, k) => <div key={k} style={{ margin: '2px 0' }}><State v={v.crashed ? 'failed' : v.vote} /> <b>{v.role}</b>: {v.finding_text}{v.fix ? <div className="muted" style={{ marginLeft: 14 }}>Fix: {v.fix}</div> : null}</div>) : <div>{x.reason}</div>}<div className="mono faint">{x.hash.slice(0, 10)}{prop ? <> · <a href={`#/proposal/${prop.id}`}>open the gate</a></> : null}</div></div> : null}
+    {isOpen ? <div className="small" style={{ padding: '4px 0 8px 14px' }}>{votes.length ? votes.map((v, k) => <div key={k} style={{ margin: '2px 0' }}><State v={v.crashed ? 'failed' : v.vote} /> <b>{v.role}</b>: {v.finding_text}{v.fix ? <div className="muted" style={{ marginLeft: 14 }}>Fix: {v.fix}</div> : null}</div>) : <div>{x.reason}</div>}<div className="mono faint">{x.hash.slice(0, 10)}{prop ? <> · <a href={`#/run/${prop.run_id}/gate/${prop.stage_id}?proposal=${prop.id}`}>open the gate</a></> : null}</div></div> : null}
   </div> })}</div>
 }
 

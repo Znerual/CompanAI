@@ -27,7 +27,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
-  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
+  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.proposal ? { proposalId: route.query.proposal } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />
@@ -127,8 +127,10 @@ function Project({ id, tick }: { id: string; tick: number }) {
 }
 
 // ---- proposal ------------------------------------------------------------------------
+/** A proposal has exactly one view: the run page with its gate selected. This route only resolves the run and forwards. */
 function Proposal({ id, tick }: { id: string; tick: number }) {
   const q = useAsync(() => call<Any>('proposals.get', { id }), [id, tick])
+  useEffect(() => { if (q.data) location.replace(`#/run/${q.data.run_id}/gate/${q.data.stage_id}?proposal=${id}`) }, [q.data, id])
   if (q.error) return <div className="error">{q.error}</div>
   if (!q.data) return <div className="muted">Loading…</div>
   const p = q.data

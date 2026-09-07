@@ -37,7 +37,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
   const tab = (id: typeof inspect, label: string) => <button key={id} className={inspect === id ? 'active' : ''} onClick={() => setInspect(inspect === id ? '' : id)}>{label}</button>
   return (
     <div className="gate-brief">
-      {p.sequence ? <div className="small muted" style={{ marginBottom: 4 }}>Proposal {p.sequence.index} of {p.sequence.total} for this stage{p.sequence.is_latest ? (p.sequence.total > 1 ? ' · the latest' : '') : <> · <a href={`#/proposal/${p.sequence.latest_id}`}>open the latest</a></>}</div> : null}
+      {p.sequence ? <div className="small muted" style={{ marginBottom: 4 }}>Proposal {p.sequence.index} of {p.sequence.total} for this stage{p.sequence.is_latest ? (p.sequence.total > 1 ? ' · the latest' : '') : <> · <a href={`#/run/${p.run_id}/gate/${p.stage_id}?proposal=${p.sequence.latest_id}`}>open the latest</a></>}</div> : null}
       <p className="lead">{p.headline}</p>
       <div className="brief-grid">
         <div>
