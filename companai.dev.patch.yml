@@ -12,7 +12,9 @@
         models:
           - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
           - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
-          - { id: gpt-oss-20b, name: GPT-OSS 20B, contextWindow: 131072, maxTokens: 16384 }
+          # gpt-oss-20b was the small tier until 2026-09-07: LM Studio rejected its tool calls with 500 "peg-native format" on 10
+          # of ~30 tool-heavy turns and 19 more failed otherwise; every persona on it (management, budget, chairman) stalled.
+          - { id: gemma-4-26b-a4b-it, name: Gemma 4 26B MoE (4B active, fast), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
           - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 16384, input: [text, image] }
       openrouter:
         displayName: OpenRouter
@@ -83,7 +85,7 @@
           # Ordered small → large. Personas are staffed on a tier by the budget controller; workers may demote themselves,
           # promotions are decided by the next hierarchy level.
           tiers:
-            - { name: small, provider: lmstudio, model: gpt-oss-20b, description: fast local model for coordination, review and routine drafting }
+            - { name: small, provider: lmstudio, model: gemma-4-26b-a4b-it, description: fast local model for coordination, review and routine drafting }
             - { name: medium, provider: lmstudio, model: qwen3.8-27b@q4_k_s, description: local workhorse for analysis, code and long documents }
             - { name: large, provider: openrouter, model: deepseek/deepseek-v4-flash, description: hosted frontier-class model for hard reasoning; costs real money }
         embeddings:

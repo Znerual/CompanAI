@@ -218,6 +218,22 @@ export class Specialists {
     })
   }
 
+  /**
+   * Personas carry the provider/model of their tier as a snapshot. When the tier table changes (a tier moved to another
+   * model), every persona on that tier follows; a persona with its own human-chosen model (no tier) is left alone.
+   */
+  syncTiers(): PersonaInstance[] {
+    const changed: PersonaInstance[] = []
+    for (const p of this.store.personas.list()) {
+      const t = this.tier(p.tier)
+      if (!t || (p.provider === t.provider && p.model === t.model)) continue
+      const next = this.store.personas.update(p.id, cur => ({ ...cur, provider: t.provider, model: t.model }))
+      this.audit?.('persona/tier-synced', 'system', { instance_id: p.id, tier: t.name, from: { provider: p.provider ?? null, model: p.model ?? null }, to: { provider: t.provider, model: t.model } }, { kind: 'persona', id: p.id })
+      changed.push(next)
+    }
+    return changed
+  }
+
   /** Move a persona to a tier; every later agent run of this persona uses it. */
   setTier(instanceId: string, tierName: string, source: PersonaInstance['tier_source']): PersonaInstance {
     const tier = this.tier(tierName)

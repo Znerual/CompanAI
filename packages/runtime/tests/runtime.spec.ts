@@ -1178,3 +1178,22 @@ describe('transient provider errors', () => {
     expect(core.store.stepRuns.list({ run_id: run.id }).filter(s => s.step_id === 'scan').map(s => s.state).sort()).toEqual(['done', 'failed'])
   })
 })
+
+describe('tier sync', () => {
+  it('personas follow their tier when the tier table moves to another model; personas without a tier are untouched', () => {
+    const { services } = makeServices(cooperative)
+    const { core } = services
+    const inst = core.specialists.resolveActor('management', 'sync-p').instance!
+    const small = core.specialists.tiers[0]!
+    expect(inst.tier).toBe(small.name)
+    expect(inst.model).toBe(small.model)
+    const manual = core.specialists.createInstance({ role: 'scientific', project_id: 'sync-p', character_id: 'pinned', model: 'my-own-model', provider: 'lmstudio' })
+    core.specialists.tiers = core.specialists.tiers.map(t => t.name === small.name ? { ...t, model: 'new-small-model' } : t)
+    const changed = core.specialists.syncTiers()
+    expect(changed.map(c => c.id)).toEqual([inst.id])
+    expect(core.specialists.getInstance(inst.id)?.model).toBe('new-small-model')
+    expect(core.specialists.getInstance(manual.id)?.model).toBe('my-own-model')
+    expect(core.store.audit.list({ type: 'persona/tier-synced' }).length).toBe(1)
+    expect(core.specialists.syncTiers()).toEqual([])
+  })
+})

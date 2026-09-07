@@ -102,6 +102,7 @@ export class Companai extends Service {
     this.specialists = new Specialists(this.store, this.embeddings, { specialistsDir: this.paths.specialistsDir, guidelinesDir: this.paths.guidelinesDir })
     this.specialists.audit = (type, actor, payload, ref) => this.record(type, actor, payload, ref)
     this.specialists.tiers = this.models.tiers
+    this.specialists.syncTiers()
     this.staffing = new Staffing(ctx, this)
     this.collaboration = new Collaboration(ctx, this)
     this.memory = new MemoryEngine(ctx, this)

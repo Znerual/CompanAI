@@ -42,7 +42,7 @@ them back on, raise the glob/grep timeout to 120 s, and route `web_search` throu
 
 **Images and PDFs.** Every role may call the harness's `read_image` (PNG/JPEG/WebP/GIF as an image the model sees); the harness
 allows it only on routes whose model declares `image` input (in the LM Studio patch: `qwen3.8-27b` and `gemma-4-31b-it`
-carry `input: [text, image]`; `gpt-oss-20b` is text-only and gets a placeholder instead). PDFs go through the CompanAI tool
+carry `input: [text, image]`, as does the small tier `gemma-4-26b-a4b-it`). PDFs go through the CompanAI tool
 `companai_read_pdf(path, pages?, mode?)` (`packages/runtime/src/documents.ts`, poppler on the host): `text` returns the
 text layer of the page range with page markers, `render` attaches the pages as PNG images (cap 4 pages per call, 110 dpi),
 `auto` (default) returns text and renders only pages without a text layer. `companai_render_image(path, page?, width?)`
@@ -75,10 +75,13 @@ with a `project_id` resolve `agent_role` to the most senior instance of that rol
 
 ## Model tiers and staffing
 
-`models.tiers` (plugin config) is an ordered list small → large, e.g. `small` = local 20B, `medium` = local 27B,
+`models.tiers` (plugin config) is an ordered list small → large, e.g. `small` = local Gemma 4 26B MoE, `medium` = local 27B,
 `large` = hosted frontier model. Every persona runs on a tier (`tier`, `tier_source`); its route is used for all its
 agent runs and shows up in participant snapshots, votes and the ledger.
 
+- **Tier table changes follow through**: a persona stores its tier's provider/model as a snapshot; at boot
+  `Specialists.syncTiers` moves every persona whose tier now points at another model (`persona/tier-synced`). A persona
+  with a human-chosen model and no tier is left alone.
 - **Staffing**: when a persona first works on a run, the budget controller (utility model) assigns a tier from the
   role, the run brief and the remaining budget (`persona/staffed` audit event). Rule of thumb: coordination and review
   roles small, makers medium, large only when the brief demands it.
