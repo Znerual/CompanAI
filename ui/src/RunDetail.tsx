@@ -32,6 +32,8 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep,
   if (d.error) return <div className="error">{d.error}</div>
   if (!d.data) return <div className="muted">Loading…</div>
   const { run, process, stage, management_card, requirements, stage_runs, step_runs, artefacts, proposals, budget, jobs } = d.data
+  // Other runs of the same process in the same project: a newer one supersedes this run, an older one is history.
+  const siblings = useAsync(() => call<Any[]>('runs.list', { process_id: run.process_id, ...(run.project_id ? { project_id: run.project_id } : {}) }), [run.process_id, run.project_id, tick])
   const selection: Selection = sel ?? (run.state === 'waiting_gate' && run.current_stage_id ? { kind: 'gate', id: run.current_stage_id } : { kind: 'stage', id: run.current_stage_id ?? process.stages[process.stages.length - 1].id })
   const selStage: Any = process.stages.find((s: Any) => s.id === selection.id)
   const selProposal = [...proposals].reverse().find((p: Any) => p.stage_id === selection.id)
@@ -45,7 +47,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep,
   return (
     <div>
       <div className="header" style={{ marginBottom: 6 }}>
-        <div><div className="title">{process.display_name}</div><div className="meta">{run.run_context.topic ? `“${String(run.run_context.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}`} title="Open this process version">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="state pending" style={{ marginLeft: 6 }}>newer definition v{d.data.latest_version} exists</span> : null}</div></div>
+        <div><div className="title">{process.display_name}</div><div className="meta">{run.run_context.topic ? `“${String(run.run_context.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings.data ?? []} /></div></div>
         <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></div>
       </div>
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
@@ -179,4 +181,14 @@ function Questions({ run, reload, focus }: { run: Any; reload: () => void; focus
       {act.error ? <div className="error">{act.error}</div> : null}
     </div>
   </details>
+}
+
+/** One line about other runs of the same process in this project, so nobody mistakes an old run for the current one. */
+function SiblingRuns({ run, siblings }: { run: Any; siblings: Any[] }) {
+  const others = siblings.filter(r => r.id !== run.id)
+  if (!others.length) return null
+  const newer = others.filter(r => r.created_at > run.created_at).sort((a, b) => b.created_at - a.created_at)
+  const older = others.filter(r => r.created_at < run.created_at)
+  if (newer.length) { const n = newer[0]; return <div className="small" style={{ marginTop: 2 }}><span className="state pending">older run</span> a newer run of this process exists: <a href={`#/run/${n.id}`}>{fmtDate(n.created_at)} · {n.state.replace(/_/g, ' ')}</a>{newer.length > 1 ? ` (+${newer.length - 1} more)` : ''}</div> }
+  return <div className="small muted" style={{ marginTop: 2 }}>newest run of this process here · {older.length} older run{older.length === 1 ? '' : 's'}: {older.map((o, i) => <span key={o.id}>{i ? ', ' : ''}<a href={`#/run/${o.id}`}>{fmtDate(o.created_at)} · {o.state.replace(/_/g, ' ')}</a></span>)}</div>
 }

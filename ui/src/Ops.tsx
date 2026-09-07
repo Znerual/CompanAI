@@ -22,7 +22,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'people') return <People tick={tick} />
   if (top === 'library') return <Library tick={tick} />
   if (top === 'processes') return <ProcessLibrary tick={tick} />
-  if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} />
+  if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
@@ -530,8 +530,10 @@ function companyTrigger(id: string, trigger?: string): string {
 function label(s: string): string { return s.replace(/[-_]/g, ' ').replace(/^\w/, c => c.toUpperCase()) }
 function countItems(f: Folder): number { return f.items.length + [...f.children.values()].reduce((n, c) => n + countItems(c), 0) }
 
-function ProcessDefinition({ id, tick, stage, version }: { id: string; tick: number; stage?: { kind: 'stage' | 'gate'; id: string }; version?: string }) {
+function ProcessDefinition({ id, tick, stage, version, runId }: { id: string; tick: number; stage?: { kind: 'stage' | 'gate'; id: string }; version?: string; runId?: string }) {
   const q = useAsync(() => call<Any>('processes.get', { id, ...(version ? { version } : {}) }), [id, version, tick])
+  // Opened from a run: the graph carries that run's progress and gate verdicts, exactly as on the run page.
+  const runq = useAsync(() => runId ? call<Any>('runs.get', { id: runId }) : Promise.resolve(undefined), [runId, tick])
   const diff = useAsync(() => version || true ? call<Any>('processes.diff', { id, ...(version ? { to: version } : {}) }).catch(() => undefined) : Promise.resolve(undefined), [id, version, tick])
   const runs = useAsync(() => call<Any[]>('runs.list', { process_id: id }), [id, tick])
   const [sel, setSel] = useState<Selection | null>(stage ? { kind: stage.kind, id: stage.id } : null)
@@ -547,8 +549,9 @@ function ProcessDefinition({ id, tick, stage, version }: { id: string; tick: num
     <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.human_start === false ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id, p.trigger)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
     <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}{(p.tool_sets?.length || p.stages.some((st: Any) => st.tool_sets?.length)) ? ` · tool sets ${[...new Set([...(p.tool_sets ?? []), ...p.stages.flatMap((st: Any) => st.tool_sets ?? [])])].join(', ')}` : ''}</span></div>
-    <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
-    <StageGraph process={p} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`) }} />
+    <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}${runId ? `&run=${runId}` : ''}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
+    {runq.data ? <div className="small" style={{ margin: '4px 0 6px' }}><span className="state">{runq.data.run.state.replace(/_/g, ' ')}</span> Showing the progress of <a href={`#/run/${runId}`}>run {runq.data.run.run_context.topic ? `“${String(runq.data.run.run_context.topic).slice(0, 60)}”` : runId}</a> on this definition{runq.data.run.process_version !== p.version ? <span className="muted"> · the run uses v{runq.data.run.process_version}, you are looking at v{p.version}</span> : null}</div> : null}
+    <StageGraph process={p} {...(runq.data ? { run: runq.data.run, proposals: runq.data.proposals } : {})} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`, { ...(version ? { v: version } : {}), ...(runId ? { run: runId } : {}) }) }} />
     {selection.kind === 'stage' ? <>
       <h2 style={{ margin: '12px 0 2px' }}>{s.display_name}</h2>
       <p className="muted">{s.metadata.description}</p>

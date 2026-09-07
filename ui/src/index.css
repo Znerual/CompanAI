@@ -90,6 +90,7 @@ th { color: var(--ink-2); font-weight: 500; }
 .graph .gate.approved path { fill: var(--ok-soft); stroke: var(--ok); }
 .graph .gate.pending path { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 2; }
 .graph .gate.rejected path { fill: var(--bad-soft); stroke: var(--bad); }
+.graph .gate.blocked path { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 2; }
 .graph .gate.selected path { stroke: var(--ink); stroke-width: 2; }
 .graph .gate text { fill: var(--ink-2); font-size: 11px; }
 .graph .edge { stroke: var(--rule); stroke-width: 1.2; fill: none; }
