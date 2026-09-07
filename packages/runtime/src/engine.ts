@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, artefactTitleKey } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -1110,6 +1110,6 @@ export function renderLeitCharter(p: Project | undefined): string {
 /** One artefact per title (case-insensitive): the latest wins; earlier versions from reworked attempts are superseded. */
 export function latestPerTitle(artefacts: Artefact[]): Artefact[] {
   const byTitle = new Map<string, Artefact>()
-  for (const a of artefacts) byTitle.set(a.title.trim().toLowerCase(), a)
-  return artefacts.filter(a => byTitle.get(a.title.trim().toLowerCase()) === a)
+  for (const a of artefacts) byTitle.set(artefactTitleKey(a.title), a)
+  return artefacts.filter(a => byTitle.get(artefactTitleKey(a.title)) === a)
 }

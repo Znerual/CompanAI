@@ -11,7 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { compareSemver, gateHeadline, type ProcessRun } from '@companai/domain'
+import { artefactTitleKey, compareSemver, gateHeadline, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
 import { zstdDecompressSync } from 'node:zlib'
 import { Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -61,8 +61,8 @@ export class CompanaiApi {
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('runs.tick_requirement', p => engine.tickRequirement(s(p.id, 'id'), s(p.requirement_id, 'requirement_id'), (opt(p.kind) ?? 'checklist') as never, opt(p.actor) ?? 'human', p.done !== false))
     o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? 'human'))
-    o('proposals.pending', () => decisions.pending())
-    o('proposals.get', p => decisions.proposal(s(p.id, 'id')))
+    o('proposals.pending', () => decisions.pending().map(viewProposal))
+    o('proposals.get', p => viewProposal(decisions.proposal(s(p.id, 'id'))))
     o('proposals.list', p => core.store.proposals.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? core.config.roles.humanDecidesAs, opt(p.reason) ?? '', p.amended_payload as Params | undefined))
     o('proposals.jury', p => decisions.runJury(s(p.id, 'id'), Array.isArray(p.actors) ? (p.actors as string[]) : undefined, opt(p.actor) ?? 'human'))
@@ -436,7 +436,10 @@ export function stageTimeline(core: Companai, engine: ProcessEngine, runId: stri
   const stepRuns = stageRuns.flatMap(sr => core.store.stepRuns.list({ stage_run_id: sr.id }).map(st => ({ ...st, attempt: sr.attempt })))
   const proposals = core.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC', limit: 200 }).filter(p => p.stage_id === stageId)
   const decisions = core.store.decisions.list({ run_id: runId }, 500).filter(d => d.stage_id === stageId)
-  const audit = core.store.audit.list({ ref_id: runId, limit: 5000 })
+  // Audit events are per run; keep those of this stage (by payload) or, when the payload names no stage, those inside the stage's time window.
+  const winStart = stageRuns[0]?.started_at ?? 0
+  const winEnd = run.current_stage_id === stageId ? Number.MAX_SAFE_INTEGER : Math.max(0, ...stageRuns.map(sr => sr.ended_at ?? sr.started_at))
+  const audit = core.store.audit.list({ ref_id: runId, limit: 5000 }).filter(e => typeof e.payload.stage_id === 'string' ? e.payload.stage_id === stageId : e.ts >= winStart && e.ts <= winEnd)
   const auditFor = (types: string[]) => audit.filter(e => types.includes(e.type))
   type Ev = { at: number; kind: string; title: string; detail: string; attempt?: number; step_run_id?: string; proposal_id?: string; decision_id?: string; session_id?: string | null; artefact_ids?: string[]; tools_used?: Record<string, number>; state?: string; end?: number | null; votes?: { role: string; vote: string; finding: string; fix?: string | undefined; evidence: string[]; rationale: string; session_id?: string | undefined; crashed: boolean }[] }
   const events: Ev[] = []
@@ -461,8 +464,8 @@ export function stageTimeline(core: Companai, engine: ProcessEngine, runId: stri
   events.sort((a, b) => a.at - b.at)
   const artefacts = core.store.artefacts.list({ run_id: runId, stage_id: stageId }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id)
   const versions: Record<string, { id: string; created_at: number; hash: string; created_by: string; kind: string }[]> = {}
-  for (const a of artefacts) (versions[a.title.trim().toLowerCase()] ??= []).push({ id: a.id, created_at: a.created_at, hash: a.content_hash, created_by: a.created_by, kind: a.kind })
-  const artefact_versions = Object.entries(versions).map(([key, list]) => ({ key, title: artefacts.find(a => a.title.trim().toLowerCase() === key)!.title, versions: list, changed: list.length > 1 && list[list.length - 1]!.hash !== list[list.length - 2]!.hash }))
+  for (const a of artefacts) (versions[artefactTitleKey(a.title)] ??= []).push({ id: a.id, created_at: a.created_at, hash: a.content_hash, created_by: a.created_by, kind: a.kind })
+  const artefact_versions = Object.entries(versions).map(([key, list]) => ({ key, title: artefacts.find(a => artefactTitleKey(a.title) === key)!.title, versions: list, changed: list.length > 1 && list[list.length - 1]!.hash !== list[list.length - 2]!.hash }))
   const feedback = ((run.run_context.gate_feedback as Record<string, { at: number; by: string; reason: string; feedback: string[]; attempt: number }[]> | undefined) ?? {})[stageId] ?? []
   return { run_id: runId, stage_id: stageId, state: run.state, current: run.current_stage_id === stageId, events, artefact_versions, feedback, attempts: stageRuns.length }
 }
@@ -501,4 +504,9 @@ export function sessionTranscript(core: Companai, sessionId: string, maxChars: n
     else if (e.type === 'turn/error' || e.type === 'error' || e.type === 'agent/error') turns.push({ at, role: 'error', text: cut(d, 1200), is_error: true })
   }
   return { session_id: sessionId, model, system, turns, tool_calls: turns.filter(t => t.role === 'tool-call').length }
+}
+
+/** A proposal for the console: the shared one-line headline and each vote's decisive clause, computed once here. */
+function viewProposal(p: Proposal) {
+  return { ...p, headline: gateHeadline(p), ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
 }

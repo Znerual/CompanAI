@@ -80,3 +80,11 @@ export function renderArtefactPack(stageId: string, artefacts: Artefact[], maxAr
 export function tableMarkdown(headers: string[], rows: (string | number)[][]): string {
   return [`| ${headers.join(' | ')} |`, `| ${headers.map(() => '---').join(' | ')} |`, ...rows.map(r => `| ${r.map(String).join(' | ')} |`)].join('\n')
 }
+
+/**
+ * Deliverables republished by a rework keep their title but agents like to append "(rework 3)", "(v2)", "— updated":
+ * one key per deliverable, case-insensitive, without such suffixes.
+ */
+export function artefactTitleKey(title: string): string {
+  return title.trim().toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]\s*$/, '').replace(/\s*[—–-]\s*(updated|revised|final|v\d+|rework\s*\d*)\s*$/i, '').replace(/\s+/g, ' ').trim()
+}
