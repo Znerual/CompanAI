@@ -96,10 +96,11 @@ th { color: var(--ink-2); font-weight: 500; }
 .graph .edge.done { stroke: var(--ok); }
 .graph .lane { fill: var(--ink-3); font-size: 11px; }
 
-.markdown { line-height: 1.55; max-width: 78ch; }
+.markdown { line-height: 1.55; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown h1, .markdown h2, .markdown h3 { max-width: 78ch; } /* prose stays readable; tables, code and diagrams use the full width */
 .markdown h1 { font-size: 17px; margin: 0 0 10px; } .markdown h2 { font-size: 15px; margin: 16px 0 6px; } .markdown h3 { font-size: 13.5px; color: var(--ink); margin: 14px 0 4px; }
 .markdown table { font-size: 13px; margin: 8px 0; width: 100%; table-layout: auto; } .markdown th, .markdown td { border: 1px solid var(--rule-2); padding: 4px 8px; vertical-align: top; overflow-wrap: anywhere; }
-.markdown table code { overflow-wrap: anywhere; }
+.markdown table code { white-space: nowrap; overflow-wrap: normal; }
 .markdown pre { background: var(--paper-2); padding: 10px; border-radius: 4px; overflow: auto; font-size: 12px; }
 .markdown blockquote { border-left: 3px solid var(--rule); margin: 8px 0; padding: 2px 12px; color: var(--ink-2); }
 .markdown ul, .markdown ol { padding-left: 22px; }
