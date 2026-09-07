@@ -157,7 +157,7 @@ export class Documents {
       parameters: { path: { type: 'string', required: true, description: 'Absolute path (~ allowed).' }, page: { type: 'integer', description: 'PDF page (1-based) when the file is a PDF; default 1.' }, width: { type: 'integer', description: 'Target width in pixels (64–4096); default keeps the natural size up to 2000 px.' } },
       output: {
         schema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true }, image: { type: 'object', additionalProperties: false, required: true, properties: { attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', enum: ['image/png'], required: true }, bytes: { type: 'integer', required: true }, width: { type: 'integer', required: true }, height: { type: 'integer', required: true }, name: { type: 'string', required: true } } } } },
-        render: (_a, v: { path: string; image: PageImage }): ContentBlock[] => [
+        render: (_a, v: { path: string; image: Omit<PageImage, 'page'> }): ContentBlock[] => [
           { type: 'text', text: `<path>${v.path}</path>\n<type>image (rasterised)</type>\n<content>\nimage/png, ${v.image.width}x${v.image.height} px, ${v.image.bytes} bytes\n</content>` },
           { type: 'image', attachment: { attachmentId: AttachmentId(v.image.attachmentId), mediaType: 'image/png', bytes: v.image.bytes, width: v.image.width, height: v.image.height, name: v.image.name } as ImageAttachmentRef },
         ],
@@ -168,7 +168,7 @@ export class Documents {
         const png = self.rasterise(args.path, { ...(args.width ? { width: args.width } : {}), ...(args.page ? { page: args.page } : {}) })
         const name = `${basename(args.path).replace(/\.[^.]+$/, '')}.png`
         const ref = await store.saveImage({ data: new Uint8Array(png.buffer, png.byteOffset, png.byteLength), mediaType: 'image/png', name })
-        return { path: args.path, image: { page: args.page ?? 1, ...imageValue(ref, name) } }
+        return { path: args.path, image: imageValue(ref, name) }
       },
     })
     const downloadTool = opts.projectRoot ? [defineTool({
