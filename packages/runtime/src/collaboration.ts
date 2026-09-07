@@ -232,6 +232,8 @@ export class Collaboration {
   private workerTools(input: { actor: string; run: ProcessRun; stage_id: string; step_id: string; process_id: string; process_version: string }, published: string[]): ToolDefinition[] {
     const core = this.core
     return [
+      core.catalogue.searchTool(),
+      ...core.documents.tools(input.run.project_id ? { projectRoot: core.workspace.rootFor(input.run.project_id) } : {}),
       defineTool({
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact (markdown report, table, mermaid, json). Returns the artefact id. Your owner will link it.',

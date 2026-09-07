@@ -352,7 +352,7 @@ export class MeetingEngine {
     const self = this
     return [
       core.catalogue.searchTool(),
-      ...core.documents.tools(),
+      ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}),
       defineTool({
         name: 'companai_spawn_worker',
         description: 'Delegate real work (analysis, chart, memo, research) to a background worker that publishes an artefact into this meeting. Returns immediately.',
@@ -407,7 +407,7 @@ export class MeetingEngine {
 
   private standaloneWorkerTools(m: Meeting, actor: string, published: string[]): ToolDefinition[] {
     const core = this.core
-    return [core.catalogue.searchTool(), ...core.documents.tools(), defineTool({
+    return [core.catalogue.searchTool(), ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}), defineTool({
       name: 'companai_publish_artefact',
       description: 'Publish a human-readable artefact for this meeting (markdown, table, mermaid, json). Returns the artefact id.',
       parameters: { kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text'], required: true }, title: { type: 'string', required: true }, content: { type: 'string', required: true } },

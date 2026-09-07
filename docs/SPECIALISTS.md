@@ -45,8 +45,11 @@ allows it only on routes whose model declares `image` input (in the LM Studio pa
 carry `input: [text, image]`; `gpt-oss-20b` is text-only and gets a placeholder instead). PDFs go through the CompanAI tool
 `companai_read_pdf(path, pages?, mode?)` (`packages/runtime/src/documents.ts`, poppler on the host): `text` returns the
 text layer of the page range with page markers, `render` attaches the pages as PNG images (cap 4 pages per call, 110 dpi),
-`auto` (default) returns text and renders only pages without a text layer. Available in every step, to meeting participants
-and workers, and to jurors (who also get `read`, `glob`, `grep`, `read_image` read-only with the project root as cwd).
+`auto` (default) returns text and renders only pages without a text layer. `companai_render_image(path, page?, width?)`
+rasterises vector and non-web images (SVG, EPS/PS, a PDF page, TIFF, WMF, BMP) with ImageMagick so the model can look at a
+figure; `companai_download(url, filename?)` fetches a publication or dataset (≤ 50 MB) into the project's `Data/raw`.
+Available in every step, to meeting participants, to workers spawned by a persona, and to jurors (read tools only; jurors
+also get `read`, `glob`, `grep`, `read_image` read-only with the project root as cwd).
 ## Capabilities and defaults (front matter)
 
 What a role may do beyond its steps is declared in its file, not in code: `capabilities: [approve_writes, topology_core,

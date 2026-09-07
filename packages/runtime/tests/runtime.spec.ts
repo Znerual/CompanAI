@@ -1035,5 +1035,15 @@ describe('documents: companai_read_pdf', () => {
     await expect(callTool(tools, 'companai_read_pdf', { path: join(dir, 'missing.pdf') })).rejects.toThrow(/file not found/)
     // every role may look at images; the harness gates the tool on the route's image modality
     for (const r of services.core.specialists.listRoles()) expect(r.tools).toContain('read_image')
+    // vector and exotic images are rasterised to PNG for the model: SVG, EPS, a PDF page
+    writeFileSync(join(dir, 'v.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><rect width="200" height="100" fill="white"/><text x="20" y="60" font-size="28">VEC 7</text></svg>')
+    execFileSync('gs', ['-q', '-sDEVICE=eps2write', `-o${join(dir, 'v.eps')}`, '-c', '/Helvetica findfont 24 scalefont setfont 20 40 moveto (EPS 9) show showpage'])
+    const isPng = (b: Buffer) => b.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    expect(isPng(services.core.documents.rasterise(join(dir, 'v.svg')))).toBe(true)
+    expect(isPng(services.core.documents.rasterise(join(dir, 'v.eps')))).toBe(true)
+    expect(isPng(services.core.documents.rasterise(pdf, { page: 1, width: 400 }))).toBe(true)
+    // the tool set: read_pdf and render_image everywhere; download only with a project root
+    expect(services.core.documents.tools().map(t => t.name)).toEqual(['companai_read_pdf', 'companai_render_image'])
+    expect(services.core.documents.tools({ projectRoot: dir }).map(t => t.name)).toContain('companai_download')
   })
 })

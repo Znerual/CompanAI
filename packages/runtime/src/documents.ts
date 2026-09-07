@@ -108,9 +108,76 @@ export class Documents {
     return value
   }
 
-  /** The model-facing tool; available to every persona, meeting participant and juror. */
-  tools(): ToolDefinition[] {
+  /**
+   * Rasterise a vector or exotic image (SVG, EPS/PS, a PDF page, TIFF, WMF, BMP, …) to PNG with ImageMagick so an image-capable
+   * model can look at it. Raster PNG/JPEG/WebP/GIF need no conversion: the harness `read_image` reads them directly.
+   */
+  rasterise(path: string, opts: { width?: number; page?: number } = {}): Buffer {
+    const file = resolve(path.startsWith('~') ? join(process.env.HOME ?? '', path.slice(1)) : path)
+    statSync(file)
+    const ext = file.toLowerCase().split('.').pop() ?? ''
+    const src = ext === 'pdf' ? `${file}[${Math.max(0, (opts.page ?? 1) - 1)}]` : file
+    const args = ['-density', ext === 'svg' ? '150' : '130', '-background', 'white', src, '-flatten', ...(opts.width ? ['-resize', `${Math.min(4096, Math.max(64, opts.width))}x`] : ['-resize', '2000x2000>']), 'png:-']
+    return execFileSync('convert', args, { timeout: 120_000, maxBuffer: 128 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] })
+  }
+
+  /** Download a file into the project's Data/raw (reads elsewhere are free; writes stay inside the project folder). */
+  async download(url: string, root: string, filename?: string): Promise<{ path: string; bytes: number; content_type: string }> {
+    const u = new URL(url)
+    if (!/^https?:$/.test(u.protocol)) throw new Error('only http(s) URLs can be downloaded')
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 120_000)
+    try {
+      const res = await fetch(u, { signal: ctl.signal, redirect: 'follow', headers: { 'user-agent': 'CompanAI/1.0 (+research download)' } })
+      if (!res.ok) throw new Error(`download failed: HTTP ${res.status} ${res.statusText}`)
+      const type = res.headers.get('content-type') ?? 'application/octet-stream'
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.byteLength > 50 * 1024 * 1024) throw new Error('download refused: larger than 50 MB')
+      const fromUrl = basename(u.pathname) || 'download'
+      const guessed = filename ?? (fromUrl.includes('.') ? fromUrl : `${fromUrl}${/pdf/.test(type) ? '.pdf' : /png/.test(type) ? '.png' : /jpe?g/.test(type) ? '.jpg' : /svg/.test(type) ? '.svg' : /html/.test(type) ? '.html' : ''}`)
+      const safe = guessed.replace(/[^A-Za-z0-9._ -]+/g, '_').replace(/^\.+/, '').slice(0, 120) || 'download'
+      const dir = join(root, 'Data', 'raw')
+      const { mkdirSync, writeFileSync } = await import('node:fs')
+      mkdirSync(dir, { recursive: true })
+      const path = join(dir, safe)
+      writeFileSync(path, buf)
+      return { path, bytes: buf.byteLength, content_type: type }
+    } finally { clearTimeout(timer) }
+  }
+
+  /**
+   * The model-facing tools; available to every persona, meeting participant, worker and juror. `projectRoot` enables the
+   * download tool (files land in the project's Data/raw); jurors get the read tools only.
+   */
+  tools(opts: { projectRoot?: string } = {}): ToolDefinition[] {
     const self = this
+    const imageValue = (ref: ImageAttachmentRef, name: string) => ({ attachmentId: String(ref.attachmentId), mediaType: 'image/png' as const, bytes: ref.bytes, width: ref.width, height: ref.height, name: ref.name ?? name })
+    const renderImageTool = defineTool({
+      name: 'companai_render_image',
+      description: 'Look at a vector or non-web image: SVG, EPS/PS, a single PDF page (page=), TIFF, WMF, BMP and similar are rasterised to PNG and attached so you can see the figure. For PNG/JPEG/WebP/GIF use read_image directly. Requires an image-capable model.',
+      parameters: { path: { type: 'string', required: true, description: 'Absolute path (~ allowed).' }, page: { type: 'integer', description: 'PDF page (1-based) when the file is a PDF; default 1.' }, width: { type: 'integer', description: 'Target width in pixels (64–4096); default keeps the natural size up to 2000 px.' } },
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true }, image: { type: 'object', additionalProperties: false, required: true, properties: { attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', enum: ['image/png'], required: true }, bytes: { type: 'integer', required: true }, width: { type: 'integer', required: true }, height: { type: 'integer', required: true }, name: { type: 'string', required: true } } } } },
+        render: (_a, v: { path: string; image: PageImage }): ContentBlock[] => [
+          { type: 'text', text: `<path>${v.path}</path>\n<type>image (rasterised)</type>\n<content>\nimage/png, ${v.image.width}x${v.image.height} px, ${v.image.bytes} bytes\n</content>` },
+          { type: 'image', attachment: { attachmentId: AttachmentId(v.image.attachmentId), mediaType: 'image/png', bytes: v.image.bytes, width: v.image.width, height: v.image.height, name: v.image.name } as ImageAttachmentRef },
+        ],
+      },
+      async execute(args) {
+        const store = self.store()
+        if (!store) throw new Error('this host has no image attachment store; images cannot be shown to the model')
+        const png = self.rasterise(args.path, { ...(args.width ? { width: args.width } : {}), ...(args.page ? { page: args.page } : {}) })
+        const name = `${basename(args.path).replace(/\.[^.]+$/, '')}.png`
+        const ref = await store.saveImage({ data: new Uint8Array(png.buffer, png.byteOffset, png.byteLength), mediaType: 'image/png', name })
+        return { path: args.path, image: { page: args.page ?? 1, ...imageValue(ref, name) } }
+      },
+    })
+    const downloadTool = opts.projectRoot ? [defineTool({
+      name: 'companai_download',
+      description: 'Download a file (a publication PDF, a dataset, an image) from an http(s) URL into the project folder under Data/raw and return its path. Then read it with companai_read_pdf, read_image or companai_render_image. Max 50 MB.',
+      parameters: { url: { type: 'string', required: true }, filename: { type: 'string', description: 'File name to save as; default from the URL.' } },
+      output: { schema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true }, bytes: { type: 'integer', required: true }, content_type: { type: 'string', required: true } } }, render: (_a, v) => [{ type: 'text', text: `Saved ${v.bytes} bytes (${v.content_type}) to ${v.path}.` }] },
+      async execute(args) { return self.download(args.url, opts.projectRoot!, args.filename) },
+    })] : []
     return [defineTool({
       name: 'companai_read_pdf',
       description: `Read a PDF: the text of a page range (default pages 1-${PDF_RENDER_MAX_PAGES}) with page markers, and the pages as images when you need the figures, tables or a scanned page (mode=render), or automatically for pages without a text layer (mode=auto, the default). Rendering is capped at ${PDF_RENDER_MAX_PAGES} pages per call at ${PDF_RENDER_DPI} dpi; call again with pages="5-8" to continue. Requires an image-capable model for the images; text works everywhere.`,
@@ -129,7 +196,7 @@ export class Documents {
           },
         },
         render: (_a, v: PdfReadValue): ContentBlock[] => [
-          { type: 'text', text: `<path>${v.path}</path>\n<pdf pages="${v.pages_total}" read="${v.pages.join(',')}" mode="${v.mode}">\n${v.notes.length ? `${v.notes.map(n => `note: ${n}`).join('\n')}\n` : ''}${v.text || (v.images.length ? '(no text layer on the requested pages; see the attached page images)' : '(no text)')}\n</pdf>${v.images.length ? `\n${v.images.length} page image${v.images.length === 1 ? '' : 's'} attached: ${v.images.map(i => `page ${i.page}`).join(', ')}.` : ''}` },
+          { type: 'text', text: `<path>${v.path}</path>\n<pdf pages="${v.pages_total}" read="${v.pages.join(',')}" mode="${v.mode}">\n${v.notes.length ? `${v.notes.map(n => `note: ${n}`).join('\n')}\n` : ''}${v.text || (v.mode === 'render' ? '(text layer not requested in render mode; the pages are attached as images)' : v.images.length ? '(no text layer on the requested pages; see the attached page images)' : '(no text)')}\n</pdf>${v.images.length ? `\n${v.images.length} page image${v.images.length === 1 ? '' : 's'} attached: ${v.images.map(i => `page ${i.page}`).join(', ')}.` : ''}` },
           ...v.images.map((i): ContentBlock => ({ type: 'image', attachment: { attachmentId: AttachmentId(i.attachmentId), mediaType: i.mediaType, bytes: i.bytes, width: i.width, height: i.height, name: i.name } as ImageAttachmentRef })),
         ],
       },
@@ -139,6 +206,6 @@ export class Documents {
           throw new Error(/ENOENT/.test(msg) && !/pdfinfo|pdftotext|pdftoppm/.test(msg) ? `cannot read "${args.path}": file not found` : /pdfinfo|pdftotext|pdftoppm/.test(msg) && /ENOENT/.test(msg) ? 'PDF tools (poppler: pdfinfo, pdftotext, pdftoppm) are not installed on this host' : msg)
         }
       },
-    })]
+    }), renderImageTool, ...downloadTool]
   }
 }
