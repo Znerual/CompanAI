@@ -937,7 +937,9 @@ describe('restart recovery', () => {
 describe('jury retry', () => {
   it('re-fires a jury whose jurors crashed, with backoff, then decides; gives up after the retries', async () => {
     let crash = true
+    const jurySpecs: { allowTools?: string[]; cwd?: string }[] = []
     const script: Script = async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) jurySpecs.push({ ...(call.spec.allowTools ? { allowTools: call.spec.allowTools } : {}), ...(call.spec.cwd ? { cwd: call.spec.cwd } : {}) })
       if (call.spec.label.startsWith('jury/') && crash) return { error: 'SERVER: Engine protocol predict stream returned an error', text: '' }
       if (call.spec.label.includes('/survey/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'table', title: 'Survey report', content: '| a |\n|---|' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
       if (call.spec.label.includes('/annotate/') || call.spec.label.includes('/index/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'x', content: '# x' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
@@ -964,6 +966,9 @@ describe('jury retry', () => {
     await decisions.tick(Date.now() + 10 * 60_000)
     await until(() => engine.run(run.id).state === 'completed', 'decided after retry', 30000)
     expect(core.store.decisions.list({ run_id: run.id }).some(d => d.decided_by.startsWith('management:'))).toBe(true)
+    // jurors can read the project folder to verify claims (read-only harness tools, cwd = project root), never write
+    expect(jurySpecs.length).toBeGreaterThan(0)
+    for (const j of jurySpecs) { expect(j.allowTools).toEqual(['read', 'glob', 'grep']); expect(j.cwd).toBe(core.workspace.rootFor('lib3')) }
     // a jury that never recovers is left to the human after MAX_JURY_RETRIES
     crash = true
     const run2 = engine.createRun({ process_id: 'knowledge-index', project_id: 'lib3', run_context: { topic: 'gives up' } })

@@ -196,7 +196,7 @@ export class DecisionChain {
       ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(isForm ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
-      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: ['read', 'glob', 'grep'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'
@@ -216,7 +216,7 @@ export class DecisionChain {
    * One-point interactive question to a specialist during gate deliberation (short answer, ≤ ASK_MAX_CHARS).
    * With `spawnWorker`, a background agent additionally compiles a deeper artefact while the short answer returns.
    */
-  async ask(proposalId: string, question: string, toActor: string, opts: { from?: string; spawnWorker?: 'visual' | 'deep_think Your `finding` is one clause the human reads as the headline (what exactly is wrong or right); `evidence` names the artefacts, hashes, paths and numbers behind it; `fix` is the single instruction that would flip your vote.' } = {}): Promise<{ answer: string; session_id: string; job_id?: string }> {
+  async ask(proposalId: string, question: string, toActor: string, opts: { from?: string; spawnWorker?: 'visual' | 'deep_think Your `finding` is one clause the human reads as the headline (what exactly is wrong or right); `evidence` names the artefacts, hashes, paths and numbers behind it; `fix` is the single instruction that would flip your vote. You can verify claims against the project folder with read, glob and grep (your working directory is the project root; paths like Library/INDEX.md resolve there); you cannot write. If a tool is refused, do not retry it — vote on what you could verify and name what you could not.' } = {}): Promise<{ answer: string; session_id: string; job_id?: string }> {
     const p = this.proposal(proposalId)
     const run = this.engine.run(p.run_id)
     const actor = this.core.specialists.resolveActor(toActor, run.project_id)
