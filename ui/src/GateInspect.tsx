@@ -138,3 +138,36 @@ export function CrashLog({ proposalId, sessionId }: { proposalId: string; sessio
     {sessionId ? <div style={{ marginTop: 6 }}><a onClick={() => setTurn(t => !t)}>{turn ? 'hide' : 'show'} the juror's session</a>{turn ? <Transcript sessionId={sessionId} /> : null}</div> : <div className="faint">No session was started (the provider failed before the first token).</div>}
   </div>
 }
+
+/** Split a juror's `fix` into steps: numbered items, or sentences. */
+export function fixSteps(fix: string): string[] {
+  const t = fix.replace(/\s+/g, ' ').trim()
+  const numbered = t.split(/\s*(?:^|\s)\(?\d{1,2}[.)]\s+/).map(x => x.trim()).filter(Boolean)
+  if (numbered.length > 1) return numbered
+  const sentences = t.split(/(?<=[.;])\s+(?=[A-Z"`(])/).map(x => x.trim()).filter(Boolean)
+  return sentences.length > 1 ? sentences : [t]
+}
+/** Artefact ids and hashes in a sentence become links to the artefact (id) or stay as short code (hash). */
+export function withRefs(text: string) {
+  const parts = text.split(/(art_[0-9a-f]{6,}|\b[0-9a-f]{16}\b)/g)
+  return parts.map((x, i) => /^art_[0-9a-f]{6,}$/.test(x) ? <a key={i} href={`#/artefact/${x}`} target="_blank" rel="noreferrer">{x}</a> : /^[0-9a-f]{16}$/.test(x) ? <code key={i}>{x.slice(0, 8)}</code> : x)
+}
+
+/**
+ * A juror's verdict, readable: what would flip the vote as numbered steps, the evidence one fact per line, what is missing,
+ * and the prose rationale behind a toggle. Nothing is joined into a paragraph.
+ */
+export function VoteDetail({ v }: { v: Any }) {
+  const [prose, setProse] = useState(false)
+  const evidence: string[] = v.evidence ?? []
+  const missing: string[] = v.missing ?? []
+  return <div className="vote-structured">
+    {v.fix ? <div className="vd-block"><div className="vd-head">What would flip the vote</div><ol>{fixSteps(v.fix).map((st, i) => <li key={i}>{withRefs(st)}</li>)}</ol></div> : null}
+    {evidence.length ? <div className="vd-block"><div className="vd-head">Evidence</div><ul>{evidence.map((e, i) => <li key={i}>{withRefs(e)}</li>)}</ul></div> : null}
+    {missing.length ? <div className="vd-block"><div className="vd-head">Missing</div><ul>{missing.map((m, i) => <li key={i}>{withRefs(m)}</li>)}</ul></div> : null}
+    <div className="faint" style={{ marginTop: 4 }}>
+      {v.confidence !== undefined ? `confidence ${v.confidence} · ` : ''}{fmtUsd(v.cost_usd)}{v.agent_session_id ? <> · <a href={`/?session=${v.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null} · <a onClick={() => setProse(x => !x)}>{prose ? 'hide' : 'read'} the full rationale</a>
+    </div>
+    {prose ? <p className="vd-prose">{withRefs(v.rationale)}</p> : null}
+  </div>
+}

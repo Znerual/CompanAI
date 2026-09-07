@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { call, fmtDate, fmtUsd, short } from './api.ts'
 import { State, useAction } from './App.tsx'
 import { Markdown } from './Markdown.tsx'
-import { ArtefactVersions, CrashLog, ReworkHistory, StageTimeline } from './GateInspect.tsx'
+import { ArtefactVersions, CrashLog, ReworkHistory, StageTimeline, VoteDetail } from './GateInspect.tsx'
 
 type Any = Record<string, any>
 
@@ -44,13 +44,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
           {votes.length ? <ul className="brief-list votes">{votes.map((v, i) => <li key={i}>
             <div onClick={() => setOpenVote(openVote === i ? null : i)} style={{ cursor: 'pointer' }}><State v={v.crashed ? 'failed' : v.vote} /> <b>{v.role}</b>: {v.finding_text}</div>
             {openVote === i ? <div className="vote-detail small">
-              {v.crashed ? <CrashLog proposalId={p.id} sessionId={v.agent_session_id} /> : <>
-                {v.evidence?.length ? <div><span className="muted">Evidence:</span> {v.evidence.join(' · ')}</div> : null}
-                {v.fix ? <div><span className="muted">Would flip the vote:</span> {v.fix}</div> : null}
-                <div style={{ marginTop: 4 }}>{v.rationale}</div>
-                {v.missing?.length ? <div className="muted">Missing: {v.missing.join('; ')}</div> : null}
-                <div className="faint">{v.confidence !== undefined ? `confidence ${v.confidence} · ` : ''}{fmtUsd(v.cost_usd)}{v.agent_session_id ? <> · <a href={`/?session=${v.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div>
-              </>}
+              {v.crashed ? <CrashLog proposalId={p.id} sessionId={v.agent_session_id} /> : <VoteDetail v={v} />}
             </div> : null}
           </li>)}</ul> : <div className="muted small">No votes yet.</div>}
           {pending ? <div className="row" style={{ marginTop: 6 }}><button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('proposals.jury', { id: p.id }), reload)}>{p.jury ? 'Run the jury again' : 'Run the jury'}</button><a className="small" href={`#/meetings/new:${p.run_id}:${p.id}`}>Discuss in a meeting</a></div> : null}

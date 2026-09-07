@@ -384,3 +384,10 @@ pre.diff .add { background: var(--ok-soft); }
 pre.diff .del { background: var(--bad-soft); text-decoration: line-through; }
 table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1px solid var(--rule-2); }
 .crashlog .row { border-bottom: 1px solid var(--rule-2); padding: 3px 0; }
+
+/* Juror detail: steps, evidence and missing items as lists; the prose rationale behind a toggle. */
+.vote-structured .vd-block { margin: 6px 0 8px; }
+.vote-structured .vd-head { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-3); margin-bottom: 2px; }
+.vote-structured ol, .vote-structured ul { margin: 0 0 0 18px; padding: 0; }
+.vote-structured li { margin: 2px 0; }
+.vote-structured .vd-prose { margin: 6px 0 0; color: var(--ink-2); white-space: pre-wrap; }
