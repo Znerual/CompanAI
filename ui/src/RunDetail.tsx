@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { call, fmtUsd, short } from './api.ts'
+import { call, fmtDate, fmtUsd, short } from './api.ts'
 import { State, go, useAction, useAsync, type EventSink } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
+import { Diff } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
 
 type Any = Record<string, any>
@@ -76,7 +77,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep,
         {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
         {(run.run_context.open_questions as unknown[] | undefined)?.length ? <Questions run={run} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
         {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
-        <details className="disclosure"><summary>Decisions on this run ({d.data.decisions.length})</summary><div className="small">{d.data.decisions.map((x: Any) => <div key={x.id} style={{ padding: '4px 0' }}><State v={x.outcome} /> {x.stage_id} by {x.decided_by}: {x.reason} <span className="mono faint">{x.hash.slice(0, 10)}</span></div>)}</div></details>
+        <details className="disclosure"><summary>Decisions on this run ({d.data.decisions.length})</summary><div className="small"><Decisions decisions={d.data.decisions} proposals={proposals} /></div></details>
       </>}
     </div>
   )
@@ -91,10 +92,34 @@ function appendDelta(log: string[], actor: string, delta: string): string[] {
   if (last && last.startsWith(prefix) && last.length < 600) return [...log.slice(0, -1), last + delta]
   return [...log, prefix + delta]
 }
+/** Latest decision first; the verdict line is what you read, the reasons open on click. */
+function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[] }) {
+  const [open, setOpen] = useState<string | null>(null)
+  const ordered = [...decisions].sort((a, b) => b.created_at - a.created_at)
+  return <div>{ordered.map((x, i) => { const prop = proposals.find((p: Any) => p.id === x.proposal_id); const votes: Any[] = prop?.jury?.votes ?? []; const isOpen = open === x.id; return <div key={x.id} className={`decision-row ${i === 0 ? 'latest' : ''}`}>
+    <div className="row" style={{ cursor: 'pointer', gap: 8 }} onClick={() => setOpen(isOpen ? null : x.id)}><State v={x.outcome} /><span><b>{x.stage_id}</b> · {x.decided_by.split(':')[0]}{votes.length ? ` · ${votes.filter(v => !v.crashed).map(v => `${v.role} ${v.vote.replace('_', ' ')}`).join(', ')}` : ''}</span><span className="faint">{fmtDate(x.created_at)}</span></div>
+    {isOpen ? <div className="small" style={{ padding: '4px 0 8px 14px' }}>{votes.length ? votes.map((v, k) => <div key={k} style={{ margin: '2px 0' }}><State v={v.crashed ? 'failed' : v.vote} /> <b>{v.role}</b>: {v.finding_text}{v.fix ? <div className="muted" style={{ marginLeft: 14 }}>Fix: {v.fix}</div> : null}</div>) : <div>{x.reason}</div>}<div className="mono faint">{x.hash.slice(0, 10)}{prop ? <> · <a href={`#/proposal/${prop.id}`}>open the gate</a></> : null}</div></div> : null}
+  </div> })}</div>
+}
+
+/** Versions of a deliverable share a title (modulo "(rework 3)" suffixes): one entry, latest shown, older versions folded with a diff. */
+export function titleKey(title: string): string { return title.trim().toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]\s*$/, '').replace(/\s*[—–-]\s*(updated|revised|final|v\d+|rework\s*\d*)\s*$/i, '').replace(/\s+/g, ' ').trim() }
+
 export function Artefacts({ artefacts }: { artefacts: Any[] }) {
   const [open, setOpen] = useState<string>('')
+  const [diff, setDiff] = useState<{ a: string; b: string } | null>(null)
   if (!artefacts.length) return <div className="muted small">None yet — executing the stage makes the agents publish here.</div>
-  return <div>{artefacts.map(a => <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}><summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</span></span></summary><div><ArtefactBody kind={a.kind} content={a.content} /><div className="faint mono" style={{ marginTop: 6 }}><a href={`#/artefact/${a.id}`}>{a.id}</a> · hash {a.content_hash}</div></div></details>)}</div>
+  const groups = new Map<string, Any[]>()
+  for (const a of [...artefacts].sort((x, y) => x.created_at - y.created_at)) { const k = titleKey(a.title); groups.set(k, [...(groups.get(k) ?? []), a]) }
+  const entries = [...groups.values()].sort((x, y) => y[y.length - 1].created_at - x[x.length - 1].created_at)
+  return <div>{entries.map(versions => { const a = versions[versions.length - 1]; const older = versions.slice(0, -1).reverse(); return <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}>
+    <summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by.split(':')[0]}{older.length ? ` · ${versions.length} versions` : ''}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>session</a></> : null}</span></span></summary>
+    <div>
+      <ArtefactBody kind={a.kind} content={a.content} />
+      <div className="faint mono" style={{ marginTop: 6 }}><a href={`#/artefact/${a.id}`}>{a.id}</a> · hash {a.content_hash} · {fmtDate(a.created_at)}</div>
+      {older.length ? <details className="disclosure" style={{ marginTop: 6 }}><summary>Earlier versions ({older.length})</summary><div>{older.map((o, i) => { const newer = i === 0 ? a : older[i - 1]; return <div key={o.id} className="small" style={{ padding: '4px 0' }}><span className="faint">{fmtDate(o.created_at)}</span> · {o.title} · <a href={`#/artefact/${o.id}`}>{o.id}</a> · <a onClick={() => setDiff(diff?.a === o.id && diff?.b === newer.id ? null : { a: o.id, b: newer.id })}>{diff?.a === o.id ? 'hide' : 'show'} what changed in the next version</a>{diff && diff.a === o.id ? <Diff a={diff.a} b={diff.b} /> : null}</div> })}</div></details> : null}
+    </div>
+  </details> })}</div>
 }
 function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[]; artefacts: Any[]; decisions: Any[]; focusStep?: string }) {
   if (!stepRuns.length) return <div className="muted small">This stage has not been executed yet.</div>

@@ -105,7 +105,7 @@ export function ArtefactVersions({ runId, stageId }: { runId: string; stageId: s
   </div>
 }
 
-function Diff({ a, b }: { a: string; b: string }) {
+export function Diff({ a, b }: { a: string; b: string }) {
   const q = useAsync(() => call<Any>('artefacts.diff', { a, b }), [a, b])
   if (!q.data) return <div className="muted small">Loading diff…</div>
   const lines: [string, string][] = q.data.lines

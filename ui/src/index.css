@@ -98,7 +98,8 @@ th { color: var(--ink-2); font-weight: 500; }
 
 .markdown { line-height: 1.55; max-width: 78ch; }
 .markdown h1 { font-size: 17px; margin: 0 0 10px; } .markdown h2 { font-size: 15px; margin: 16px 0 6px; } .markdown h3 { font-size: 13.5px; color: var(--ink); margin: 14px 0 4px; }
-.markdown table { font-size: 13px; margin: 8px 0; } .markdown th, .markdown td { border: 1px solid var(--rule-2); padding: 4px 8px; }
+.markdown table { font-size: 13px; margin: 8px 0; width: 100%; table-layout: auto; } .markdown th, .markdown td { border: 1px solid var(--rule-2); padding: 4px 8px; vertical-align: top; overflow-wrap: anywhere; }
+.markdown table code { overflow-wrap: anywhere; }
 .markdown pre { background: var(--paper-2); padding: 10px; border-radius: 4px; overflow: auto; font-size: 12px; }
 .markdown blockquote { border-left: 3px solid var(--rule); margin: 8px 0; padding: 2px 12px; color: var(--ink-2); }
 .markdown ul, .markdown ol { padding-left: 22px; }
@@ -391,3 +392,8 @@ table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1p
 .vote-structured ol, .vote-structured ul { margin: 0 0 0 18px; padding: 0; }
 .vote-structured li { margin: 2px 0; }
 .vote-structured .vd-prose { margin: 6px 0 0; color: var(--ink-2); white-space: pre-wrap; }
+
+/* Decisions on a run: latest first and emphasised; reasons open on click. */
+.decision-row { padding: 5px 0; border-bottom: 1px solid var(--rule-2); }
+.decision-row.latest > .row { font-size: 14px; }
+.decision-row:not(.latest) > .row { color: var(--ink-2); }
