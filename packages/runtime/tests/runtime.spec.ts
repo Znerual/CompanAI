@@ -653,6 +653,12 @@ describe('gate verdicts: block reworks the stage, reject aborts', () => {
     expect(core.store.audit.list({ type: 'process/gate-blocked' }).length).toBeGreaterThanOrEqual(1)
     expect(prompts.some(p => p.includes('Gate feedback to work in') && p.includes('kill criterion'))).toBe(true)
     expect(core.store.decisions.list({ run_id: run.id }).some(d => d.outcome === 'blocked')).toBe(true)
+    // after a rework the gate pack carries one artefact per title (the latest); the earlier versions are listed as superseded
+    const reworked = core.store.proposals.list({ run_id: run.id }, { orderBy: 'created_at DESC', limit: 50 }).find(p => (p.payload.superseded_artefact_ids as string[] | undefined)?.length)
+    expect(reworked).toBeTruthy()
+    const titles = (reworked!.payload.artefacts as { title: string }[]).map(a => a.title.toLowerCase())
+    expect(new Set(titles).size).toBe(titles.length)
+    for (const id of reworked!.payload.superseded_artefact_ids as string[]) expect(reworked!.payload.artefact_ids as string[]).not.toContain(id)
     // reject aborts
     const { services: s2 } = makeServices(async (call, tools) => call.spec.label.startsWith('jury/') && call.prompt.includes('research-to-product') ? { structured: { vote: 'reject', rationale: 'no market at all', confidence: 0.95, missing: [] } } : cooperative(call, tools), { json: () => ({ speakers: [] }) }, { autonomy: true })
     const r2 = s2.engine.createRun({ process_id: 'research-to-product', project_id: 'gate-q', run_context: { topic: 'reject' } })

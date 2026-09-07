@@ -295,7 +295,8 @@ function juryPrompt(p: Proposal): string {
   const pay = p.payload
   return [
     `# Gate proposal ${p.id} — stage \`${pay.stage_id}\` of process \`${pay.process_id}\` (gate ${p.gate_type}, proposer ${p.proposer}, confidence ${p.confidence})`,
-    '', String(pay.management_card), '', '## Artefact pack', String(pay.artefact_pack).slice(0, 14000), '',
+    '', String(pay.management_card), '', '## Artefact pack (the current version of each deliverable; earlier attempts are superseded and not shown)', String(pay.artefact_pack).slice(0, 14000), '',
+    ...((pay.superseded_artefact_ids as string[])?.length ? [`Superseded by rework: ${(pay.superseded_artefact_ids as string[]).join(', ')}.`] : []),
     '## Step summaries (with the tools each step actually called — evidence of searches, reads, writes)', ...((pay.step_summaries as { step_id: string; actor: string; summary?: string; state: string; tools_used?: Record<string, number> }[]) ?? []).map(s => `- ${s.step_id} (${s.actor}, ${s.state}): ${s.summary ?? '—'}${s.tools_used && Object.keys(s.tools_used).length ? `\n  tools: ${Object.entries(s.tools_used).map(([k, n]) => `${k}×${n}`).join(', ')}` : ''}`),
     '', `## Budget: stage $${Number(pay.stage_cost_usd ?? 0).toFixed(4)}, run $${Number(pay.run_cost_usd ?? 0).toFixed(4)} of cap $${Number(pay.budget_cap_usd ?? 0).toFixed(2)}`,
     ...((pay.advisory_missing as string[])?.length ? ['', `Advisory requirements not met: ${(pay.advisory_missing as string[]).join(', ')}`] : []),

@@ -866,7 +866,10 @@ export class ProcessEngine {
       if (run.waiting_proposal_id) throw new ProcessError(`Run ${runId} already waits on proposal ${run.waiting_proposal_id}`, 'ALREADY_WAITING')
       const proc = this.process(run.process_id, run.process_version)
       const stage = getStage(proc, run.current_stage_id!)
-      const stageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
+      // A reworked stage republishes its deliverables: the gate judges the latest artefact per title; older versions are listed as superseded.
+      const allStageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
+      const stageArtefacts = latestPerTitle(allStageArtefacts)
+      const superseded = allStageArtefacts.filter(a => !stageArtefacts.includes(a))
       if (stage.gate.type === 'none') {
         this.advance(run, proc, stage, 'no gate', stageArtefacts)
         return undefined
@@ -889,6 +892,7 @@ export class ProcessEngine {
         process_id: proc.id, process_version: proc.version, project_id: run.project_id, stage_id: stage.id, stage_display: stage.display_name, run_id: run.id,
         management_card: renderManagementCard(stage), process_overview: renderProcessOverview(proc), artefact_pack: renderArtefactPack(stage.id, stageArtefacts),
         artefact_ids: stageArtefacts.map(a => a.id), artefacts: stageArtefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, hash: a.content_hash, created_by: a.created_by, session_id: a.agent_session_id, tags: a.tags })),
+        superseded_artefact_ids: superseded.map(a => a.id),
         requirements: evaluated, advisory_missing: evaluated.filter(e => !e.blocking && !e.satisfied).map(e => e.id),
         step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd, tools_used: s.tools_used })),
         open_questions: normalizeQuestions(run.run_context.open_questions).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: normalizeQuestions(run.run_context.open_questions).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},
@@ -1101,4 +1105,11 @@ export function renderLeitCharter(p: Project | undefined): string {
     c?.roots.length ? `Roots you may survey (read-only; the catalogue scanner refuses anything else): ${c.roots.map(r => `\`${r}\``).join(', ')}` : 'The charter names no roots to survey.',
     p.monthly_cap_usd !== undefined ? `Monthly cap: $${p.monthly_cap_usd.toFixed(2)}.` : '',
   ].filter(Boolean).join('\n')
+}
+
+/** One artefact per title (case-insensitive): the latest wins; earlier versions from reworked attempts are superseded. */
+export function latestPerTitle(artefacts: Artefact[]): Artefact[] {
+  const byTitle = new Map<string, Artefact>()
+  for (const a of artefacts) byTitle.set(a.title.trim().toLowerCase(), a)
+  return artefacts.filter(a => byTitle.get(a.title.trim().toLowerCase()) === a)
 }
