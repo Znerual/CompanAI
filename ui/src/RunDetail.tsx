@@ -117,11 +117,19 @@ export function Artefacts({ artefacts }: { artefacts: Any[] }) {
   return <div>{entries.map(versions => { const a = versions[versions.length - 1]; const older = versions.slice(0, -1).reverse(); return <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}>
     <summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by.split(':')[0]}{older.length ? ` · ${versions.length} versions` : ''}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>session</a></> : null}</span></span></summary>
     <div>
-      <ArtefactBody kind={a.kind} content={a.content} />
+      <LazyArtefactBody id={a.id} open={open === a.id} />
       <div className="faint mono" style={{ marginTop: 6 }}><a href={`#/artefact/${a.id}`}>{a.id}</a> · hash {a.content_hash} · {fmtDate(a.created_at)}</div>
       {older.length ? <details className="disclosure" style={{ marginTop: 6 }}><summary>Earlier versions ({older.length})</summary><div>{older.map((o, i) => { const newer = i === 0 ? a : older[i - 1]; return <div key={o.id} className="small" style={{ padding: '4px 0' }}><span className="faint">{fmtDate(o.created_at)}</span> · {o.title} · <a href={`#/artefact/${o.id}`}>{o.id}</a> · <a onClick={() => setDiff(diff?.a === o.id && diff?.b === newer.id ? null : { a: o.id, b: newer.id })}>{diff?.a === o.id ? 'hide' : 'show'} what changed in the next version</a>{diff && diff.a === o.id ? <Diff a={diff.a} b={diff.b} /> : null}</div> })}</div></details> : null}
     </div>
   </details> })}</div>
+}
+/** The body of an artefact, fetched when its row is opened: a run with many artefacts costs nothing until you look at one. */
+function LazyArtefactBody({ id, open }: { id: string; open: boolean }) {
+  const body = useAsync(() => open ? call<Any>('artefacts.get', { id }) : Promise.resolve(undefined), [id, open])
+  if (!open) return null
+  if (body.error) return <div className="error">{body.error}</div>
+  if (!body.data) return <div className="muted small">Loading…</div>
+  return <ArtefactBody kind={body.data.kind} content={body.data.content} />
 }
 function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[]; artefacts: Any[]; decisions: Any[]; focusStep?: string }) {
   if (!stepRuns.length) return <div className="muted small">This stage has not been executed yet.</div>
