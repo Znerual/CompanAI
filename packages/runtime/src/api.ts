@@ -4,14 +4,15 @@
  *   GET      /companai/api/events SSE stream of CompanAI events (?since=<seq> replays durable audit events)
  *   GET      /companai/…          the built React console (SPA fallback to index.html)
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, normalize } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { compareSemver , type ProcessRun } from '@companai/domain'
+import { compareSemver, gateHeadline, type ProcessRun } from '@companai/domain'
+import { zstdDecompressSync } from 'node:zlib'
 import { Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { ProcessError, normalizeQuestions, type ProcessEngine } from './engine.ts'
@@ -68,6 +69,10 @@ export class CompanaiApi {
     o('proposals.ask', p => decisions.ask(s(p.id, 'id'), s(p.question, 'question'), opt(p.to) ?? core.config.roles.defaultAddressee, { from: opt(p.from) ?? 'human', ...(opt(p.spawn_worker) ? { spawnWorker: opt(p.spawn_worker) as never } : {}) }))
     o('proposals.withdraw', p => decisions.withdraw(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('proposals.tick', () => decisions.tick())
+    // -- inspecting a gate: what happened in the stage, the actual turn of a step, what changed between artefact versions --
+    o('runs.stage_timeline', p => stageTimeline(core, engine, s(p.run_id, 'run_id'), s(p.stage_id, 'stage_id')))
+    o('sessions.transcript', p => sessionTranscript(core, s(p.session_id, 'session_id'), num(p.max_chars) ?? 4000))
+    o('artefacts.diff', p => { const a = core.store.artefacts.require(s(p.a, 'a')); const b = core.store.artefacts.require(s(p.b, 'b')); return { a: { id: a.id, title: a.title, created_at: a.created_at }, b: { id: b.id, title: b.title, created_at: b.created_at }, lines: lineDiff(a.content.split('\n'), b.content.split('\n')) } })
     o('decisions.list', p => core.store.decisions.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, num(p.limit) ?? 200))
     o('decisions.verify', () => core.store.decisions.verify())
     o('decisions.metrics', () => decisions.metrics())
@@ -312,7 +317,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string }[] = []
   for (const p of decisions.pending()) {
     const run = core.store.runs.get(p.run_id)
-    items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id}${p.jury ? ` · jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : ' · jury not run'}`, ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1, ...(run?.project_id ? { project_id: run.project_id } : {}) })
+    items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id} · ${gateHeadline(p as never)}`, ...(run?.project_id ? { project_id: run.project_id } : {}), ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1 })
   }
   for (const r of engine.listRuns()) {
     // A failed reflection or question triage is housekeeping of another run: audited, visible in that run, not a task for the human.
@@ -418,4 +423,82 @@ function charterParam(v: unknown): { mission?: string; standing_questions?: stri
   const c = (v ?? {}) as Record<string, unknown>
   const strs = (x: unknown) => Array.isArray(x) ? x.map(String) : typeof x === 'string' ? x.split('\n') : undefined
   return { ...(typeof c.mission === 'string' ? { mission: c.mission } : {}), ...(strs(c.standing_questions) ? { standing_questions: strs(c.standing_questions)!.map(q => q.trim()).filter(Boolean) } : {}), ...(strs(c.roots) ? { roots: strs(c.roots)!.map(r => r.trim()).filter(Boolean) } : {}) }
+}
+
+/**
+ * Everything that happened in one stage of a run, as dated events for the console timeline: stage attempts, steps (with
+ * tools called, artefacts, continuations), gate proposals with each juror's finding, decisions and feedback, restarts and
+ * jury retries. Plus the artefact versions per title so "changed since last attempt" can be shown.
+ */
+export function stageTimeline(core: Companai, engine: ProcessEngine, runId: string, stageId: string) {
+  const run = engine.run(runId)
+  const stageRuns = core.store.stageRuns.list({ run_id: runId, stage_id: stageId }, { orderBy: 'created_at ASC' })
+  const stepRuns = stageRuns.flatMap(sr => core.store.stepRuns.list({ stage_run_id: sr.id }).map(st => ({ ...st, attempt: sr.attempt })))
+  const proposals = core.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC', limit: 200 }).filter(p => p.stage_id === stageId)
+  const decisions = core.store.decisions.list({ run_id: runId }, 500).filter(d => d.stage_id === stageId)
+  const audit = core.store.audit.list({ ref_id: runId, limit: 5000 })
+  const auditFor = (types: string[]) => audit.filter(e => types.includes(e.type))
+  type Ev = { at: number; kind: string; title: string; detail: string; attempt?: number; step_run_id?: string; proposal_id?: string; decision_id?: string; session_id?: string | null; artefact_ids?: string[]; tools_used?: Record<string, number>; state?: string; end?: number | null; votes?: { role: string; vote: string; finding: string; fix?: string | undefined; evidence: string[]; rationale: string; session_id?: string | undefined; crashed: boolean }[] }
+  const events: Ev[] = []
+  for (const sr of stageRuns) events.push({ at: sr.started_at, end: sr.ended_at ?? null, kind: 'stage', attempt: sr.attempt, title: `Attempt ${sr.attempt} ${sr.state === 'running' ? 'started' : sr.state}`, detail: sr.error ?? '', state: sr.state })
+  for (const st of stepRuns) {
+    const tools = Object.entries(st.tools_used ?? {}).map(([k, n]) => `${k.replace(/^companai_/, '')}×${n}`).join(', ')
+    events.push({ at: st.started_at, end: st.ended_at ?? null, kind: 'step', attempt: st.attempt, step_run_id: st.id, session_id: st.agent_session_id ?? null, state: st.state, title: `${st.step_id} ${st.state}${st.artefact_ids.length ? ` · ${st.artefact_ids.length} artefact${st.artefact_ids.length === 1 ? '' : 's'}` : ''}`, detail: st.error ?? st.summary ?? '', artefact_ids: st.artefact_ids, tools_used: st.tools_used ?? {} , ...(tools ? { tools } : {}) } as Ev)
+  }
+  for (const e of auditFor(['process/step-continued'])) events.push({ at: e.ts, kind: 'continuation', title: `Continuation ${String(e.payload.continuation)} of ${String(e.payload.step_id)}`, detail: String(e.payload.reason ?? ''), step_run_id: String(e.payload.previous_step_run_id ?? '') })
+  for (const e of auditFor(['process/step-progress'])) events.push({ at: e.ts, kind: 'progress', title: `Progress kept despite a failure (${String(e.payload.step_id)})`, detail: String(e.payload.error ?? e.payload.after ?? ''), step_run_id: String(e.payload.step_run_id ?? '') })
+  for (const e of auditFor(['process/resumed'])) if (/restart/.test(String(e.payload.reason ?? ''))) events.push({ at: e.ts, kind: 'restart', title: 'Restart: stage executed again', detail: String(e.payload.reason ?? '') })
+  for (const p of proposals) {
+    const votes = (p.jury?.votes ?? []).map(v => ({ role: v.role, vote: v.vote, finding: voteFindingSafe(v), fix: v.fix, evidence: v.evidence ?? [], rationale: v.rationale, session_id: v.agent_session_id, crashed: v.vote === 'abstain' && v.rationale.startsWith('agent failed:') }))
+    events.push({ at: p.created_at, kind: 'proposal', proposal_id: p.id, title: `Gate proposed (${p.gate_type.replace('_', ' ')})`, detail: gateHeadline(p as never), votes, state: p.status })
+    for (const e of core.store.audit.list({ ref_id: p.id, limit: 200 })) {
+      if (e.type === 'decision/jury-failed') events.push({ at: e.ts, kind: 'jury-crash', proposal_id: p.id, title: `Jury crashed (attempt ${String(e.payload.failures)})`, detail: Array.isArray(e.payload.votes) ? (e.payload.votes as string[]).join('; ') : '' })
+      if (e.type === 'decision/jury-refired') events.push({ at: e.ts, kind: 'jury-retry', proposal_id: p.id, title: `Jury re-fired (attempt ${String(e.payload.attempt ?? '')})`, detail: String(e.payload.reason ?? '') })
+      if (e.type === 'decision/jury-given-up') events.push({ at: e.ts, kind: 'jury-crash', proposal_id: p.id, title: 'Jury given up; waits for the human', detail: String(e.payload.reason ?? '') })
+    }
+  }
+  for (const d of decisions) events.push({ at: d.created_at, kind: 'decision', decision_id: d.id, proposal_id: d.proposal_id, title: `${d.outcome.replace(/_/g, ' ')} by ${d.decided_by.split(':')[0]}`, detail: d.reason.slice(0, 600), state: d.outcome })
+  events.sort((a, b) => a.at - b.at)
+  const artefacts = core.store.artefacts.list({ run_id: runId, stage_id: stageId }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id)
+  const versions: Record<string, { id: string; created_at: number; hash: string; created_by: string; kind: string }[]> = {}
+  for (const a of artefacts) (versions[a.title.trim().toLowerCase()] ??= []).push({ id: a.id, created_at: a.created_at, hash: a.content_hash, created_by: a.created_by, kind: a.kind })
+  const artefact_versions = Object.entries(versions).map(([key, list]) => ({ key, title: artefacts.find(a => a.title.trim().toLowerCase() === key)!.title, versions: list, changed: list.length > 1 && list[list.length - 1]!.hash !== list[list.length - 2]!.hash }))
+  const feedback = ((run.run_context.gate_feedback as Record<string, { at: number; by: string; reason: string; feedback: string[]; attempt: number }[]> | undefined) ?? {})[stageId] ?? []
+  return { run_id: runId, stage_id: stageId, state: run.state, current: run.current_stage_id === stageId, events, artefact_versions, feedback, attempts: stageRuns.length }
+}
+function voteFindingSafe(v: { vote: string; rationale: string; finding?: string | undefined }): string {
+  if (v.vote === 'abstain' && v.rationale.startsWith('agent failed:')) return `crashed: ${v.rationale.replace(/^agent failed:\s*/, '').slice(0, 100)}`
+  const raw = (v.finding?.trim() || (/^(.{20,}?[.!?])(?:\s|$)/.exec(v.rationale.replace(/\s+/g, ' ').trim())?.[1] ?? v.rationale)).replace(/\s+/g, ' ')
+  return raw.length > 140 ? `${raw.slice(0, 139)}…` : raw
+}
+
+/**
+ * A harness session as a readable transcript: the system prompt, the task, what the agent said, which tools it called with
+ * what, and what came back (truncated). Read from the zstd session log the harness keeps; reasoning is included, marked.
+ */
+export function sessionTranscript(core: Companai, sessionId: string, maxChars: number) {
+  if (!/^[0-9a-f-]{8,64}$/i.test(sessionId)) throw new ProcessError('bad session id', 'BAD_REQUEST')
+  const candidates = [process.env.DSH_HOME, join(core.paths.rootDir, 'dsh_home'), join(process.cwd(), 'dsh_home')].filter((x): x is string => Boolean(x)).map(d => join(d, 'sessions'))
+  let file: string | undefined
+  for (const dir of candidates) { if (!existsSync(dir)) continue; for (const ws of readdirSync(dir)) { const f = join(dir, ws, sessionId, 'session.jsonl.zstd'); if (existsSync(f)) { file = f; break } } if (file) break }
+  if (!file) throw new ProcessError(`session ${sessionId} not found on this host`, 'NOT_FOUND')
+  const text = zstdDecompressSync(readFileSync(file)).toString('utf8')
+  const cut = (t: unknown, n = maxChars) => { const x = typeof t === 'string' ? t : JSON.stringify(t); return x.length > n ? `${x.slice(0, n)}… [${x.length - n} more chars]` : x }
+  const turns: { at: number; role: string; text: string; name?: string; is_error?: boolean }[] = []
+  let system = ''; let model = ''
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    let e: { type: string; time?: number; data?: Record<string, unknown> }
+    try { e = JSON.parse(line) } catch { continue }
+    const d = e.data ?? {}
+    const at = e.time ?? 0
+    if (e.type === 'request/header') { const h = d.header as { system?: string; config?: { provider?: string; model?: string } } | undefined; system = cut(h?.system ?? '', maxChars); model = `${h?.config?.provider ?? ''}/${h?.config?.model ?? ''}` }
+    else if (e.type === 'user/message') { const c = d.content as { type: string; text?: string }[] | undefined; turns.push({ at, role: 'user', text: cut((c ?? []).map(x => x.text ?? '').join('\n')) }) }
+    else if (e.type === 'assistant/message') { const m = d.message as { content?: { type: string; text?: string; name?: string; input?: unknown }[] } | undefined; for (const b of m?.content ?? []) { if (b.type === 'reasoning' && b.text) turns.push({ at, role: 'reasoning', text: cut(b.text, Math.min(maxChars, 1200)) }); else if (b.type === 'text' && b.text) turns.push({ at, role: 'assistant', text: cut(b.text) }) } }
+    else if (e.type === 'tool/call') turns.push({ at, role: 'tool-call', name: String(d.name ?? ''), text: cut(d.arguments ?? '', Math.min(maxChars, 1500)) })
+    else if (e.type === 'tool/result') { const m = d.message as { content?: { content?: { text?: string }[]; text?: string; isError?: boolean }[] } | undefined; const blocks = m?.content ?? []; const t = blocks.flatMap(b => Array.isArray(b.content) ? b.content.map(c => c.text ?? '') : [b.text ?? '']).join('\n'); turns.push({ at, role: 'tool-result', text: cut(t, Math.min(maxChars, 2000)), is_error: blocks.some(b => b.isError) }) }
+    else if (e.type === 'approval/asked') turns.push({ at, role: 'approval', name: String(d.toolName ?? ''), text: cut(d.reason ?? '', 600) })
+    else if (e.type === 'turn/error' || e.type === 'error' || e.type === 'agent/error') turns.push({ at, role: 'error', text: cut(d, 1200), is_error: true })
+  }
+  return { session_id: sessionId, model, system, turns, tool_calls: turns.filter(t => t.role === 'tool-call').length }
 }

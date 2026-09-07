@@ -201,7 +201,7 @@ export class DecisionChain {
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'
       const parsed = JuryVote.safeParse({ ...(raw as object), role: actor.role.role, instance_id: actor.actor, agent_session_id: result.sessionId, cost_usd: cost })
-      const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], agent_session_id: result.sessionId, cost_usd: cost }
+      const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], evidence: [], agent_session_id: result.sessionId, cost_usd: cost }
       this.core.record('jury/vote', actor.actor, { proposal_id: p.id, vote: vote.vote, rationale: vote.rationale, missing: vote.missing, cost_usd: cost, ms: Date.now() - started }, { kind: 'proposal', id: p.id }, result.sessionId)
       return vote
     })
@@ -216,7 +216,7 @@ export class DecisionChain {
    * One-point interactive question to a specialist during gate deliberation (short answer, ≤ ASK_MAX_CHARS).
    * With `spawnWorker`, a background agent additionally compiles a deeper artefact while the short answer returns.
    */
-  async ask(proposalId: string, question: string, toActor: string, opts: { from?: string; spawnWorker?: 'visual' | 'deep_think' } = {}): Promise<{ answer: string; session_id: string; job_id?: string }> {
+  async ask(proposalId: string, question: string, toActor: string, opts: { from?: string; spawnWorker?: 'visual' | 'deep_think Your `finding` is one clause the human reads as the headline (what exactly is wrong or right); `evidence` names the artefacts, hashes, paths and numbers behind it; `fix` is the single instruction that would flip your vote.' } = {}): Promise<{ answer: string; session_id: string; job_id?: string }> {
     const p = this.proposal(proposalId)
     const run = this.engine.run(p.run_id)
     const actor = this.core.specialists.resolveActor(toActor, run.project_id)

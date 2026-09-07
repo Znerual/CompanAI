@@ -17,6 +17,12 @@ export type DecisionOutcome = z.infer<typeof DecisionOutcome>
 export const JuryVote = z.object({
   vote: z.enum(['approve', 'block', 'reject', 'needs_discussion', 'abstain']),
   rationale: z.string(),
+  /** One clause (≤ 15 words) naming the decisive finding; the headline of the gate page. */
+  finding: z.string().optional(),
+  /** What the finding rests on: artefact titles or hashes, paths, numbers. */
+  evidence: z.array(z.string()).default([]),
+  /** What would flip the vote; prefilled as the block reason. */
+  fix: z.string().optional(),
   role: z.string(),
   instance_id: z.string().optional(),
   confidence: z.number().min(0).max(1).optional(),
@@ -30,10 +36,13 @@ export type JuryVote = z.infer<typeof JuryVote>
 export const JURY_VOTE_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['vote', 'rationale'],
+  required: ['vote', 'rationale', 'finding'],
   properties: {
     vote: { type: 'string', enum: ['approve', 'block', 'reject', 'needs_discussion', 'abstain'], description: 'approve = pass. block = not yet: name what must be fixed; the stage is reworked with your feedback and comes back. reject = the process cannot continue at all (fundamental flaw); it is aborted. needs_discussion = you cannot judge without more evidence.' },
+    finding: { type: 'string', description: 'The decisive finding in one clause of at most 15 words, e.g. "Standing questions cites no search and states 4 publications where 399 exist". No preamble.' },
     rationale: { type: 'string', description: 'One paragraph, evidence-backed. Name the artefact (by title or hash) you base it on.' },
+    evidence: { type: 'array', items: { type: 'string' }, description: 'What the finding rests on: artefact titles or hashes, paths, the numbers you compared.' },
+    fix: { type: 'string', description: 'For block/needs_discussion: the one change that would flip your vote, phrased as an instruction to the author.' },
     confidence: { type: 'number', description: '0..1 confidence in your verdict.' },
     missing: { type: 'array', items: { type: 'string' }, description: 'Concrete artefacts/evidence that would change your vote.' },
   },
@@ -206,4 +215,37 @@ export function renderAbstract(proc: Process, stage: Stage, reason: string, arte
     `- Amended by reviewer: ${amended ? 'yes — see decision delta' : 'no'}`,
     `- Next: ${next ?? 'process complete'}`,
   ].join('\n')
+}
+
+// -- one-line grammar shared by the gate page, the inbox and the run view ----------------------------------------------
+export function voteCrashed(v: Pick<JuryVote, 'vote' | 'rationale'>): boolean { return v.vote === 'abstain' && v.rationale.startsWith('agent failed:') }
+/** The juror's decisive clause: the structured `finding`, else the first sentence of the rationale. */
+export function voteFinding(v: Pick<JuryVote, 'vote' | 'rationale' | 'finding'>, max = 140): string {
+  if (voteCrashed(v)) return `crashed: ${v.rationale.replace(/^agent failed:\s*/, '').replace(/\s+/g, ' ').slice(0, 100)}`
+  const raw = (v.finding?.trim() || firstSentence(v.rationale)).replace(/\s+/g, ' ')
+  return raw.length > max ? `${raw.slice(0, max - 1)}…` : raw
+}
+export function firstSentence(text: string): string {
+  const t = String(text).replace(/\s+/g, ' ').trim()
+  const m = /^(.{20,}?[.!?])(?:\s|$)/.exec(t)
+  return m ? m[1]! : t
+}
+const VOTE_WORD: Record<JuryVote['vote'], string> = { approve: 'approved', block: 'blocked', reject: 'rejected', needs_discussion: 'undecided', abstain: 'abstained' }
+/**
+ * Headline for a proposal: verdict first, reasons second. Examples:
+ * "Jury indecisive: management undecided — no evidence of the memory calls; secretary crashed (idle timeout)."
+ * "Jury blocked: secretary — Standing questions cites no search; management approved."
+ * "Awaiting the jury." / "Approved by management: …"
+ */
+export function gateHeadline(p: { status: string; gate_type: string; jury?: { votes: JuryVote[] } | undefined; payload: Record<string, unknown> }): string {
+  const votes = p.jury?.votes ?? []
+  if (p.status !== 'pending') return `Gate ${p.status.replace(/_/g, ' ')}.`
+  if (!votes.length) return `Awaiting the jury (${p.gate_type.replace('_', ' ')} gate).`
+  const crashed = votes.filter(voteCrashed)
+  const real = votes.filter(v => !voteCrashed(v))
+  const part = (v: JuryVote) => `${v.role} ${VOTE_WORD[v.vote]}${v.vote === 'approve' ? '' : ` — ${voteFinding(v, 110)}`}`
+  const crashPart = crashed.length ? `${crashed.map(v => `${v.role} crashed (${v.rationale.replace(/^agent failed:\s*/, '').replace(/\s+/g, ' ').slice(0, 60)})`).join('; ')}` : ''
+  if (!real.length) return `Jury crashed: ${crashPart}. Retried automatically${typeof p.payload.jury_failures === 'number' ? ` (${p.payload.jury_failures} of 3)` : ''}.`
+  const lead = real.some(v => v.vote === 'reject') ? 'Jury rejects' : real.some(v => v.vote === 'block') ? 'Jury blocked' : real.every(v => v.vote === 'approve') ? 'Jury approved, nobody may decide' : 'Jury indecisive'
+  return `${lead}: ${[...real.map(part), crashPart].filter(Boolean).join('; ')}.`
 }
