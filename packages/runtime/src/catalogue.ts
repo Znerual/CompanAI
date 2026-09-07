@@ -173,7 +173,12 @@ export class Catalogue {
     }
     const pdfTitle = typeof meta.title === 'string' && meta.title.length > 3 && !/^(untitled|microsoft word|document)/i.test(meta.title) ? meta.title : ''
     const title = pdfTitle || basename(file, extname(file)).replace(/[_]+/g, ' ')
-    return { path: file, kind: 'publication', project_id: projectId, root, title, summary: '', tags: [], related_projects: [], meta: { ...meta, folder: basename(dirname(file)) }, excerpt: text, hash: `${st?.size ?? 0}:${Math.floor(st?.mtimeMs ?? 0)}`, size_bytes: st?.size ?? 0, mtime: st?.mtimeMs ?? 0 }
+    // A PDF is a publication when its first page reads like a paper or it sits in a publications folder; invoices, certificates,
+    // contracts and slide decks are documents. Sensitive folders (no excerpt) never become publications.
+    const paperish = /\b(abstract|references|doi:|doi\.org|arxiv|proceedings|journal|conference|ieee|acm|springer|elsevier|keywords|et al\.)\b/i.test(text)
+    const folderish = /(publication|papers?|preprint|proceedings|journal|conference|review|submission|camera[- ]ready)/i.test(file)
+    const kind: CatalogueKind = excerpt && (paperish || folderish) ? 'publication' : 'document'
+    return { path: file, kind, project_id: projectId, root, title, summary: '', tags: [], related_projects: [], meta: { ...meta, ext: '.pdf', folder: basename(dirname(file)) }, excerpt: text, hash: `${st?.size ?? 0}:${Math.floor(st?.mtimeMs ?? 0)}`, size_bytes: st?.size ?? 0, mtime: st?.mtimeMs ?? 0 }
   }
 
   private documentEntry(file: string, root: string, projectId: string, excerpt: boolean): Omit<CatalogueEntry, 'id' | 'indexed_at'> {

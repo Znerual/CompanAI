@@ -41,8 +41,9 @@ are, what they are good for. Two halves (`packages/runtime/src/catalogue.ts`):
 1. **Scanner** (deterministic code, `companai_catalogue_scan`, op `catalogue.scan`): walks the charter roots, depth 4,
    never enters `.git`, `node_modules`, caches, build output, `mlruns` and the like. A directory with more than 1500
    children, or one whose files are mostly data, becomes one *dataset* entry. A directory with `.git` is a *repo*
-   (remote, branch, HEAD, commit count, last commit, language mix, README head). A PDF is a *publication* (pdfinfo
-   title/author/pages, first page via pdftotext). md/tex/docx/pptx/… are *documents*; files under `Notizen` or named
+   (remote, branch, HEAD, commit count, last commit, language mix, README head). A PDF is a *publication* when its first page reads like a paper
+   (abstract, references, DOI, venue) or it sits in a publications folder, else a *document* (pdfinfo title/author/pages,
+   first page via pdftotext). md/tex/docx/pptx/… are *documents*; files under `Notizen` or named
    like daily notes are *notes*. Each entry has a change hash (commit for repos, size+mtime otherwise); an unchanged
    hash keeps the annotation, a changed one drops it. Entries under a scanned root that vanished from disk are removed.
    Sensitive folders (Verträge, Rechnungen, Mitarbeiter, Lizenzen, Recovery, Karriere, CV, kdbx) are catalogued by
