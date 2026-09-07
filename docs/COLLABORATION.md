@@ -24,9 +24,18 @@ company process **`project-start`** (`processes/company/project-start.yaml`) run
 (management instantiates the personas the project's processes need with `companai_staff_team`), stage
 `design_topology` (management submits channels with `companai_propose_topology`; two invariants are completed
 automatically - a report line per specialist and one channel with the human), gate `chairman` decided by the
-chairman as jury, effect `apply_topology`. Topology v1 becomes active (`topology/initialized`, source
+chairman as jury, effect `apply_topology`. The approved topology becomes active (`topology/initialized`, source
 `project_start`, `run_id` of the start run) and the waiting runs are released (`process/released`). The brief of the
 start run contains a deterministic hub-and-spoke suggestion management may edit.
+
+**Default topology.** From its first persona on, every project carries a default topology (source `default`, created by
+`system`, event `topology/default`): a report line per specialist to management, a working group of the specialists,
+all hands with the human — the same hub-and-spoke set the start brief suggests. `Collaboration.ensureTopology` creates
+and grows it (a new persona gets its lines on the next step, meeting or console view; an unchanged team keeps its
+version) and it is replaced, never edited, by the first decided version. It exists so that a Leitprojekt (which skips
+project-start) and a project still being planned in a meeting can already message and show up in the communication
+graph. It is not a decision: `approved()` ignores it, project runs still wait for project-start, and the first decided
+version is the one that reads as `topology/initialized`.
 
 ## 2. Messaging
 

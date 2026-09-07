@@ -476,9 +476,11 @@ describe('company processes: project start, messaging, topology change, reflecti
     const start = core.store.runs.list({ process_id: 'project-start', project_id: 'collab-p' })[0]!
     expect(engine.run(start.id).state).toBe('completed')
     const t1 = collab.topology('collab-p')!
-    expect(t1.version).toBe(1)
     expect(t1.source).toBe('project_start')
     expect(t1.run_id).toBe(start.id)
+    // while project-start ran, the staffed team already had a default topology; the approved one replaced it
+    expect(collab.versions('collab-p').map(v => v.source)).toEqual(expect.arrayContaining(['default', 'project_start']))
+    expect(collab.approved('collab-p')?.id).toBe(t1.id)
     expect(events).toEqual(expect.arrayContaining(['project/start-scheduled', 'project/staffed', 'topology/proposed', 'jury/vote', 'decision/approved', 'process/effect-applied', 'topology/initialized', 'process/released']))
     const decision = core.store.decisions.list({ run_id: start.id }).find(d => d.stage_id === 'plan')!
     expect(decision.decided_by).toBe('chairman:company:default')
@@ -521,7 +523,7 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(change.process_id).toBe('topology-change')
     await until(() => engine.run(change.id).state === 'completed', 'topology change')
     const t2 = collab.topology('collab-p')!
-    expect(t2.version).toBe(2)
+    expect(t2.version).toBe(t1.version + 1)
     expect(t2.source).toBe('topology_change')
     expect(collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' }).channel_id).toBe('biz-eng')
     expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/changed']))
@@ -1102,5 +1104,40 @@ describe('web search provider (OpenRouter Sonar)', () => {
     expect(r.sources[1]!.publishedAt).toBe('2026-08-01')
     expect(new SonarSearchProvider({ id: 'openrouter-sonar', apiKey: '', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024 }).available()).toBe(false)
     expect(new SonarSearchProvider({ id: 'openrouter-sonar', apiKey: 'k', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024 }).available()).toBe(true)
+  })
+})
+
+describe('default topology', () => {
+  it('a staffed project without project-start gets a default topology that grows with the team, does not release waiting runs, and is replaced by the approved one', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({ speakers: [] }) })
+    const { engine, core } = services
+    const collab = core.collaboration
+    expect(collab.ensureTopology('fresh-p')).toBeUndefined()
+    core.specialists.resolveActor('management', 'fresh-p')
+    core.specialists.resolveActor('scientific', 'fresh-p')
+    const d1 = collab.ensureTopology('fresh-p')!
+    expect(d1.source).toBe('default')
+    expect(d1.channels.map(c => c.kind).sort()).toEqual(['broadcast', 'report'])
+    expect(collab.approved('fresh-p')).toBeUndefined()
+    // messages travel along it
+    const msg = collab.send({ project_id: 'fresh-p', from: 'scientific:fresh-p:default', to: 'management:fresh-p:default', kind: 'finding', text: 'p95 is fine' })
+    expect(msg.channel_id).toBe('report-scientific-fresh-p-default')
+    // a new persona gets its lines on the next call; unchanged teams keep their version
+    expect(collab.ensureTopology('fresh-p')!.id).toBe(d1.id)
+    core.specialists.resolveActor('engineering', 'fresh-p')
+    const d2 = collab.ensureTopology('fresh-p')!
+    expect(d2.version).toBe(2)
+    expect(d2.channels.some(c => c.id === 'working-group')).toBe(true)
+    expect(core.store.audit.list({ type: 'topology/default' }).length).toBe(2)
+    expect(core.store.audit.list({ type: 'topology/initialized' }).length).toBe(0)
+    // a project process still waits for project-start: the default does not count as decided
+    const created = engine.createRun({ process_id: 'research-to-product', project_id: 'fresh-p', run_context: { topic: 'x' } })
+    expect(created.state).toBe('waiting_project_start')
+    // the human deciding a topology counts, releases the run, and reads as the initialisation
+    const h = collab.set('fresh-p', d2.channels, 'human', 'as suggested')
+    expect(h.source).toBe('human')
+    expect(collab.approved('fresh-p')?.id).toBe(h.id)
+    expect(core.store.audit.list({ type: 'topology/initialized' }).length).toBe(1)
+    expect(engine.run(created.id).state).toBe('running')
   })
 })

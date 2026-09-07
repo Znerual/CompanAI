@@ -48,6 +48,7 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
         {Object.keys(KIND_COLOR).map(k => <label key={k} className="small kindtoggle" style={{ color: KIND_COLOR[k] }}><input type="checkbox" checked={kinds[k] !== false} onChange={e => setKinds({ ...kinds, [k]: e.target.checked })} style={{ width: 'auto', marginRight: 3 }} />{k}</label>)}
       </div>
     </div>
+    {topologies.data && !topos.length ? <p className="small muted">No message topology yet{project ? ` for ${project}` : ''}: a project gets its channels with its first persona (default) or when project-start decides them.</p> : null}
     <p className="small muted" style={{ margin: '0 0 6px' }}>{list.length} message{list.length === 1 ? '' : 's'}{project ? '' : ' across all projects'} · grey = topology (solid pair, dashed report line, boxes = groups/broadcasts) · thin arrows = messages, colour = kind · click an arrow to read it</p>
     <div className="commbody">
       <CommGraph actors={actors} topos={topos} messages={list} name={name} projectOf={projectOf} selected={selected} onSelect={setSelected} />

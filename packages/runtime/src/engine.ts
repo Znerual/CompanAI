@@ -143,7 +143,7 @@ export class ProcessEngine {
       setTimeout(() => { if (hasArtefacts && done) void this.autoAdvance(r.id); else this.autoExecute(r.id) }, 0)
       n++
     }
-    for (const r of this.store.runs.list({ state: 'waiting_project_start' })) if (r.project_id && this.core.collaboration.topology(r.project_id)) this.releaseWaitingRuns(r.project_id, 'topology present at restart')
+    for (const r of this.store.runs.list({ state: 'waiting_project_start' })) if (r.project_id && this.core.collaboration.approved(r.project_id)) this.releaseWaitingRuns(r.project_id, 'topology present at restart')
     return n
   }
 
@@ -300,10 +300,11 @@ export class ProcessEngine {
     }
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
-    // Project processes wait until the project has a message topology, which the `project-start` company process produces.
+    // Project processes wait until the project has a decided message topology, which the `project-start` company process
+    // produces (the default topology every staffed project carries does not count).
     // A Leitprojekt has no team to staff and no plan to gate: its runs start at once.
     const leit = projectId ? this.store.projects.get(projectId)?.kind === 'leit' : false
-    if (proc.kind === 'project' && projectId && !leit && !this.core.collaboration.topology(projectId)) {
+    if (proc.kind === 'project' && projectId && !leit && !this.core.collaboration.approved(projectId)) {
       const startable = Boolean(this.companyProcess('project_start'))
       if (startable) {
         const waiting = this.save({ ...run, state: 'waiting_project_start' })
@@ -490,6 +491,7 @@ export class ProcessEngine {
     const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
     const fileTools = run.project_id ? ['read', 'write', 'edit', 'bash', 'glob', 'grep'] : []
     const guard = run.project_id ? this.core.workspace.guardFor({ project_id: run.project_id, actor: actor.actor, cwd: cwd!, run_id: run.id, step_run_id: stepRun.id }) : undefined
+    if (run.project_id) this.core.collaboration.ensureTopology(run.project_id)
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
     const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation)
     const route = this.core.specialists.routeFor(actor, this.core.route())

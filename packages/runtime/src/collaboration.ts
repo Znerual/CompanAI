@@ -38,6 +38,30 @@ export class Collaboration {
   }
   versions(projectId: string): Topology[] { return this.store.topologies.list({ project_id: projectId }, { orderBy: 'version ASC' }) }
 
+  /** The topology someone decided on (project-start gate, change gate, the human) — a default one does not count. */
+  approved(projectId: string): Topology | undefined {
+    const t = this.topology(projectId)
+    return t && t.source !== 'default' ? t : undefined
+  }
+
+  /**
+   * Every project with personas has a topology: until project-start (or a change gate) decides one, the default applies —
+   * report lines to management, a working group of the specialists, all hands with the human. It grows with the team
+   * (a new persona gets its lines on the next call) and is replaced, not edited, by the first approved version. Without
+   * it a Leitprojekt (no project-start) or a project still in planning had no channels: no message could be sent and the
+   * communication graph stayed empty.
+   */
+  ensureTopology(projectId: string): Topology | undefined {
+    const current = this.topology(projectId)
+    if (current && current.source !== 'default') return current
+    const members = this.core.specialists.listInstances({ project_id: projectId }).map(i => i.id)
+    if (!members.length) return current
+    const hub = members.find(m => this.core.specialists.hasCapability(m, 'topology_core'))
+    const channels = fallbackTopology(members, hub)
+    if (current && sameChannels(current.channels, channels)) return current
+    return this.apply(projectId, channels, 'system', current ? 'Default topology grown with the team.' : 'Default topology until project-start or a topology change decides one: report lines to management, working group, all hands.', 'default')
+  }
+
   /** Persona instances the process needs on this project (stage owners and step roles), created on demand. */
   processMembers(proc: Process, projectId: string): string[] {
     const roles = new Set<string>(this.core.specialists.rolesWith('topology_core'))
@@ -63,8 +87,10 @@ export class Collaboration {
       if (prev) this.store.topologies.put({ ...prev, active: false })
       return this.store.topologies.put({ id: newId('top'), project_id: projectId, version, channels: parsed, rationale, created_by: createdBy, source, active: true, created_at: Date.now(), ...(runId ? { run_id: runId } : {}) })
     })
-    this.core.record(version === 1 ? 'topology/initialized' : 'topology/changed', createdBy, { project_id: projectId, topology_id: t.id, version, source, rationale, run_id: runId ?? null, channels: parsed.map(c => ({ id: c.id, name: c.name, kind: c.kind, members: c.members })), previous_version: prev?.version ?? null }, { kind: 'project', id: projectId })
-    if (version === 1) this.engine.releaseWaitingRuns(projectId, `topology v1 active (${source})`)
+    // `initialized` marks the first decided topology; a default one is bookkeeping and is neither initialised nor changed.
+    const event = source === 'default' ? 'topology/default' : prev && prev.source !== 'default' ? 'topology/changed' : 'topology/initialized'
+    this.core.record(event, createdBy, { project_id: projectId, topology_id: t.id, version, source, rationale, run_id: runId ?? null, channels: parsed.map(c => ({ id: c.id, name: c.name, kind: c.kind, members: c.members })), previous_version: prev?.version ?? null }, { kind: 'project', id: projectId })
+    if (event === 'topology/initialized') this.engine.releaseWaitingRuns(projectId, `topology v${version} active (${source})`)
     return t
   }
 
@@ -267,4 +293,11 @@ export class Collaboration {
   }
 
   workers(runId: string): Job[] { return this.store.jobs.list({ kind: 'step-worker' }, { orderBy: 'created_at ASC' }).filter(j => j.ref.run_id === runId) }
+}
+
+/** Same channel set (ids, kinds and members), order-insensitive. */
+function sameChannels(a: Channel[], b: Channel[]): boolean {
+  const key = (c: Channel) => `${c.id}|${c.kind}|${[...c.members].sort().join(',')}`
+  const x = a.map(key).sort(), y = b.map(key).sort()
+  return x.length === y.length && x.every((v, i) => v === y[i])
 }

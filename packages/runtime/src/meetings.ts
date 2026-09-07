@@ -234,6 +234,7 @@ export class MeetingEngine {
   }
 
   private async createParticipantAgent(m: Meeting, part: MeetingParticipant): Promise<PersonaAgent> {
+    if (m.project_id) this.core.collaboration.ensureTopology(m.project_id)
     const deck = m.deck_artefact_id ? this.store.artefacts.get(m.deck_artefact_id)?.content ?? '' : ''
     const context = this.linkedContext(m)
     const n = m.settings.reply_sentences
