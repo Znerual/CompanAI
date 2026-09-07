@@ -13,6 +13,7 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
 import { artefactTitleKey, compareSemver, gateHeadline, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
 import { zstdDecompressSync } from 'node:zlib'
+import { execFileSync } from 'node:child_process'
 import { Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { ProcessError, normalizeQuestions, type ProcessEngine } from './engine.ts'
@@ -485,7 +486,7 @@ export function sessionTranscript(core: Companai, sessionId: string, maxChars: n
   let file: string | undefined
   for (const dir of candidates) { if (!existsSync(dir)) continue; for (const ws of readdirSync(dir)) { const f = join(dir, ws, sessionId, 'session.jsonl.zstd'); if (existsSync(f)) { file = f; break } } if (file) break }
   if (!file) throw new ProcessError(`session ${sessionId} not found on this host`, 'NOT_FOUND')
-  const text = zstdDecompressSync(readFileSync(file)).toString('utf8')
+  const text = decompressSessionLog(file)
   const cut = (t: unknown, n = maxChars) => { const x = typeof t === 'string' ? t : JSON.stringify(t); return x.length > n ? `${x.slice(0, n)}… [${x.length - n} more chars]` : x }
   const turns: { at: number; role: string; text: string; name?: string; is_error?: boolean }[] = []
   let system = ''; let model = ''
@@ -509,4 +510,10 @@ export function sessionTranscript(core: Companai, sessionId: string, maxChars: n
 /** A proposal for the console: the shared one-line headline and each vote's decisive clause, computed once here. */
 function viewProposal(p: Proposal) {
   return { ...p, headline: gateHeadline(p), ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
+}
+
+/** The harness appends one zstd frame per write; Node's zstdDecompressSync stops after the first frame, so the zstd binary is preferred. */
+function decompressSessionLog(file: string): string {
+  try { return execFileSync('zstd', ['-dc', file], { maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8') } catch { /* no zstd binary: fall back to node (first frame only) */ }
+  return zstdDecompressSync(readFileSync(file)).toString('utf8')
 }
