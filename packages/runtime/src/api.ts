@@ -471,9 +471,7 @@ export function stageTimeline(core: Companai, engine: ProcessEngine, runId: stri
   return { run_id: runId, stage_id: stageId, state: run.state, current: run.current_stage_id === stageId, events, artefact_versions, feedback, attempts: stageRuns.length }
 }
 function voteFindingSafe(v: { vote: string; rationale: string; finding?: string | undefined }): string {
-  if (v.vote === 'abstain' && v.rationale.startsWith('agent failed:')) return `crashed: ${v.rationale.replace(/^agent failed:\s*/, '').slice(0, 100)}`
-  const raw = (v.finding?.trim() || (/^(.{20,}?[.!?])(?:\s|$)/.exec(v.rationale.replace(/\s+/g, ' ').trim())?.[1] ?? v.rationale)).replace(/\s+/g, ' ')
-  return raw.length > 140 ? `${raw.slice(0, 139)}…` : raw
+  return voteFinding(v as never)
 }
 
 /**

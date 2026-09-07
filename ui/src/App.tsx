@@ -13,6 +13,20 @@ function parseHash(): Route {
   const [p, q] = raw.split('?')
   return { path: (p ?? '').split('/').filter(Boolean), query: Object.fromEntries(new URLSearchParams(q ?? '').entries()) }
 }
+/** Where Back leads when the tab has no history: the list the page belongs to. */
+function parentRoute(r: Route): string {
+  const [top, id] = r.path
+  switch (top) {
+    case 'run': case 'proposal': case 'artefact': return ''
+    case 'project': return 'projects'
+    case 'meeting': return 'meetings'
+    case 'persona': case 'role': return 'people'
+    case 'process': return 'processes'
+    case 'guideline': return 'guidelines'
+    case 'template': return 'templates'
+    default: return id ? top ?? '' : ''
+  }
+}
 export function go(path: string, query: Record<string, string | undefined> = {}): void {
   const qs = Object.entries(query).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&')
   location.hash = `#/${path}${qs ? `?${qs}` : ''}`
@@ -36,7 +50,11 @@ export function App() {
   const [state, setState] = useState<Record<string, unknown> | null>(null)
   const [tick, setTick] = useState(0)
   const handlers = useRef(new Set<(e: CompanaiEvent) => void>())
-  useEffect(() => { const f = () => setRoute(parseHash()); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
+  // Back: the browser history when this tab has one, else the parent view of the current page (a page opened in a new tab or
+  // reached by reload has no in-app history; history.back() would then do nothing or leave the console).
+  const depth = useRef(0)
+  useEffect(() => { const f = () => { depth.current++; setRoute(parseHash()) }; window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
+  const back = () => { if (depth.current > 0) { depth.current = Math.max(0, depth.current - 2); history.back() } else go(parentRoute(route)) }
   // Durable events coalesce into one refetch per 400 ms window: a burst of agent messages must not become a burst of
   // requests from every mounted view. Reconnecting also refetches once, since the replay may have carried changes.
   useEffect(() => {
@@ -71,7 +89,7 @@ export function App() {
         </div>
       </header>
       {full.current ? <div className="focus"><div className="ops focusops">
-        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={() => history.back()} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
+        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={back} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
         <Ops route={route} tick={tick} onEvent={onEvent} />
       </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
         {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show inbox and projects"><span>Inbox · Projects</span></div>
@@ -79,7 +97,7 @@ export function App() {
             {layout.inboxCollapsed ? <div className="hstrip" onClick={layout.expandInbox}>Inbox</div> : <Inbox tick={tick} full={layout.opsCollapsed} />}
             {!layout.inboxCollapsed && !layout.opsCollapsed ? <div className="hsplit" onMouseDown={layout.startInboxDrag} role="separator" aria-orientation="horizontal" aria-label="Resize inbox" /> : null}
             {layout.opsCollapsed ? <div className="hstrip" onClick={layout.expandOps}>Projects and work</div> : <div className="ops">
-              <button className="backbtn" onClick={() => history.back()} title="Back" style={{ marginBottom: 6 }}>‹ Back</button>
+              <button className="backbtn" onClick={back} title="Back" style={{ marginBottom: 6 }}>‹ Back</button>
               <Ops route={route} tick={tick} onEvent={onEvent} />
             </div>}
           </section>}

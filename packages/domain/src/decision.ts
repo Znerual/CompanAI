@@ -220,10 +220,17 @@ export function renderAbstract(proc: Process, stage: Stage, reason: string, arte
 // -- one-line grammar shared by the gate page, the inbox and the run view ----------------------------------------------
 export function voteCrashed(v: Pick<JuryVote, 'vote' | 'rationale'>): boolean { return v.vote === 'abstain' && v.rationale.startsWith('agent failed:') }
 /** The juror's decisive clause: the structured `finding`, else the first sentence of the rationale. */
-export function voteFinding(v: Pick<JuryVote, 'vote' | 'rationale' | 'finding'>, max = 140): string {
-  if (voteCrashed(v)) return `crashed: ${v.rationale.replace(/^agent failed:\s*/, '').replace(/\s+/g, ' ').slice(0, 100)}`
-  const raw = (v.finding?.trim() || firstSentence(v.rationale)).replace(/\s+/g, ' ')
-  return raw.length > max ? `${raw.slice(0, max - 1)}…` : raw
+export function voteFinding(v: Pick<JuryVote, 'vote' | 'rationale' | 'finding'>): string {
+  if (voteCrashed(v)) return `crashed: ${crashReason(v.rationale)}`
+  return (v.finding?.trim() || firstSentence(v.rationale)).replace(/\s+/g, ' ')
+}
+/** The provider's error without the wrapper noise ("agent failed: TIMEOUT: pi-ai stream idle timeout after 45000ms" → "idle timeout after 45 s"). */
+export function crashReason(rationale: string): string {
+  const raw = rationale.replace(/^agent failed:\s*/, '').replace(/\s+/g, ' ').trim()
+  const m = /idle timeout after (\d+)ms/i.exec(raw); if (m) return `idle timeout after ${Math.round(Number(m[1]) / 1000)} s`
+  const t = /companai timeout after (\d+)ms/i.exec(raw); if (t) return `no answer within ${Math.round(Number(t[1]) / 1000)} s`
+  const j = /"message":"([^"]+)"/.exec(raw); if (j) return j[1]!
+  return raw.replace(/^(SERVER|TIMEOUT|PI_AI_ERROR):\s*/i, '')
 }
 export function firstSentence(text: string): string {
   const t = String(text).replace(/\s+/g, ' ').trim()
@@ -243,8 +250,8 @@ export function gateHeadline(p: { status: string; gate_type: string; jury?: { vo
   if (!votes.length) return `Awaiting the jury (${p.gate_type.replace('_', ' ')} gate).`
   const crashed = votes.filter(voteCrashed)
   const real = votes.filter(v => !voteCrashed(v))
-  const part = (v: JuryVote) => `${v.role} ${VOTE_WORD[v.vote]}${v.vote === 'approve' ? '' : ` — ${voteFinding(v, 110)}`}`
-  const crashPart = crashed.length ? `${crashed.map(v => `${v.role} crashed (${v.rationale.replace(/^agent failed:\s*/, '').replace(/\s+/g, ' ').slice(0, 60)})`).join('; ')}` : ''
+  const part = (v: JuryVote) => `${v.role} ${VOTE_WORD[v.vote]}${v.vote === 'approve' ? '' : ` — ${voteFinding(v)}`}`
+  const crashPart = crashed.length ? `${crashed.map(v => `${v.role} crashed (${crashReason(v.rationale)})`).join('; ')}` : ''
   if (!real.length) return `Jury crashed: ${crashPart}. Retried automatically${typeof p.payload.jury_failures === 'number' ? ` (${p.payload.jury_failures} of 3)` : ''}.`
   const lead = real.some(v => v.vote === 'reject') ? 'Jury rejects' : real.some(v => v.vote === 'block') ? 'Jury blocked' : real.every(v => v.vote === 'approve') ? 'Jury approved, nobody may decide' : 'Jury indecisive'
   return `${lead}: ${[...real.map(part), crashPart].filter(Boolean).join('; ')}.`
