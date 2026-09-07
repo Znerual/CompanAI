@@ -22,7 +22,9 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
   const gate = p.payload.gate as Any
   const pending = p.status === 'pending'
   const reqs = (p.payload.requirements as Any[]) ?? []
-  const artefacts = (p.payload.artefacts as Any[]) ?? []
+  // Reworked stages republish; the brief shows the latest of each title with a version count, the pack below has them all.
+  const allArtefacts = (p.payload.artefacts as Any[]) ?? []
+  const artefacts: Any[] = [...new Map<string, Any>(allArtefacts.map(a => [String(a.title).toLowerCase(), a])).values()].map(a => ({ ...a, versions: allArtefacts.filter(x => String(x.title).toLowerCase() === String(a.title).toLowerCase()).length }))
   const votes: Any[] = p.jury?.votes ?? []
   const crashed = (v: Any) => v.vote === 'abstain' && String(v.rationale).startsWith('agent failed:')
   const unmet = reqs.filter(r => !r.satisfied)
@@ -50,7 +52,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
         <div>
           <h4>Being decided</h4>
           <div>{p.payload.stage_display} <span className="muted">· stage <code>{p.stage_id}</code> of {p.process_id}{p.payload.project_id ? <> in <a href={`#/project/${p.payload.project_id}`}>{p.payload.project_id}</a></> : null}</span></div>
-          {artefacts.length ? <ul className="brief-list">{artefacts.map(a => <li key={a.id}><a href={`#/artefact/${a.id}`} target="_blank" rel="noreferrer" title="Opens in a new tab">{a.title}</a> <span className="faint">{a.kind} · {a.created_by?.split(':')[0]}</span></li>)}</ul> : <div className="muted small">No artefact in this stage.</div>}
+          {artefacts.length ? <ul className="brief-list">{artefacts.map(a => <li key={a.id}><a href={`#/artefact/${a.id}`} target="_blank" rel="noreferrer" title="Opens in a new tab">{a.title}</a> <span className="faint">{a.kind} · {a.created_by?.split(':')[0]}{a.versions > 1 ? ` · ${a.versions} versions, latest shown` : ''}</span></li>)}</ul> : <div className="muted small">No artefact in this stage.</div>}
           {unmet.length ? <div className="small" style={{ marginTop: 4 }}>{unmet.map(r => <div key={r.id}><State v={r.blocking ? 'failed' : 'pending'} /> {r.description}</div>)}</div> : null}
           {keyQuestions.length ? <><h4 style={{ marginTop: 10 }}>Questions this gate answers</h4><ol className="brief-list">{keyQuestions.map((k, i) => <li key={i}>{k}</li>)}</ol></> : null}
         </div>
@@ -80,7 +82,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
         <div className="row" style={{ marginTop: 6 }}><button disabled={!q || asking} onClick={() => void ask()}>Ask</button><button disabled={!q || asking} onClick={() => void ask('deep_think')} title="Also start a background worker that compiles a memo artefact">Ask and compile memo</button></div>
         {answers.map((a, i) => <div key={i} className="small" style={{ marginTop: 8 }}><div className="muted">To {a.to}: {a.q}</div><div>{a.a}</div>{a.job ? <div className="faint">Memo worker {a.job} started; the artefact appears on the run.</div> : null}</div>)}
       </div></details>
-      <details className="disclosure"><summary>Artefact pack ({artefacts.length})</summary><div><Markdown text={p.payload.artefact_pack} /></div></details>
+      <details className="disclosure"><summary>Artefact pack ({allArtefacts.length})</summary><div><Markdown text={p.payload.artefact_pack} /></div></details>
       <details className="disclosure"><summary>Management card (what this stage is for, checklist)</summary><div><Markdown text={p.payload.management_card} /></div></details>
       <details className="disclosure"><summary>Step summaries and the tools each step called</summary><div><table><tbody>{(p.payload.step_summaries as Any[]).map((s, i) => <tr key={i}><td style={{ width: 140 }}>{s.step_id}<br /><State v={s.state} /></td><td className="muted" style={{ width: 200 }}>{s.actor}<br />{fmtUsd(s.cost_usd)}</td><td className="wrap">{s.summary}{s.tools_used && Object.keys(s.tools_used).length ? <div className="faint small">tools: {Object.entries(s.tools_used as Record<string, number>).map(([k, n]) => `${k}×${n}`).join(', ')}</div> : null}</td></tr>)}</tbody></table></div></details>
       {reqs.length ? <details className="disclosure"><summary>Requirements ({reqs.filter(r => r.satisfied).length}/{reqs.length} met)</summary><div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 4 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'failed' : 'pending'} /> {r.id}: {r.description}<div className="faint">{r.evidence}</div></div>)}</div></details> : null}
