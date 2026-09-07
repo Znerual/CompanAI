@@ -219,12 +219,17 @@ export class Catalogue {
 
   /** The human-readable index: grouped by kind, annotated entries first, written to `Library/INDEX.md` of the Leitprojekt. */
   renderIndex(projectId: string): string {
-    const entries = this.store.catalogue.list({ project_id: projectId }, 100_000)
+    // Entries from sensitive folders (contracts, invoices, staff, licences, recovery, career) stay in the catalogue but are
+    // not listed in the human-readable index; the index says how many were left out.
+    const all = this.store.catalogue.list({ project_id: projectId }, 100_000)
+    const sensitive = (e: CatalogueEntry) => DEFAULT_NO_EXCERPT.some(n => e.path.toLowerCase().includes(n))
+    const entries = all.filter(e => !sensitive(e))
+    const leftOut = all.length - entries.length
     const stats = this.store.catalogue.stats()
     const groups: Record<CatalogueKind, CatalogueEntry[]> = { repo: [], publication: [], dataset: [], document: [], note: [], other: [] }
     for (const e of entries) groups[e.kind].push(e)
     const label: Record<CatalogueKind, string> = { repo: 'Code repositories', publication: 'Publications', dataset: 'Datasets and result folders', document: 'Documents', note: 'Notes', other: 'Other' }
-    const lines = [`# Library index`, '', `${entries.length} entries, ${entries.filter(e => e.annotated_at).length} annotated. Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} from the catalogue of Leitprojekt \`${projectId}\`; the searchable version is the catalogue itself (console: Library).`, '']
+    const lines = [`# Library index`, '', `${entries.length} entries, ${entries.filter(e => e.annotated_at).length} annotated. Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} from the catalogue of Leitprojekt \`${projectId}\`; the searchable version is the catalogue itself (console: Library).${leftOut ? ` ${leftOut} entries from sensitive folders (contracts, invoices, staff, licences, recovery, career) are catalogued by name only and not listed here.` : ''}`, '']
     for (const kind of Object.keys(groups) as CatalogueKind[]) {
       const list = groups[kind]
       if (!list.length) continue

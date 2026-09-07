@@ -131,7 +131,11 @@ describe('process engine end-to-end (scripted agents)', () => {
       expect(engine.run(run.id).state).toBe('waiting_gate')
       if (stageId === 'exploitation') {
         const jury = await decisions.runJury(proposal!.id)
-        expect(jury.votes.length).toBe(5)
+        // the gate's own roster plus the secretary as form reviewer (no config-wide default jury)
+        const gate = proposal!.payload.gate as { reviewers: string[]; jury: string[] }
+        const own = new Set([...gate.reviewers, ...gate.jury, 'secretary'])
+        expect(jury.votes.length).toBeGreaterThanOrEqual(2)
+        for (const v of jury.votes) expect(own.has(v.role) || own.size === 1).toBe(true)
         expect(jury.votes.some(v => v.role === 'secretary')).toBe(true)
         expect(jury.synthesis.recommendation).toBe('approve')
         const ask = await decisions.ask(proposal!.id, 'Is the threshold falsifiable?', 'scientific')
@@ -937,9 +941,9 @@ describe('restart recovery', () => {
 describe('jury retry', () => {
   it('re-fires a jury whose jurors crashed, with backoff, then decides; gives up after the retries', async () => {
     let crash = true
-    const jurySpecs: { allowTools?: string[]; cwd?: string }[] = []
+    const jurySpecs: { allowTools?: string[]; cwd?: string; role: string }[] = []
     const script: Script = async (call, tools) => {
-      if (call.spec.label.startsWith('jury/')) jurySpecs.push({ ...(call.spec.allowTools ? { allowTools: call.spec.allowTools } : {}), ...(call.spec.cwd ? { cwd: call.spec.cwd } : {}) })
+      if (call.spec.label.startsWith('jury/')) jurySpecs.push({ role: call.spec.label.split('/').pop()!.split(':')[0]!, ...(call.spec.allowTools ? { allowTools: call.spec.allowTools } : {}), ...(call.spec.cwd ? { cwd: call.spec.cwd } : {}) })
       if (call.spec.label.startsWith('jury/') && crash) return { error: 'SERVER: Engine protocol predict stream returned an error', text: '' }
       if (call.spec.label.includes('/survey/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'table', title: 'Survey report', content: '| a |\n|---|' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
       if (call.spec.label.includes('/annotate/') || call.spec.label.includes('/index/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'x', content: '# x' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
@@ -969,6 +973,8 @@ describe('jury retry', () => {
     // jurors can read the project folder to verify claims (read-only harness tools, cwd = project root), never write
     expect(jurySpecs.length).toBeGreaterThan(0)
     for (const j of jurySpecs) { expect(j.allowTools).toEqual(['read', 'glob', 'grep']); expect(j.cwd).toBe(core.workspace.rootFor('lib3')) }
+    // a management gate is judged by its own jury (management + the secretary as form reviewer), never by the config-wide default jury
+    expect(new Set(jurySpecs.map(j => j.role))).toEqual(new Set(['management', 'secretary']))
     // a jury that never recovers is left to the human after MAX_JURY_RETRIES
     crash = true
     const run2 = engine.createRun({ process_id: 'knowledge-index', project_id: 'lib3', run_context: { topic: 'gives up' } })

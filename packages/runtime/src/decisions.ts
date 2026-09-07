@@ -179,7 +179,9 @@ export class DecisionChain {
     const run = this.engine.run(p.run_id)
     const gate = p.payload.gate as Stage['gate']
     const proc = this.store.processes.get(run.process_id, run.process_version)
-    const base = actors?.length ? actors : gate.jury.length ? gate.jury : this.core.config.defaultJury
+    // Without explicit actors the jury is the gate's own: its reviewers, its jury list, or the gate type's jury. The config-wide
+    // default jury is only for gates that name nobody.
+    const base = actors?.length ? actors : gate.reviewers.length ? gate.reviewers : gate.jury.length ? gate.jury : (this.core.gateTypes[gate.type]?.jury?.length ? this.core.gateTypes[gate.type]!.jury : this.core.config.defaultJury)
     // Form reviewers (capability `form_review`, the secretary) check every project-process gate for template and guideline consistency.
     const formRoles = this.core.specialists.rolesWith('form_review')
     const roster = this.core.config.secretaryReviews && proc?.kind === 'project' ? [...base, ...formRoles.filter(fr => !base.some(r => r === fr || r.startsWith(`${fr}:`)))] : base

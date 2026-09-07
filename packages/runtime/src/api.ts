@@ -66,7 +66,8 @@ export class CompanaiApi {
     o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))
     o('proposals.list', p => core.store.proposals.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? core.config.roles.humanDecidesAs, opt(p.reason) ?? '', p.amended_payload as Params | undefined))
-    o('proposals.jury', p => decisions.runJury(s(p.id, 'id'), Array.isArray(p.actors) ? (p.actors as string[]) : undefined, opt(p.actor) ?? 'human'))
+    // Without actors: the gate's own jury votes and the verdict is applied (same path as the automatic jury). With actors: an ad hoc poll that only records votes.
+    o('proposals.jury', async p => { const id = s(p.id, 'id'); if (Array.isArray(p.actors) && p.actors.length) return decisions.runJury(id, p.actors as string[], opt(p.actor) ?? 'human'); await decisions.juryDecide(id); return viewProposal(core, decisions.proposal(id)) })
     o('proposals.ask', p => decisions.ask(s(p.id, 'id'), s(p.question, 'question'), opt(p.to) ?? core.config.roles.defaultAddressee, { from: opt(p.from) ?? 'human', ...(opt(p.spawn_worker) ? { spawnWorker: opt(p.spawn_worker) as never } : {}) }))
     o('proposals.withdraw', p => decisions.withdraw(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('proposals.tick', () => decisions.tick())
