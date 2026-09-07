@@ -46,13 +46,8 @@ are, what they are good for. Two halves (`packages/runtime/src/catalogue.ts`):
    first page via pdftotext). md/tex/docx/pptx/… are *documents*; files under `Notizen` or named
    like daily notes are *notes*. Each entry has a change hash (commit for repos, size+mtime otherwise); an unchanged
    hash keeps the annotation, a changed one drops it. Entries under a scanned root that vanished from disk are removed.
-   Sensitive entries — path contains a fragment from the built-in list (contracts, invoices, staff, licences, recovery,
-   career/CV/applications/certificates, salary, passwords, private, taxes, insurance, bank/account, health, id documents;
-   German and English) — are catalogued by name and folder only: no excerpt is extracted, `companai_catalogue_search`
-   shows title and path without summary, the index leaves them out (and says how many). The rule is applied to the
-   path at read time (`sensitivePath`), so extending the list covers entries scanned earlier. Code repositories are
-   exempt: a repo is judged by its README, not by the folder it sits in (`~/Code/Privat` is code, not private life).
-   The console shows the owner everything and marks such entries *sensitive*. Anything outside the charter roots is refused.
+   Everything runs on local models, so there is no sensitivity filter: every entry carries its excerpt and summary.
+   Anything outside the charter roots is refused.
 2. **Librarian** (`specialists_configs/librarian.md`, process `processes/leit/knowledge-index.yaml`): lists what lacks a
    summary (`companai_catalogue_list`), annotates in batches (`companai_catalogue_annotate`: summary, tags, related
    projects, real title), writes `Library/INDEX.md` into the Leitprojekt folder (`companai_catalogue_write_index`) and

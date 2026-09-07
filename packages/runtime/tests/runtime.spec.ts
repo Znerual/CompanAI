@@ -773,7 +773,7 @@ describe('model tiers and staffing', () => {
 
 describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue', () => {
   it('creates a Leitprojekt with charter, books unassignable spend to it, runs knowledge-index without project-start and fills the catalogue', async () => {
-    // A small world on disk: a git repo with a README, publications as .tex/.md, a data folder, a sensitive folder.
+    // A small world on disk: a git repo with a README, publications as .tex/.md, a data folder, a contracts folder (catalogued like anything else).
     const world = mkdtempSync(join(tmpdir(), 'companai-world-'))
     const repo = join(world, 'Code', 'FlowDiffusion')
     mkdirSync(join(repo, 'src'), { recursive: true })
@@ -854,7 +854,7 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(run.state).not.toBe('waiting_project_start')
     expect(core.store.runs.list({ project_id: 'library' }).some(r => r.process_id === 'project-start')).toBe(false)
     await until(() => engine.run(run.id).state === 'completed', 'knowledge-index run', 40000)
-    // the catalogue holds the world: repo, tex publication as document, note, dataset, the sensitive file without excerpt
+    // the catalogue holds the world: repo, tex publication as document, note, dataset, the contract with its excerpt
     const entries = core.store.catalogue.list({ project_id: 'library' }, 100)
     const byPath = (p: string) => entries.find(e => e.path === p)
     expect(byPath(repo)?.kind).toBe('repo')
@@ -862,7 +862,7 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(byPath(repo)?.excerpt).toContain('Optical flow')
     expect(byPath(join(world, 'Documents', 'publications', 'SENSORS 2024', 'paper.tex'))?.title).toBe('Sleep staging from wrist actigraphy')
     expect(byPath(join(world, 'Data', 'flights'))?.kind).toBe('dataset')
-    expect(byPath(join(world, 'Documents', 'Verträge', 'contract.md'))?.excerpt).toBe('')
+    expect(byPath(join(world, 'Documents', 'Verträge', 'contract.md'))?.excerpt).toContain('salary')
     expect(entries.every(e => e.annotated_at)).toBe(true)
     expect(annotated.length).toBe(entries.length)
     // the engine continued the annotate steps (own step runs, audited) until the catalogue check passed
@@ -880,27 +880,13 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     // every run step got the catalogue search tool; the run's spend is booked to the Leitprojekt
     expect(core.projectSpend('library')).toBeGreaterThan(0)
     expect(core.store.ledger.list({ run_id: run.id }).every(e => e.project_id === 'library')).toBe(true)
-    // sensitive entries: agents see name and path only, the index leaves them out, repos under a "Privat" code folder are code
-    const { sensitivePath } = await import('../src/catalogue.ts')
-    expect(sensitivePath('/home/x/Documents/Privat/BawagKonto.pdf', 'document')).toBe(true)
-    expect(sensitivePath('/home/x/Documents/Karriere/Scientist/Befoerderung.pdf', 'publication')).toBe(true)
-    expect(sensitivePath('/home/x/Code/Privat/CompanAI', 'repo')).toBe(false)
-    expect(sensitivePath('/home/x/Documents/publications/paper.pdf', 'publication')).toBe(false)
-    core.store.catalogue.upsert({ path: '/tmp/lib/Documents/Privat/Kontoauszug.pdf', kind: 'document', project_id: 'library', root: '/tmp/lib', title: 'Kontoauszug', summary: '', tags: [], related_projects: [], meta: {}, excerpt: '', hash: 'k1', size_bytes: 1, mtime: 1 })
-    core.store.catalogue.annotate(core.store.catalogue.byPath('/tmp/lib/Documents/Privat/Kontoauszug.pdf')!.id, { summary: 'Bank statement with balances.', tags: ['bank'], by: 'librarian:library:default' }, undefined)
-    const searchTool = core.catalogue.searchTool()
-    const hit = String(await searchTool.execute({ query: 'Kontoauszug' } as never, {} as never))
-    expect(hit).toContain('Kontoauszug')
-    expect(hit).toContain('catalogued by name only')
-    expect(hit).not.toContain('Bank statement')
-    expect(core.catalogue.renderIndex('library')).not.toContain('Kontoauszug')
+    // the index tool: whole index, one section, unknown library
     const indexTool = core.catalogue.indexTool()
     const idx = String(await indexTool.execute({} as never, {} as never))
     expect(idx).toContain('# Library index')
     expect(idx).toContain('FlowDiffusion')
     expect(String(await indexTool.execute({ kind: 'repo' } as never, {} as never))).toMatch(/^## Code repositories/)
     expect(String(await indexTool.execute({ project_id: 'nope' } as never, {} as never))).toMatch(/has no catalogue/)
-    core.store.catalogue.remove(core.store.catalogue.byPath('/tmp/lib/Documents/Privat/Kontoauszug.pdf')!.id)
     // a re-scan changes nothing and keeps every annotation
     const again = core.catalogue.scan('library', 'human')
     expect(again.changed).toBe(0)

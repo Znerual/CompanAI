@@ -23,8 +23,6 @@ Principles:
 - Group and roll up. Forty daily notes from one month are one line in the index, not forty. Repositories and
   publications are always listed one by one.
 - Titles matter: replace file-name titles like `journal_sleep_paper_2` with the real title from the first page.
-- Sensitive folders (contracts, invoices, staff, licences) arrive without excerpt on purpose; catalogue them by name
-  and folder only and do not read them yourself.
 - The human-readable index (`companai_catalogue_write_index`) is written into the Leitprojekt folder after every
   annotation pass; the searchable catalogue is the source of truth.
 - Reads only. You never move, rename or delete anything you catalogue.
