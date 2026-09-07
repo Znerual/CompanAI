@@ -48,6 +48,8 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   const meetings = new MeetingEngine(ctx, core, engine)
   core.meetings = meetings
   core.collaboration.engine = engine
+  // A Leitprojekt is staffed, gets its folder, charter and topology through `leit-start` the moment it exists.
+  core.specialists.onProjectCreated = project => { if (project.kind === 'leit') engine.ensureProjectStart(project.id) }
   core.memory.engine = engine
   engine.registerEffect('apply_topology', core.collaboration.applyTopologyEffect)
   engine.registerEffect('promote_memories', core.memory.promoteMemoriesEffect)

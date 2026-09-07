@@ -97,18 +97,24 @@ export class ProcessEngine {
     return proc
   }
 
-  /** One `project-start` run per project; it staffs the team and proposes the topology the chairman gates. */
+  /** The company process that starts a project of this kind: `leit-start` for a Leitprojekt, `project-start` otherwise. */
+  startRoleFor(projectId: string): CompanyRole { return this.store.projects.get(projectId)?.kind === 'leit' ? 'leit_start' : 'project_start' }
+
+  /** One start run per project; it staffs the team, sets up the folder and proposes the topology the chairman gates. */
   ensureProjectStart(projectId: string, forProcess?: Process): ProcessRun {
-    const existing = this.store.runs.list({ process_id: this.companyProcessId('project_start'), project_id: projectId }).find(r => !['completed', 'aborted'].includes(r.state))
+    const role = this.startRoleFor(projectId)
+    const existing = this.store.runs.list({ process_id: this.companyProcessId(role), project_id: projectId }).find(r => !['completed', 'aborted'].includes(r.state))
     if (existing) return existing
     const suggested = this.core.collaboration.suggestedChannels(projectId, forProcess)
+    const project = this.store.projects.get(projectId)
     const brief = [
-      `# Project start for \`${projectId}\``, '',
+      `# Project start for ${role === 'leit_start' ? 'Leitprojekt ' : ''}\`${projectId}\``, '',
+      ...(role === 'leit_start' ? [renderLeitCharter(project), ''] : []),
       forProcess ? `The project begins with process **${forProcess.display_name}** (\`${forProcess.id}\`):\n${forProcess.stages.map(st => `- stage \`${st.id}\` owned by ${st.owner}${st.steps.length ? `; step roles: ${[...new Set(st.steps.map(x => x.agent_role ?? st.owner))].join(', ')}` : ''}`).join('\n')}` : 'No process is known yet.',
       '', `Roles available in the company: ${this.core.specialists.listRoles().map(r => `${r.role} (${r.display_name})`).join(', ')}.`,
       '', '## Suggested starting topology (edit freely)', ...suggested.map(c => `- ${c.id} | ${c.name} | ${c.kind} | ${c.members.join(', ')} | ${c.purpose}`),
     ].join('\n')
-    const run = this.createRun({ process_id: this.companyProcessId('project_start'), initiator: 'system', project_id: projectId, run_context: { topic: brief, project_id: projectId, for_process: forProcess?.id ?? null } })
+    const run = this.createRun({ process_id: this.companyProcessId(role), initiator: 'system', project_id: projectId, run_context: { topic: brief, project_id: projectId, for_process: forProcess?.id ?? null } })
     this.core.record('project/start-scheduled', 'system', { run_id: run.id, project_id: projectId, for_process: forProcess?.id ?? null }, { kind: 'project', id: projectId })
     return run
   }
@@ -300,19 +306,17 @@ export class ProcessEngine {
     }
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
-    // Project processes wait until the project has a decided message topology, which the `project-start` company process
-    // produces (the default topology every staffed project carries does not count).
-    // A Leitprojekt has no team to staff and no plan to gate: its runs start at once.
-    const leit = projectId ? this.store.projects.get(projectId)?.kind === 'leit' : false
-    if (proc.kind === 'project' && projectId && !leit && !this.core.collaboration.approved(projectId)) {
-      const startable = Boolean(this.companyProcess('project_start'))
+    // Project processes wait until the project has a decided message topology, which the start process produces
+    // (`project-start`; `leit-start` for a Leitprojekt). The default topology every staffed project carries does not count.
+    if (proc.kind === 'project' && projectId && !this.core.collaboration.approved(projectId)) {
+      const startable = Boolean(this.companyProcess(this.startRoleFor(projectId)))
       if (startable) {
         const waiting = this.save({ ...run, state: 'waiting_project_start' })
         this.core.record('process/waiting-project-start', 'system', { run_id: run.id, project_id: projectId }, { kind: 'run', id: run.id })
         this.ensureProjectStart(projectId, proc)
         return waiting
       }
-      this.ctx.logger.warn('companai: process project-start is not defined; %s runs without a topology', run.id)
+      this.ctx.logger.warn('companai: the start process for %s is not defined; %s runs without a topology', projectId, run.id)
     }
     if (input.deferred) {
       // Runs the idle scheduler picks up later (reflection): created now, executed when no stage or meeting is live.

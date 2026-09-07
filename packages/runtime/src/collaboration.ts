@@ -105,7 +105,7 @@ export class Collaboration {
     const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
     if (!projectId) throw new ProcessError(`run ${run.id} has no project for the topology`, 'BAD_STATE')
     if (!proposed) throw new ProcessError(`run ${run.id} approved without a proposed topology (call companai_propose_topology in the stage)`, 'BAD_STATE')
-    this.apply(projectId, proposed.channels, proposed.by, `${proposed.rationale} (approved by ${decidedBy})`, this.engine.runHasRole(run, 'project_start') ? 'project_start' : 'topology_change', run.id)
+    this.apply(projectId, proposed.channels, proposed.by, `${proposed.rationale} (approved by ${decidedBy})`, this.engine.runHasRole(run, 'project_start') || this.engine.runHasRole(run, 'leit_start') ? 'project_start' : 'topology_change', run.id)
   }
 
   /** Start the `topology-change` company process (from a step tool, the console, or the human). */

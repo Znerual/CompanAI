@@ -1,0 +1,100 @@
+id: leit-start
+version: 1.0.0
+display_name: Leitprojekt start — team, folder, charter and topology
+kind: company
+company_role: leit_start
+trigger: when a Leitprojekt is created
+tool_sets: [topology]
+auto_execute: true
+reflect: false
+guidelines: [project-folder-structure, version-control, persona-initialization]
+mission: Give a new Leitprojekt its small team, an initialised folder under version control, a written charter and a lean message topology before its first run starts.
+description: >
+  Runs automatically when a Leitprojekt is created (`Specialists.createProject` with kind `leit`). The Leitprojekt's
+  runs wait in `waiting_project_start` until the chairman's gate passes. A Leitprojekt has no deliverable, so there is
+  no financial plan, market analysis or risk register: the charter (mission, standing questions, roots, monthly cap)
+  is the one PM document. Gate 1 (management) checks the folder and git; gate 2 (chairman) checks the charter and
+  decides the topology.
+stages:
+  - id: staff_team
+    display_name: Staff the team
+    owner: management
+    metadata:
+      description: Decide which roles the Leitprojekt needs (the librarian for a library, otherwise what the charter's standing questions ask for), instantiate them and record why.
+      expected_artefacts: [team plan]
+      checklist:
+        - every stage owner and step role of the Leitprojekt's processes has a persona
+        - the team is as small as the standing questions allow
+    steps:
+      - id: team_plan
+        name: Team plan
+        description: >
+          Read the run brief (the Leitprojekt charter and the processes it will run) and the persona-initialization
+          guideline. Use companai_staff_team to instantiate the personas needed — a Leitprojekt team is small; the
+          librarian belongs to any library Leitprojekt. Publish a short team plan (who, why, expected load).
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: none
+  - id: setup_workspace
+    display_name: Set up the folder and version control
+    owner: management
+    metadata:
+      description: Create the Leitprojekt folder per the project-folder-structure guideline (plus Library/ for a library) and initialise git.
+      expected_artefacts: [workspace report]
+      checklist:
+        - all required folders exist
+        - git initialised with a first commit
+        - README explains the layout and the standing questions
+    steps:
+      - id: layout
+        name: Folder layout and git
+        description: >
+          Call companai_init_workspace to create the required layout (idempotent, initialises git), then adapt: write
+          README.md (mission, standing questions, roots, layout), .gitignore, and Library/README.md if this Leitprojekt
+          keeps a library. Commit. Run companai_check_workspace and fix what it reports. Publish a workspace report
+          listing the layout and the commit hash.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      reviewers: [management]
+      decided_by: jury
+      requires:
+        - id: layout
+          kind: workspace
+          description: The folder follows the project-folder-structure guideline (all required paths exist).
+          guideline_id: project-folder-structure
+        - id: git
+          kind: git
+          description: The folder is a git repository with at least one commit.
+    on_approve: commit_workspace
+  - id: plan
+    display_name: Charter and message topology
+    owner: management
+    metadata:
+      description: The charter in PM/ and the message topology proposal.
+      expected_artefacts: [charter, topology proposal]
+      checklist:
+        - PM/project-charter.md states mission, standing questions, roots and the monthly cap
+        - every specialist has a report line to management; one channel includes the human
+    steps:
+      - id: charter
+        name: Charter and topology
+        description: >
+          Write PM/project-charter.md from the Leitprojekt charter in the brief (mission, standing questions, roots,
+          monthly cap, what "done" means for one run of each process) and publish it. Design the channels for the team
+          and submit them with companai_propose_topology; publish the rationale.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: chairman
+      reviewers: [chairman]
+      decided_by: jury
+      sla_seconds: 86400
+      requires:
+        - id: charter
+          kind: file
+          description: The charter exists in PM/.
+          paths: [PM/project-charter.md]
+        - id: git
+          kind: git
+          description: Work is committed.
+    on_approve: apply_topology

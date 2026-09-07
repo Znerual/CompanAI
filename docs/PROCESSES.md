@@ -138,7 +138,7 @@ The console renders the management card exactly as the gate proposal carries it 
 
 ## Company roles
 
-A company process says which company event it answers: `company_role: project_start | topology_change | reflection |
+A company process says which company event it answers: `company_role: project_start | leit_start | topology_change | reflection |
 memory_review | process_change | guideline_change | guideline_retire | human_question | template_change |
 project_template_change`. The engine looks processes up by role (`engine.companyProcess`), never by id, so a renamed or
 re-versioned definition keeps its job; `processes.company_roles` shows the mapping. `trigger:` is the sentence the

@@ -217,7 +217,7 @@ export class Workspace {
         async execute(args) { if (!projectId) return 'this run has no project'; const g = self.commit(projectId, args.message, actor, run.id); return g.initialised ? `committed; ${g.commits} commit(s), head ${g.head ?? '-'}` : 'git is not initialised in the project folder' },
       }),
     ]
-    if (this.core.collaboration.engine.runHasRole(run, 'project_start')) list.push(defineTool({
+    if (this.core.collaboration.engine.runHasRole(run, 'project_start') || this.core.collaboration.engine.runHasRole(run, 'leit_start')) list.push(defineTool({
       name: 'companai_init_workspace',
       description: 'Create the required project folder layout (per the project-folder-structure guideline), personal workspaces for the team, README/.gitignore templates, and initialise git with a first commit. Idempotent; adapt the result afterwards.',
       parameters: {},

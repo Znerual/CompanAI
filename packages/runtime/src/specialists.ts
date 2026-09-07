@@ -87,6 +87,8 @@ export class Specialists {
 
   /** Set by the core: audit hook for project changes (the specialists module predates the audit chain's owner). */
   audit?: (type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }) => unknown
+  /** Set by the core: a new Leitprojekt starts its `leit-start` company run at once (a delivery project starts with its first run). */
+  onProjectCreated?: (project: Project) => void
   constructor(private readonly store: CompanaiStore, private readonly embeddings: Embeddings, private readonly dirs: { specialistsDir: string; guidelinesDir: string }) {
     this.reload()
   }
@@ -172,6 +174,7 @@ export class Specialists {
       })
     })
     this.audit?.('project/created', input.created_by ?? 'human', { project_id: project.id, kind: project.kind, charter: project.charter ?? null, monthly_cap_usd: project.monthly_cap_usd ?? null, default_booking: project.default_booking }, { kind: 'project', id: project.id })
+    this.onProjectCreated?.(project)
     return project
   }
   /** Human edits to a project's description, and for a Leitprojekt its charter, monthly cap and default-booking flag. */

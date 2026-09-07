@@ -13,8 +13,12 @@ personas, runs, meetings, memories, artefacts.
 
 What differs:
 
-- **Runs start at once.** No `project-start` company process, no team staffing, no topology gate
-  (`ProcessEngine.createRun`). A Leitprojekt persona is created on demand like any other.
+- **Its own start process.** Creating a Leitprojekt starts `leit-start` (`processes/company/leit-start.yaml`,
+  company role `leit_start`) at once: management staffs the small team (the librarian for a library), sets up the
+  folder under git, writes the charter to `PM/project-charter.md` and proposes the message topology; the chairman's
+  jury gates charter and topology (`apply_topology`). There is no financial plan, market analysis or risk register —
+  the charter is the PM document. The Leitprojekt's runs wait in `waiting_project_start` until that gate passes, like
+  any project run waits for `project-start` (`ProcessEngine.startRoleFor`).
 - **Work is finite; repetition is a new run.** A piece of Leitprojekt work is done when its run is done. The system
   never schedules cycles on its own; when a survey should be redone, the human starts the process again. Unchanged
   things keep their annotations, so a re-run costs what changed.

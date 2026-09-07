@@ -774,7 +774,7 @@ describe('model tiers and staffing', () => {
 })
 
 describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue', () => {
-  it('creates a Leitprojekt with charter, books unassignable spend to it, runs knowledge-index without project-start and fills the catalogue', async () => {
+  it('creates a Leitprojekt with charter (leit-start staffs, sets up and gates its topology), books unassignable spend to it, runs knowledge-index and fills the catalogue', async () => {
     // A small world on disk: a git repo with a README, publications as .tex/.md, a data folder, a contracts folder (catalogued like anything else).
     const world = mkdtempSync(join(tmpdir(), 'companai-world-'))
     const repo = join(world, 'Code', 'FlowDiffusion')
@@ -851,10 +851,19 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(core.store.projects.get('library')?.monthly_cap_usd).toBe(20)
     expect(core.defaultBookingProject()?.id).toBe('library')
 
-    // Leitprojekt runs start at once: no waiting_project_start, no project-start company run
-    const run = engine.createRun({ process_id: 'knowledge-index', project_id: 'library', run_context: { topic: 'first survey' }, budget_cap_usd: 10 })
-    expect(run.state).not.toBe('waiting_project_start')
+    // Creating the Leitprojekt started `leit-start` (not project-start): team, folder, charter, topology gated by the chairman.
+    const start = core.store.runs.list({ project_id: 'library' }).find(r => r.process_id === 'leit-start')!
+    expect(start).toBeDefined()
     expect(core.store.runs.list({ project_id: 'library' }).some(r => r.process_id === 'project-start')).toBe(false)
+    // the Leitprojekt's own runs wait for it like any project run waits for project-start
+    const created = engine.createRun({ process_id: 'knowledge-index', project_id: 'library', run_context: { topic: 'first survey' }, budget_cap_usd: 10 })
+    expect(created.state).toBe('waiting_project_start')
+    const run = await projectReady(services, created.id)
+    expect(engine.run(start.id).state).toBe('completed')
+    const topo = core.collaboration.approved('library')!
+    expect(topo.source).toBe('project_start')
+    expect(topo.run_id).toBe(start.id)
+    expect(core.workspace.filesExist('library', ['PM/project-charter.md']).ok).toBe(true)
     await until(() => engine.run(run.id).state === 'completed', 'knowledge-index run', 40000)
     // the catalogue holds the world: repo, tex publication as document, note, dataset, the contract with its excerpt
     const entries = core.store.catalogue.list({ project_id: 'library' }, 100)
@@ -982,7 +991,7 @@ describe('restart recovery', () => {
 
 describe('jury retry', () => {
   it('re-fires a jury whose jurors crashed, with backoff, then decides; gives up after the retries', async () => {
-    let crash = true
+    let crash = false
     const jurySpecs: { allowTools?: string[]; cwd?: string; role: string }[] = []
     const script: Script = async (call, tools) => {
       if (call.spec.label.startsWith('jury/')) jurySpecs.push({ role: call.spec.label.split('/').pop()!.split(':')[0]!, ...(call.spec.allowTools ? { allowTools: call.spec.allowTools } : {}), ...(call.spec.cwd ? { cwd: call.spec.cwd } : {}) })
@@ -994,7 +1003,10 @@ describe('jury retry', () => {
     const { services } = makeServices(script, { json: () => ({ speakers: [] }) }, { autonomy: true })
     const { core, engine, decisions } = services
     core.specialists.createProject({ id: 'lib3', display_name: 'Library 3', kind: 'leit', charter: { roots: [] } })
-    const run = engine.createRun({ process_id: 'knowledge-index', project_id: 'lib3', run_context: { topic: 'jury retry' } })
+    // leit-start passes its gates with a working jury; the crashing jury below is the one of the knowledge-index run
+    const run = await projectReady(services, engine.createRun({ process_id: 'knowledge-index', project_id: 'lib3', run_context: { topic: 'jury retry' } }).id)
+    jurySpecs.length = 0
+    crash = true
     await until(() => engine.run(run.id).state === 'waiting_gate' && core.store.audit.list({ type: 'decision/jury-failed' }).length === 1, 'jury crashed once', 30000)
     const p = () => decisions.pending().find(x => x.run_id === run.id)!
     expect(p().payload.jury_failures).toBe(1)
