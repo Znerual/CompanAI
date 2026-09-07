@@ -461,7 +461,12 @@ export function stageTimeline(core: Companai, engine: ProcessEngine, runId: stri
       if (e.type === 'decision/jury-given-up') events.push({ at: e.ts, kind: 'jury-crash', proposal_id: p.id, title: 'Jury given up; waits for the human', detail: String(e.payload.reason ?? '') })
     }
   }
-  for (const d of decisions) events.push({ at: d.created_at, kind: 'decision', decision_id: d.id, proposal_id: d.proposal_id, title: `${d.outcome.replace(/_/g, ' ')} by ${d.decided_by.split(':')[0]}`, detail: d.reason.slice(0, 600), state: d.outcome })
+  for (const d of decisions) {
+    const prop = proposals.find(p => p.id === d.proposal_id)
+    const votes = (prop?.jury?.votes ?? []).map(v => ({ role: v.role, vote: v.vote, finding: voteFindingSafe(v), fix: v.fix, evidence: v.evidence ?? [], rationale: v.rationale, session_id: v.agent_session_id, crashed: v.vote === 'abstain' && v.rationale.startsWith('agent failed:') }))
+    // A jury decision is explained by its votes; a human or policy decision by the reason given.
+    events.push({ at: d.created_at, kind: 'decision', decision_id: d.id, proposal_id: d.proposal_id, title: `${d.outcome.replace(/_/g, ' ')} by ${d.decided_by.split(':')[0]}`, detail: votes.length && /^jury /.test(d.reason) ? '' : d.reason, state: d.outcome, votes })
+  }
   events.sort((a, b) => a.at - b.at)
   const artefacts = core.store.artefacts.list({ run_id: runId, stage_id: stageId }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id)
   const versions: Record<string, { id: string; created_at: number; hash: string; created_by: string; kind: string }[]> = {}
