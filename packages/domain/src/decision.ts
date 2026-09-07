@@ -246,7 +246,12 @@ const VOTE_WORD: Record<JuryVote['vote'], string> = { approve: 'approved', block
  */
 export function gateHeadline(p: { status: string; gate_type: string; jury?: { votes: JuryVote[] } | undefined; payload: Record<string, unknown> }): string {
   const votes = p.jury?.votes ?? []
-  if (p.status !== 'pending') return `Gate ${p.status.replace(/_/g, ' ')}.`
+  if (p.status !== 'pending') {
+    const real = votes.filter(v => !voteCrashed(v))
+    const status = p.status.replace(/_/g, ' ')
+    if (!real.length) return `Gate ${status}.`
+    return `${status[0]!.toUpperCase()}${status.slice(1)}: ${real.map(v => `${v.role} ${VOTE_WORD[v.vote]}${v.vote === 'approve' ? '' : ` — ${voteFinding(v)}`}`).join('; ')}.`
+  }
   if (!votes.length) return `Awaiting the jury (${p.gate_type.replace('_', ' ')} gate).`
   const crashed = votes.filter(voteCrashed)
   const real = votes.filter(v => !voteCrashed(v))
