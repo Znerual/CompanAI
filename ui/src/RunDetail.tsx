@@ -11,6 +11,9 @@ type Any = Record<string, any>
 /** One run: graph first, then only the selected stage or gate — everything else behind a click. */
 export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep, focusQuestions }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
   const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
+  // Other runs of the same process in the same project: a newer one supersedes this run, an older one is history. (Hooks before any early return.)
+  const sibKey = d.data ? `${d.data.run.process_id}|${d.data.run.project_id ?? ''}` : ''
+  const siblings = useAsync(() => sibKey ? call<Any[]>('runs.list', { process_id: sibKey.split('|')[0], ...(sibKey.split('|')[1] ? { project_id: sibKey.split('|')[1] } : {}) }) : Promise.resolve([] as Any[]), [sibKey, tick])
   const [live, setLive] = useState<string[]>([])
   const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null)
   const [steer, setSteer] = useState('')
@@ -32,8 +35,6 @@ export function RunDetail({ id, tick, onEvent, gateStage, focusStage, focusStep,
   if (d.error) return <div className="error">{d.error}</div>
   if (!d.data) return <div className="muted">Loading…</div>
   const { run, process, stage, management_card, requirements, stage_runs, step_runs, artefacts, proposals, budget, jobs } = d.data
-  // Other runs of the same process in the same project: a newer one supersedes this run, an older one is history.
-  const siblings = useAsync(() => call<Any[]>('runs.list', { process_id: run.process_id, ...(run.project_id ? { project_id: run.project_id } : {}) }), [run.process_id, run.project_id, tick])
   const selection: Selection = sel ?? (run.state === 'waiting_gate' && run.current_stage_id ? { kind: 'gate', id: run.current_stage_id } : { kind: 'stage', id: run.current_stage_id ?? process.stages[process.stages.length - 1].id })
   const selStage: Any = process.stages.find((s: Any) => s.id === selection.id)
   const selProposal = [...proposals].reverse().find((p: Any) => p.stage_id === selection.id)
