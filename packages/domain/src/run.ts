@@ -62,6 +62,8 @@ export const StepRun = z.object({
   output_tokens: z.number().default(0),
   /** Tool calls the agent made; the engine treats a step run with tool activity but no artefact as progress when a tool set check exists. */
   tool_calls: z.number().default(0),
+  /** Tool name → calls, so a jury can see the evidence work (searches, reads) behind a step's claims. */
+  tools_used: z.record(z.string(), z.number()).default({}),
   summary: z.string().optional(),
   error: z.string().optional(),
   started_at: z.number(),

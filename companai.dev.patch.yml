@@ -7,7 +7,8 @@
         api: openai-completions
         baseURL: !!js process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
         apiKeyEnv: LM_STUDIO_API_KEY
-        streamIdleTimeoutMs: 45000
+        # Local 27B models pause for minutes while they think before the first token; 45 s killed jurors mid-thought.
+        streamIdleTimeoutMs: 180000
         models:
           - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 16384 }
           - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 16384 }

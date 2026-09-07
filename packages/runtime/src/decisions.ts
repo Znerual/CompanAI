@@ -296,7 +296,7 @@ function juryPrompt(p: Proposal): string {
   return [
     `# Gate proposal ${p.id} — stage \`${pay.stage_id}\` of process \`${pay.process_id}\` (gate ${p.gate_type}, proposer ${p.proposer}, confidence ${p.confidence})`,
     '', String(pay.management_card), '', '## Artefact pack', String(pay.artefact_pack).slice(0, 14000), '',
-    '## Step summaries', ...((pay.step_summaries as { step_id: string; actor: string; summary?: string; state: string }[]) ?? []).map(s => `- ${s.step_id} (${s.actor}, ${s.state}): ${s.summary ?? '—'}`),
+    '## Step summaries (with the tools each step actually called — evidence of searches, reads, writes)', ...((pay.step_summaries as { step_id: string; actor: string; summary?: string; state: string; tools_used?: Record<string, number> }[]) ?? []).map(s => `- ${s.step_id} (${s.actor}, ${s.state}): ${s.summary ?? '—'}${s.tools_used && Object.keys(s.tools_used).length ? `\n  tools: ${Object.entries(s.tools_used).map(([k, n]) => `${k}×${n}`).join(', ')}` : ''}`),
     '', `## Budget: stage $${Number(pay.stage_cost_usd ?? 0).toFixed(4)}, run $${Number(pay.run_cost_usd ?? 0).toFixed(4)} of cap $${Number(pay.budget_cap_usd ?? 0).toFixed(2)}`,
     ...((pay.advisory_missing as string[])?.length ? ['', `Advisory requirements not met: ${(pay.advisory_missing as string[]).join(', ')}`] : []),
     '', 'Answer the key questions of the management card from your role\'s perspective, then call companai_submit with your vote.',

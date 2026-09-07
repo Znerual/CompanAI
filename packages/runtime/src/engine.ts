@@ -435,7 +435,7 @@ export class ProcessEngine {
 
   private async executeStepNow(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
     const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
-    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
+    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
     run = this.store.runs.get(run.id) ?? run
@@ -470,7 +470,7 @@ export class ProcessEngine {
   }
 
   private async executeStepBody(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }): Promise<StepRun> {
-    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, started_at: Date.now() }
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
@@ -510,7 +510,7 @@ export class ProcessEngine {
       if (missing.length) error = `missing expected artefact kinds: ${missing.join(', ')}`
     }
     const done: StepRun = {
-      ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length,
+      ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length, tools_used: result.toolCalls.reduce<Record<string, number>>((acc, c) => { acc[c.name] = (acc[c.name] ?? 0) + 1; return acc }, {}),
       agent_session_id: result.sessionId, ended_at: Date.now(), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
     }
     this.store.stepRuns.put(done)
@@ -890,7 +890,7 @@ export class ProcessEngine {
         management_card: renderManagementCard(stage), process_overview: renderProcessOverview(proc), artefact_pack: renderArtefactPack(stage.id, stageArtefacts),
         artefact_ids: stageArtefacts.map(a => a.id), artefacts: stageArtefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, hash: a.content_hash, created_by: a.created_by, session_id: a.agent_session_id, tags: a.tags })),
         requirements: evaluated, advisory_missing: evaluated.filter(e => !e.blocking && !e.satisfied).map(e => e.id),
-        step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd })),
+        step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd, tools_used: s.tools_used })),
         open_questions: normalizeQuestions(run.run_context.open_questions).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: normalizeQuestions(run.run_context.open_questions).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},
         participants: this.participantSnapshots(run), stage_cost_usd: stageRuns.reduce((s, r) => s + r.cost_usd, 0), run_cost_usd: this.core.runSpend(run.id), budget_cap_usd: this.core.runCap(run.id),
         notes: input.notes ?? '', gate: stage.gate,

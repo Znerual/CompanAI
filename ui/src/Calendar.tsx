@@ -6,7 +6,7 @@ type Any = Record<string, any>
 interface Timeline { from: number; to: number; now: number; projects: Any[]; lanes: Any[]; meetings: Any[] }
 const DAY = 86400_000
 
-/** Calendar: one line per run coloured by project, gates as squares (green/amber/red), meetings as circles. */
+/** Calendar: one group per project, one thin line per run coloured by project, gates as squares (green/amber/red), meetings as circles, housekeeping runs as ticks under their parent. */
 export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const [spanEdit, setSpanEdit] = useState<string | null>(null)
   // Window in ms; zoom keeps the point under the cursor fixed, pan moves the window.
@@ -59,8 +59,20 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
     const lane = lanes.find(l => l.run_id === m.linked_run_id) ?? lanes.find(l => l.project_id && l.project_id === m.project_id)
     if (lane) meetingsByLane.set(lane.run_id, [...(meetingsByLane.get(lane.run_id) ?? []), m]); else loose.push(m)
   }
-  const rows = [...lanes.map(l => ({ kind: 'run' as const, lane: l })), ...(loose.length ? [{ kind: 'meetings' as const, lane: null }] : [])]
-  const height = H0 + Math.max(1, rows.length) * LH + PAD
+  // One group per project (label written once), each of its runs on its own thin line; housekeeping runs sit as ticks on their parent.
+  const groups: { project_id: string | null; lanes: Any[] }[] = []
+  for (const l of lanes) { const g = groups.find(x => x.project_id === (l.project_id ?? null)); if (g) g.lanes.push(l); else groups.push({ project_id: l.project_id ?? null, lanes: [l] }) }
+  const SUB = 24
+  type Row = { kind: 'run'; lane: Any; y: number; first: boolean; group: { project_id: string | null; lanes: Any[] } } | { kind: 'meetings'; y: number }
+  const rows: Row[] = []
+  let cursor = H0
+  for (const g of groups) {
+    const h = Math.max(LH, g.lanes.length * SUB + 8)
+    g.lanes.forEach((l, i) => rows.push({ kind: 'run', lane: l, y: cursor + (h - g.lanes.length * SUB) / 2 + i * SUB + SUB / 2, first: i === 0, group: g }))
+    cursor += h
+  }
+  if (loose.length) { rows.push({ kind: 'meetings', y: cursor + LH / 2 }); cursor += LH }
+  const height = cursor + PAD
   const x = (t: number) => LX + ((t - from) / (to - from)) * (W - LX - 10)
   const timeAt = (e: React.MouseEvent<SVGElement>): number => { const svg = e.currentTarget.ownerSVGElement ?? (e.currentTarget as unknown as SVGSVGElement); const r = svg.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width * W; return from + Math.max(0, Math.min(1, (px - LX) / (W - LX - 10))) * (to - from) }
   const clampX = (t: number) => Math.max(LX, Math.min(W - 10, x(t)))
@@ -95,19 +107,22 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           {axis.map(a => <g key={a.t}><line x1={x(a.t)} y1={H0 - 6} x2={x(a.t)} y2={height - PAD} />{a.ctx ? <text className="ctx" x={x(a.t) + 3} y={13}>{a.ctx}</text> : null}<text className="val" x={x(a.t) + 3} y={H0 - 10}>{a.val}</text></g>)}
           {d ? <line className="today" x1={x(d.now)} y1={H0 - 6} x2={x(d.now)} y2={height - PAD} /> : null}
         </g>
-        {rows.map((r, i) => {
-          const y = H0 + i * LH + LH / 2
+        {rows.map(r => {
+          const y = r.y
           if (r.kind === 'meetings') return <g key="loose"><text className="lanelabel" x={8} y={y + 4}>meetings</text>{loose.map(m => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={projectColor(m.project_id)} />)}</g>
           const l = r.lane
           const color = projectColor(l.project_id)
           const end = l.end ?? d!.now
           const active = l.run_id === route.path[1] || (route.path[0] === 'run' && route.path[1] === l.run_id)
+          const groupTop = r.y - SUB / 2 - (r.group.lanes.length > 1 ? 0 : (LH - SUB) / 2)
           return (
             <g key={l.run_id}>
-              <LaneLabel name={projectName(l.project_id)} process={l.process_id} color={color} y={y} width={LX - 16} />
-              <rect className="hit" x={LX} y={y - LH / 2} width={W - LX - 10} height={LH} onClick={e => go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting for this run</title></rect>
+              {r.first ? <GroupLabel name={projectName(l.project_id)} runs={r.group.lanes.length} color={color} y={groupTop} height={Math.max(LH, r.group.lanes.length * SUB + 8)} width={LX - 16} /> : null}
+              <text className="lanelabel p" x={LX - 8} y={y + 4} textAnchor="end" style={{ fontSize: 10.5 }}>{l.process_id}{l.housekeeping?.length ? ` +${l.housekeeping.length}` : ''}</text>
+              <rect className="hit" x={LX} y={y - SUB / 2} width={W - LX - 10} height={SUB} onClick={e => go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting for this run</title></rect>
               <line className={`run ${active ? '' : route.path[0] === 'run' ? 'dim' : ''}`} x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
               {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
+              {(l.housekeeping ?? []).map((h: Any) => <g key={h.run_id} className={`housekeeping ${h.state}`} onClick={() => go(`run/${h.run_id}`)} style={{ cursor: 'pointer' }}><line x1={clampX(h.at)} y1={y + 5} x2={clampX(h.at)} y2={y + 10} stroke={color} strokeWidth={h.state === 'failed' ? 2.5 : 1.5} opacity={h.state === 'completed' ? 0.45 : 0.9} /><title>{h.process_id} · {h.state} (housekeeping of {l.process_id})</title></g>)}
               {(meetingsByLane.get(l.run_id) ?? []).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={color} />)}
             </g>
           )
@@ -116,7 +131,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
       </svg>
       <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
       </div>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span>line colour = project · click a row to schedule a meeting at that time · drag to move · wheel to zoom</span></div>
+      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping run (reflection, question triage) of the run above it</span><span>line colour = project · one group per project · click a row to schedule a meeting at that time · drag to move · wheel to zoom</span></div>
     </div>
   )
 }
@@ -124,16 +139,17 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
 function MeetingMark({ m, cx, cy, color }: { m: Any; cx: number; cy: number; color: string }) {
   return <g className={`meeting ${m.status}`} onClick={() => go(`meeting/${m.meeting_id}`)}><circle cx={cx} cy={cy - 14} r={7} stroke={color} /><title>{m.title} · {m.purpose} · {m.status}</title></g>
 }
-/** Project name at 14px, wrapped onto at most two lines; the process id sits underneath in small type. */
-function LaneLabel({ name, process, color, y, width }: { name: string; process: string; color: string; y: number; width: number }) {
+/** One label per project group: colour bar spanning the group's runs, the name, the run count. */
+function GroupLabel({ name, runs, color, y, height, width }: { name: string; runs: number; color: string; y: number; height: number; width: number }) {
   const lines = wrap(name, Math.max(6, Math.floor((width - 14) / 7.4)), 2)
+  const mid = y + height / 2
   const two = lines.length > 1
   return (
     <g className="lanelabel">
-      <rect x={8} y={y - 7} width={4} height={14} fill={color} />
-      {lines.map((ln, i) => <text key={i} className="name" x={18} y={two ? y - 10 + i * 15 : y - 2}>{ln}</text>)}
-      <text className="p" x={18} y={two ? y + 17 : y + 12}>{process}</text>
-      <title>{name} · {process}</title>
+      <rect x={8} y={y + 4} width={4} height={Math.max(14, height - 8)} fill={color} rx={1} />
+      {lines.map((ln, i) => <text key={i} className="name" x={18} y={two ? mid - 6 + i * 15 : mid + 1}>{ln}</text>)}
+      {runs > 1 ? <text className="p" x={18} y={two ? mid + 22 : mid + 15}>{runs} runs</text> : null}
+      <title>{name} · {runs} run{runs === 1 ? '' : 's'}</title>
     </g>
   )
 }

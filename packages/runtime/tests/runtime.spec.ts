@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
 import { normalizeQuestions } from '../src/engine.ts'
+import { inbox, timeline, parentRunId } from '../src/api.ts'
 
 /** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
 function channelsFromPrompt(prompt: string) {
@@ -607,6 +608,24 @@ describe('autonomy and human questions', () => {
     // the asker got the answer as a message
     expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'answer' && m.from === 'business:auto-p:default' && m.text.includes('engineer-minutes') && m.to !== 'human')).toBe(true)
     expect(normalizeQuestions(engine.run(run.id).run_context.open_questions).every(x => x.answer)).toBe(true)
+    // console grouping: housekeeping runs (question triage, reflections) hang off their parent run instead of getting their own calendar lane or inbox group
+    const triage = core.store.runs.list({ process_id: 'human-question', project_id: 'auto-p' })
+    expect(triage.length).toBeGreaterThan(0)
+    expect(parentRunId(triage[0]!)).toBe(run.id)
+    const tl = timeline(core)
+    expect(tl.lanes.some(l => l.run_id === triage[0]!.id)).toBe(false)
+    const lane = tl.lanes.find(l => l.run_id === run.id)!
+    expect(lane.housekeeping.some(h => h.run_id === triage[0]!.id && h.process_id === 'human-question')).toBe(true)
+    // a job a restart closed is not an inbox item; a failed job of a housekeeping run is tagged with its parent
+    core.store.jobs.put({ id: 'job_restart', kind: 'stage-execution', title: 'x', status: 'failed', error: 'interrupted by restart', requested_by: 'human', ref: { run_id: run.id }, created_at: Date.now(), updated_at: Date.now() })
+    core.store.runs.put({ ...triage[0]!, state: 'failed', last_error: 'boom', updated_at: Date.now() })
+    core.store.jobs.put({ id: 'job_hk', kind: 'stage-execution', title: 'triage step', status: 'failed', error: 'boom', requested_by: 'human', ref: { run_id: triage[0]!.id }, created_at: Date.now(), updated_at: Date.now() })
+    const items = inbox(core, engine, services.decisions, services.meetings)
+    expect(items.some(i => i.id === 'job:job_restart')).toBe(false)
+    const hk = items.find(i => i.id === 'job:job_hk')
+    expect(hk?.parent_run_id).toBe(run.id)
+    expect(hk?.project_id).toBe('auto-p')
+    expect(hk?.detail).toMatch(/housekeeping of research-to-product/)
   })
 })
 

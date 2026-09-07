@@ -360,7 +360,7 @@ export class Catalogue {
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(_args, exec) {
           const w = self.writeIndex(projectId, actor)
-          const md = self.renderIndex(projectId)
+          const md = `${self.renderIndex(projectId)}\n\n---\nWritten by \`companai_catalogue_write_index\` to \`${w.path}\` (${w.bytes} bytes) and published as this artefact; the file and the artefact are the same text.`
           const art = self.core.publishArtefact({ tags: ['catalogue:index'], process_id: run.process_id, process_version: run.process_version, stage_id: run.current_stage_id ?? 'index', step_id: 'write-index', run_id: run.id, kind: 'markdown', title: 'Library index', content: md, created_by: actor, participants: [], lineage: [], project_id: projectId, ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           onPublished?.(art.id)
           return `Wrote ${w.path} (${w.bytes} bytes) and published it as artefact ${art.id} ("Library index"). Do not publish the index again.\n\n${md.slice(0, 6000)}`
