@@ -12,7 +12,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -21,7 +21,7 @@ export const PDF_RENDER_MAX_PAGES = 4
 export const PDF_RENDER_DPI = 110
 const TEXT_MAX_CHARS = 24_000
 
-interface PageImage { page: number; attachmentId: string; mediaType: 'image/png'; bytes: number; width: number; height: number; name: string }
+interface PageImage { page: number; attachmentId: string; mediaType: ImageMediaType; bytes: number; width: number; height: number; name: string; originalDimensions?: { width: number; height: number } }
 interface PdfReadValue { path: string; pages_total: number; pages: number[]; mode: 'text' | 'render' | 'auto'; text: string; text_pages: number[]; images: PageImage[]; notes: string[] }
 
 export class Documents {
@@ -99,7 +99,7 @@ export class Documents {
             for (const f of files) {
               const data = readFileSync(f.path)
               const ref = await store.saveImage({ data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength), mediaType: 'image/png', name: `${basename(file, '.pdf')}-p${pg}.png` })
-              value.images.push({ page: pg, attachmentId: String(ref.attachmentId), mediaType: 'image/png', bytes: ref.bytes, width: ref.width, height: ref.height, name: ref.name ?? `p${pg}.png` })
+              value.images.push({ page: pg, ...refValue(ref, `p${pg}.png`) })
             }
           } finally { rmSync(dir, { recursive: true, force: true }) }
         }
@@ -150,16 +150,16 @@ export class Documents {
    */
   tools(opts: { projectRoot?: string } = {}): ToolDefinition[] {
     const self = this
-    const imageValue = (ref: ImageAttachmentRef, name: string) => ({ attachmentId: String(ref.attachmentId), mediaType: 'image/png' as const, bytes: ref.bytes, width: ref.width, height: ref.height, name: ref.name ?? name })
+    const imageValue = refValue
     const renderImageTool = defineTool({
       name: 'companai_render_image',
       description: 'Look at a vector or non-web image: SVG, EPS/PS, a single PDF page (page=), TIFF, WMF, BMP and similar are rasterised to PNG and attached so you can see the figure. For PNG/JPEG/WebP/GIF use read_image directly. Requires an image-capable model.',
       parameters: { path: { type: 'string', required: true, description: 'Absolute path (~ allowed).' }, page: { type: 'integer', description: 'PDF page (1-based) when the file is a PDF; default 1.' }, width: { type: 'integer', description: 'Target width in pixels (64–4096); default keeps the natural size up to 2000 px.' } },
       output: {
-        schema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true }, image: { type: 'object', additionalProperties: false, required: true, properties: { attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', enum: ['image/png'], required: true }, bytes: { type: 'integer', required: true }, width: { type: 'integer', required: true }, height: { type: 'integer', required: true }, name: { type: 'string', required: true } } } } },
+        schema: { type: 'object', additionalProperties: false, properties: { path: { type: 'string', required: true }, image: { type: 'object', additionalProperties: false, required: true, properties: { attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'], required: true }, bytes: { type: 'integer', required: true }, width: { type: 'integer', required: true }, height: { type: 'integer', required: true }, name: { type: 'string', required: true }, originalDimensions: { type: 'object', additionalProperties: false, properties: { width: { type: 'integer', required: true }, height: { type: 'integer', required: true } } } } } } },
         render: (_a, v: { path: string; image: Omit<PageImage, 'page'> }): ContentBlock[] => [
-          { type: 'text', text: `<path>${v.path}</path>\n<type>image (rasterised)</type>\n<content>\nimage/png, ${v.image.width}x${v.image.height} px, ${v.image.bytes} bytes\n</content>` },
-          { type: 'image', attachment: { attachmentId: AttachmentId(v.image.attachmentId), mediaType: 'image/png', bytes: v.image.bytes, width: v.image.width, height: v.image.height, name: v.image.name } as ImageAttachmentRef },
+          { type: 'text', text: `<path>${v.path}</path>\n<type>image (rasterised)</type>\n<content>\n${v.image.mediaType}, ${v.image.width}x${v.image.height} px, ${v.image.bytes} bytes${v.image.originalDimensions ? ` (downscaled from ${v.image.originalDimensions.width}x${v.image.originalDimensions.height})` : ''}\n</content>` },
+          { type: 'image', attachment: refFromValue(v.image) },
         ],
       },
       async execute(args) {
@@ -167,6 +167,7 @@ export class Documents {
         if (!store) throw new Error('this host has no image attachment store; images cannot be shown to the model')
         const png = self.rasterise(args.path, { ...(args.width ? { width: args.width } : {}), ...(args.page ? { page: args.page } : {}) })
         const name = `${basename(args.path).replace(/\.[^.]+$/, '')}.png`
+        // The store may re-encode (e.g. to JPEG) and downscale; the returned reference is what the model request must carry.
         const ref = await store.saveImage({ data: new Uint8Array(png.buffer, png.byteOffset, png.byteLength), mediaType: 'image/png', name })
         return { path: args.path, image: imageValue(ref, name) }
       },
@@ -192,12 +193,12 @@ export class Documents {
           properties: {
             path: { type: 'string', required: true }, pages_total: { type: 'integer', required: true }, pages: { type: 'array', items: { type: 'integer' }, required: true }, mode: { type: 'string', required: true },
             text: { type: 'string', required: true }, text_pages: { type: 'array', items: { type: 'integer' }, required: true }, notes: { type: 'array', items: { type: 'string' }, required: true },
-            images: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { page: { type: 'integer', required: true }, attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', enum: ['image/png'], required: true }, bytes: { type: 'integer', required: true }, width: { type: 'integer', required: true }, height: { type: 'integer', required: true }, name: { type: 'string', required: true } } } },
+            images: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { page: { type: 'integer', required: true }, attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', enum: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'], required: true }, bytes: { type: 'integer', required: true }, width: { type: 'integer', required: true }, height: { type: 'integer', required: true }, name: { type: 'string', required: true }, originalDimensions: { type: 'object', additionalProperties: false, properties: { width: { type: 'integer', required: true }, height: { type: 'integer', required: true } } } } } },
           },
         },
         render: (_a, v: PdfReadValue): ContentBlock[] => [
           { type: 'text', text: `<path>${v.path}</path>\n<pdf pages="${v.pages_total}" read="${v.pages.join(',')}" mode="${v.mode}">\n${v.notes.length ? `${v.notes.map(n => `note: ${n}`).join('\n')}\n` : ''}${v.text || (v.mode === 'render' ? '(text layer not requested in render mode; the pages are attached as images)' : v.images.length ? '(no text layer on the requested pages; see the attached page images)' : '(no text)')}\n</pdf>${v.images.length ? `\n${v.images.length} page image${v.images.length === 1 ? '' : 's'} attached: ${v.images.map(i => `page ${i.page}`).join(', ')}.` : ''}` },
-          ...v.images.map((i): ContentBlock => ({ type: 'image', attachment: { attachmentId: AttachmentId(i.attachmentId), mediaType: i.mediaType, bytes: i.bytes, width: i.width, height: i.height, name: i.name } as ImageAttachmentRef })),
+          ...v.images.map((i): ContentBlock => ({ type: 'image', attachment: refFromValue(i) })),
         ],
       },
       async execute(args) {
@@ -208,4 +209,12 @@ export class Documents {
       },
     }), renderImageTool, ...downloadTool]
   }
+}
+
+/** The stored reference as canonical tool-output JSON: exactly the fields the store verifies on read (type, bytes, size). */
+function refValue(ref: ImageAttachmentRef, fallbackName: string): Omit<PageImage, 'page'> {
+  return { attachmentId: String(ref.attachmentId), mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height, name: ref.name ?? fallbackName, ...(ref.originalDimensions ? { originalDimensions: { ...ref.originalDimensions } } : {}) }
+}
+function refFromValue(i: Omit<PageImage, 'page'>): ImageAttachmentRef {
+  return { attachmentId: AttachmentId(i.attachmentId), mediaType: i.mediaType, bytes: i.bytes, width: i.width, height: i.height, name: i.name, ...(i.originalDimensions ? { originalDimensions: { ...i.originalDimensions } } : {}) } as ImageAttachmentRef
 }
