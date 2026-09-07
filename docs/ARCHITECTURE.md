@@ -180,7 +180,7 @@ Guidelines are versioned records (seeded from `guidelines/*.md` front matter, ch
 `guideline-retire` processes) selected per prompt by role, process, stage and explicit `guidelines:` references in
 the process YAML. The project folder (`<projectsDir>/<id>--<slug>`) follows the `project-folder-structure` guideline;
 requirement kinds `workspace`, `git` and `file` check it at gates; step agents get the harness file tools with their
-persona workspace as cwd and a tool guard that holds writes outside the folder for management's approval. See
+project root as cwd (the persona's own folder is named in the prompt) and a tool guard that holds writes outside the folder for management's approval. See
 `GUIDELINES.md` and `WORKSPACE.md`.
 
 ## 13b. Templates and the secretary (`templates.ts`)

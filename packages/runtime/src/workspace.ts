@@ -2,7 +2,7 @@
  * Workspace — the project folder (`<projectsDir>/<project-id>--<slug>/`), its layout per the
  * `project-folder-structure` guideline, version control, the artefact mirror, and the write gate.
  *
- * Step agents get the harness file tools with their persona workspace as cwd. A write outside the project folder is
+ * Step agents get the harness file tools with the project root as cwd (their personal workspace is a folder in it). A write outside the project folder is
  * not refused outright: it is held as a `WriteRequest` (audited), management approves or rejects it (tool or console),
  * and an approved path prefix is allowed from then on.
  */
@@ -40,11 +40,15 @@ export class Workspace {
     const [role, , character] = actor.split(':')
     return join(this.rootFor(projectId), 'Personas', `${role}--${character ?? 'default'}`)
   }
-  /** cwd for a step agent: its personal workspace when it exists, else the project root. */
-  cwdFor(projectId: string, actor: string): string {
+  /**
+   * cwd for a step agent: the project root. The harness sandbox takes the session cwd as its write boundary
+   * (`workspace-write`), so a persona working from its personal folder could not write README.md, PM/ or Results/ at the
+   * root — the write was denied, the model asked for an escalation nobody answers, and the step ran into its timeout.
+   * The personal workspace (`Personas/<role>--<character>/`) is named in the prompt instead.
+   */
+  cwdFor(projectId: string, _actor: string): string {
     const root = this.rootFor(projectId)
-    const mine = actor.includes(':') ? this.personaDir(projectId, actor) : root
-    return existsSync(mine) ? mine : existsSync(root) ? root : this.core.paths.workspaceDir
+    return existsSync(root) ? root : this.core.paths.workspaceDir
   }
   isInside(root: string, target: string): boolean {
     const rel = relative(resolve(root), resolve(target))

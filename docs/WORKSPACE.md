@@ -19,7 +19,7 @@ the required paths from the guideline's table and checks them at the gate.
 ## Working in the folder
 
 Every step agent of a project run gets the harness file tools (`read`, `write`, `edit`, `bash`, `glob`, `grep`) with
-its **personal workspace** as cwd (`Personas/<role>--<character>/`; the project root before it exists). Every step
+the **project root** as cwd and its **personal workspace** (`Personas/<role>--<character>/`) named in the prompt for notes and scratch files — the harness sandbox makes the session cwd the write boundary, so the root must be the cwd for README, PM/ and Results/ to be writable. Persona sessions run with approval policy `never`: an operation the sandbox cannot allow is rejected immediately rather than waiting for a human. Every step
 prompt names the project root and the layout rules. `companai_check_workspace` and `companai_commit` are available in
 every project step. Published artefacts are mirrored into `Results/artefacts/<id>--<slug>.<ext>`; gates commit.
 

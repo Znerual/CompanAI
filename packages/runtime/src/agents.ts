@@ -140,6 +140,10 @@ export class AgentRunner {
       },
     })
     const agent = handle.agent
+    // Nobody sits behind a persona to click "allow": an operation the sandbox would need approval for is rejected at
+    // once (the model gets the denial and works within the project folder) instead of waiting for an answer until the
+    // step's timeout. Same setting the harness applies to its own delegated subagents.
+    ;(agent.session as unknown as { append(type: string, data: unknown): void }).append('approval/policy', { policy: 'never', source: 'delegation' })
     const runner = this
     const persona: PersonaAgent = {
       sessionId, agent, route: spec.route,
