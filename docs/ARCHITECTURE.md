@@ -81,6 +81,8 @@ artefacts, votes, step runs and meeting turns store that `agent_session_id`.
 
 A jury whose jurors crashed (provider error, timeout — votes read `agent failed: …`) has not voted: the SLA tick re-fires it after 1, 2 and 4 minutes (`decision/jury-failed`, `decision/jury-refired`); after three failures it is left to the human (`decision/jury-given-up`). Jurors get `agents.juryTimeoutMs` (default 600 s) per vote.
 
+Jurors return a structured verdict: `finding` (one clause, the headline), `evidence` (artefacts, hashes, paths, numbers), `fix` (what would flip the vote), `rationale`. `gateHeadline` (domain) renders one line — verdict first, reasons second — used by the inbox, the gate page and the run view. A gate proposal carries the latest artefact per deliverable title (`latestPerTitle`, `artefactTitleKey`); earlier rework versions are listed as `superseded_artefact_ids`. The console's gate page is decision-first (headline, jurors, deliverables, buttons) with an *Inspect* strip: stage timeline (`runs.stage_timeline`: attempts, steps with tools called, continuations, proposals, verdicts, restarts, jury retries), the actual turn of a step from the harness session log (`sessions.transcript`), artefact versions with a line diff (`artefacts.diff`), rework history, crash log per juror. Block prefills the reason with the jury's `fix`.
+
 ## 7. Meetings (`meetings.ts`)
 
 Lifecycle `scheduled → preparing → ready → live → closing → done`:
