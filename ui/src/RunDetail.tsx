@@ -3,7 +3,7 @@ import { call, fmtDate, fmtUsd, short } from './api.ts'
 import { State, go, useAction, useAsync, type EventSink } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
-import { Diff } from './GateInspect.tsx'
+import { Diff, titleKey } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
 
 type Any = Record<string, any>
@@ -106,8 +106,6 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
   </div> })}</div>
 }
 
-/** Versions of a deliverable share a title (modulo "(rework 3)" suffixes): one entry, latest shown, older versions folded with a diff. */
-export function titleKey(title: string): string { return title.trim().toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]\s*$/, '').replace(/\s*[—–-]\s*(updated|revised|final|v\d+|rework\s*\d*)\s*$/i, '').replace(/\s+/g, ' ').trim() }
 
 export function Artefacts({ artefacts }: { artefacts: Any[] }) {
   const [open, setOpen] = useState<string>('')
