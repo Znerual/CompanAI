@@ -1153,3 +1153,28 @@ describe('default topology', () => {
     expect(engine.run(created.id).state).toBe('running')
   })
 })
+
+describe('transient provider errors', () => {
+  it('a step that fails on a provider 500 before any progress is retried with a fresh agent and then succeeds', async () => {
+    const { transientError } = await import('../src/engine.ts')
+    expect(transientError('SERVER: Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}')).toBe(true)
+    expect(transientError('aborted ({"kind":"hook","reason":"companai timeout after 600000ms"})')).toBe(false)
+    expect(transientError('step produced no artefact (findings must be published with companai_publish_artefact)')).toBe(false)
+    let failures = 0
+    const script: Script = async (call, tools) => {
+      if (call.spec.label.includes('/survey/') && failures < 1) { failures++; return { error: 'SERVER: Engine protocol predict stream returned an error: {"code":500,"message":"peg-native format","type":"server_error"}', text: '' } }
+      if (call.spec.label.includes('/survey/') || call.spec.label.includes('/annotate/') || call.spec.label.includes('/index/')) { const a = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: 'x', content: '# x' }) as { artefact_id: string }; return { structured: { summary: 'ok', artefact_ids: [a.artefact_id], open_questions: [] } } }
+      return cooperative(call, tools)
+    }
+    const { services } = makeServices(script, { json: () => ({ speakers: [] }) }, { autonomy: true })
+    const { core, engine } = services
+    core.specialists.createProject({ id: 'lib4', display_name: 'Library 4', kind: 'leit', charter: { roots: [] } })
+    const run = await projectReady(services, engine.createRun({ process_id: 'knowledge-index', project_id: 'lib4', run_context: { topic: 'retry' } }).id)
+    await until(() => ['completed', 'waiting_gate', 'failed'].includes(engine.run(run.id).state) && engine.run(run.id).completed_stages.includes('survey'), 'survey passed', 30000)
+    expect(engine.run(run.id).state).not.toBe('failed')
+    const retried = core.store.audit.list({ type: 'process/step-retried', ref_id: run.id })
+    expect(retried.length).toBe(1)
+    expect((retried[0]!.payload as { error: string }).error).toMatch(/500/)
+    expect(core.store.stepRuns.list({ run_id: run.id }).filter(s => s.step_id === 'scan').map(s => s.state).sort()).toEqual(['done', 'failed'])
+  })
+})

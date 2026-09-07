@@ -16,6 +16,14 @@ import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 
+/** Retries of a step whose agent failed on a transient provider error before making any progress. */
+export const STEP_TRANSIENT_RETRIES = 2
+const STEP_RETRY_DELAY_MS = 3_000
+/** Provider-side failures that are worth one more try: 5xx, dropped or idle streams, connection resets, malformed-output rejections. */
+export function transientError(message: string): boolean {
+  return /SERVER:|server_error|"code":5\d\d|HTTP 5\d\d|\b50[0234]\b|ECONNRESET|ECONNREFUSED|EPIPE|fetch failed|socket hang up|idle timeout|stream (returned an error|ended|closed)|peg-native|overloaded|rate.?limit/i.test(message)
+}
+
 export class ProcessError extends Error {
   constructor(message: string, readonly code = 'PROCESS_ERROR') { super(message); this.name = 'ProcessError' }
 }
@@ -454,7 +462,19 @@ export class ProcessEngine {
       const hasCheck = sets.some(t => t.check)
       const check = () => sets.map(t => t.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
       let before = check()
-      let done = await this.executeStepBody(run, proc, stage, stageRun, step, priorInStage, actor, signal)
+      // A provider hiccup (LM Studio 500 on a malformed tool call, a dropped stream, an idle timeout) before any progress is
+      // retried with a fresh agent a bounded number of times; the human is asked only when the error persists.
+      const body = async (prior: string[], continuation?: { n: number; reason: string }): Promise<StepRun> => {
+        let out = await this.executeStepBody(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
+        for (let attempt = 1; out.state === 'failed' && out.error && transientError(out.error) && out.artefact_ids.length === 0 && attempt <= STEP_TRANSIENT_RETRIES && !signal?.aborted; attempt++) {
+          this.core.record('process/step-retried', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, failed_step_run_id: out.id, attempt, of: STEP_TRANSIENT_RETRIES, error: out.error }, { kind: 'run', id: run.id })
+          await new Promise(r => setTimeout(r, STEP_RETRY_DELAY_MS * attempt))
+          run = this.store.runs.get(run.id) ?? run
+          out = await this.executeStepBody(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
+        }
+        return out
+      }
+      let done = await body(priorInStage)
       for (let n = 1; !signal?.aborted; n++) {
         const after = check()
         // Any failure after real progress (no artefact, a model or provider error mid-way) keeps what was done and continues;
@@ -468,7 +488,7 @@ export class ProcessEngine {
         this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: after }, { kind: 'run', id: run.id })
         run = this.store.runs.get(run.id) ?? run
         before = after
-        done = await this.executeStepBody(run, proc, stage, stageRun, step, [...priorInStage, ...done.artefact_ids], actor, signal, { n, reason: after })
+        done = await body([...priorInStage, ...done.artefact_ids], { n, reason: after })
       }
       return done
     } finally { this.core.scheduler.activity.delete(actor.actor) }
