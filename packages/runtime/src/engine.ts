@@ -923,11 +923,12 @@ export class ProcessEngine {
       // Rework: the stage stays current, the feedback becomes binding for the rerun, and the stage executes again on its own.
       const prior = ((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {})[stage.id] ?? []
       const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1 }
+      // A block is never a reason to stop: the personas keep reworking until the jury passes it or the budget (run cap,
+      // monthly cap, global cap) says no; only a persona's undecided vote or a reject brings the human in.
       const reworks = prior.length + 1
-      const tooMany = reworks > this.core.config.maxReworks
-      run = this.save({ ...run, state: tooMany ? 'failed' : 'running', run_context: { ...run.run_context, gate_feedback: { ...((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {}), [stage.id]: [...prior, entry] } }, ...(tooMany ? { last_error: `gate blocked ${reworks} times at ${stage.id}; stopped for the human (steer to continue)` } : {}) })
-      this.core.record('process/gate-blocked', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks, stopped: tooMany }, { kind: 'run', id: run.id })
-      if (!tooMany && this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
+      run = this.save({ ...run, state: 'running', run_context: { ...run.run_context, gate_feedback: { ...((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {}), [stage.id]: [...prior, entry] } } })
+      this.core.record('process/gate-blocked', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks }, { kind: 'run', id: run.id })
+      if (this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
       return run
     }
     if (outcome === 'rejected' && hasCompanyRole(proc, 'guideline_change')) this.core.meetings?.settleDeltas(run.id, 'rejected', decidedBy)
@@ -1000,6 +1001,9 @@ export class ProcessEngine {
     const { pending_effect: _dropped, ...ctx } = run.run_context
     const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: ctx })
     this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
+    // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.
+    const proc = this.store.processes.get(run.process_id, run.process_version)
+    if (proc && this.autonomous(proc) && updated.current_stage_id && !updated.waiting_proposal_id) setTimeout(() => this.autoExecute(runId), 0)
     return updated
   }
   setBudgetCap(runId: string, capUsd: number, actor = 'human'): ProcessRun {

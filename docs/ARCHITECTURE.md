@@ -149,8 +149,7 @@ See `COLLABORATION.md` and `MEMORY.md`.
 
 A gate has three outcomes. **Approve** advances. **Block** (`blocked`) sends the stage back: the jury's feedback
 (rationales and "missing" items) is stored in `run_context.gate_feedback[stage]`, injected into the rerun's prompts
-("Gate feedback to work in"), and the stage executes again on its own; after `maxReworks` (default 3) the run stops
-for the human. **Reject** (`rejected`) means the flaw is fundamental: the run is `aborted`. Jurors vote
+("Gate feedback to work in"), and the stage executes again on its own, as often as it takes: a block is never a reason to stop; the budget (run cap, Leitprojekt monthly cap, global cap) is the bound, and only an undecided jury or a reject brings the human in. **Reject** (`rejected`) means the flaw is fundamental: the run is `aborted`. Jurors vote
 `approve | block | reject | needs_discussion`; any reject → reject, else any block → block, else majority approve.
 
 ## 12b. Autonomy

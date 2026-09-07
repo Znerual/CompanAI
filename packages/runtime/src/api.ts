@@ -52,7 +52,7 @@ export class CompanaiApi {
     o('processes.register', p => engine.registerProcess(s(p.yaml, 'yaml'), opt(p.source) ?? 'api', opt(p.actor) ?? 'human'))
     o('runs.list', p => engine.listRuns({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }))
     o('runs.create', p => { const proc = engine.listProcesses().find(x => x.id === s(p.process_id, 'process_id')); if (proc && proc.human_start === false && !opt(p.initiator)) throw new ProcessError(`${proc.id} is started by the company itself (${proc.kind} process, human_start: false), not from the console`, 'NOT_ALLOWED'); return engine.createRun({ process_id: s(p.process_id, 'process_id'), ...(opt(p.initiator) ? { initiator: opt(p.initiator)! } : { initiator: 'human' }), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), run_context: (p.run_context as Params | undefined) ?? (opt(p.brief) ? { topic: opt(p.brief) } : {}), ...(num(p.budget_cap_usd) !== undefined ? { budget_cap_usd: num(p.budget_cap_usd)! } : {}) }) })
-    o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, proposals: (d.proposals as Proposal[]).map(viewProposal) } })
+    o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, proposals: (d.proposals as Proposal[]).map(p => viewProposal(core, p)) } })
     o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
     o('runs.propose', async p => ({ proposal: await engine.proposeGate(s(p.id, 'id'), { ...(num(p.confidence) !== undefined ? { confidence: num(p.confidence)! } : {}), ...(opt(p.notes) ? { notes: opt(p.notes)! } : {}) }), run: engine.run(s(p.id, 'id')) }))
     o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? 'human'))
@@ -62,8 +62,8 @@ export class CompanaiApi {
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('runs.tick_requirement', p => engine.tickRequirement(s(p.id, 'id'), s(p.requirement_id, 'requirement_id'), (opt(p.kind) ?? 'checklist') as never, opt(p.actor) ?? 'human', p.done !== false))
     o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? 'human'))
-    o('proposals.pending', () => decisions.pending().map(viewProposal))
-    o('proposals.get', p => viewProposal(decisions.proposal(s(p.id, 'id'))))
+    o('proposals.pending', () => decisions.pending().map(p => viewProposal(core, p)))
+    o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))
     o('proposals.list', p => core.store.proposals.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? core.config.roles.humanDecidesAs, opt(p.reason) ?? '', p.amended_payload as Params | undefined))
     o('proposals.jury', p => decisions.runJury(s(p.id, 'id'), Array.isArray(p.actors) ? (p.actors as string[]) : undefined, opt(p.actor) ?? 'human'))
@@ -323,7 +323,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   for (const r of engine.listRuns()) {
     // A failed reflection or question triage is housekeeping of another run: audited, visible in that run, not a task for the human.
     if (parentRunId(r) && (r.state === 'failed' || r.state === 'interrupted')) continue
-    if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Resume or stop ${r.process_id}` : `Steer ${r.process_id} (${r.current_stage_id})`, detail: r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
     else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id)) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
     const oq = normalizeQuestions(r.run_context.open_questions).filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_')) && (!q.forwarded_to || q.forward_declined)).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
     if (oq.length && r.state !== 'completed') items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
@@ -511,8 +511,12 @@ export function sessionTranscript(core: Companai, sessionId: string, maxChars: n
 }
 
 /** A proposal for the console: the shared one-line headline and each vote's decisive clause, computed once here. */
-function viewProposal(p: Proposal) {
-  return { ...p, headline: gateHeadline(p), ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
+function viewProposal(core: Companai, p: Proposal) {
+  // Which proposal of this stage this is (reworks propose again), and the latest one when this is not it.
+  const siblings = core.store.proposals.list({ run_id: p.run_id }, { orderBy: 'created_at ASC', limit: 500 }).filter(x => x.stage_id === p.stage_id)
+  const index = siblings.findIndex(x => x.id === p.id)
+  const latest = siblings[siblings.length - 1]
+  return { ...p, headline: gateHeadline(p), sequence: { index: index + 1, total: siblings.length, latest_id: latest?.id ?? p.id, is_latest: latest?.id === p.id }, ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
 }
 
 /** The harness appends one zstd frame per write; Node's zstdDecompressSync stops after the first frame, so the zstd binary is preferred. */

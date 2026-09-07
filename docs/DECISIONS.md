@@ -110,7 +110,7 @@
 - **Consequences:** `config.autonomy`, `processes/company/human-question.yaml`, guideline `human-input`, effect `escalate_questions`, tests run with `autonomy: false` for determinism plus one autonomous end-to-end test.
 
 ### D-018 - Three gate verdicts: approve, block (rework), reject (abort)
-- **Decision (2026-09-04):** a blocked gate reopens the stage automatically with the jury's feedback as binding input (bounded by `maxReworks`); a rejected gate aborts the run. Jury vote and human decision both carry the three verdicts.
+- **Decision (2026-09-04):** a blocked gate reopens the stage automatically with the jury's feedback as binding input, as often as needed — the budget bounds it, not a count (2026-09-07: the `maxReworks` stop was removed because formatting and bookkeeping blocks are for the personas to fix, not for the human); a rejected gate aborts the run. Jury vote and human decision both carry the three verdicts.
 - **Why:** most gate failures are fixable; the process should fix them itself and only stop when the flaw is fundamental.
 
 ### D-019 - Templates and the secretary; company-wide personas
