@@ -233,6 +233,7 @@ export class Collaboration {
     const core = this.core
     return [
       core.catalogue.searchTool(),
+      core.catalogue.indexTool(),
       ...core.documents.tools(input.run.project_id ? { projectRoot: core.workspace.rootFor(input.run.project_id) } : {}),
       defineTool({
         name: 'companai_publish_artefact',

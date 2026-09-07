@@ -85,7 +85,7 @@ export const Config: z<Config> = z.object({
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(180_000) }).default({} as never),
   autonomy: z.boolean().default(true),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(180_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2) }).default({} as never),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2) }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
   gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),
   defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']),

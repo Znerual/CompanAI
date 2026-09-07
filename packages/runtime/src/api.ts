@@ -5,6 +5,8 @@
  *   GET      /companai/…          the built React console (SPA fallback to index.html)
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { sensitivePath } from './catalogue.ts'
+import type { CatalogueKind } from '@companai/store'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, normalize } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -88,9 +90,9 @@ export class CompanaiApi {
       ...(opt(p.kind) ? { kind: opt(p.kind) as 'delivery' | 'leit' } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }))
     o('projects.update', p => core.specialists.updateProject(s(p.id, 'id'), { ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(typeof p.description === 'string' ? { description: p.description } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(p.monthly_cap_usd === null ? { monthly_cap_usd: null } : num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }, opt(p.actor) ?? 'human'))
     // -- catalogue (the company library, maintained by Leitprojekte) ----------------------------------------------------
-    o('catalogue.search', p => core.catalogue.search(s(p.query, 'query'), { ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 20))
-    o('catalogue.list', p => ({ total: core.store.catalogue.count({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }), entries: core.store.catalogue.list({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }, num(p.limit) ?? 100, num(p.offset) ?? 0) }))
-    o('catalogue.get', p => { const e = core.store.catalogue.get(s(p.id, 'id')); if (!e) throw new ProcessError(`catalogue entry ${p.id} not found`, 'NOT_FOUND'); return e })
+    o('catalogue.search', async p => (await core.catalogue.search(s(p.query, 'query'), { ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 20)).map(h => ({ ...h, entry: withSensitive(h.entry) })))
+    o('catalogue.list', p => ({ total: core.store.catalogue.count({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }), entries: core.store.catalogue.list({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }, num(p.limit) ?? 100, num(p.offset) ?? 0).map(withSensitive) }))
+    o('catalogue.get', p => { const e = core.store.catalogue.get(s(p.id, 'id')); if (!e) throw new ProcessError(`catalogue entry ${p.id} not found`, 'NOT_FOUND'); return withSensitive(e) })
     o('catalogue.stats', () => core.store.catalogue.stats())
     o('catalogue.scan', p => core.catalogue.scan(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human', Array.isArray(p.roots) ? (p.roots as string[]) : undefined, num(p.max_depth) !== undefined ? { maxDepth: num(p.max_depth)! } : {}))
     o('catalogue.write_index', p => core.catalogue.writeIndex(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human'))
@@ -525,3 +527,6 @@ function decompressSessionLog(file: string): string {
   try { return execFileSync('zstd', ['-dc', file], { maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8') } catch { /* no zstd binary: fall back to node (first frame only) */ }
   return zstdDecompressSync(readFileSync(file)).toString('utf8')
 }
+
+/** The console shows the owner everything; the flag says which entries agents see by name only. */
+function withSensitive<T extends { path: string; kind: CatalogueKind }>(e: T): T & { sensitive: boolean } { return { ...e, sensitive: sensitivePath(e.path, e.kind) } }

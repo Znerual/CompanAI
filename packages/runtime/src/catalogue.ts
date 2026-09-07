@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, type Dirent } from 'node:fs'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { ProcessRun, Step } from '@companai/domain'
+import type { ProcessRun, Project, Step } from '@companai/domain'
 import type { CatalogueEntry, CatalogueKind } from '@companai/store'
 import type { Companai } from './core.ts'
 import { ProcessError } from './engine.ts'
@@ -54,7 +54,20 @@ export interface ScanReport {
 }
 
 const DEFAULT_SKIP = ['.git', 'node_modules', '.venv', 'venv', 'env', '__pycache__', '.cache', '.mypy_cache', '.pytest_cache', '.ruff_cache', '.tox', 'dist', 'build', 'target', 'out', 'site-packages', '.idea', '.vscode', '.ipynb_checkpoints', 'mlruns', 'wandb', 'checkpoints', 'ckpt', '.Trash', '.stfolder', '.stversions', 'lost+found', 'dsh_home', '.pnpm-store', 'Recovery']
-const DEFAULT_NO_EXCERPT = ['verträge', 'vertraege', 'rechnungen', 'mitarbeiter', 'lizenzen', 'recovery', 'karriere', '/cv/', 'gehalt', 'password', 'kdbx']
+/**
+ * Path fragments (lower-case) that mark an entry as sensitive: contracts, invoices, staff, licences, recovery codes, career,
+ * private life, taxes, insurance, health, applications. Sensitive entries are catalogued by name and folder only — no
+ * excerpt is extracted, the librarian's summary stays inside the librarian's tools, search and the index show name and
+ * path only. Judged at read time from the path, so it also covers entries scanned before a fragment was added.
+ */
+const DEFAULT_NO_EXCERPT = ['verträge', 'vertraege', 'vertrag', 'contracts', 'rechnungen', 'invoices', 'mitarbeiter', 'staff', '/hr/', 'lizenzen', 'licenses', 'licences', 'recovery', 'karriere', 'career', '/cv/', 'lebenslauf', 'bewerbung', 'zeugnis', 'gehalt', 'salary', 'password', 'passwort', 'kdbx', 'privat', 'private', 'persönlich', 'persoenlich', 'personal/', 'steuer', 'taxes', 'finanzamt', 'versicherung', 'insurance', 'bank', 'konto', 'arzt', 'medical', 'gesundheit', 'health', 'ausweis', 'passport', 'reisepass']
+const SENSITIVE_HINT = 'contracts, invoices, staff, licences, recovery, career, private, taxes, insurance, health'
+/** Is this entry sensitive by the built-in rules? Code repositories are judged by their README, not by the folder they sit in. */
+export function sensitivePath(path: string, kind?: CatalogueKind, extra: string[] = []): boolean {
+  if (kind === 'repo') return false
+  const p = path.toLowerCase()
+  return [...DEFAULT_NO_EXCERPT, ...extra.map(s => s.toLowerCase())].some(n => p.includes(n))
+}
 const PUBLICATION_EXT = new Set(['.pdf'])
 const DOCUMENT_EXT = new Set(['.md', '.tex', '.txt', '.rst', '.docx', '.doc', '.odt', '.pptx', '.ppt', '.odp', '.xlsx', '.ods', '.ipynb', '.bib', '.org'])
 const DATA_EXT = new Set(['.csv', '.tsv', '.parquet', '.npz', '.npy', '.h5', '.hdf5', '.pkl', '.pickle', '.pt', '.pth', '.onnx', '.safetensors', '.ckpt', '.bin', '.tfrecord', '.arrow', '.feather', '.zarr', '.nc', '.mat', '.wav', '.mp4', '.mkv', '.avi', '.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.exr', '.dcm', '.nii', '.gz', '.zip', '.tar', '.7z', '.json', '.jsonl', '.xml', '.yaml', '.yml'])
@@ -85,7 +98,7 @@ export class Catalogue {
     const wideLimit = opts.wideDirLimit ?? 1500
     const maxEntries = opts.maxEntries ?? 5000
     const skip = new Set([...DEFAULT_SKIP, ...(opts.skipDirs ?? [])])
-    const noExcerpt = [...DEFAULT_NO_EXCERPT, ...(opts.noExcerpt ?? [])].map(s => s.toLowerCase())
+    const noExcerpt = opts.noExcerpt ?? []
     const deadline = Date.now() + (opts.timeBudgetMs ?? 240_000)
     const report: ScanReport = { roots: wanted, started_at: Date.now(), duration_ms: 0, visited_dirs: 0, entries: 0, created: 0, changed: 0, unchanged: 0, removed: 0, by_kind: {}, by_root: {}, skipped_wide: [], truncated: false, errors: [] }
     const seenPaths = new Set<string>()
@@ -99,7 +112,7 @@ export class Catalogue {
       br[e.kind] = (br[e.kind] ?? 0) + 1
       if (r.created) report.created++; else if (r.changed) report.changed++; else report.unchanged++
     }
-    const excerptAllowed = (p: string) => !noExcerpt.some(n => p.toLowerCase().includes(n))
+    const excerptAllowed = (p: string, kind?: CatalogueKind) => !sensitivePath(p, kind, noExcerpt)
 
     const walk = (dir: string, root: string, depth: number) => {
       if (Date.now() > deadline) { report.truncated = true; return }
@@ -123,13 +136,13 @@ export class Catalogue {
       for (const d of dirs) {
         const full = join(dir, d.name)
         if (skip.has(d.name) || d.name.startsWith('.')) continue
-        if (existsSync(join(full, '.git'))) { put(this.repoEntry(full, root, projectId, excerptAllowed(full))); continue }
+        if (existsSync(join(full, '.git'))) { put(this.repoEntry(full, root, projectId, excerptAllowed(full, 'repo'))); continue }
         if (depth + 1 < maxDepth) walk(full, root, depth + 1)
       }
     }
     for (const root of wanted) {
       if (!existsSync(root)) { report.errors.push(`${root}: does not exist`); continue }
-      if (existsSync(join(root, '.git'))) { put(this.repoEntry(root, root, projectId, excerptAllowed(root))); continue }
+      if (existsSync(join(root, '.git'))) { put(this.repoEntry(root, root, projectId, excerptAllowed(root, 'repo'))); continue }
       walk(root, root, 0)
     }
     // Entries under the scanned roots that a complete scan did not produce again: gone from disk, or classified differently
@@ -222,14 +235,13 @@ export class Catalogue {
     // Entries from sensitive folders (contracts, invoices, staff, licences, recovery, career) stay in the catalogue but are
     // not listed in the human-readable index; the index says how many were left out.
     const all = this.store.catalogue.list({ project_id: projectId }, 100_000)
-    const sensitive = (e: CatalogueEntry) => DEFAULT_NO_EXCERPT.some(n => e.path.toLowerCase().includes(n))
-    const entries = all.filter(e => !sensitive(e))
+    const entries = all.filter(e => !sensitivePath(e.path, e.kind))
     const leftOut = all.length - entries.length
     const stats = this.store.catalogue.stats()
     const groups: Record<CatalogueKind, CatalogueEntry[]> = { repo: [], publication: [], dataset: [], document: [], note: [], other: [] }
     for (const e of entries) groups[e.kind].push(e)
     const label: Record<CatalogueKind, string> = { repo: 'Code repositories', publication: 'Publications', dataset: 'Datasets and result folders', document: 'Documents', note: 'Notes', other: 'Other' }
-    const lines = [`# Library index`, '', `${entries.length} entries, ${entries.filter(e => e.annotated_at).length} annotated. Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} from the catalogue of Leitprojekt \`${projectId}\`; the searchable version is the catalogue itself (console: Library).${leftOut ? ` ${leftOut} entries from sensitive folders (contracts, invoices, staff, licences, recovery, career) are catalogued by name only and not listed here.` : ''}`, '']
+    const lines = [`# Library index`, '', `${entries.length} entries, ${entries.filter(e => e.annotated_at).length} annotated. Generated ${new Date().toISOString().slice(0, 16).replace('T', ' ')} from the catalogue of Leitprojekt \`${projectId}\`; the searchable version is the catalogue itself (console: Library).${leftOut ? ` ${leftOut} entries from sensitive folders (${SENSITIVE_HINT}) are catalogued by name only and not listed here.` : ''}`, '']
     for (const kind of Object.keys(groups) as CatalogueKind[]) {
       const list = groups[kind]
       if (!list.length) continue
@@ -291,7 +303,35 @@ export class Catalogue {
       async execute(args) {
         const hits = await self.search(args.query, args.kind ? { kind: args.kind as CatalogueKind } : {})
         if (!hits.length) return self.store.catalogue.count() ? `No catalogue entry matches "${args.query}".` : 'The catalogue is empty; no Leitprojekt has surveyed anything yet.'
-        return hits.map(h => `- [${h.entry.kind}] ${h.entry.title} — \`${h.entry.path}\`${h.entry.summary ? `\n  ${h.entry.summary.slice(0, 300)}` : h.entry.excerpt ? `\n  (not yet annotated) ${h.entry.excerpt.replace(/\s+/g, ' ').slice(0, 200)}` : ''}${h.entry.tags.length ? `\n  tags: ${h.entry.tags.join(', ')}` : ''}`).join('\n')
+        return hits.map(h => sensitivePath(h.entry.path, h.entry.kind)
+          ? `- [${h.entry.kind}] ${h.entry.title} — \`${h.entry.path}\`\n  (sensitive folder: catalogued by name only)`
+          : `- [${h.entry.kind}] ${h.entry.title} — \`${h.entry.path}\`${h.entry.summary ? `\n  ${h.entry.summary.slice(0, 300)}` : h.entry.excerpt ? `\n  (not yet annotated) ${h.entry.excerpt.replace(/\s+/g, ' ').slice(0, 200)}` : ''}${h.entry.tags.length ? `\n  tags: ${h.entry.tags.join(', ')}` : ''}`).join('\n')
+      },
+    })
+  }
+
+  /** The Leitprojekte that carry a catalogue, biggest first. */
+  libraries(): { project: Project; entries: number; annotated: number }[] {
+    return this.store.projects.list().filter(p => p.kind === 'leit').map(project => ({ project, entries: this.store.catalogue.count({ project_id: project.id }), annotated: this.store.catalogue.count({ project_id: project.id, annotated: true }) })).filter(x => x.entries > 0).sort((a, b) => b.entries - a.entries)
+  }
+
+  /** The rendered library index of a Leitprojekt, for anyone told to "look at the index"; read-only. */
+  indexTool(): ToolDefinition {
+    const self = this
+    return defineTool({
+      name: 'companai_library_index',
+      description: 'Read the library index of a Leitprojekt: what code, publications, documents, datasets and notes the company has, grouped by kind with one-line summaries (the same INDEX.md the librarian writes). Default: the largest library. Use it when someone refers to "the index" or "what we have"; use companai_catalogue_search for a specific topic.',
+      parameters: { project_id: { type: 'string', description: 'Leitprojekt id; omit for the largest library.' }, kind: { type: 'string', enum: ['repo', 'publication', 'document', 'dataset', 'note'], description: 'Only this section.' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) {
+        const libs = self.libraries()
+        if (!libs.length) return 'No Leitprojekt has surveyed anything yet; the library is empty.'
+        const lib = args.project_id ? libs.find(l => l.project.id === args.project_id) : libs[0]
+        if (!lib) return `Leitprojekt ${args.project_id} has no catalogue. Libraries: ${libs.map(l => `${l.project.id} (${l.entries} entries)`).join(', ')}.`
+        const md = self.renderIndex(lib.project.id)
+        const others = libs.filter(l => l !== lib)
+        const body = args.kind ? sectionOf(md, args.kind as CatalogueKind) : md
+        return `${body}${others.length ? `\n\nOther libraries: ${others.map(l => `${l.project.id} (${l.entries} entries)`).join(', ')}.` : ''}`
       },
     })
   }
@@ -395,3 +435,10 @@ function readdirSafe(d: string, types: true): Dirent[]
 function readdirSafe(d: string, types?: true): string[] | Dirent[] { try { return types ? readdirSync(d, { withFileTypes: true }) : readdirSync(d) } catch { return [] } }
 function readHead(file: string, chars: number): string { try { return readFileSync(file, 'utf8').slice(0, chars) } catch { return '' } }
 
+/** One `## <kind>` section of a rendered index (the section labels of renderIndex). */
+function sectionOf(md: string, kind: CatalogueKind): string {
+  const label: Record<CatalogueKind, string> = { repo: 'Code repositories', publication: 'Publications', dataset: 'Datasets and result folders', document: 'Documents', note: 'Notes', other: 'Other' }
+  const parts = md.split(/\n(?=## )/)
+  const hit = parts.find(p => p.startsWith(`## ${label[kind]}`))
+  return hit ?? `${parts[0]}\n\n(no ${label[kind].toLowerCase()} section)`
+}

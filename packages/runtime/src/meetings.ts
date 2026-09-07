@@ -19,6 +19,9 @@ import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 
+/** After a timed-out reply: one short turn with tools closed so the persona answers from what it found. */
+const WRAPUP_TIMEOUT_MS = 60_000
+
 const BRIEF_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['brief_md'],
   properties: {
@@ -247,7 +250,8 @@ export class MeetingEngine {
         `- This is a live conversation: answer immediately and briefly, do not deliberate at length. Reply in at most ${n} sentence${n === 1 ? '' : 's'}: ONE point, concrete, grounded in an artefact or number.`,
         '- Do not summarise what others said. Do not list options. If you need to hand over, mention exactly one colleague as @handle.',
         '- End with at most one short question when a decision needs the human; otherwise end with a statement.',
-        '- Anything that takes real work (analysis, chart, memo) is NOT done in the conversation: call companai_spawn_worker with a precise task and say you started it.',
+        `- Your turn has about ${Math.round(this.core.config.agents.replyTimeoutMs / 60_000)} minutes of wall clock and colleagues are waiting. One quick lookup (a library search, the library index) is fine; a second search that did not find it means the answer is not at hand — do not keep searching.`,
+        '- Anything that takes real work (searching several places, reading documents, analysis, chart, memo) is NOT done in the conversation: call companai_spawn_worker with a precise task, then answer with what you know and say you started it. The worker reports back into this meeting.',
       ].join('\n'))
       const agent = await this.core.createPersistentAgent({
         label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: this.participantTools(m, actor.actor),
@@ -352,6 +356,7 @@ export class MeetingEngine {
     const self = this
     return [
       core.catalogue.searchTool(),
+      core.catalogue.indexTool(),
       ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}),
       defineTool({
         name: 'companai_spawn_worker',
@@ -407,7 +412,7 @@ export class MeetingEngine {
 
   private standaloneWorkerTools(m: Meeting, actor: string, published: string[]): ToolDefinition[] {
     const core = this.core
-    return [core.catalogue.searchTool(), ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}), defineTool({
+    return [core.catalogue.searchTool(), core.catalogue.indexTool(), ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}), defineTool({
       name: 'companai_publish_artefact',
       description: 'Publish a human-readable artefact for this meeting (markdown, table, mermaid, json). Returns the artefact id.',
       parameters: { kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text'], required: true }, title: { type: 'string', required: true }, content: { type: 'string', required: true } },
@@ -484,15 +489,27 @@ export class MeetingEngine {
     const turnId = newId('turn')
     this.core.emitEphemeral('meeting/turn-start', part.actor, { meeting_id: m.id, turn_id: turnId, round, speaker: part.actor, display_name: part.display_name, private: isPrivate }, { kind: 'meeting', id: m.id })
     let streamed = ''
-    const result = await agent.send(prompt, {
-      timeoutMs: this.core.config.agents.replyTimeoutMs,
-      onText: delta => { streamed += delta; this.core.emitEphemeral('meeting/turn-delta', part.actor, { meeting_id: m.id, turn_id: turnId, delta }, { kind: 'meeting', id: m.id }) },
-    })
+    const onText = (delta: string) => { streamed += delta; this.core.emitEphemeral('meeting/turn-delta', part.actor, { meeting_id: m.id, turn_id: turnId, delta }, { kind: 'meeting', id: m.id }) }
+    let result = await agent.send(prompt, { timeoutMs: this.core.config.agents.replyTimeoutMs, onText })
     let text = (result.text || streamed).trim()
+    let timedOut: string | undefined
+    if (!text && result.error && /timeout/i.test(result.error)) {
+      // The reply budget went into research (tool calls) and no sentence came out. Do not throw the findings away:
+      // one more short turn with every tool closed, so the persona answers from what it has.
+      timedOut = result.error
+      this.core.emitEphemeral('meeting/turn-wrapup', part.actor, { meeting_id: m.id, turn_id: turnId, reason: result.error }, { kind: 'meeting', id: m.id })
+      const wrap = await agent.send(`Time for this turn is up and your tools are closed. Answer now as ${part.display_name} in at most ${m.settings.reply_sentences} sentence(s) from what you already found; if it is not enough, say so in one sentence and name what a worker should look up.`, {
+        timeoutMs: WRAPUP_TIMEOUT_MS, onText,
+        toolsClosed: 'Tools are closed for this turn: the meeting reply budget is spent. Answer in text now from what you already found.',
+      })
+      text = (wrap.text || streamed).trim()
+      const { error: _dropped, ...wrapRest } = wrap
+      result = { ...wrapRest, toolCalls: [...result.toolCalls, ...wrap.toolCalls], usage: { input_tokens: result.usage.input_tokens + wrap.usage.input_tokens, output_tokens: result.usage.output_tokens + wrap.usage.output_tokens, cache_read_tokens: result.usage.cache_read_tokens + wrap.usage.cache_read_tokens, cache_write_tokens: result.usage.cache_write_tokens + wrap.usage.cache_write_tokens }, ...(wrap.error ? { error: wrap.error } : text ? {} : result.error ? { error: result.error } : {}) }
+    }
     if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
     text = clampSentences(text, m.settings.reply_sentences + 1)
     const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, private: isPrivate, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
-    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), error: result.error ?? null }, { kind: 'meeting', id: m.id }, result.sessionId)
+    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), error: result.error ?? null, ...(timedOut ? { wrapped_up_after: timedOut } : {}) }, { kind: 'meeting', id: m.id }, result.sessionId)
     return turn
   }
 

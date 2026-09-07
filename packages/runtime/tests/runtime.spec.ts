@@ -226,6 +226,39 @@ describe('process engine end-to-end (scripted agents)', () => {
 })
 
 describe('meetings (scripted agents)', () => {
+  it('a reply that spends its budget on tool calls gets one wrap-up turn with tools closed instead of an error line', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({ speakers: ['business:qwen-eval:default'] }), text: () => '' })
+    const { meetings, core } = services
+    const sends: { prompt: string; toolsClosed?: string }[] = []
+    core.createPersistentAgent = (async (spec) => ({
+      sessionId: `ses_live_${spec.label}`, agent: {} as never, route: spec.route,
+      async send(prompt: string, hooks: { onText?: (d: string) => void; toolsClosed?: string } = {}) {
+        sends.push({ prompt, ...(hooks.toolsClosed ? { toolsClosed: hooks.toolsClosed } : {}) })
+        const base = { sessionId: `ses_live_${spec.label}`, usage: { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0 }, retries: 0, route: spec.route, startSeq: 0, endSeq: 1 }
+        if (!hooks.toolsClosed) return { ...base, text: '', toolCalls: [{ name: 'companai_catalogue_search', arguments: '{}' }, { name: 'companai_catalogue_search', arguments: '{}' }], turnEnd: 'aborted', error: 'aborted ({"kind":"hook","reason":"companai timeout after 240000ms"})' }
+        const text = 'From the two searches: we hold drone-detection code and one NeurIPS paper; funding calls are not in the library yet.'
+        hooks.onText?.(text)
+        return { ...base, text, toolCalls: [], turnEnd: 'completed' }
+      },
+      inject() {}, cancel() {}, async dispose() {},
+    })) as never
+    const { meeting, job } = meetings.schedule({ agenda_md: 'Funding — market: where do we apply?', participants: ['business'], project_id: 'qwen-eval' })
+    await waitJob(services, job!.id)
+    await meetings.start(meeting.id)
+    const { done } = meetings.say(meeting.id, 'Take a look at the index. How do we best find funding?')
+    await done
+    const reply = meetings.turns(meeting.id).find(t => t.kind === 'agent')!
+    expect(reply.text).toContain('From the two searches')
+    expect(reply.text).not.toContain('could not answer')
+    expect(sends.length).toBe(2)
+    expect(sends[1]!.toolsClosed).toMatch(/closed/)
+    expect(sends[1]!.prompt).toMatch(/Time for this turn is up/)
+    const rec = core.store.audit.list({ type: 'meeting/turn' }).find(e => (e.payload as { turn_id: string }).turn_id === reply.id) as { payload: { wrapped_up_after?: string; tool_calls: string[] } } | undefined
+    expect(rec?.payload.wrapped_up_after).toMatch(/timeout/)
+    expect(rec?.payload.tool_calls).toEqual(['companai_catalogue_search', 'companai_catalogue_search'])
+  })
+
+
   it('schedules, prepares briefs + deck, runs facilitated rounds, closes with deltas', async () => {
     const { services, ctx } = makeServices(cooperative, {
       json: (system) => system.includes('facilitate') ? { speakers: ['scientific:qwen-eval:default'] } : { summary_md: 'We agreed on a negative-case rule.', decisions: ['Adopt negative case'], actions: [{ text: 'update checklist', owner: 'scientific' }], guidelines: ['Every evidence spec must include a negative case.'], adaptations: [], ideas: [] },
@@ -847,6 +880,27 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     // every run step got the catalogue search tool; the run's spend is booked to the Leitprojekt
     expect(core.projectSpend('library')).toBeGreaterThan(0)
     expect(core.store.ledger.list({ run_id: run.id }).every(e => e.project_id === 'library')).toBe(true)
+    // sensitive entries: agents see name and path only, the index leaves them out, repos under a "Privat" code folder are code
+    const { sensitivePath } = await import('../src/catalogue.ts')
+    expect(sensitivePath('/home/x/Documents/Privat/BawagKonto.pdf', 'document')).toBe(true)
+    expect(sensitivePath('/home/x/Documents/Karriere/Scientist/Befoerderung.pdf', 'publication')).toBe(true)
+    expect(sensitivePath('/home/x/Code/Privat/CompanAI', 'repo')).toBe(false)
+    expect(sensitivePath('/home/x/Documents/publications/paper.pdf', 'publication')).toBe(false)
+    core.store.catalogue.upsert({ path: '/tmp/lib/Documents/Privat/Kontoauszug.pdf', kind: 'document', project_id: 'library', root: '/tmp/lib', title: 'Kontoauszug', summary: '', tags: [], related_projects: [], meta: {}, excerpt: '', hash: 'k1', size_bytes: 1, mtime: 1 })
+    core.store.catalogue.annotate(core.store.catalogue.byPath('/tmp/lib/Documents/Privat/Kontoauszug.pdf')!.id, { summary: 'Bank statement with balances.', tags: ['bank'], by: 'librarian:library:default' }, undefined)
+    const searchTool = core.catalogue.searchTool()
+    const hit = String(await searchTool.execute({ query: 'Kontoauszug' } as never, {} as never))
+    expect(hit).toContain('Kontoauszug')
+    expect(hit).toContain('catalogued by name only')
+    expect(hit).not.toContain('Bank statement')
+    expect(core.catalogue.renderIndex('library')).not.toContain('Kontoauszug')
+    const indexTool = core.catalogue.indexTool()
+    const idx = String(await indexTool.execute({} as never, {} as never))
+    expect(idx).toContain('# Library index')
+    expect(idx).toContain('FlowDiffusion')
+    expect(String(await indexTool.execute({ kind: 'repo' } as never, {} as never))).toMatch(/^## Code repositories/)
+    expect(String(await indexTool.execute({ project_id: 'nope' } as never, {} as never))).toMatch(/has no catalogue/)
+    core.store.catalogue.remove(core.store.catalogue.byPath('/tmp/lib/Documents/Privat/Kontoauszug.pdf')!.id)
     // a re-scan changes nothing and keeps every annotation
     const again = core.catalogue.scan('library', 'human')
     expect(again.changed).toBe(0)

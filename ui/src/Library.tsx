@@ -48,7 +48,7 @@ function Entry({ e }: { e: Any }) {
   if (e.kind === 'document' || e.kind === 'note') { if (m.folder) facts.push(m.folder) }
   return <div className="rowitem" style={{ cursor: 'default' }} onClick={() => setOpen(o => !o)}>
     <div>
-      <div className="t"><span className="state">{e.kind}</span> {e.title}{e._via === 'vector' ? <span className="faint small"> · by meaning</span> : null}</div>
+      <div className="t"><span className="state">{e.kind}</span> {e.title}{e.sensitive ? <span className="faint small" title="Agents see this entry by name and path only: no excerpt, no summary in search or index."> · sensitive</span> : null}{e._via === 'vector' ? <span className="faint small"> · by meaning</span> : null}</div>
       <div className="d"><code style={{ fontSize: 12 }}>{e.path}</code>{facts.length ? ` · ${facts.join(' · ')}` : ''}</div>
       {e.summary ? <div className="d" style={{ marginTop: 3 }}>{e.summary}</div> : <div className="d faint" style={{ marginTop: 3 }}>not yet annotated</div>}
       {e.tags?.length ? <div className="small muted" style={{ marginTop: 2 }}>{e.tags.join(', ')}{e.related_projects?.length ? <> · related: {e.related_projects.map((p: string, i: number) => <span key={p}>{i ? ', ' : ''}<a onClick={ev => { ev.stopPropagation(); go(`project/${p}`) }}>{p}</a></span>)}</> : null}</div> : null}

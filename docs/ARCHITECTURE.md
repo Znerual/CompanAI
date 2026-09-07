@@ -52,7 +52,7 @@ In `setup(agentCtx)` — before the agent is announced — the runner:
 - attaches the structured-output contract when requested: a scoped `companai_submit` tool whose parameters are the JSON schema, an instruction section, a monotonic guard and a `tools/result` commit (same pattern as the harness in-process subagent driver),
 - subscribes to `session/event` for streaming (`assistant/chunk`), tool calls, usage (`assistant/message.usage`) and incidents (`llm/retry`, `turn/end` errors).
 
-`PersonaAgent.send(prompt)` = `agent.followup(userMessage)` + `whenIdle()` bounded by a per-purpose timeout (steps 600 s, jury 240 s, meeting reply 120 s, ask 90 s) with a hard cancel + 30 s grace so a stalled provider can never block a run. The turn's events (`snapshotEvents(startSeq)`) are summarized into text, tool calls, usage, retries and the `turn/end` reason. One-shot runs dispose the agent afterwards; meeting participants stay alive for the meeting.
+`PersonaAgent.send(prompt)` = `agent.followup(userMessage)` + `whenIdle()` bounded by a per-purpose timeout (steps 600 s, jury 600 s, meeting reply 240 s + one 60 s wrap-up turn with tools closed, ask 120 s) with a hard cancel + 30 s grace so a stalled provider can never block a run. The turn's events (`snapshotEvents(startSeq)`) are summarized into text, tool calls, usage, retries and the `turn/end` reason. One-shot runs dispose the agent afterwards; meeting participants stay alive for the meeting.
 
 Because each agent has its own harness session, the harness web UI can open any specialist's full transcript;
 artefacts, votes, step runs and meeting turns store that `agent_session_id`.

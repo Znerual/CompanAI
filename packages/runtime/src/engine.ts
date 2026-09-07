@@ -540,7 +540,7 @@ export class ProcessEngine {
       ...workspaceTools,
       this.core.guidelines.readTool(),
       ...this.core.templates.readTools(projectId),
-      ...(companyTools.some(t => t.name === 'companai_catalogue_search') ? [] : [this.core.catalogue.searchTool()]),
+      ...(companyTools.some(t => t.name === 'companai_catalogue_search') ? [] : [this.core.catalogue.searchTool(), this.core.catalogue.indexTool()]),
       ...this.core.documents.tools(projectId ? { projectRoot: this.core.workspace.rootFor(projectId) } : {}),
       defineTool({
         name: 'companai_publish_artefact',

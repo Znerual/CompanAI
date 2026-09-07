@@ -46,8 +46,13 @@ are, what they are good for. Two halves (`packages/runtime/src/catalogue.ts`):
    first page via pdftotext). md/tex/docx/pptx/… are *documents*; files under `Notizen` or named
    like daily notes are *notes*. Each entry has a change hash (commit for repos, size+mtime otherwise); an unchanged
    hash keeps the annotation, a changed one drops it. Entries under a scanned root that vanished from disk are removed.
-   Sensitive folders (Verträge, Rechnungen, Mitarbeiter, Lizenzen, Recovery, Karriere, CV, kdbx) are catalogued by
-   name only — no excerpt is extracted. Anything outside the charter roots is refused.
+   Sensitive entries — path contains a fragment from the built-in list (contracts, invoices, staff, licences, recovery,
+   career/CV/applications/certificates, salary, passwords, private, taxes, insurance, bank/account, health, id documents;
+   German and English) — are catalogued by name and folder only: no excerpt is extracted, `companai_catalogue_search`
+   shows title and path without summary, the index leaves them out (and says how many). The rule is applied to the
+   path at read time (`sensitivePath`), so extending the list covers entries scanned earlier. Code repositories are
+   exempt: a repo is judged by its README, not by the folder it sits in (`~/Code/Privat` is code, not private life).
+   The console shows the owner everything and marks such entries *sensitive*. Anything outside the charter roots is refused.
 2. **Librarian** (`specialists_configs/librarian.md`, process `processes/leit/knowledge-index.yaml`): lists what lacks a
    summary (`companai_catalogue_list`), annotates in batches (`companai_catalogue_annotate`: summary, tags, related
    projects, real title), writes `Library/INDEX.md` into the Leitprojekt folder (`companai_catalogue_write_index`) and
@@ -55,8 +60,9 @@ are, what they are good for. Two halves (`packages/runtime/src/catalogue.ts`):
 
 Storage: table `catalogue` plus an FTS5 index (`catalogue_fts`) over path, title, summary, tags and excerpt, plus an
 embedding per annotated entry. `catalogue.search` (op and tool `companai_catalogue_search`) is full-text first, then
-cosine over the embeddings to fill up. **Every step agent and every meeting participant has the search tool**, so a
-project can ask "do we already have this?" before starting from scratch. Console tab *Library*: search, kind filter,
+cosine over the embeddings to fill up. **Every step agent, worker, meeting participant and juror has the search tool**
+and `companai_library_index` (the rendered `INDEX.md` of a Leitprojekt, default the largest library, one section on
+request), so a project can ask "do we already have this?" or "look at the index" before starting from scratch. Console tab *Library*: search, kind filter,
 entry details (facts, excerpt, who annotated when).
 
 Audit events: `project/created`, `project/updated`, `catalogue/scanned` (report with counts, wide folders, errors),

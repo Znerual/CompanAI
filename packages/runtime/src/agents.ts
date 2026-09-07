@@ -50,6 +50,8 @@ export interface TurnHooks {
   onEvent?: (event: SessionEvent) => void
   timeoutMs?: number
   signal?: AbortSignal
+  /** Close every tool for this turn: the model gets this text as the denial and must answer in prose. */
+  toolsClosed?: string
 }
 
 export interface TurnResult {
@@ -118,6 +120,7 @@ export class AgentRunner {
         agentCtx.systemPrompt.section({ name: PERSONA_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA'), text: spec.persona })
         agentCtx.tools.restrict({ allow })
         if (spec.guard) agentCtx.tools.guard(spec.guard)
+        agentCtx.tools.guard(() => hooks.current.toolsClosed)
         for (const tool of spec.scopedTools ?? []) agentCtx.tools.register(tool)
         if (spec.outputSchema) capture = attachStructured(agentCtx, spec.outputSchema)
         agentCtx.on('session/event', (_session, event) => {
