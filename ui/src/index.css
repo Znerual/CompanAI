@@ -113,6 +113,8 @@ th { color: var(--ink-2); font-weight: 500; }
 .chat { display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 160px; overflow: auto; padding: 4px 0; }
 .turn { display: grid; grid-template-columns: 150px 1fr; gap: 12px; font-size: 13.5px; padding: 6px 0; border-bottom: 1px solid var(--rule-2); }
 .turn .who { color: var(--ink-2); font-size: 12.5px; padding-top: 2px; }
+/* A reply still streaming is shown as text; markdown is rendered once when the turn is final. */
+.turn .text.plain { white-space: pre-wrap; }
 .turn.user .who { color: var(--ink); font-weight: 500; }
 .turn.question .text { color: var(--accent); }
 .turn.system .text, .turn.worker .text { color: var(--ink-2); font-size: 12.5px; }

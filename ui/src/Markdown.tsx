@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { memo, useEffect, useId, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import mermaid from 'mermaid'
@@ -19,8 +19,8 @@ export function Mermaid({ chart }: { chart: string }) {
   return <div className="mermaid" dangerouslySetInnerHTML={{ __html: svg }} />
 }
 
-/** Markdown with mermaid fences rendered as diagrams. */
-export function Markdown({ text }: { text: string }) {
+/** Markdown with mermaid fences rendered as diagrams. Memoised: remark runs once per distinct text, not per parent render. */
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const parts: { kind: 'md' | 'mermaid'; body: string }[] = []
   const re = /```mermaid\s*\n([\s\S]*?)```/g
   let last = 0
@@ -33,7 +33,7 @@ export function Markdown({ text }: { text: string }) {
   }
   if (last < s.length) parts.push({ kind: 'md', body: s.slice(last) })
   return <div className="markdown">{parts.map((p, i) => p.kind === 'mermaid' ? <Mermaid key={i} chart={p.body} /> : <ReactMarkdown key={i} remarkPlugins={[remarkGfm]}>{p.body}</ReactMarkdown>)}</div>
-}
+})
 
 export function ArtefactBody({ kind, content }: { kind: string; content: string }) {
   if (kind === 'mermaid') {

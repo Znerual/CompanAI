@@ -1,10 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { call, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
 import { State, go, projectColor, useAction, useAsync, type EventSink, type Route } from './App.tsx'
-import { ArtefactBody } from './Markdown.tsx'
+import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
-import { Markdown } from './Markdown.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Collaboration, Memories } from './Collaboration.tsx'
 import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, WorkspacePanel } from './Guidelines.tsx'
@@ -319,44 +318,63 @@ function WorkerTrace({ jobId, onEvent }: { jobId: string; onEvent: EventSink }) 
   </div>
 }
 
-function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent: EventSink }) {
-  const d = useAsync(() => call<Any>('meetings.get', { id }), [id, tick])
+function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: EventSink }) {
+  // The room refetches on its own events only (turns, jobs, artefacts of this meeting), not on the console-wide tick:
+  // a live round produces a durable event per turn and per ledger line across the company, and every one used to
+  // reload the whole transcript, people and artefacts.
+  const [mtick, setMtick] = useState(0)
+  const d = useAsync(() => call<Any>('meetings.get', { id }), [id, mtick])
   const [live, setLive] = useState<Record<string, LiveTurn>>({})
-  const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [thinking, setThinking] = useState<string[]>([])
   // Direct-message mode: the actor selected in the people bar; null = the shared meeting channel.
   const [dm, setDm] = useState<string | null>(null)
-  const people = useAsync(() => call<Any>('meetings.people', { id }), [id, tick])
+  const people = useAsync(() => call<Any>('meetings.people', { id }), [id, mtick])
   const act = useAction()
   const bottom = useRef<HTMLDivElement>(null)
   useEffect(() => { setLive({}); setThinking([]); setDm(null) }, [id])
-  useEffect(() => onEvent(e => {
-    if (e.ref_id !== id) return
-    if (e.type === 'meeting/turn-start') setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true, private: Boolean(e.payload.private) } }))
-    else if (e.type === 'meeting/turn-delta') setLive(l => { const t = l[String(e.payload.turn_id)]; return t ? { ...l, [t.id]: { ...t, text: t.text + String(e.payload.delta) } } : l })
-    else if (e.type === 'meeting/turn') setLive(l => { const { [String(e.payload.turn_id)]: _gone, ...rest } = l; return rest })
-    else if (e.type === 'meeting/round') setThinking((e.payload.speakers as string[]) ?? [])
-    else if (e.type === 'meeting/round-done') setThinking([])
-  }), [id, onEvent])
+  useEffect(() => {
+    // Token deltas are coalesced per animation frame: one state update per frame instead of one per token.
+    const pending = new Map<string, string>()
+    let frame: number | undefined
+    const flush = () => { frame = undefined; if (!pending.size) return; const add = new Map(pending); pending.clear(); setLive(l => { const next = { ...l }; for (const [tid, delta] of add) { const t = next[tid]; if (t) next[tid] = { ...t, text: t.text + delta } } return next }) }
+    let reloadTimer: ReturnType<typeof setTimeout> | undefined
+    const reload = () => { if (!reloadTimer) reloadTimer = setTimeout(() => { reloadTimer = undefined; setMtick(t => t + 1) }, 300) }
+    const off = onEvent(e => {
+      const mine = e.ref_id === id || e.payload.meeting_id === id
+      if (!mine) return
+      if (e.type === 'meeting/turn-start') setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true, private: Boolean(e.payload.private) } }))
+      else if (e.type === 'meeting/turn-delta') { pending.set(String(e.payload.turn_id), (pending.get(String(e.payload.turn_id)) ?? '') + String(e.payload.delta)); if (frame === undefined) frame = requestAnimationFrame(flush) }
+      else if (e.type === 'meeting/turn') setLive(l => { const { [String(e.payload.turn_id)]: _gone, ...rest } = l; return rest })
+      else if (e.type === 'meeting/round') setThinking((e.payload.speakers as string[]) ?? [])
+      else if (e.type === 'meeting/round-done') setThinking([])
+      if (!e.ephemeral) reload()
+    })
+    return () => { off(); if (frame !== undefined) cancelAnimationFrame(frame); if (reloadTimer) clearTimeout(reloadTimer) }
+  }, [id, onEvent])
   // Scroll the transcript itself, not the page: the input under it must stay where it is.
   useEffect(() => { const el = bottom.current?.parentElement; if (el) el.scrollTop = el.scrollHeight }, [d.data, live])
+  const data = d.data as { meeting: Any; turns: Any[]; deltas: Any[]; artefacts: Any[]; jobs: Any[] } | undefined
+  // Derived lists are memoised on the data they come from, so a streaming frame or a click does not rebuild them.
+  const artefactTitles = useMemo(() => {
+    const map = new Map<string, string>((data?.artefacts ?? []).map(a => [a.id, a.title] as [string, string]))
+    for (const t of data?.turns ?? []) for (const a of t.artefact_ids ?? []) if (!map.has(a)) map.set(a, a)
+    return map
+  }, [data?.artefacts, data?.turns])
+  const mentionCandidates: MentionCandidate[] = useMemo(() => [
+    ...(data?.meeting.participants ?? []).map((p: Any) => ({ kind: 'person' as const, insert: `@${participantHandle(p)} `, label: p.display_name, detail: `@${participantHandle(p)} · ${p.role}` })),
+    ...[...artefactTitles].map(([aid, title]) => ({ kind: 'artefact' as const, insert: `${aid} `, label: title, detail: aid })),
+  ], [data?.meeting.participants, artefactTitles])
+  const dmCounts = useMemo(() => { const c = new Map<string, number>(); for (const t of data?.turns ?? []) if (t.private) { for (const a of [t.addressed_to, t.speaker]) if (a) c.set(a, (c.get(a) ?? 0) + 1) } return c }, [data?.turns])
   if (d.error) return <div className="error">{d.error}</div>
-  if (!d.data) return <div className="muted">Loading…</div>
-  const { meeting: m, turns, deltas, artefacts, jobs } = d.data as { meeting: Any; turns: Any[]; deltas: Any[]; artefacts: Any[]; jobs: Any[] }
+  if (!data) return <div className="muted">Loading…</div>
+  const { meeting: m, turns, deltas, artefacts, jobs } = data
   const name = (actor: string) => m.participants.find((p: Any) => p.actor === actor)?.display_name ?? actor
   const activeJobs = jobs.filter(j => j.status === 'running' || j.status === 'queued')
   // Finished workers stay listed for a while so what they did can still be opened.
   const recentJobs = jobs.filter(j => (j.status === 'done' || j.status === 'failed') && j.updated_at > Date.now() - 20 * 60_000).slice(0, 8)
   const listedJobs = [...activeJobs, ...recentJobs]
-  // Artefacts known to this meeting (briefs, deck, worker results, anything a turn referenced) for links and @ completion.
-  const artefactTitles = new Map<string, string>(artefacts.map(a => [a.id, a.title] as [string, string]))
-  for (const t of turns) for (const a of t.artefact_ids ?? []) if (!artefactTitles.has(a)) artefactTitles.set(a, a)
-  const mentionCandidates: MentionCandidate[] = [
-    ...m.participants.map((p: Any) => ({ kind: 'person' as const, insert: `@${participantHandle(p)} `, label: p.display_name, detail: `@${participantHandle(p)} · ${p.role}` })),
-    ...[...artefactTitles].map(([aid, title]) => ({ kind: 'artefact' as const, insert: `${aid} `, label: title, detail: aid })),
-  ]
-  const send = async () => { if (!text.trim()) return; setBusy(true); try { await (dm ? call('meetings.dm', { id, to: dm, text }) : call('meetings.say', { id, text })); setText('') } catch (e) { act.run(() => Promise.reject(e)) } finally { setBusy(false) } }
+  const send = async (text: string): Promise<boolean> => { if (!text.trim()) return false; setBusy(true); try { await (dm ? call('meetings.dm', { id, to: dm, text }) : call('meetings.say', { id, text })); return true } catch (e) { void act.run(() => Promise.reject(e)); return false } finally { setBusy(false) } }
   const shown = dm ? turns.filter(t => t.private && (t.addressed_to === dm || t.speaker === dm)) : turns.filter(t => !t.private)
   const shownLive = Object.values(live).filter(t => dm ? t.private && t.speaker === dm : !t.private)
   const dmPartner = dm ? m.participants.find((p: Any) => p.actor === dm) : null
@@ -364,7 +382,7 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
   const invite = (ref: string) => act.run(() => call('meetings.invite', { id, participant: ref }), () => { d.reload(); people.reload() })
   const remove = (ref: string) => act.run(() => call('meetings.remove', { id, participant: ref }), () => { if (dm === ref) setDm(null); d.reload(); people.reload() })
   const canRemove = canInvite && m.participants.length > 1
-  const dmCount = (actor: string) => turns.filter(t => t.private && (t.addressed_to === actor || t.speaker === actor)).length
+  const dmCount = (actor: string) => dmCounts.get(actor) ?? 0
   return <div className="room"><div className="roommain">
     <div className="crumbs"><span><a href="#/meetings">Meetings</a></span>{m.project_id ? <span><a href={`#/project/${m.project_id}`}>{m.project_id}</a></span> : null}<span>{m.title}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{m.title}</div><div className="meta">{m.purpose.replace('_', ' ')}{m.linked_run_id ? <> · <a href={`#/run/${m.linked_run_id}`}>linked run</a></> : null}{m.linked_proposal_id ? <> · <a href={`#/proposal/${m.linked_proposal_id}`}>proposal</a></> : null} · {m.participants.map((p: Any, i: number) => <span key={p.actor}>{i ? ' ' : ''}<a href={`#/persona/${p.actor}`} title={`${p.role} · open this person`}>@{p.display_name}</a></span>)}</div></div><div className="row"><State v={m.status} /><span className="small muted">{fmtUsd(m.cost_usd)}</span></div></div>
@@ -380,14 +398,14 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
     {dmPartner ? <div className="dmbar"><span>Direct message with <b>{dmPartner.display_name}</b>. The other participants do not see this.</span><button className="quiet" onClick={() => setDm(null)}>Back to the meeting</button></div> : null}
     <div className="chat">
       {dm && !shown.length ? <div className="turn system"><div className="who" /><div className="text">No messages yet. Whatever you write here goes only to {dmPartner?.display_name}.</div></div> : null}
-      {shown.map(t => <div key={t.id} className={`turn ${t.kind}`}><div className="who">{t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text"><Markdown text={linkArtefacts(t.text, artefactTitles)} />{t.artefact_ids?.length ? <div className="small muted">Artefacts: {t.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" title="Opens in a new tab so the meeting stays open">{artefactTitles.get(a) ?? short(a, 16)}</a></span>)}</div> : null}</div></div>)}
-      {shownLive.map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className={`text ${t.streaming ? 'streaming' : ''}`}><Markdown text={t.text} /></div></div>)}
+      {shown.map(t => <Turn key={t.id} t={t} who={t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)} titles={artefactTitles} />)}
+      {shownLive.map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className="text streaming plain">{t.text}</div></div>)}
       {!dm && thinking.length && !Object.keys(live).length ? <div className="turn system"><div className="who" /><div className="text">{thinking.map(name).join(', ')} preparing an answer</div></div> : null}
       <div ref={bottom} />
     </div>
-    {m.status === 'live' ? <div className="row" style={{ marginTop: 10 }}><MentionInput value={text} onChange={setText} onSubmit={() => void send()} disabled={busy} candidates={mentionCandidates} placeholder={dmPartner ? `Message ${dmPartner.display_name} privately` : undefined} /><button className="primary" disabled={busy || !text.trim()} onClick={() => void send()}>Send</button></div> : <div className="muted small" style={{ marginTop: 8 }}>{m.status === 'done' ? 'This meeting is closed. Reopen it to continue the conversation.' : m.status === 'cancelled' ? 'Cancelled. Reopen it to continue the conversation.' : 'Start the meeting to begin the conversation.'}</div>}
-    {deltas.length ? <details className="disclosure" open={m.status === 'done'} style={{ marginTop: 12 }}><summary>Outcomes; guideline changes go to management ({deltas.length})</summary><div>{deltas.map(dl => <div key={dl.id} className="small" style={{ padding: '6px 0', borderBottom: '1px solid var(--rule-2)' }}><span className="state">{dl.kind}</span> <State v={dl.status} /> {dl.content}{dl.run_id ? <span className="faint"> · with management: <a href={`#/run/${dl.run_id}`}>guideline change{dl.guideline_id ? ` of ${dl.guideline_id}` : ' (new guideline)'}</a></span> : null}{dl.status === 'proposed' && ['guideline', 'adaptation'].includes(dl.kind) ? <div className="row" style={{ marginTop: 4 }}><button className="quiet" onClick={() => act.run(() => call('deltas.reject', { id: dl.id }), d.reload)}>Withdraw</button></div> : null}</div>)}</div></details> : null}
-    {artefacts.length ? <details className="disclosure"><summary>Briefs, deck, minutes and worker results ({artefacts.length})</summary><div>{artefacts.map(a => <details key={a.id} id={`art-${a.id}`} className="disclosure"><summary>{a.title} <span className="faint">{a.kind} · {a.created_by}</span></summary><div><ArtefactBody kind={a.kind} content={a.content} /></div></details>)}</div></details> : null}
+    {m.status === 'live' ? <MentionInput onSubmit={send} disabled={busy} candidates={mentionCandidates} placeholder={dmPartner ? `Message ${dmPartner.display_name} privately` : undefined} /> : <div className="muted small" style={{ marginTop: 8 }}>{m.status === 'done' ? 'This meeting is closed. Reopen it to continue the conversation.' : m.status === 'cancelled' ? 'Cancelled. Reopen it to continue the conversation.' : 'Start the meeting to begin the conversation.'}</div>}
+    {deltas.length ? <details className="disclosure" open={m.status === 'done'} style={{ marginTop: 12 }}><summary>Outcomes; guideline changes go to management ({deltas.length})</summary><div>{deltas.map(dl => <div key={dl.id} className="small" style={{ padding: '6px 0', borderBottom: '1px solid var(--rule-2)' }}><span className="state">{dl.kind}</span> <State v={dl.status} /> {dl.content}{dl.run_id ? <> · <a href={`#/run/${dl.run_id}`}>run</a></> : null}</div>)}</div></details> : null}
+    {artefacts.length ? <details className="disclosure"><summary>Briefs, deck, minutes and worker results ({artefacts.length})</summary><div>{artefacts.map(a => <LazyArtefact key={a.id} a={a} />)}</div></details> : null}
   </div>
   <aside className="people" aria-label="People">
     <h4>In this meeting</h4>
@@ -397,6 +415,22 @@ function MeetingRoom({ id, tick, onEvent }: { id: string; tick: number; onEvent:
     {people.data?.project?.length ? <><h4>In the project, not here</h4>{people.data.project.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role_name}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite</button> : null}</div>)}</> : null}
     {people.data?.company?.length ? <><h4>Elsewhere in the company</h4>{people.data.company.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role}{m.project_id ? ' · joins the project' : ''}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite</button> : null}</div>)}</> : null}
   </aside></div>
+}
+
+/** One finished turn. Memoised: the transcript does not re-render while someone types or a colleague streams. */
+const Turn = memo(function Turn({ t, who, titles }: { t: Any; who: string; titles: Map<string, string> }) {
+  const text = useMemo(() => linkArtefacts(t.text, titles), [t.text, titles])
+  return <div className={`turn ${t.kind}`}><div className="who">{who}<div className="faint">{fmtTime(t.created_at)}{t.agent_session_id ? <> · <a href={`/?session=${t.agent_session_id}`} target="_blank" rel="noreferrer">session</a></> : null}</div></div><div className="text"><Markdown text={text} /></div></div>
+})
+
+/** An artefact of the meeting: the body is fetched and rendered when its row is opened, not with the room. */
+function LazyArtefact({ a }: { a: Any }) {
+  const [open, setOpen] = useState(false)
+  const body = useAsync(() => open ? call<Any>('artefacts.get', { id: a.id }) : Promise.resolve(undefined), [a.id, open])
+  return <details id={`art-${a.id}`} className="disclosure" onToggle={e => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+    <summary>{a.title} <span className="faint">{a.kind} · {a.created_by}{a.chars ? ` · ${a.chars.toLocaleString()} chars` : ''}</span></summary>
+    <div>{!open ? null : body.error ? <div className="error">{body.error}</div> : body.data ? <ArtefactBody kind={body.data.kind} content={body.data.content} /> : <div className="muted small">Loading…</div>}</div>
+  </details>
 }
 
 /** Mention handle as the server resolves it: the character id, or the role for the auto-created default character. */
@@ -414,9 +448,14 @@ function linkArtefacts(text: string, artefacts: Map<string, string>): string {
 
 interface MentionCandidate { kind: 'person' | 'artefact'; insert: string; label: string; detail: string }
 
-/** Chat input with @ completion: typing @ lists participants and artefacts; arrows move, Enter or Tab inserts, Escape closes. */
-function MentionInput({ value, onChange, onSubmit, disabled, candidates, placeholder }: { value: string; onChange: (v: string) => void; onSubmit: () => void; disabled: boolean; candidates: MentionCandidate[]; placeholder?: string }) {
+/**
+ * Chat input with @ completion: typing @ lists participants and artefacts; arrows move, Enter or Tab inserts, Escape closes.
+ * Owns its draft: a keystroke re-renders this leaf, not the room and its transcript. `onSubmit` resolves true when the
+ * message went out; the draft is cleared then.
+ */
+function MentionInput({ onSubmit, disabled, candidates, placeholder }: { onSubmit: (text: string) => Promise<boolean>; disabled: boolean; candidates: MentionCandidate[]; placeholder?: string }) {
   const ref = useRef<HTMLInputElement>(null)
+  const [value, setValue] = useState('')
   const [caret, setCaret] = useState(0)
   const [sel, setSel] = useState(0)
   const [closed, setClosed] = useState(false)
@@ -427,14 +466,15 @@ function MentionInput({ value, onChange, onSubmit, disabled, candidates, placeho
   const pick = (c: MentionCandidate) => {
     const start = caret - (m ? m[2].length + 1 : 0)
     const next = value.slice(0, start) + c.insert + value.slice(caret)
-    onChange(next)
+    setValue(next)
     const pos = start + c.insert.length
     requestAnimationFrame(() => { ref.current?.setSelectionRange(pos, pos); setCaret(pos) })
   }
+  const submit = async () => { if (!value.trim() || disabled) return; if (await onSubmit(value)) { setValue(''); setCaret(0) } }
   useEffect(() => { setSel(0); setClosed(false) }, [q])
-  return <div className="mention">
+  return <div className="row" style={{ marginTop: 10 }}><div className="mention">
     <input ref={ref} autoFocus placeholder={placeholder ?? 'Ask or say something. Type @ to address a participant or point at an artefact.'} value={value} disabled={disabled}
-      onChange={e => { onChange(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length) }}
+      onChange={e => { setValue(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length) }}
       onSelect={e => setCaret((e.target as HTMLInputElement).selectionStart ?? 0)}
       onKeyDown={e => {
         if (hits.length) {
@@ -443,10 +483,10 @@ function MentionInput({ value, onChange, onSubmit, disabled, candidates, placeho
           if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(hits[sel]); return }
           if (e.key === 'Escape') { e.preventDefault(); setClosed(true); return }
         }
-        if (e.key === 'Enter') onSubmit()
+        if (e.key === 'Enter') void submit()
       }} />
     {hits.length ? <ul className="popup" role="listbox">{hits.map((c, i) => <li key={c.kind + c.insert} role="option" aria-selected={i === sel} className={i === sel ? 'sel' : ''} onMouseDown={e => { e.preventDefault(); pick(c) }}><span className="k">{c.kind}</span><span>{c.label}</span><span className="faint">{c.detail}</span></li>)}</ul> : null}
-  </div>
+  </div><button className="primary" disabled={disabled || !value.trim()} onClick={() => void submit()}>Send</button></div>
 }
 
 // ---- audit ---------------------------------------------------------------------------
