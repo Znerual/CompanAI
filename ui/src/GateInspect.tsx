@@ -13,6 +13,7 @@ export function StageTimeline({ runId, stageId }: { runId: string; stageId: stri
   const q = useAsync(() => call<Any>('runs.stage_timeline', { run_id: runId, stage_id: stageId }), [runId, stageId])
   const [sel, setSel] = useState<number | null>(null)
   const d = q.data
+  const selected = (events: Any[]) => sel === null ? events.length - 1 : sel
   if (q.error) return <div className="error">{q.error}</div>
   if (!d) return <div className="muted small">Loading…</div>
   const raw: Any[] = d.events
@@ -25,26 +26,29 @@ export function StageTimeline({ runId, stageId }: { runId: string; stageId: stri
     if (!MAJOR.has(e.kind) && last && !MAJOR.has(last.kind) && last.kind === e.kind) { last.group = [...(last.group ?? [last.first ?? last]), e]; last.title = `${last.group.length} × ${e.kind === 'continuation' ? 'continuation' : e.kind === 'progress' ? 'progress kept' : 'jury retry'}`; last.end = e.at; continue }
     events.push({ ...e, first: e })
   }
-  // Sequence spacing: one slot per event so clusters stay readable; day markers where the date changes.
-  const W = 900, L = 24, R = 24, Y = 40
+  // Sequence spacing: a fixed slot per event (the strip scrolls sideways when long) so clusters stay readable; labels on four
+  // rows (near/far, above/below) so neighbours never collide; day markers where the date changes.
+  const SLOT = 64, L = 40, R = 40, Y = 56
   const n = events.length
-  const x = (i: number) => n === 1 ? L : L + (i / (n - 1)) * (W - L - R)
+  const W = Math.max(852, L + R + (n - 1) * SLOT)
+  const x = (i: number) => L + i * SLOT
+  const rowY = (i: number) => [Y + 24, Y - 24, Y + 44, Y - 44][i % 4]!
   const color = (e: Any) => e.kind === 'decision' ? (e.state === 'approved' || e.state === 'auto_approved' || e.state === 'amended' ? 'var(--ok)' : e.state === 'blocked' ? 'var(--warn)' : 'var(--bad)') : e.kind === 'proposal' ? 'var(--warn)' : e.kind === 'jury-crash' || e.state === 'failed' ? 'var(--bad)' : e.kind === 'restart' || e.kind === 'jury-retry' ? 'var(--ink-3)' : e.kind === 'stage' ? 'var(--ink-2)' : e.kind === 'step' ? 'var(--accent)' : 'var(--ink-3)'
   const day = (t: number) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
   const hhmm = (t: number) => new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
-  const cur = sel !== null ? events[sel] : null
-  const shortTitle = (t: string) => t.length > 26 ? `${t.slice(0, 25)}…` : t
+  const cur = events[selected(events)] ?? null
+  const shortTitle = (t: string) => t.length > 20 ? `${t.slice(0, 19)}…` : t
   return <div className="tl">
-    <svg viewBox={`0 0 ${W} ${Y + 78}`} role="img" aria-label="What happened in this stage">
+    <div className="tl-scroll"><svg width={W} height={Y + 66} viewBox={`0 0 ${W} ${Y + 66}`} role="img" aria-label="What happened in this stage">
       <line x1={L} y1={Y} x2={W - R} y2={Y} stroke="var(--rule)" strokeWidth={2} />
-      {events.map((e, i) => { const cx = x(i); const active = sel === i; const major = MAJOR.has(e.kind); const below = i % 2 === 0; const ly = below ? Y + 22 : Y - 22; return <g key={i} className="tl-ev" onClick={() => setSel(active ? null : i)} style={{ cursor: 'pointer' }}>
-        <line x1={cx} y1={Y} x2={cx} y2={below ? Y + 10 : Y - 10} stroke="var(--rule)" />
+      {events.map((e, i) => { const cx = x(i); const active = selected(events) === i; const major = MAJOR.has(e.kind); const ly = rowY(i); const below = ly > Y; return <g key={i} className="tl-ev" onClick={() => setSel(i)} style={{ cursor: 'pointer' }}>
+        <line x1={cx} y1={Y} x2={cx} y2={below ? ly - 12 : ly + 4} stroke="var(--rule)" />
         <circle cx={cx} cy={Y} r={active ? 7 : major ? 5 : 3.5} fill={color(e)} stroke={active ? 'var(--ink)' : 'var(--paper)'} strokeWidth={active ? 2 : 1.5} />
-        <text x={cx} y={ly} textAnchor={cx > W - 90 ? 'end' : cx < 90 ? 'start' : 'middle'} className={`tl-label ${major ? '' : 'minor'}`} style={{ fontWeight: active ? 600 : 400 }}>{shortTitle(e.title)}</text>
-        <text x={cx} y={ly + (below ? 12 : -12)} textAnchor={cx > W - 90 ? 'end' : cx < 90 ? 'start' : 'middle'} className="tl-day">{i === 0 || day(e.at) !== day(events[i - 1]!.at) ? `${day(e.at)} ${hhmm(e.at)}` : hhmm(e.at)}</text>
+        <text x={cx} y={ly} textAnchor="middle" className={`tl-label ${major ? '' : 'minor'}`} style={{ fontWeight: active ? 600 : 400 }}>{shortTitle(e.title)}</text>
+        <text x={cx} y={ly + 11} textAnchor="middle" className="tl-day">{i === 0 || day(e.at) !== day(events[i - 1]!.at) ? `${day(e.at)} ${hhmm(e.at)}` : hhmm(e.at)}</text>
         <title>{fmtTime(e.at)} · {e.title}{e.detail ? ` — ${String(e.detail).slice(0, 200)}` : ''}</title>
       </g> })}
-    </svg>
+    </svg></div>
     {cur ? <EventCard e={cur} /> : <div className="faint small">Click a dot to see what happened there.</div>}
   </div>
 }
