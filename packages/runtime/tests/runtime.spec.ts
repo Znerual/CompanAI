@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
 import { normalizeQuestions } from '../src/engine.ts'
 import { inbox, timeline, parentRunId } from '../src/api.ts'
+import { bashWriteTargets } from '../src/workspace.ts'
 
 /** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
 function channelsFromPrompt(prompt: string) {
@@ -968,5 +969,26 @@ describe('jury retry', () => {
     expect(p2.payload.jury_retry_at).toBeNull()
     expect((await decisions.tick(Date.now() + 60 * 60_000)).filter(a => a.proposal_id === p2.id && a.action.startsWith('jury-refired'))).toHaveLength(0)
     expect(core.store.audit.verify().ok).toBe(true)
+  })
+})
+
+describe('workspace guard: bash write intent', () => {
+  it('holds only commands that write outside, never reads, regex tokens or awk programs', () => {
+    expect(bashWriteTargets('ls -la /home/me/Code | head')).toEqual([])
+    expect(bashWriteTargets("grep -rl 'optical' /home/me/Documents /home/me/Notizen | wc -l")).toEqual([])
+    expect(bashWriteTargets("awk '/^-/{f=0} /^##/{print}' /home/me/Documents/x.md")).toEqual([])
+    expect(bashWriteTargets('find /home/me/Code -maxdepth 2 -name "*.py" | sort')).toEqual([])
+    expect(bashWriteTargets('cat /home/me/a.txt > /home/me/out.txt')).toEqual(['/home/me/out.txt'])
+    expect(bashWriteTargets('echo hi >> /home/me/log.txt 2>/dev/null')).toEqual(['/home/me/log.txt'])
+    expect(bashWriteTargets('ls | tee /home/me/listing.txt')).toEqual(['/home/me/listing.txt'])
+    expect(bashWriteTargets('mkdir -p /home/me/new && cp /home/me/a /home/me/new/b')).toEqual(['/home/me/new', '/home/me/a', '/home/me/new/b'])
+    expect(bashWriteTargets("sed -i 's/a/b/' /home/me/f.txt")).toEqual(['/home/me/f.txt'])
+    expect(bashWriteTargets("sed -n '1,5p' /home/me/f.txt")).toEqual([])
+    expect(bashWriteTargets('rm -rf /home/me/tmpdir')).toEqual(['/home/me/tmpdir'])
+    expect(bashWriteTargets('git clone https://x/y.git /home/me/y')).toEqual(['/home/me/y'])
+    expect(bashWriteTargets('git -C /home/me/Code/x log -1')).toEqual([])
+    expect(bashWriteTargets('tar -xzf a.tgz -C /home/me/unpack')).toEqual(['/home/me/unpack'])
+    expect(bashWriteTargets('pdftotext -l 1 /home/me/paper.pdf -')).toEqual([])
+    expect(bashWriteTargets('pdftotext /home/me/paper.pdf /home/me/paper.txt')).toEqual([])
   })
 })

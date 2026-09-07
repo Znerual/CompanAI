@@ -62,7 +62,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   // One group per project (label written once), each of its runs on its own thin line; housekeeping runs sit as ticks on their parent.
   const groups: { project_id: string | null; lanes: Any[] }[] = []
   for (const l of lanes) { const g = groups.find(x => x.project_id === (l.project_id ?? null)); if (g) g.lanes.push(l); else groups.push({ project_id: l.project_id ?? null, lanes: [l] }) }
-  const SUB = 24
+  const SUB = 30
   type Row = { kind: 'run'; lane: Any; y: number; first: boolean; group: { project_id: string | null; lanes: Any[] } } | { kind: 'meetings'; y: number }
   const rows: Row[] = []
   let cursor = H0
@@ -118,7 +118,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           return (
             <g key={l.run_id}>
               {r.first ? <GroupLabel name={projectName(l.project_id)} runs={r.group.lanes.length} color={color} y={groupTop} height={Math.max(LH, r.group.lanes.length * SUB + 8)} width={LX - 16} /> : null}
-              <text className="lanelabel p" x={LX - 8} y={y + 4} textAnchor="end" style={{ fontSize: 10.5 }}>{l.process_id}{l.housekeeping?.length ? ` +${l.housekeeping.length}` : ''}</text>
+              <text className="lanelabel p" x={Math.min(clampX(l.start) + 2, W - 120)} y={y - 7} style={{ fontSize: 10, pointerEvents: 'none' }}>{l.process_id}{l.housekeeping?.length ? ` · ${l.housekeeping.length} housekeeping` : ''}</text>
               <rect className="hit" x={LX} y={y - SUB / 2} width={W - LX - 10} height={SUB} onClick={e => go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting for this run</title></rect>
               <line className={`run ${active ? '' : route.path[0] === 'run' ? 'dim' : ''}`} x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
               {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}

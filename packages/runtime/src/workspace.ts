@@ -185,7 +185,7 @@ export class Workspace {
     const targets = (name: string, args: unknown): string[] => {
       const a = (args ?? {}) as Record<string, unknown>
       if ((name === 'write' || name === 'edit') && typeof a.file_path === 'string') return [resolve(input.cwd, a.file_path)]
-      if (name === 'bash' && typeof a.command === 'string') return [...a.command.matchAll(/(?:^|[\s"'=])(\/[^\s"'|;&><]+)/g)].map(m => m[1]!).filter(p => !p.startsWith('/dev/') && !p.startsWith('/proc/') && !p.startsWith('/tmp/') && !p.startsWith('/usr/') && !p.startsWith('/bin/') && !p.startsWith('/etc/'))
+      if (name === 'bash' && typeof a.command === 'string') return bashWriteTargets(a.command).map(t => resolve(input.cwd, t))
       return []
     }
     return exec => {
@@ -253,3 +253,37 @@ export class Workspace {
 }
 
 const GITIGNORE = `# data and large outputs are not committed (see the version-control guideline)\nData/raw/\nData/derived/\nResults/**/*.mp4\nResults/**/*.zip\n*.log\n.DS_Store\nnode_modules/\n__pycache__/\n.venv/\n`
+
+const WRITE_VERBS = new Set(['cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touch', 'tee', 'install', 'rsync', 'ln', 'chmod', 'chown', 'chgrp', 'truncate', 'dd', 'unzip', 'shred', 'mkfifo', 'mknod', 'patch'])
+const IGNORED_PREFIXES = ['/dev/', '/proc/', '/sys/', '/tmp/', '/usr/', '/bin/', '/sbin/', '/lib/', '/etc/', '/opt/', '/var/tmp/', '/run/']
+
+/**
+ * Paths a shell command may write to. Reads are free everywhere (that is the design; the process sandbox stops stray writes
+ * anyway), so only write intent is extracted: redirections (`>`, `>>`), `tee`, file-changing verbs (cp, mv, rm, mkdir, touch, …)
+ * with their absolute-path arguments, in-place editors (`sed -i`, `perl -i`), `tar -x … -C dir`, `git clone/init dir`.
+ * Tokens that merely start with a slash but are regexes or awk programs (`/^-`, `/{f=0}`) are not paths and are ignored.
+ */
+export function bashWriteTargets(command: string): string[] {
+  const out = new Set<string>()
+  const pathLike = (tok: string) => /^\/[\w.~@%+-][\w.~@%+\/ -]*$/.test(tok) && !IGNORED_PREFIXES.some(p => tok.startsWith(p))
+  const strip = (tok: string) => tok.replace(/^["']|["']$/g, '')
+  // Redirections anywhere in the command.
+  for (const m of command.matchAll(/(?:^|[^<>])>>?\s*(?:&\s*)?("[^"]+"|'[^']+'|[^\s;|&]+)/g)) { const t = strip(m[1]!); if (pathLike(t)) out.add(t) }
+  // Per pipeline segment: the verb decides whether its path arguments are write targets.
+  for (const seg of command.split(/\|\||&&|[|;\n]/)) {
+    const toks = seg.trim().split(/\s+/).map(strip).filter(Boolean)
+    // skip leading env assignments and sudo/nice/time wrappers
+    let i = 0
+    while (i < toks.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[i]!) || ['sudo', 'nice', 'time', 'nohup', 'env', 'xargs'].includes(toks[i]!))) i++
+    const verb = (toks[i] ?? '').replace(/^.*\//, '')
+    const args = toks.slice(i + 1)
+    const paths = args.filter(pathLike)
+    if (WRITE_VERBS.has(verb)) for (const p of paths) out.add(p)
+    else if ((verb === 'sed' || verb === 'perl') && args.some(x => /^-[a-zA-Z]*i/.test(x))) for (const p of paths) out.add(p)
+    else if (verb === 'tar' && args.some(x => /^-?[a-zA-Z]*x/.test(x))) { const c = args.findIndex(x => x === '-C' || x === '--directory'); const dir = c >= 0 ? args[c + 1] : undefined; if (dir && pathLike(dir)) out.add(dir); else out.add('.') }
+    else if (verb === 'git' && ['clone', 'init', 'worktree'].includes(args[0] ?? '')) for (const p of paths) out.add(p)
+    else if (verb === 'python' || verb === 'python3' || verb === 'node') { /* scripts may write anywhere; the sandbox is the stop, not this guard */ }
+  }
+  out.delete('.')
+  return [...out]
+}

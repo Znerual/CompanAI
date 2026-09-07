@@ -25,8 +25,10 @@ every project step. Published artefacts are mirrored into `Results/artefacts/<id
 
 ## The write gate
 
-A `write`/`edit` whose path — or a `bash` command whose absolute paths — lies outside the project folder is **held**,
-not refused silently: a `WriteRequest` is recorded (`workspace/write-held`), the tool call is denied with the request
+A `write`/`edit` whose path lies outside the project folder — or a `bash` command with **write intent** on such a path
+(redirections `>`/`>>`, `tee`, `cp`/`mv`/`rm`/`mkdir`/`touch`/…, `sed -i`, `tar -x`, `git clone`; `bashWriteTargets` in
+`workspace.ts`) — is **held**, not refused silently. Reads (`ls`, `grep`, `find`, `cat`, `pdftotext …`) are free
+everywhere; the process sandbox is the hard stop for anything the parser misses. Held means: a `WriteRequest` is recorded (`workspace/write-held`), the tool call is denied with the request
 id, and management decides (`companai_decide_write` in a management step, or the console / inbox). An approved path
 prefix is allowed from then on; rejections stay in the record. Everything is audited.
 
