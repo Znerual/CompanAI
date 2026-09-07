@@ -345,3 +345,15 @@ button.quiet.sel { background: var(--accent-soft); }
 .taskgroup-head a { color: var(--ink); font-weight: 500; cursor: pointer; }
 .task.housekeeping { padding-left: 14px; }
 .task.housekeeping .t { font-weight: 400; color: var(--ink-2); }
+
+/* Gate page: decision first. The lead says why the human is needed; two columns for what is decided and what the jury said;
+   the buttons follow; the dossier is folded below. */
+.gate-brief .lead { font-size: 15px; margin: 4px 0 14px; max-width: 900px; }
+.gate-brief .brief-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-bottom: 14px; }
+.gate-brief h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-2); font-weight: 500; }
+.gate-brief .brief-list { margin: 4px 0 0 18px; padding: 0; }
+.gate-brief .brief-list li { margin: 3px 0; }
+.gate-brief .votes { list-style: none; margin-left: 0; }
+.gate-brief .votes li { padding: 4px 0; border-bottom: 1px solid var(--rule-2); }
+.gate-brief .decide { padding: 12px 0 14px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); margin-bottom: 6px; }
+@media (max-width: 1100px) { .gate-brief .brief-grid { grid-template-columns: 1fr; } }
