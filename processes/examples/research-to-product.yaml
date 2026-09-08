@@ -1,6 +1,6 @@
 # Research → Product — canonical example process (every stage carries management metadata, D-003).
 id: research-to-product
-version: 1.0.0
+version: 1.1.0
 display_name: Research → Product Pipeline
 mission: Turn a novel research idea into a validated, market-ready prototype under budget.
 owners:
@@ -189,7 +189,7 @@ stages:
   - id: build_slice
     name: Implement minimal slice
     uses: tool:sandbox
-    agent_role: engineering
+    agent_role: software_engineer
   - id: run_benchmark
     name: Run benchmark & chart
     uses: tool:benchmark

@@ -88,7 +88,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
         {inspect === 'card' ? <Markdown text={p.payload.management_card} /> : null}
         {inspect === 'pack' ? <Markdown text={p.payload.artefact_pack} /> : null}
         {inspect === 'ask' ? <div>
-          <div className="row"><select style={{ width: 130 }} value={to} onChange={e => setTo(e.target.value)}>{['management', 'scientific', 'engineering', 'business', 'budget', 'librarian'].map(r => <option key={r}>{r}</option>)}</select><input placeholder="One question, short answer" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && q) void ask() }} /></div>
+          <div className="row"><select style={{ width: 130 }} value={to} onChange={e => setTo(e.target.value)}>{['management', 'scientific', 'engineering', 'software_engineer', 'business', 'budget', 'librarian'].map(r => <option key={r}>{r}</option>)}</select><input placeholder="One question, short answer" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && q) void ask() }} /></div>
           <div className="row" style={{ marginTop: 6 }}><button disabled={!q || asking} onClick={() => void ask()}>Ask</button><button disabled={!q || asking} onClick={() => void ask('deep_think')} title="Also start a background worker that compiles a memo artefact">Ask and compile memo</button></div>
           {answers.map((a, i) => <div key={i} className="small" style={{ marginTop: 8 }}><div className="muted">To {a.to}: {a.q}</div><div>{a.a}</div>{a.job ? <div className="faint">Memo worker {a.job} started; the artefact appears on the run.</div> : null}</div>)}
         </div> : null}

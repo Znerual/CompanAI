@@ -13,9 +13,9 @@ describe('CompanaiStore', () => {
     const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/examples/research-to-product.yaml'), 'utf8'))
     s.processes.put(proc, 'processes/examples/research-to-product.yaml')
     expect(s.processes.list().map(p => p.id)).toEqual(['research-to-product'])
-    s.processes.put({ ...proc, version: '1.1.0' })
-    expect(s.processes.require('research-to-product').version).toBe('1.1.0')
-    expect(s.processes.get('research-to-product', '1.0.0')?.version).toBe('1.0.0')
+    s.processes.put({ ...proc, version: '9.9.9' })
+    expect(s.processes.require('research-to-product').version).toBe('9.9.9')
+    expect(s.processes.get('research-to-product', proc.version)?.version).toBe(proc.version)
     expect(s.processes.versions('research-to-product').length).toBe(2)
 
     const now = Date.now()

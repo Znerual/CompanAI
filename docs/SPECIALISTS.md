@@ -8,11 +8,12 @@
 | Role | File | Owns | Default harness tools |
 |---|---|---|---|
 | `scientific` | `specialists_configs/scientific.md` | evidence, papers, validation gates | web_search, web_fetch, read, grep, glob |
-| `engineering` | `specialists_configs/engineering.md` | prototyping, tests | bash, read, write, edit, glob, grep, web_fetch, web_search |
+| `engineering` | `specialists_configs/engineering.md` | contracts, review, prototyping, tests | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
 | `business` | `specialists_configs/business.md` | exploitation, market | web_search, web_fetch, read |
 | `budget` | `specialists_configs/budget.md` | budget gates, veto | read |
 | `management` | `specialists_configs/management.md` | synthesis, management gates | bash, read, glob, grep, web_search, web_fetch |
 | `librarian` | `specialists_configs/librarian.md` (tier medium) | the company library: catalogue of repos, publications, documents, datasets, notes; Leitprojekt `knowledge-index` (`docs/LEITPROJEKTE.md`) | bash, read, glob, grep, web_search, web_fetch |
+| `software_engineer` | `specialists_configs/software_engineer.md` (tier medium) | larger code changes and implementations: plans with the vendored engineering skills, then builds test-first; `engineering` sets contracts and reviews | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
 
 A role file may start with YAML front matter:
 
@@ -30,7 +31,7 @@ file; `roles.reload` (console: Personas → reload) re-reads files and guideline
 ## Tools
 
 `tools:` in the role front matter names harness tools the role may use (unknown names are dropped). Every role reads
-anywhere (`read`, `glob`, `grep`, `bash`) and browses (`web_search`, `web_fetch`); only engineering gets `write`/`edit`.
+anywhere (`read`, `glob`, `grep`, `bash`) and browses (`web_search`, `web_fetch`); only engineering and the software engineer get `write`/`edit`.
 `bash` runs under the harness process sandbox: reads anywhere, writes only inside the session workspace (mode
 `workspace-write`). On Linux the sandbox is bwrap or, where AppArmor blocks user namespaces (Ubuntu 24.04+), the Landlock
 launcher, which `make setup`/`make sandbox` builds (`scripts/sandbox.sh`, musl-gcc or zig). Without a usable sandbox
@@ -50,6 +51,26 @@ rasterises vector and non-web images (SVG, EPS/PS, a PDF page, TIFF, WMF, BMP) w
 figure; `companai_download(url, filename?)` fetches a publication or dataset (≤ 50 MB) into the project's `Data/raw`.
 Available in every step, to meeting participants, to workers spawned by a persona, and to jurors (read tools only; jurors
 also get `read`, `glob`, `grep`, `read_image` read-only with the project root as cwd).
+## Skills (`skill` tool)
+
+The harness has a skill registry (`dsh-skill`, filesystem provider, `skill` tool). The web-app bundle disables the provider
+and the tool; `companai.dev.patch.yml` switches them back on with `includeDefaultRoots: false` and one custom root,
+`skills/mattpocock/` — Matt Pocock's engineering skills (grill-with-docs, to-spec, to-tickets, implement, tdd, code-review,
+diagnosing-bugs, wayfinder, …) vendored by `scripts/skills-sync.sh` (`skills/mattpocock/UPSTREAM.md` records version and
+commit). The sync drops upstream's `disable-model-invocation: true`: those skills are human-only slash commands upstream, but
+here the persona is the user and loads them itself. An agent sees the catalogue only when its role lists `skill` in
+`tools:` (software_engineer, engineering); the catalogue arrives as a durable message before the first step and a skill's
+full text on `skill {name}`.
+
+The software engineer's file says how to use them without a human: on the first step in a project run
+`setup-matt-pocock-skills` and answer it (local markdown tracker under `.scratch/`, default labels, single-context
+`CONTEXT.md` + `docs/adr/`, `AGENTS.md`); `ask-matt` when the flow is unclear; `grill-with-docs` before any implementation:
+the interviewee is the colleague who assigned the task (the step prompt's "Assigned by": stage owner, run-initiating
+persona, else management), asked in rounds via `companai_send_message` + `companai_await_reply`, facts looked up first,
+recommended answer taken and recorded when no answer comes; large work `to-spec` → `to-tickets` → `implement` per ticket, small work `implement`
+directly; sub-agents are `companai_spawn_worker`. Implementation steps in the shipped processes (`experiment-series`
+implement, the example processes' build steps) are the software engineer's.
+
 ## Capabilities and defaults (front matter)
 
 What a role may do beyond its steps is declared in its file, not in code: `capabilities: [approve_writes, topology_core,

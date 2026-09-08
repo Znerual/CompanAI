@@ -49,7 +49,7 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
 ```yaml
 - id: stage_one              # kebab-case, unique within process
   display_name: "Stage One"
-  owner: scientific          # scientific|engineering|business|budget|management|chairman
+  owner: scientific          # scientific|engineering|software_engineer|business|budget|management|chairman
   metadata:                  # ← every field here is rendered to management at gate
     description: "What happens here."           # required, 1-3 sentences
     purpose: "Why this stage exists."           # business/scientific rationale

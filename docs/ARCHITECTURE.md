@@ -102,6 +102,9 @@ guidelines from `guidelines/*.md`; both hashed into `persona_version`/`guideline
 are `role:project:character` with seniority. Memory scopes in the knowledge table: `instance` (private), `project`,
 `shared` (per role, via `promote`), `global`. `recall()` searches all four with the configured embeddings
 (OpenAI-compatible endpoint when configured, deterministic lexical vectors otherwise).
+Roles that list `skill` in their tools (software_engineer, engineering) get the harness skill catalogue: the filesystem
+provider serves `skills/mattpocock/` (vendored by `scripts/skills-sync.sh`; re-enabled in `companai.dev.patch.yml`, see
+SPECIALISTS.md → Skills).
 
 ## 9. HTTP API & console (`api.ts`, `ui/`)
 

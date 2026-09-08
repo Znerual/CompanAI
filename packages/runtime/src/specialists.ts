@@ -14,11 +14,13 @@ import type { ModelRoute, ModelTier } from './config.ts'
 
 /** Harness global tool names (dsh-base): web_search, web_fetch, read, write, edit, glob, grep, bash, str_replace_editor, todo_write, skill. */
 const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
-  // Every role reads anywhere (read/glob/grep and a read-confined bash) and browses the web; only engineering writes.
+  // Every role reads anywhere (read/glob/grep and a read-confined bash) and browses the web; only engineering and the software engineer write.
   // The harness sandbox (bwrap or Landlock) keeps bash writes inside the session workspace; writes outside a project
   // folder are held for management by the workspace guard.
   scientific: ['bash', 'read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'],
-  engineering: ['bash', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search'],
+  engineering: ['bash', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search', 'skill'],
+  // The software engineer owns larger implementations and works through the vendored engineering skills (`skill` tool).
+  software_engineer: ['bash', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search', 'skill'],
   business: ['bash', 'read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'],
   budget: ['bash', 'read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'],
   management: ['bash', 'read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch'],
@@ -30,7 +32,7 @@ const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
 
 const DISPLAY_NAMES: Record<string, string> = {
   scientific: 'Scientific & Research Lead', engineering: 'Engineering & Implementation Lead', business: 'Business & Exploitation Lead',
-  budget: 'Budget & Resource Controller', management: 'Management Council', chairman: 'Chairman', research: 'Research Assistant', general: 'Generalist', librarian: 'Librarian',
+  budget: 'Budget & Resource Controller', management: 'Management Council', chairman: 'Chairman', research: 'Research Assistant', general: 'Generalist', librarian: 'Librarian', software_engineer: 'Software Engineer',
 }
 
 /** Registry of what a role may do beyond its steps. Roles claim them in their front matter (`capabilities: [approve_writes]`). */

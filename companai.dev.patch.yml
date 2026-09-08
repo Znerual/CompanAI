@@ -44,6 +44,18 @@
   config:
     fetch: true
     searchTimeoutMs: 60000
+# Skills. The web-app bundle disables local skill discovery and the model-facing `skill` tool (presets own them there);
+# CompanAI agents are host-plane sessions, so both come back on. Only the vendored folder is scanned (no ~/.agents or
+# project .agents/skills): the catalogue an agent sees is the one in the repo. Which roles see it is the role file's
+# `tools:` list (`skill`): software_engineer and engineering. scripts/skills-sync.sh refreshes skills/mattpocock.
+- id: skill-filesystem
+  disabled: false
+  config:
+    includeDefaultRoots: false
+    customSkillDirs:
+      - !!js process.env.COMPANAI_ROOT + '/skills/mattpocock'
+- id: tool-skill
+  disabled: false
 # Web search through OpenRouter's Perplexity Sonar (no separate search key needed); web_fetch is plain HTTP.
 # dsh-base ships only `web-search-deepseek`, and the harness's Perplexity provider does not read the OpenAI-style
 # `annotations[].url_citation` OpenRouter relays, so CompanAI brings its own provider (packages/runtime/src/websearch.ts).
