@@ -6,8 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
   DEFAULT_POLICY, JURY_VOTE_JSON_SCHEMA, JuryVote, deltaDiff, evaluatePolicy, isAuthorizedDecider, newId, proposalPromptHash, synthesizeVotes, violatesAuthorReviewer,
-  type DecisionOutcome, type DecisionRecord, type Process, type ProcessRun, type Proposal, type RiskLevel, type Stage,
-} from '@companai/domain'
+  type DecisionOutcome, type DecisionRecord, type Process, type ProcessRun, type Proposal, type RiskLevel, type Stage, getStage } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
@@ -234,7 +233,11 @@ export class DecisionChain {
         const task = kind === 'visual'
           ? `Build a visual artefact answering: "${question}". Publish ONE artefact of kind mermaid or table (markdown table) with a one-paragraph caption. Then submit.`
           : `Deep-think: compile the evidence bearing on "${question}" into a structured markdown memo (findings, gaps, recommendation, sources by artefact hash). Use companai_search_knowledge. Publish it as a markdown artefact, then submit.`
-        const tools = this.engine['stepTools'](run, this.engine.process(run.process_id, run.process_version), this.engine.currentStage(run)!, { id: `gate-${kind}`, name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, actor.actor, [])
+        // The gate's own stage: a proposal may be discussed after its run moved on or completed (no current stage).
+        const proc = this.engine.process(run.process_id, run.process_version)
+        const stage = getStage(proc, p.stage_id) ?? this.engine.currentStage(run)
+        if (!stage) throw new Error(`stage ${p.stage_id} of proposal ${p.id} not found in ${run.process_id}@${run.process_version}`)
+        const tools = this.engine['stepTools'](run, proc, stage, { id: `gate-${kind}`, name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, actor.actor, [])
         const r = await this.core.runAgent({ label: `worker/${kind}/${p.id}`, persona: workerPersona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'artefact_ids'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, task, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor })
         const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
         return { summary: s?.summary ?? r.text.slice(0, 500), artefact_ids: s?.artefact_ids ?? [], session_id: r.sessionId, error: r.error ?? null }
