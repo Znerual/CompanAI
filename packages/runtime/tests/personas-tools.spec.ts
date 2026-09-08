@@ -1,0 +1,162 @@
+import { describe, expect, it } from 'vitest'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { callTool, makeServices, ROOT, type Script } from './harness.ts'
+import type { AgentSpec } from '../src/agents.ts'
+
+/** Steps and meeting workers publish one markdown artefact and submit; jurors approve; briefs are one-liners. */
+const script: Script = async (call, tools) => {
+  if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: `fine (${call.spec.label})`, confidence: 0.9, missing: [] } }
+  if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: [] } }
+  if (tools.has('companai_publish_artefact')) {
+    const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report ${call.spec.label}`, content: `# Report\n\nEvidence for ${call.spec.label}.` }) as { artefact_id: string }
+    if (call.spec.label.startsWith('worker/')) return { structured: { summary: 'worker done', artefact_ids: [r.artefact_id] } }
+    return { structured: { summary: `did ${call.spec.label}`, artefact_ids: [r.artefact_id], open_questions: [] } }
+  }
+  return { text: 'ok' }
+}
+
+const PROBE_YAML = `id: tools-probe
+version: 1.0.0
+display_name: Tools probe
+mission: Verify each persona runs with its own tools.
+owners: [management]
+kind: company
+stages:
+  - id: probe
+    display_name: Probe
+    owner: scientific
+    metadata: { description: Run one step per role and capture the agent specs. }
+    gate: { type: peer_review, jury: [scientific, engineering], sla_seconds: 3600, escalation: escalate, confidence_threshold: 0.5, require_artefact: true }
+    steps:
+      - id: science-step
+        name: Gather evidence
+        description: Read-only research step.
+        agent_role: scientific
+      - id: build-step
+        name: Build the slice
+        description: Implementation step with write tools and skills.
+        agent_role: software_engineer
+      - id: decide-step
+        name: Decide next
+        description: Management step with one step-level tool extra.
+        agent_role: management
+        allowed_tools: [todo_write]
+`
+
+function byStep(calls: { spec: AgentSpec }[], stepId: string): AgentSpec {
+  const found = calls.map(c => c.spec).find(s => s.label.endsWith(`/${stepId}`))
+  if (!found) throw new Error(`no agent spec captured for step ${stepId}; have ${calls.map(c => c.spec.label).join(', ')}`)
+  return found
+}
+
+describe('personas use their own tools and skills', () => {
+  it('role files grant skill/write/edit only to engineering roles; every role reads and browses', () => {
+    const { services } = makeServices(script)
+    const { core } = services
+    const roles = core.specialists.listRoles().map(r => r.role)
+    expect(roles).toEqual(expect.arrayContaining(['scientific', 'engineering', 'software_engineer', 'business', 'budget', 'management', 'chairman', 'librarian']))
+    const withSkill = roles.filter(r => core.specialists.role(r).tools.includes('skill')).sort()
+    expect(withSkill).toEqual(['engineering', 'software_engineer'])
+    const withWrite = roles.filter(r => core.specialists.role(r).tools.includes('write')).sort()
+    expect(withWrite).toEqual(['engineering', 'software_engineer'])
+    const withEdit = roles.filter(r => core.specialists.role(r).tools.includes('edit')).sort()
+    expect(withEdit).toEqual(['engineering', 'software_engineer'])
+    for (const r of roles) {
+      const tools = core.specialists.role(r).tools
+      for (const t of ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch']) expect(tools, `${r} must ${t}`).toContain(t)
+    }
+    // only the engineering doctrine promises the skill catalogue; other roles never see the `skill` tool
+    expect(core.specialists.role('engineering').persona_md).toMatch(/`skill` tool/)
+    expect(core.specialists.role('software_engineer').persona_md).toMatch(/`skill` tool/)
+    for (const r of ['management', 'scientific', 'chairman', 'budget', 'business', 'librarian']) {
+      expect(core.specialists.role(r).persona_md, `${r} must not promise skill usage`).not.toMatch(/`skill` tool/)
+    }
+  })
+
+  it('the vendored skill catalogue is intact and wired into dsh (skill tool + skill-filesystem)', () => {
+    // every vendored skill loads by its directory name and stays invokable by personas
+    const dir = join(ROOT, 'skills/mattpocock')
+    const names = readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name)
+    expect(names).toEqual(expect.arrayContaining(['setup-matt-pocock-skills', 'grill-with-docs', 'tdd', 'code-review', 'implement', 'to-spec', 'to-tickets']))
+    for (const name of names) {
+      let md: string
+      try { md = readFileSync(join(dir, name, 'SKILL.md'), 'utf8') } catch { continue } // non-skill folders (e.g. LICENSE-only) are skipped
+      expect(md, `${name}/SKILL.md`).toMatch(new RegExp(`^name: ${name}$`, 'm'))
+      expect(md, `${name} must stay invokable through the skill tool`).not.toMatch(/disable-model-invocation/)
+    }
+    // the harness serves exactly this catalogue to agents that hold the `skill` tool, and nothing else
+    const patch = readFileSync(join(ROOT, 'companai.dev.patch.yml'), 'utf8')
+    expect(patch).toMatch(/- id: skill-filesystem\n  disabled: false\n  config:\n    includeDefaultRoots: false\n    customSkillDirs:\n      - !!js process\.env\.COMPANAI_ROOT \+ '\/skills\/mattpocock'/)
+    expect(patch).toMatch(/- id: tool-skill\n  disabled: false/)
+  })
+
+  it('step runs hand each role its own tools (plus step extras), juries stay read-only', async () => {
+    const { services, calls } = makeServices(script)
+    const { core, engine, decisions } = services
+    engine.registerProcess(PROBE_YAML, 'test', 'human')
+    const run = engine.createRun({ process_id: 'tools-probe', initiator: 'human' })
+    const sr = await engine.executeStageNow(run.id)
+    expect(sr.state).toBe('done')
+
+    const science = byStep(calls, 'science-step')
+    expect([...science.allowTools ?? []].sort()).toEqual([...core.specialists.role('scientific').tools].sort())
+    for (const t of ['skill', 'write', 'edit', 'todo_write']) expect(science.allowTools, `scientific must not hold ${t}`).not.toContain(t)
+
+    const build = byStep(calls, 'build-step')
+    expect([...build.allowTools ?? []].sort()).toEqual([...core.specialists.role('software_engineer').tools].sort())
+    for (const t of ['skill', 'write', 'edit']) expect(build.allowTools, `software_engineer must hold ${t}`).toContain(t)
+    expect(build.persona).toContain('Jonas')
+    expect(build.persona).toContain('skill')
+    expect(science.persona).toContain('Aris')
+
+    const decide = byStep(calls, 'decide-step')
+    expect([...decide.allowTools ?? []].sort()).toEqual([...new Set([...core.specialists.role('management').tools, 'todo_write'])].sort())
+    for (const t of ['skill', 'write', 'edit']) expect(decide.allowTools, `management must not hold ${t}`).not.toContain(t)
+    expect(decide.persona).toContain('Council')
+
+    // the peer_review gate stays pending and both jurors vote with read-only tools, whatever their role grants
+    const proposal = await engine.proposeGate(run.id, { confidence: 0.9 })
+    expect(proposal?.status).toBe('pending')
+    const jury = await decisions.runJury(proposal!.id)
+    expect(new Set(jury.votes.map(v => v.role))).toEqual(new Set(['scientific', 'engineering']))
+    const jurySpecs = calls.map(c => c.spec).filter(s => s.label.startsWith('jury/'))
+    expect(jurySpecs).toHaveLength(2)
+    for (const j of jurySpecs) expect([...j.allowTools ?? []].sort()).toEqual(['glob', 'grep', 'read', 'read_image'])
+  })
+
+  it('meeting participants talk with scoped tools only; background workers get the role tools', async () => {
+    const { services, calls } = makeServices(script, {
+      json: (system: string) => system.includes('facilitate') ? { speakers: [] } : { summary_md: 'Agreed.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] },
+      text: () => 'No further questions.',
+    })
+    const { core, meetings } = services
+    const created: AgentSpec[] = []
+    const orig = services.core.createPersistentAgent.bind(services.core)
+    services.core.createPersistentAgent = (async (spec: AgentSpec, attr: never) => { created.push(spec); return orig(spec, attr) }) as never
+
+    const { meeting } = meetings.schedule({ agenda_md: 'Decide the build slice.', participants: ['engineering', 'management'], prepare: false })
+    const prep = meetings.prepare(meeting.id)
+    await prep.done
+    expect(meetings.meeting(meeting.id).status).toBe('ready')
+    for (const b of calls.map(c => c.spec).filter(s => s.label.startsWith('brief/'))) {
+      expect(b.allowTools ?? []).toEqual([])
+    }
+
+    await meetings.start(meeting.id)
+    expect(created.map(c => c.label).filter(l => l.startsWith('meeting/'))).toHaveLength(2)
+    for (const c of created.filter(c => c.label.startsWith('meeting/'))) {
+      expect(c.allowTools ?? []).toEqual([])
+      expect(c.scopedTools?.map(t => t.name)).toEqual(expect.arrayContaining(['companai_spawn_worker', 'companai_read_artefact']))
+    }
+
+    const { done } = meetings.spawnWorker(meeting.id, 'engineering', 'Summarise the build risks as a memo.', 'human')
+    await done
+    const worker = calls.map(c => c.spec).find(s => s.label.startsWith('worker/'))
+    expect(worker).toBeDefined()
+    expect([...worker!.allowTools ?? []].sort()).toEqual([...core.specialists.role('engineering').tools].sort())
+    expect(worker!.allowTools).toContain('skill')
+    await meetings.close(meeting.id)
+    expect(meetings.meeting(meeting.id).status).toBe('done')
+  })
+})
