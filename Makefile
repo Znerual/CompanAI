@@ -15,7 +15,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui headroom build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -47,8 +47,8 @@ status:
 logs:
 	@tail -f $(LOG)
 
-## setup: everything required, idempotent (harness checkout+build, node deps, harness links, console build)
-setup: harness sandbox deps ui
+## setup: everything required, idempotent (harness checkout+build, node deps, harness links, console build, headroom)
+setup: harness sandbox deps ui headroom
 
 harness:
 	@command -v node >/dev/null || { echo "node >= 24 required"; exit 1; }
@@ -66,6 +66,13 @@ deps:
 
 ui:
 	@if [ ! -f ui/dist/index.html ] || [ -n "$$(find ui/src -newer ui/dist/index.html -type f 2>/dev/null | head -1)" ]; then echo ">> building console"; pnpm build:ui; fi
+
+headroom:
+	@echo ">> headroom setup (proxy + opencode provider)"
+	@node scripts/setup-headroom.mjs || echo ">> headroom setup skipped (install with: uv tool install headroom-ai)"
+
+headroom-check:
+	@node scripts/setup-headroom.mjs --check
 
 check-env:
 	@if [ -z "$$LM_STUDIO_API_KEY" ] && ! grep -qE '^export LM_STUDIO_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^LM_STUDIO_API_KEY=.+' .env 2>/dev/null; then echo "warning: LM_STUDIO_API_KEY not found (env, ~/.bashrc or .env) — LM Studio route will fail, runs fall back to OpenRouter"; fi

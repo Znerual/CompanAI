@@ -39,11 +39,21 @@ Prerequisites: Node ≥ 24, pnpm 11 (corepack), a built checkout of DeepSeek Har
 (`../deepseek-harness`, `pnpm install && pnpm run build` there once).
 
 ```bash
-pnpm install                 # also symlinks harness packages into node_modules (scripts/link-harness.mjs)
+git clone https://github.com/<org>/CompanAI.git && cd CompanAI
+pnpm install                 # symlinks harness, installs Headroom proxy (scripts/setup-headroom.mjs)
 pnpm build:ui                # build the console once (rebuild after UI changes)
 cp .env.example .env         # set LM_STUDIO_API_KEY / OPENROUTER_API_KEY / MISTRAL_API_KEY
 pnpm dsh                     # = pnpm dsh in ../deepseek-harness with companai.dev.patch.yml, DSH_HOME=./dsh_home
+# or: make setup && make start   # one-command setup (harness + deps + ui + headroom) + start
 ```
+
+Headroom (context compression proxy for OpenCode) is installed automatically:
+
+- `pnpm install` runs `scripts/setup-headroom.mjs` (best-effort) — installs `headroom-ai` via `uv tool` if missing, creates the persistent proxy at `http://127.0.0.1:8787`, and injects the `headroom` provider + MCP into `~/.config/opencode/opencode.json` (backup at `opencode.json.headroom-backup`). The project `opencode.json` (committed) already declares the same provider + `headroom` MCP so a blank clone works even before the global injection.
+- `make setup` also runs the same step (`make headroom`); `make headroom-check` verifies only.
+- Run OpenCode through the proxy with `headroom wrap opencode` (or `pnpm opencode` / `pnpm headroom:wrap`). Direct `opencode` still works but without compression; `headroom doctor` shows health.
+- Override: `HEADROOM_PORT=8787 HEADROOM_BACKEND=anthropic pnpm headroom` or `node scripts/setup-headroom.mjs --force`.
+- Remove: `headroom unwrap opencode` restores the pre-wrap global config.
 
 The harness web app listens on http://127.0.0.1:3080 (the launch URL with `?token=` is printed; `make start OPEN=1` opens it).
 The CompanAI console is at **/companai/** (same cookie auth). The runtime is loaded from source (`tsx`), so edit
@@ -56,6 +66,8 @@ and the provider is marked unhealthy for 5 minutes — visible in the audit log 
 ```bash
 make test                    # typecheck + 20 tests: domain, store, engine/decisions/meetings with scripted agents
 pnpm build                   # tsc + tsdown → packages/*/lib (for the installable bundle)
+headroom doctor              # verify proxy + OpenCode routing
+pnpm headroom:check          # same check via setup script
 ```
 
 ## Two ways to run
