@@ -17,6 +17,10 @@ if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
 # because non-interactive shells do not source .bashrc.
 if [ -z "${LM_STUDIO_API_KEY:-}" ] && [ -n "${LMSTUDIO_API_KEY:-}" ]; then export LM_STUDIO_API_KEY="$LMSTUDIO_API_KEY"; fi
 if [ -z "${LM_STUDIO_API_KEY:-}" ] && [ -f "$HOME/.bashrc" ]; then eval "$(grep -E '^export LM_STUDIO_API_KEY=' "$HOME/.bashrc" | tail -1)" || true; fi
+# Same for the hosted routes: an `export MISTRAL_API_KEY=` / `export OPENROUTER_API_KEY=` line in ~/.bashrc is picked up.
+for k in MISTRAL_API_KEY OPENROUTER_API_KEY; do
+  if [ -z "$(eval echo "\${$k:-}")" ] && [ -f "$HOME/.bashrc" ]; then eval "$(grep -E "^export $k=" "$HOME/.bashrc" | tail -1)" || true; fi
+done
 [ -n "${LM_STUDIO_API_KEY:-}" ] || echo "warning: LM_STUDIO_API_KEY not set — the lmstudio route will fail and runs fall back to OpenRouter" >&2
 cd "$HARNESS"
 exec pnpm dsh --profile web --patch "$ROOT/companai.dev.patch.yml" "$@"

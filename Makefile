@@ -70,7 +70,7 @@ ui:
 check-env:
 	@if [ -z "$$LM_STUDIO_API_KEY" ] && ! grep -qE '^export LM_STUDIO_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^LM_STUDIO_API_KEY=.+' .env 2>/dev/null; then echo "warning: LM_STUDIO_API_KEY not found (env, ~/.bashrc or .env) — LM Studio route will fail, runs fall back to OpenRouter"; fi
 	@if [ -z "$$OPENROUTER_API_KEY" ] && ! grep -qE '^OPENROUTER_API_KEY=.+' .env 2>/dev/null; then echo "note: OPENROUTER_API_KEY not set — no fallback route"; fi
-	@if [ -z "$$MISTRAL_API_KEY" ] && ! grep -qE '^MISTRAL_API_KEY=.+' .env 2>/dev/null; then echo "note: MISTRAL_API_KEY not set — large tier (GLM 5.2 on Mistral) unavailable, large personas fall back to OpenRouter"; fi
+	@if [ -z "$$MISTRAL_API_KEY" ] && ! grep -qE '^export MISTRAL_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^MISTRAL_API_KEY=.+' .env 2>/dev/null; then echo "note: MISTRAL_API_KEY not set — large tier (GLM 5.2 on Mistral) unavailable, large personas fall back to OpenRouter"; fi
 
 dump-config: deps
 	@bash scripts/dsh.sh --dump-config
@@ -97,7 +97,7 @@ dump-config-installed:
 ## start-installed: run the installed profile (uses built lib/, no tsx). Rebuild with `make build` after code changes.
 start-installed: check-env
 	@echo ">> dsh --profile $(PROFILE) on http://127.0.0.1:$(PORT)"
-	@cd $(HARNESS) && COMPANAI_ROOT=$(ROOT) NODE_OPTIONS= bash -c 'eval "$$(grep -E "^export LM_STUDIO_API_KEY=" $$HOME/.bashrc | tail -1)"; [ -f $(ROOT)/.env ] && set -a && . $(ROOT)/.env && set +a; exec pnpm dsh --profile $(PROFILE) -- --port $(PORT) $(if $(filter 0,$(OPEN)),--no-open,)' 2>&1 | tee $(LOG)
+	@cd $(HARNESS) && COMPANAI_ROOT=$(ROOT) NODE_OPTIONS= bash -c 'eval "$$(grep -E "^export (LM_STUDIO_API_KEY|MISTRAL_API_KEY|OPENROUTER_API_KEY)=" $$HOME/.bashrc)"; [ -f $(ROOT)/.env ] && set -a && . $(ROOT)/.env && set +a; exec pnpm dsh --profile $(PROFILE) -- --port $(PORT) $(if $(filter 0,$(OPEN)),--no-open,)' 2>&1 | tee $(LOG)
 
 test: deps
 	@pnpm typecheck && pnpm test
