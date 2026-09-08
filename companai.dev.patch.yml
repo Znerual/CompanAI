@@ -1,12 +1,23 @@
 # CompanAI dev overlay — mounts the runtime from SOURCE (needs `pnpm dsh` = tsx). Use via scripts/dsh.sh.
+#
+# Headroom routing (dsh + all CompanAI personas): every OpenAI-compatible provider points at the local
+# Headroom proxy (COMPANAI_HEADROOM_PROXY_URL, default http://127.0.0.1:8787/v1) and carries the real
+# upstream in `x-headroom-base-url` (origin) + `x-headroom-original-path` (upstream path). The proxy
+# compresses context per request and forwards the client's Authorization to that upstream.
+# Set COMPANAI_HEADROOM_ENABLED=0 to talk to upstreams directly.
+# The proxy must allow private/custom upstreams — scripts/setup-headroom.mjs sets HEADROOM_ALLOWED_BASE_URLS
+# accordingly (LMStudio LAN host + OpenRouter + Mistral). See README "Headroom" section.
 - id: llm-pi-ai
   config:
     providers:
       lmstudio:
         displayName: LM Studio (LAN)
         api: openai-completions
-        baseURL: !!js process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
+        baseURL: !!js (process.env.COMPANAI_HEADROOM_ENABLED === '0' && (process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1')) || (process.env.COMPANAI_HEADROOM_PROXY_URL || 'http://127.0.0.1:8787/v1')
         apiKeyEnv: LM_STUDIO_API_KEY
+        headers:
+          x-headroom-base-url: !!js new URL(process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1').origin
+          x-headroom-original-path: !!js new URL(process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1').pathname.replace(/\/+$/, '') + '/chat/completions'
         # Local 27B models pause for minutes while they think before the first token; 45 s killed jurors mid-thought.
         streamIdleTimeoutMs: 180000
         models:
@@ -19,8 +30,11 @@
       openrouter:
         displayName: OpenRouter
         api: openai-completions
-        baseURL: https://openrouter.ai/api/v1
+        baseURL: !!js (process.env.COMPANAI_HEADROOM_ENABLED === '0' && (process.env.COMPANAI_OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1')) || (process.env.COMPANAI_HEADROOM_PROXY_URL || 'http://127.0.0.1:8787/v1')
         apiKeyEnv: OPENROUTER_API_KEY
+        headers:
+          x-headroom-base-url: !!js new URL(process.env.COMPANAI_OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').origin
+          x-headroom-original-path: !!js new URL(process.env.COMPANAI_OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').pathname.replace(/\/+$/, '') + '/chat/completions'
         streamIdleTimeoutMs: 45000
         models:
           - { id: qwen/qwen3.8-flash, name: Qwen 3.8 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
@@ -31,8 +45,11 @@
       mistral:
         displayName: Mistral (La Plateforme)
         api: openai-completions
-        baseURL: https://api.mistral.ai/v1
+        baseURL: !!js (process.env.COMPANAI_HEADROOM_ENABLED === '0' && (process.env.COMPANAI_MISTRAL_BASE_URL || 'https://api.mistral.ai/v1')) || (process.env.COMPANAI_HEADROOM_PROXY_URL || 'http://127.0.0.1:8787/v1')
         apiKeyEnv: MISTRAL_API_KEY
+        headers:
+          x-headroom-base-url: !!js new URL(process.env.COMPANAI_MISTRAL_BASE_URL || 'https://api.mistral.ai/v1').origin
+          x-headroom-original-path: !!js new URL(process.env.COMPANAI_MISTRAL_BASE_URL || 'https://api.mistral.ai/v1').pathname.replace(/\/+$/, '') + '/chat/completions'
         streamIdleTimeoutMs: 90000
         compat:
           supportsStore: false            # Mistral rejects OpenAI's `store`

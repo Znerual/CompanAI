@@ -412,7 +412,12 @@ describe('meetings (scripted agents)', () => {
     // large tier: GLM 5.2 served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model
     const repo = join(import.meta.dirname, '../../..')
     const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
-    expect(patch).toMatch(/^      mistral:\n(?:.*\n){1,3}?        api: openai-completions\n        baseURL: https:\/\/api\.mistral\.ai\/v1\n        apiKeyEnv: MISTRAL_API_KEY$/m)
+    // dsh + personas route via the Headroom proxy; the real upstream rides in headers (origin + path)
+    expect(patch).toMatch(/baseURL: !!js \(process\.env\.COMPANAI_HEADROOM_ENABLED === '0' && \(process\.env\.COMPANAI_MISTRAL_BASE_URL \|\| 'https:\/\/api\.mistral\.ai\/v1'\)\)/)
+    expect(patch).toMatch(/x-headroom-base-url: !!js new URL\(process\.env\.COMPANAI_MISTRAL_BASE_URL \|\| 'https:\/\/api\.mistral\.ai\/v1'\)\.origin/)
+    expect(patch).toMatch(/x-headroom-original-path: !!js new URL\(process\.env\.COMPANAI_MISTRAL_BASE_URL \|\| 'https:\/\/api\.mistral\.ai\/v1'\)\.pathname/)
+    expect(patch).toMatch(/x-headroom-base-url: !!js new URL\(process\.env\.LMSTUDIO_BASE_URL \|\| 'http:\/\/10\.103\.251\.185:11242\/v1'\)\.origin/)
+    expect(patch).toMatch(/COMPANAI_HEADROOM_PROXY_URL \|\| 'http:\/\/127\.0\.0\.1:8787\/v1'/)
     expect(patch).toMatch(/- \{ id: zai-glm-5-2,/)
     expect(patch).toMatch(/- name: large\n\s+provider: !!js process\.env\.COMPANAI_LARGE_PROVIDER \|\| 'mistral'\n\s+model: !!js process\.env\.COMPANAI_LARGE_MODEL \|\| 'zai-glm-5-2'/)
     const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))

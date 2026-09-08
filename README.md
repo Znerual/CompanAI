@@ -47,13 +47,14 @@ pnpm dsh                     # = pnpm dsh in ../deepseek-harness with companai.d
 # or: make setup && make start   # one-command setup (harness + deps + ui + headroom) + start
 ```
 
-Headroom (context compression proxy for OpenCode) is installed automatically:
+Headroom (context compression proxy for dsh + all CompanAI personas) is installed automatically:
 
-- `pnpm install` runs `scripts/setup-headroom.mjs` (best-effort) — installs `headroom-ai` via `uv tool` if missing, creates the persistent proxy at `http://127.0.0.1:8787`, and injects the `headroom` provider + MCP into `~/.config/opencode/opencode.json` (backup at `opencode.json.headroom-backup`). The project `opencode.json` (committed) already declares the same provider + `headroom` MCP so a blank clone works even before the global injection.
-- `make setup` also runs the same step (`make headroom`); `make headroom-check` verifies only.
-- Run OpenCode through the proxy with `headroom wrap opencode` (or `pnpm opencode` / `pnpm headroom:wrap`). Direct `opencode` still works but without compression; `headroom doctor` shows health.
-- Override: `HEADROOM_PORT=8787 HEADROOM_BACKEND=anthropic pnpm headroom` or `node scripts/setup-headroom.mjs --force`.
-- Remove: `headroom unwrap opencode` restores the pre-wrap global config.
+- Every `llm-pi-ai` provider (`lmstudio`, `openrouter`, `mistral` in `companai.dev.patch.yml`) points at the local proxy (`COMPANAI_HEADROOM_PROXY_URL`, default `http://127.0.0.1:8787/v1`) and carries the real upstream in `x-headroom-base-url` / `x-headroom-original-path` headers. The proxy compresses context per request and forwards the client's `Authorization` to that upstream — provider identity, model catalogue, pricing/metering and `freeProviders` are unchanged, so personas, juries, meeting agents and the root chat agent all benefit transparently.
+- `pnpm install` runs `scripts/setup-headroom.mjs` (best-effort) — installs `headroom-ai` via `uv tool` if missing, creates the persistent proxy, sets `HEADROOM_ALLOWED_BASE_URLS` so the private LMStudio LAN host plus OpenRouter/Mistral pass the proxy's SSRF guard, and injects the `headroom` provider + MCP into `~/.config/opencode/opencode.json` (backup at `opencode.json.headroom-backup`; the committed project `opencode.json` already declares the same for OpenCode use).
+- `make setup` also runs the same step (`make headroom`); `make headroom-check` / `pnpm headroom:check` verify only. `scripts/dsh.sh` checks proxy health at launch and tries `headroom install start` when it is down.
+- Bypass: `COMPANAI_HEADROOM_ENABLED=0 pnpm dsh` talks to upstreams directly. Override the proxy with `COMPANAI_HEADROOM_PROXY_URL=http://127.0.0.1:8799/v1` or re-apply via `HEADROOM_PORT=8787 HEADROOM_BACKEND=anthropic pnpm headroom` / `node scripts/setup-headroom.mjs --force`.
+- If you change `LMSTUDIO_BASE_URL` / `COMPANAI_OPENROUTER_BASE_URL` / `COMPANAI_MISTRAL_BASE_URL`, rerun `pnpm headroom` so the allowlist picks up the new hosts.
+- OpenCode (kept, optional): run `headroom wrap opencode` (or `pnpm opencode` / `pnpm headroom:wrap`); `headroom doctor` shows health; `headroom unwrap opencode` restores the pre-wrap global config.
 
 The harness web app listens on http://127.0.0.1:3080 (the launch URL with `?token=` is printed; `make start OPEN=1` opens it).
 The CompanAI console is at **/companai/** (same cookie auth). The runtime is loaded from source (`tsx`), so edit
@@ -66,8 +67,8 @@ and the provider is marked unhealthy for 5 minutes — visible in the audit log 
 ```bash
 make test                    # typecheck + 20 tests: domain, store, engine/decisions/meetings with scripted agents
 pnpm build                   # tsc + tsdown → packages/*/lib (for the installable bundle)
-headroom doctor              # verify proxy + OpenCode routing
-pnpm headroom:check          # same check via setup script
+headroom doctor              # verify proxy health
+pnpm headroom:check          # same check via setup script (incl. dsh upstream allowlist)
 ```
 
 ## Two ways to run

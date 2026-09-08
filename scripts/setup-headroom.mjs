@@ -2,12 +2,19 @@
 /**
  * setup-headroom.mjs — idempotent Headroom integration for a blank clone.
  *
+ * Primary: dsh + CompanAI personas. The persistent proxy must accept the dsh
+ * upstreams (LMStudio LAN, OpenRouter, Mistral) as per-request
+ * `x-headroom-base-url` targets, so this script sets HEADROOM_ALLOWED_BASE_URLS
+ * on the deployment (the proxy's SSRF guard rejects private hosts otherwise).
+ * `companai.dev.patch.yml` routes every llm-pi-ai provider through the proxy.
+ *
+ * Kept: opencode integration. Injects the `headroom` provider + MCP registration
+ * into the global opencode config so both `opencode` and `headroom wrap opencode`
+ * benefit. The project `opencode.json` (committed) is the portable layer;
+ * global injection is additive and never overwrites user providers.
+ *
  * - Verifies `headroom` binary (installs via `uv tool` if missing and `uv` is available).
- * - Ensures a persistent proxy deployment exists (reused by `headroom wrap`).
- * - Injects the `headroom` provider + MCP registration into the global
- *   opencode config so both `opencode` and `headroom wrap opencode` benefit.
- * - Keeps the project `opencode.json` (committed) as the portable layer;
- *   global injection is additive and never overwrites user providers.
+ * - Ensures a persistent proxy deployment exists (reused by dsh patch routing + `headroom wrap`).
  *
  * Usage:
  *   node scripts/setup-headroom.mjs              # auto setup, best-effort
@@ -126,43 +133,121 @@ function installStatus(bin) {
   return res.status === 0;
 }
 
+/** Read .env (repo root) without executing it — setup runs before dsh.sh sources it. */
+function readDotEnv() {
+  const out = {};
+  try {
+    const p = join(root, '.env');
+    if (!existsSync(p)) return out;
+    for (const line of readFileSync(p, 'utf-8').split('\n')) {
+      const t = line.trim();
+      if (!t || t.startsWith('#')) continue;
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(t);
+      if (!m) continue;
+      let v = m[2].trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+      // strip trailing inline comment for unquoted values
+      if (!m[2].trim().startsWith('"') && !m[2].trim().startsWith("'")) v = v.split('#')[0].trim();
+      out[m[1]] = v;
+    }
+  } catch { /* ignore */ }
+  return out;
+}
+
+const dotEnv = readDotEnv();
+function envVal(name, fallback = '') {
+  const v = process.env[name];
+  if (v !== undefined && v !== '') return v;
+  const d = dotEnv[name];
+  if (d !== undefined && d !== '') return d;
+  return fallback;
+}
+
+function hostOf(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname) return u.hostname.toLowerCase();
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * Hosts the Headroom proxy must accept as per-request `x-headroom-base-url` upstreams.
+ * dsh routes lmstudio/openrouter/mistral through the proxy; LMStudio is a private LAN IP
+ * which headroom's SSRF guard rejects unless allowlisted via HEADROOM_ALLOWED_BASE_URLS.
+ * When that env is set, ONLY allowlisted hosts pass — so public upstreams must be listed too.
+ */
+function requiredUpstreamHosts() {
+  const hosts = new Set(['api.openai.com', 'api.anthropic.com']);
+  const urls = [
+    envVal('LMSTUDIO_BASE_URL', 'http://192.0.2.10:11242/v1'),
+    envVal('COMPANAI_OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1'),
+    envVal('COMPANAI_MISTRAL_BASE_URL', 'https://api.mistral.ai/v1'),
+  ];
+  for (const u of urls) {
+    const h = hostOf(u);
+    if (h) hosts.add(h);
+  }
+  return [...hosts].sort();
+}
+
+function manifestAllowedHosts(manifest) {
+  const raw = manifest?.base_env?.HEADROOM_ALLOWED_BASE_URLS ?? '';
+  return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).sort();
+}
+
 function ensurePersistentDeployment(bin) {
   const scope = process.env.HEADROOM_SCOPE ?? 'user';
   const providersMode = process.env.HEADROOM_PROVIDERS ?? 'auto';
+  const wantHosts = requiredUpstreamHosts();
+  const wantAllowed = wantHosts.join(',');
 
-  if (!isForce && installStatus(bin)) {
+  const readManifest = () => {
     try {
       const manifestPath = join(homedir(), '.headroom', 'deploy', 'default', 'manifest.json');
-      if (existsSync(manifestPath)) {
-        const data = JSON.parse(readFileSync(manifestPath, 'utf-8'));
-        const targets = data.targets ?? [];
-        const manifestScope = data.scope ?? 'user';
-        vlog(`existing deployment: scope=${manifestScope} targets=${targets.join(',')} port=${data.port}`);
-        // If existing deployment already covers opencode (or auto) and scope matches, just ensure it is running
-        const coversOpencode = targets.includes('opencode') || providersMode === 'auto';
-        if (coversOpencode && !isCheck) {
-          const start = run(bin, ['install', 'start'], { encoding: 'utf-8' });
-          vlog(`install start: ${start.status} ${start.stdout?.slice(0, 200)} ${start.stderr?.slice(0, 200)}`);
-          // Give proxy a moment and verify health
-          const healthy = checkHealth(bin);
-          if (healthy) {
-            vlog('proxy healthy after start');
-            return true;
-          }
-          warn('proxy not healthy after start — will re-apply');
-        } else if (coversOpencode) {
-          return true;
-        }
-        if (!coversOpencode) {
-          log(`persistent deployment exists but missing opencode (targets: ${targets.join(', ')}) — re-applying …`);
-        }
-      }
+      if (!existsSync(manifestPath)) return null;
+      return JSON.parse(readFileSync(manifestPath, 'utf-8'));
     } catch (e) {
       vlog(`manifest read failed: ${e.message}`);
+      return null;
+    }
+  };
+
+  if (!isForce && installStatus(bin)) {
+    const data = readManifest();
+    if (data) {
+      const targets = data.targets ?? [];
+      vlog(`existing deployment: scope=${data.scope ?? 'user'} targets=${targets.join(',')} port=${data.port} allowed=${data.base_env?.HEADROOM_ALLOWED_BASE_URLS ?? '(none)'}`);
+      const coversOpencode = targets.includes('opencode') || providersMode === 'auto';
+      const hasHosts = wantHosts.every(h => manifestAllowedHosts(data).includes(h));
+      if (!hasHosts) {
+        log(`persistent deployment missing HEADROOM_ALLOWED_BASE_URLS for dsh upstreams (want: ${wantAllowed}) — re-applying …`);
+      } else if (coversOpencode && !isCheck) {
+        const start = run(bin, ['install', 'start'], { encoding: 'utf-8' });
+        vlog(`install start: ${start.status} ${start.stdout?.slice(0, 200)} ${start.stderr?.slice(0, 200)}`);
+        const healthy = checkHealth(bin);
+        if (healthy) {
+          vlog('proxy healthy after start');
+          return true;
+        }
+        warn('proxy not healthy after start — will re-apply');
+      } else if (coversOpencode) {
+        return true;
+      }
+      if (!coversOpencode) {
+        log(`persistent deployment exists but missing opencode (targets: ${targets.join(', ')}) — re-applying …`);
+      }
     }
   }
   if (isCheck) {
-    warn('no healthy persistent deployment found — run `node scripts/setup-headroom.mjs` to create one');
+    const data = readManifest();
+    if (data) {
+      const missing = wantHosts.filter(h => !manifestAllowedHosts(data).includes(h));
+      if (missing.length) warn(`HEADROOM_ALLOWED_BASE_URLS missing dsh upstreams: ${missing.join(',')} — run setup without --check to fix`);
+      else vlog(`HEADROOM_ALLOWED_BASE_URLS covers dsh upstreams: ${wantAllowed}`);
+    } else {
+      warn('no healthy persistent deployment found — run `node scripts/setup-headroom.mjs` to create one');
+    }
     return false;
   }
 
@@ -170,7 +255,10 @@ function ensurePersistentDeployment(bin) {
   // Opencode provider injection is handled separately via `headroom wrap opencode --prepare-only`,
   // so user scope is sufficient. If HEADROOM_SCOPE=provider is set, use provider scope for direct
   // opencode.json mutation (see https://headroom-docs.vercel.app/docs/opencode#persistent-installs).
+  // In both cases the proxy needs HEADROOM_ALLOWED_BASE_URLS so dsh's x-headroom-base-url
+  // upstreams (incl. private LMStudio LAN) are accepted.
   let applyArgs;
+  const extraEnv = ['--env', `HEADROOM_ALLOWED_BASE_URLS=${wantAllowed}`];
   if (scope === 'provider') {
     const hasClaude = hasBinary('claude');
     const hasCodex = hasBinary('codex');
@@ -184,6 +272,7 @@ function ensurePersistentDeployment(bin) {
       ...targets.flatMap(t => ['--target', t]),
       '--port', String(port),
       '--backend', backend,
+      ...extraEnv,
     ];
   } else {
     // User scope (default): auto-detect tools, injects shell env for claude/etc., proxy always on
@@ -193,6 +282,7 @@ function ensurePersistentDeployment(bin) {
       '--providers', providersMode,
       '--port', String(port),
       '--backend', backend,
+      ...extraEnv,
     ];
     // When providers=auto, no --target needed; when manual, ensure opencode is included
     if (providersMode === 'manual') {
@@ -201,6 +291,7 @@ function ensurePersistentDeployment(bin) {
     }
   }
   log(`creating persistent deployment: ${['headroom', ...applyArgs].join(' ')}`);
+  log(`dsh upstreams allowlisted: ${wantAllowed}`);
   const res = run(bin, applyArgs, { stdio: 'inherit' });
   if (res.status !== 0) {
     warn(`\`headroom install apply\` failed (exit ${res.status}).`);
@@ -289,12 +380,12 @@ async function main() {
   // 3. Health check
   if (hadDeployment) {
     const healthy = checkHealth(bin);
-    if (healthy) log('Headroom is healthy (proxy reachable, opencode routed).');
+    if (healthy) log(`Headroom is healthy (proxy reachable; dsh upstreams allowlisted: ${requiredUpstreamHosts().join(',')}).`);
     else warn('Headroom installed but doctor reports failures — run `headroom doctor` for details.');
   }
 
-  log('Done. Use:');
-  log('  headroom wrap opencode              # recommended: proxy + opencode with compression');
+  log('Done. dsh + personas route via the proxy (see companai.dev.patch.yml); bypass with COMPANAI_HEADROOM_ENABLED=0.');
+  log('  headroom wrap opencode              # opencode (kept) with compression');
   log('  headroom doctor                     # health check');
   log('  headroom unwrap opencode            # remove Headroom from opencode.json');
   if (isCheck && !hadDeployment) process.exit(1);
