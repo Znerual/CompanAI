@@ -126,7 +126,9 @@ describe('process engine end-to-end (scripted agents)', () => {
     expect(engine.listProcesses().map(p => p.id)).toEqual(expect.arrayContaining(['qwen-eval-followup', 'research-to-product', 'project-initiation', 'experiment-series', 'publication', 'deliverable']))
 
     const run = await projectReady(services, engine.createRun({ process_id: 'research-to-product', initiator: 'human:alice', project_id: 'qwen-eval', run_context: { topic: 'Evaluate Qwen 3.5 for document QA' } }).id)
-    expect(core.collaboration.topology('qwen-eval')?.source).toBe('project_start')
+    // project-start decided the topology; the released run may already have added a late-joining role (`joined`) on top
+    expect(core.collaboration.versions('qwen-eval').some(v => v.source === 'project_start')).toBe(true)
+    expect(['project_start', 'joined']).toContain(core.collaboration.topology('qwen-eval')?.source)
     expect(run.state).toBe('running')
     expect(run.current_stage_id).toBe('ideation')
 
@@ -531,12 +533,12 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(run.state).toBe('running')
     const start = core.store.runs.list({ process_id: 'project-start', project_id: 'collab-p' })[0]!
     expect(engine.run(start.id).state).toBe('completed')
-    const t1 = collab.topology('collab-p')!
-    expect(t1.source).toBe('project_start')
+    const t1 = collab.versions('collab-p').find(v => v.source === 'project_start')!
+    expect(t1, 'project-start decided a topology').toBeDefined()
     expect(t1.run_id).toBe(start.id)
     // while project-start ran, the staffed team already had a default topology; the approved one replaced it
     expect(collab.versions('collab-p').map(v => v.source)).toEqual(expect.arrayContaining(['default', 'project_start']))
-    expect(collab.approved('collab-p')?.id).toBe(t1.id)
+    expect(collab.approved('collab-p')!.version).toBeGreaterThanOrEqual(t1.version) // the decided one, or a later `joined` version on top of it
     expect(events).toEqual(expect.arrayContaining(['project/start-scheduled', 'project/staffed', 'topology/proposed', 'jury/vote', 'decision/approved', 'process/effect-applied', 'topology/initialized', 'process/released']))
     const decision = core.store.decisions.list({ run_id: start.id }).find(d => d.stage_id === 'plan')!
     expect(decision.decided_by).toBe('chairman:company:default')
@@ -926,9 +928,16 @@ describe('Leitprojekt: umbrella work without a deliverable, booking, catalogue',
     expect(created.state).toBe('waiting_project_start')
     const run = await projectReady(services, created.id)
     expect(engine.run(start.id).state).toBe('completed')
+    // leit-start decided the topology. The released knowledge-index run may already have started its first stage, which
+    // adds the librarian (a role leit-start's proposal did not have) as a later `joined` version — so assert on the
+    // decided version, not on whichever is active at this instant.
+    const versions = core.collaboration.versions('library')
+    const decided = versions.find(v => v.source === 'project_start')!
+    expect(decided, `a project_start topology among ${versions.map(v => v.source).join(', ')}`).toBeDefined()
+    expect(decided.run_id).toBe(start.id)
     const topo = core.collaboration.approved('library')!
-    expect(topo.source).toBe('project_start')
-    expect(topo.run_id).toBe(start.id)
+    expect(['project_start', 'joined']).toContain(topo.source)
+    expect(topo.version).toBeGreaterThanOrEqual(decided.version)
     expect(core.workspace.filesExist('library', ['PM/project-charter.md']).ok).toBe(true)
     await until(() => engine.run(run.id).state === 'completed', 'knowledge-index run', 40000)
     // the catalogue holds the world: repo, tex publication as document, note, dataset, the contract with its excerpt
