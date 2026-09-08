@@ -361,7 +361,7 @@ export class MeetingEngine {
       ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}),
       defineTool({
         name: 'companai_spawn_worker',
-        description: 'Delegate real work (analysis, chart, memo, research) to a background worker that publishes an artefact into this meeting. Returns immediately.',
+        description: `Delegate real work (analysis, chart, memo, research) to a background worker that publishes an artefact into this meeting. The worker inherits YOUR tools in a fresh context (${core.specialists.toolsFor(actor).join(', ') || 'none'}) — only delegate work those tools can actually do. Returns immediately.`,
         parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {

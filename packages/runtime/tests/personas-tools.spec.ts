@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import { callTool, makeServices, ROOT, type Script } from './harness.ts'
 import type { AgentSpec } from '../src/agents.ts'
 
-/** Steps and meeting workers publish one markdown artefact and submit; jurors approve; briefs are one-liners. Steps also spawn one worker each so the worker tool wiring is exercised. */
+/** Steps and meeting workers publish one markdown artefact and submit; jurors approve; briefs are one-liners. Steps also spawn one worker each so the worker tool wiring is exercised. Replies decline (the reply tool wiring, not its outcome, is under test). */
 const script: Script = async (call, tools) => {
   if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: `fine (${call.spec.label})`, confidence: 0.9, missing: [] } }
   if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: [] } }
+  if (call.spec.label.startsWith('reply/')) return { structured: { action: 'decline', reason: 'needs a proper task, not a short exchange' } }
   if (tools.has('companai_spawn_worker') && (call.spec.label.endsWith('/build-step') || call.spec.label.endsWith('/decide-step'))) {
     const started = String(await callTool(tools, 'companai_spawn_worker', { title: `subtask for ${call.spec.label}`, brief: 'Narrow sub-task with a verifiable output.', expected: 'A short summary.' }))
     const jobId = /worker (job_\w+) started/.exec(started)?.[1]
@@ -54,6 +55,13 @@ function byStep(calls: { spec: AgentSpec }[], stepId: string): AgentSpec {
   const found = calls.map(c => c.spec).find(s => s.label.endsWith(`/${stepId}`))
   if (!found) throw new Error(`no agent spec captured for step ${stepId}; have ${calls.map(c => c.spec.label).join(', ')}`)
   return found
+}
+
+/** The spawn_worker tool description a persona saw (it must name the concrete tools its workers inherit). */
+function spawnDescription(spec: AgentSpec): string {
+  const tool = spec.scopedTools?.find(t => t.name === 'companai_spawn_worker')
+  if (!tool) throw new Error(`no companai_spawn_worker on ${spec.label}; have ${spec.scopedTools?.map(t => t.name).join(', ')}`)
+  return tool.description
 }
 
 describe('personas use their own tools and skills', () => {
@@ -123,6 +131,15 @@ describe('personas use their own tools and skills', () => {
     for (const t of ['skill', 'write', 'edit']) expect(decide.allowTools, `management must not hold ${t}`).not.toContain(t)
     expect(decide.persona).toContain('Council')
 
+    // each persona is told exactly what its workers inherit: the concrete list, not a vague promise
+    const sweSpawn = spawnDescription(build)
+    for (const t of core.specialists.role('software_engineer').tools) expect(sweSpawn, `swe worker description must name ${t}`).toContain(t)
+    const mgmtSpawn = spawnDescription(decide)
+    expect(mgmtSpawn).toContain('read')
+    // Management role does not have skill/write/edit tools, so the concrete list must not include them
+    const mgmtToolList = mgmtSpawn.match(/inherits YOUR tools in a fresh context \(([^)]+)\)/)?.[1] ?? ''
+    for (const t of ['skill', 'write', 'edit']) expect(mgmtToolList, `management worker tool list must not include ${t}`).not.toContain(t)
+
     // workers inherit their own persona's role tools: the software engineer worker writes and uses
     // skills, the management worker synthesises with read-only tools — and the audit says what each held
     const workerSpecs = calls.map(c => c.spec).filter(s => s.label.startsWith('worker/'))
@@ -173,6 +190,12 @@ describe('personas use their own tools and skills', () => {
       expect(c.allowTools ?? []).toEqual([])
       expect(c.scopedTools?.map(t => t.name)).toEqual(expect.arrayContaining(['companai_spawn_worker', 'companai_read_artefact']))
     }
+    // meeting workers are told their concrete inheritance too: engineering can delegate code, management cannot
+    const engSpawn = spawnDescription(created.find(c => c.label.includes('engineering'))!)
+    expect(engSpawn).toContain('skill')
+    const partMgmtSpawn = spawnDescription(created.find(c => c.label.includes('management'))!)
+    expect(partMgmtSpawn).toContain('read')
+    for (const t of ['skill', 'write', 'edit']) expect(partMgmtSpawn, `management meeting worker description must not promise ${t}`).not.toContain(t)
 
     const { done } = meetings.spawnWorker(meeting.id, 'engineering', 'Summarise the build risks as a memo.', 'human')
     await done
@@ -182,5 +205,25 @@ describe('personas use their own tools and skills', () => {
     expect(worker!.allowTools).toContain('skill')
     await meetings.close(meeting.id)
     expect(meetings.meeting(meeting.id).status).toBe('done')
+  })
+
+  it('scheduled replies are told exactly the tools they have (no phantom spawn worker)', async () => {
+    const { services } = makeServices(script)
+    const { core } = services
+    const created: AgentSpec[] = []
+    const orig = services.core.createPersistentAgent.bind(services.core)
+    services.core.createPersistentAgent = (async (spec: AgentSpec, attr: never) => { created.push(spec); return orig(spec, attr) }) as never
+    core.store.messages.put({ id: 'msg_clarity1', project_id: 'reply-p', channel_id: 'test-channel', from: 'management:reply-p:default', to: 'scientific:reply-p:default', kind: 'request', text: 'What is the falsifier for the baseline?', artefact_ids: [], read_by: [], created_at: Date.now() })
+    const job = core.scheduler.onMessage(core.store.messages.get('msg_clarity1')!)
+    expect(job).toBeDefined()
+    const t0 = Date.now()
+    while (!created.some(c => c.label.startsWith('reply/'))) {
+      if (Date.now() - t0 > 8000) throw new Error('reply agent was never created')
+      await new Promise(r => setTimeout(r, 15))
+    }
+    const reply = created.find(c => c.label.startsWith('reply/'))!
+    expect(reply.allowTools ?? []).toEqual([])
+    expect(reply.scopedTools?.map(t => t.name)).not.toContain('companai_spawn_worker')
+    expect(reply.scopedTools?.map(t => t.name)).toEqual(expect.arrayContaining(['companai_send_message', 'companai_read_artefact', 'companai_read_messages']))
   })
 })

@@ -140,6 +140,8 @@ export class Specialists {
   }
 
   listRoles(): RoleSpec[] { return [...this.roles.values()] }
+  /** Harness tools an actor ref (`role` or `role:project:character`) may use; unknown roles get []. */
+  toolsFor(actorRef: string): string[] { return [...(this.roles.get(actorRef.split(':')[0]!)?.tools ?? [])] }
   role(role: string): RoleSpec {
     const r = this.roles.get(role)
     if (!r) throw new Error(`Unknown role ${role}. Known: ${[...this.roles.keys()].join(', ')}`)

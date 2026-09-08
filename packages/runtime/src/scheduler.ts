@@ -91,7 +91,7 @@ export class Scheduler {
       const recall = actor.instance ? core.specialists.renderRecall(await core.specialists.recall(actor.instance.id, fresh.text, core.config.memory.maxPerScope), core.config.memory.promptChars) : ''
       const run = fresh.run_id ? this.store.runs.get(fresh.run_id) : undefined
       const persona = core.specialists.prompt(actor, [
-        { title: 'Situation', text: `A colleague addressed you on project \`${fresh.project_id}\`${run ? ` (run ${run.id}, ${run.process_id} at ${run.current_stage_id ?? 'done'})` : ''}. You are not in a process step right now; this is a short exchange. Answer concretely from what you know and the artefacts you can read, or decline with a reason, or defer to your next task if it needs real work. Do not start large work here — a worker (companai_spawn_worker) is fine for one narrow lookup.` },
+        { title: 'Situation', text: `A colleague addressed you on project \`${fresh.project_id}\`${run ? ` (run ${run.id}, ${run.process_id} at ${run.current_stage_id ?? 'done'})` : ''}. You are not in a process step right now; this is a short exchange. Answer concretely from what you know and the artefacts you can read, or decline with a reason, or defer to your next task if it needs real work. Do not start large work here — you have no worker to delegate to in this exchange, only your messages and the artefacts you can read.` },
         { title: 'Thread', text: thread },
         ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
         ...(core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: core.guidelines.onDemandNote() }] : []),

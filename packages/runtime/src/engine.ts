@@ -648,7 +648,7 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_spawn_worker',
-        description: 'Spawn a short, specialised worker (your own persona, fresh context) for ONE narrow sub-task, e.g. "extract the table from artefact X" or "check prior art for Y". The worker inherits your role\u2019s tools, so a software engineer worker writes code and uses skills while other roles work within theirs. Use it to keep your own context small; you remain responsible for the step. Returns a job id; collect the result with companai_await_worker.',
+        description: `Spawn a short, specialised worker (your own persona, fresh context) for ONE narrow sub-task, e.g. "extract the table from artefact X" or "check prior art for Y". The worker inherits YOUR tools in a fresh context (${self.core.specialists.toolsFor(actor).join(', ') || 'none'}) plus artefact publish/read tools — only delegate work those tools can actually do (a software engineer worker writes code and uses skills; other roles stay within theirs). Use it to keep your own context small; you remain responsible for the step. Returns a job id; collect the result with companai_await_worker.`,
         parameters: { title: { type: 'string', required: true }, brief: { type: 'string', required: true, description: 'Exact sub-task, inputs (artefact ids) and the expected output.' }, expected: { type: 'string', required: true, description: 'What the worker must hand back (summary, a table artefact, ...).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
