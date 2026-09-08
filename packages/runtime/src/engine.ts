@@ -21,7 +21,7 @@ export const STEP_TRANSIENT_RETRIES = 2
 const STEP_RETRY_DELAY_MS = 3_000
 /** Provider-side failures that are worth one more try: 5xx, dropped or idle streams, connection resets, malformed-output rejections. */
 export function transientError(message: string): boolean {
-  return /SERVER:|server_error|"code":5\d\d|HTTP 5\d\d|\b50[0234]\b|ECONNRESET|ECONNREFUSED|EPIPE|fetch failed|socket hang up|idle timeout|stream (returned an error|ended|closed)|peg-native|overloaded|rate.?limit/i.test(message)
+  return /SERVER:|server_error|"code":5\d\d|HTTP 5\d\d|\b50[0234]\b|ECONNRESET|ECONNREFUSED|EPIPE|fetch failed|socket hang up|idle timeout|stream (returned an error|ended|closed)|peg-native|overloaded|rate.?limit|model is unloaded|model (is )?not loaded|no models? loaded/i.test(message)
 }
 
 export class ProcessError extends Error {
@@ -299,6 +299,21 @@ export class ProcessEngine {
   private readonly aborts = new Map<string, AbortController>()
 
   // -- runs ------------------------------------------------------------------------------
+  /**
+   * Who gave this step its task, for questions the worker cannot settle alone: the stage owner (another role), else a
+   * persona that initiated the run, else the project's hub (management). Never the worker itself.
+   */
+  private assignerFor(run: ProcessRun, stage: Stage, actor: string): { actor: string; why: string } | undefined {
+    const role = actor.split(':')[0]
+    const project = run.project_id
+    try {
+      if (stage.owner && stage.owner !== role) return { actor: this.core.specialists.resolveActor(stage.owner, project).actor, why: `owner of stage \`${stage.id}\`` }
+      if (run.initiator && run.initiator.includes(':') && run.initiator.split(':')[0] !== role) return { actor: run.initiator, why: 'started this run' }
+      const hub = this.core.specialists.listInstances({ project_id: project! }).find(i => i.id.split(':')[0] !== role && this.core.specialists.hasCapability(i.id, 'topology_core'))
+      return hub ? { actor: hub.id, why: 'management of this project' } : undefined
+    } catch { return undefined }
+  }
+
   createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number; deferred?: boolean }): ProcessRun {
     const proc = this.process(input.process_id)
     const unknownSets = this.unknownToolSets(proc)
@@ -517,7 +532,7 @@ export class ProcessEngine {
     const guard = run.project_id ? this.core.workspace.guardFor({ project_id: run.project_id, actor: actor.actor, cwd: cwd!, run_id: run.id, step_run_id: stepRun.id }) : undefined
     if (run.project_id) this.core.collaboration.ensureTopology(run.project_id)
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
-    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation)
+    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined)
     const route = this.core.specialists.routeFor(actor, this.core.route())
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
@@ -1074,8 +1089,9 @@ function groupSteps(steps: Step[]): Step[][] {
   return groups
 }
 
-function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }): string {
+function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
+  if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer in time: take your recommended answer and record the assumption in your artefact.`, '')
   if (continuation) lines.push(`## Continuation ${continuation.n} of ${step.max_continuations}: the work is not finished`, `A check after your previous attempt found: ${continuation.reason}`, 'Continue exactly there. Do not repeat what is done; publish a short artefact for this part when you finish.', '')
   if (step.description) lines.push(step.description, '')
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')

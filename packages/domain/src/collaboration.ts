@@ -32,7 +32,7 @@ export const Topology = z.object({
   rationale: z.string().default(''),
   /** Persona that proposed it (project-start / topology-change run), the human, or `system` for the default topology. */
   created_by: z.string(),
-  source: z.preprocess(v => (v === 'proposed' || v === 'fallback' || v === 'change_request' ? 'legacy' : v), z.enum(['default', 'project_start', 'topology_change', 'human', 'legacy'])),
+  source: z.preprocess(v => (v === 'proposed' || v === 'fallback' || v === 'change_request' ? 'legacy' : v), z.enum(['default', 'project_start', 'topology_change', 'human', 'joined', 'legacy'])),
   /** Run of the company process that produced this version. */
   run_id: z.string().optional(),
   active: z.boolean(),

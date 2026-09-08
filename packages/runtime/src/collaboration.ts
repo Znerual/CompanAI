@@ -53,13 +53,31 @@ export class Collaboration {
    */
   ensureTopology(projectId: string): Topology | undefined {
     const current = this.topology(projectId)
-    if (current && current.source !== 'default') return current
     const members = this.core.specialists.listInstances({ project_id: projectId }).map(i => i.id)
+    if (current && current.source !== 'default') return this.joinLate(projectId, current, members)
     if (!members.length) return current
     const hub = members.find(m => this.core.specialists.hasCapability(m, 'topology_core'))
     const channels = fallbackTopology(members, hub)
     if (current && sameChannels(current.channels, channels)) return current
     return this.apply(projectId, channels, 'system', current ? 'Default topology grown with the team.' : 'Default topology until project-start or a topology change decides one: report lines to management, working group, all hands.', 'default')
+  }
+
+  /**
+   * A persona created after the topology was decided (a role a later process needs, e.g. the software engineer for an
+   * implementation step) is in no channel and could reach nobody — not even the colleague who assigned its task. It gets
+   * the default lines as a new version (source `joined`, audited `topology/changed`): a report line to the hub, a seat in
+   * the working group and in every broadcast. A later decided topology replaces this as any other.
+   */
+  private joinLate(projectId: string, t: Topology, members: string[]): Topology {
+    const newcomers = members.filter(m => !t.channels.some(c => c.members.includes(m)))
+    if (!newcomers.length) return t
+    const hub = members.find(m => this.core.specialists.hasCapability(m, 'topology_core'))
+    const channels: Channel[] = t.channels.map(c => ({ ...c, members: [...c.members] }))
+    for (const w of newcomers) {
+      if (hub && hub !== w && !channels.some(c => c.kind === 'report' && c.members.includes(w) && c.members.includes(hub))) channels.push({ id: `report-${w.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`, name: `${shortName(w)} → management`, kind: 'report', members: [w, hub], purpose: 'progress, blockers, escalation', cross_project: false })
+      for (const c of channels) if ((c.kind === 'broadcast' || c.id === 'working-group') && !c.members.includes(w)) c.members.push(w)
+    }
+    return this.apply(projectId, channels, 'system', `${newcomers.map(shortName).join(', ')} joined the team after topology v${t.version} was decided: report line to management, working group, broadcasts.`, 'joined')
   }
 
   /** Persona instances the process needs on this project (stage owners and step roles), created on demand. */

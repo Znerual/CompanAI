@@ -394,6 +394,20 @@ describe('meetings (scripted agents)', () => {
     expect(core.specialists.hasCapability('chairman:x:y', 'final_authority')).toBe(true)
     expect(core.specialists.role('management').model_change_decider).toBe('chairman')
     expect(core.specialists.listCapabilities().map(c => c.name)).toContain('topology_core')
+    // the software engineer owns implementations and works through the vendored engineering skills
+    const se = core.specialists.role('software_engineer')
+    expect(se.display_name).toBe('Software Engineer')
+    expect(se.tools).toContain('skill'); expect(se.tools).toContain('write'); expect(se.default_tier).toBe('medium')
+    expect(core.specialists.role('engineering').tools).toContain('skill')
+    expect(core.specialists.role('management').tools).not.toContain('skill')
+    expect(se.persona_md).toMatch(/setup-matt-pocock-skills/); expect(se.persona_md).toMatch(/grill-with-docs/); expect(se.persona_md).toMatch(/to-tickets/)
+    expect(core.store.processes.require('experiment-series').stages.flatMap(st => st.steps ?? []).find(x => x.id === 'implement')?.agent_role).toBe('software_engineer')
+    const skillsDir = join(import.meta.dirname, '../../../skills/mattpocock')
+    for (const name of ['setup-matt-pocock-skills', 'ask-matt', 'grill-with-docs', 'to-spec', 'to-tickets', 'implement', 'grilling', 'domain-modeling', 'tdd', 'code-review']) {
+      const md = readFileSync(join(skillsDir, name, 'SKILL.md'), 'utf8')
+      expect(md).toMatch(new RegExp(`^name: ${name}$`, 'm'))
+      expect(md, `${name} must be loadable by the persona through the skill tool`).not.toMatch(/disable-model-invocation/)
+    }
     // gate types: config overrides the domain defaults field by field
     expect(core.gateTypes.peer_review).toEqual({ jury: ['scientific'], deciders: ['management', 'chairman'], risk: 'high' })
     expect(core.gateTypes.chairman.deciders).toEqual(['chairman'])
@@ -527,6 +541,16 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(t2.source).toBe('topology_change')
     expect(collab.send({ project_id: 'collab-p', from: 'business:collab-p:default', to: 'engineering:collab-p:default', text: 'ship it' }).channel_id).toBe('biz-eng')
     expect(events).toEqual(expect.arrayContaining(['topology/change-requested', 'topology/changed']))
+
+    // a persona created after the decided topology joins it: report line to management, working group, broadcasts
+    const late = core.specialists.createInstance({ role: 'software_engineer', project_id: 'collab-p', character_id: 'late' })
+    const tJoin = collab.ensureTopology('collab-p')!
+    expect(tJoin.source).toBe('joined'); expect(tJoin.version).toBe(t2.version + 1)
+    expect(tJoin.channels.find(c => c.kind === 'report' && c.members.includes(late.id))?.members).toContain('management:collab-p:default')
+    expect(tJoin.channels.find(c => c.id === 'all-hands')?.members).toContain(late.id)
+    expect(tJoin.channels.find(c => c.id === 'biz-eng')?.members).not.toContain(late.id)
+    expect(collab.ensureTopology('collab-p')!.id).toBe(tJoin.id) // idempotent
+    expect(collab.send({ project_id: 'collab-p', from: late.id, to: 'management:collab-p:default', kind: 'info', text: 'joined' }).channel_id).toBe(`report-${late.id.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`)
 
     // reflection: decided gates create a deferred reflection run that the idle scheduler executes (participants store memories) — except trivial stages (one cheap step, approved cleanly), which are skipped and audited
     await until(() => core.store.runs.list({ process_id: 'reflection', project_id: 'collab-p' }).some(r => r.run_context.deferred === true), 'deferred reflection run')
@@ -1158,6 +1182,7 @@ describe('transient provider errors', () => {
   it('a step that fails on a provider 500 before any progress is retried with a fresh agent and then succeeds', async () => {
     const { transientError } = await import('../src/engine.ts')
     expect(transientError('SERVER: Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}')).toBe(true)
+    expect(transientError('PI_AI_ERROR: Model is unloaded.')).toBe(true) // LM Studio swapped the model out between two personas' turns
     expect(transientError('aborted ({"kind":"hook","reason":"companai timeout after 600000ms"})')).toBe(false)
     expect(transientError('step produced no artefact (findings must be published with companai_publish_artefact)')).toBe(false)
     let failures = 0

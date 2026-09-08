@@ -37,6 +37,11 @@ project-start) and a project still being planned in a meeting can already messag
 graph. It is not a decision: `approved()` ignores it, project runs still wait for project-start, and the first decided
 version is the one that reads as `topology/initialized`.
 
+**Late joiners.** A persona created after the topology was decided (a role a later process needs, e.g. the software
+engineer for an implementation step) would sit in no channel and could reach nobody, not even the colleague who assigned
+its task. `ensureTopology` gives it the default lines as a new version (source `joined`, event `topology/changed`): a
+report line to the hub, a seat in the working group and in every broadcast. The next decided version replaces it.
+
 ## 2. Messaging
 
 Step agents get three tools:
@@ -80,7 +85,10 @@ Events: `topology/change-requested`, `topology/proposed`, `jury/vote`, `decision
   `schedule/reply-queued`, `message/answered|declined|deferred`, `schedule/reply-failed`.
 - `info` and `finding` messages are not scheduled; they are read at the next step (inbox digest).
 - The requester may block on the answer with `companai_await_reply(message_id)` (bounded) or carry on and read
-  replies later. Unanswered requests are re-scheduled after a restart. Config `collaboration.autoReply`, `replyTimeoutMs`.
+  replies later. Unanswered requests are re-scheduled after a restart. Config `collaboration.autoReply`, `replyTimeoutMs`
+  (default 300 s: a grilling round asks for several design decisions and a local 27B model thinks for minutes). A reply
+  that spent the whole budget on reading without a sentence out gets one wrap-up turn with tools closed (90 s), as in
+  meetings; the outcome event carries `wrapped_up_after`. `companai_await_reply` waits 300 s by default (max 900).
 
 ## 4. Task splitting: owners and short workers
 
