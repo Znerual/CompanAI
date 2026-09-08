@@ -8,10 +8,12 @@
  * on the deployment (the proxy's SSRF guard rejects private hosts otherwise).
  * `companai.dev.patch.yml` routes every llm-pi-ai provider through the proxy.
  *
- * Kept: opencode integration. Injects the `headroom` provider + MCP registration
- * into the global opencode config so both `opencode` and `headroom wrap opencode`
- * benefit. The project `opencode.json` (committed) is the portable layer;
- * global injection is additive and never overwrites user providers.
+ * Proxy posture (set as deployment env, checked on every run): telemetry OFF, savings profile `general` +
+ * HEADROOM_COMPRESS_USER_MESSAGES=0 so only tool results are compressed — persona/system prompts, step briefs
+ * and juror evidence (user messages) pass through byte-exact. Mode `cache` (delta-only, no prefix-cache bust).
+ *
+ * OpenCode is NOT touched: this script never edits ~/.config/opencode. The committed project `opencode.json` only
+ * registers the Headroom MCP server; `headroom wrap opencode` is a manual, per-user choice.
  *
  * - Verifies `headroom` binary (installs via `uv tool` if missing and `uv` is available).
  * - Ensures a persistent proxy deployment exists (reused by dsh patch routing + `headroom wrap`).
@@ -22,11 +24,12 @@
  *   node scripts/setup-headroom.mjs --force      # re-apply even if healthy
  *   HEADROOM_PORT=8787 HEADROOM_BACKEND=anthropic node scripts/setup-headroom.mjs
  *
- * Called from `make headroom` and `pnpm postinstall` (best-effort).
+ * Called from `make setup` (`make headroom`) only — NOT from `pnpm postinstall` (installs a Python tool, a user
+ * service and edits ~/.config/opencode: too much for `pnpm install`).
  * Never fails the overall install — prints guidance instead.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -191,6 +194,45 @@ function requiredUpstreamHosts() {
   return [...hosts].sort();
 }
 
+/**
+ * Deployment env the proxy must run with. Only tool results get compressed: user messages (step briefs, juror
+ * evidence, meeting turns) and system prompts (personas) are protected. Telemetry is forced off.
+ * `HEADROOM_SAVINGS_PROFILE` wins over `HEADROOM_COMPRESS_USER_MESSAGES` inside headroom (the profile is applied
+ * on top of the env), so the profile must itself be one with compress_user=false (`general`); the explicit flag
+ * is belt and braces for older runtimes without profiles.
+ */
+const PROXY_POSTURE = Object.freeze({
+  HEADROOM_TELEMETRY: 'off',
+  HEADROOM_MODE: 'cache',
+  HEADROOM_SAVINGS_PROFILE: 'general',
+  HEADROOM_COMPRESS_USER_MESSAGES: '0',
+  HEADROOM_COMPRESS_SYSTEM_MESSAGES: '0',
+});
+
+function manifestPostureDrift(manifest) {
+  const env = manifest?.base_env ?? {};
+  return Object.entries(PROXY_POSTURE).filter(([k, v]) => String(env[k] ?? '') !== v).map(([k, v]) => `${k}=${v} (is: ${env[k] ?? 'unset'})`);
+}
+
+/** Live proxy config from GET /health — what is actually in force, not what the manifest says. */
+async function liveProxyConfig() {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(3000) });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch { return null; }
+}
+
+function livePostureProblems(health) {
+  const cfg = health?.config ?? {};
+  const problems = [];
+  if (cfg.compress_user_messages === true) problems.push('compress_user_messages=true (user messages / step briefs would be rewritten)');
+  if (cfg.compress_system_messages === true) problems.push('compress_system_messages=true (persona prompts would be rewritten)');
+  const tel = health?.telemetry ?? health?.config?.telemetry;
+  if (tel === true || tel === 'on') problems.push('telemetry on');
+  return problems;
+}
+
 function manifestAllowedHosts(manifest) {
   const raw = manifest?.base_env?.HEADROOM_ALLOWED_BASE_URLS ?? '';
   return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).sort();
@@ -218,11 +260,13 @@ function ensurePersistentDeployment(bin) {
     if (data) {
       const targets = data.targets ?? [];
       vlog(`existing deployment: scope=${data.scope ?? 'user'} targets=${targets.join(',')} port=${data.port} allowed=${data.base_env?.HEADROOM_ALLOWED_BASE_URLS ?? '(none)'}`);
-      const coversOpencode = targets.includes('opencode') || providersMode === 'auto';
       const hasHosts = wantHosts.every(h => manifestAllowedHosts(data).includes(h));
+      const drift = manifestPostureDrift(data);
       if (!hasHosts) {
         log(`persistent deployment missing HEADROOM_ALLOWED_BASE_URLS for dsh upstreams (want: ${wantAllowed}) — re-applying …`);
-      } else if (coversOpencode && !isCheck) {
+      } else if (drift.length) {
+        log(`persistent deployment posture drift: ${drift.join(', ')} — re-applying …`);
+      } else if (!isCheck) {
         const start = run(bin, ['install', 'start'], { encoding: 'utf-8' });
         vlog(`install start: ${start.status} ${start.stdout?.slice(0, 200)} ${start.stderr?.slice(0, 200)}`);
         const healthy = checkHealth(bin);
@@ -231,11 +275,8 @@ function ensurePersistentDeployment(bin) {
           return true;
         }
         warn('proxy not healthy after start — will re-apply');
-      } else if (coversOpencode) {
+      } else {
         return true;
-      }
-      if (!coversOpencode) {
-        log(`persistent deployment exists but missing opencode (targets: ${targets.join(', ')}) — re-applying …`);
       }
     }
   }
@@ -245,6 +286,8 @@ function ensurePersistentDeployment(bin) {
       const missing = wantHosts.filter(h => !manifestAllowedHosts(data).includes(h));
       if (missing.length) warn(`HEADROOM_ALLOWED_BASE_URLS missing dsh upstreams: ${missing.join(',')} — run setup without --check to fix`);
       else vlog(`HEADROOM_ALLOWED_BASE_URLS covers dsh upstreams: ${wantAllowed}`);
+      const drift = manifestPostureDrift(data);
+      if (drift.length) warn(`deployment posture drift: ${drift.join(', ')} — run setup without --check to fix`);
     } else {
       warn('no healthy persistent deployment found — run `node scripts/setup-headroom.mjs` to create one');
     }
@@ -258,7 +301,7 @@ function ensurePersistentDeployment(bin) {
   // In both cases the proxy needs HEADROOM_ALLOWED_BASE_URLS so dsh's x-headroom-base-url
   // upstreams (incl. private LMStudio LAN) are accepted.
   let applyArgs;
-  const extraEnv = ['--env', `HEADROOM_ALLOWED_BASE_URLS=${wantAllowed}`];
+  const extraEnv = ['--env', `HEADROOM_ALLOWED_BASE_URLS=${wantAllowed}`, ...Object.entries(PROXY_POSTURE).flatMap(([k, v]) => ['--env', `${k}=${v}`]), '--no-telemetry', '--mode', PROXY_POSTURE.HEADROOM_MODE];
   if (scope === 'provider') {
     const hasClaude = hasBinary('claude');
     const hasCodex = hasBinary('codex');
@@ -290,6 +333,7 @@ function ensurePersistentDeployment(bin) {
       if (hasBinary('claude')) applyArgs.push('--target', 'claude');
     }
   }
+  stopStrayDeployments(bin);
   log(`creating persistent deployment: ${['headroom', ...applyArgs].join(' ')}`);
   log(`dsh upstreams allowlisted: ${wantAllowed}`);
   const res = run(bin, applyArgs, { stdio: 'inherit' });
@@ -306,57 +350,23 @@ function ensurePersistentDeployment(bin) {
   return true;
 }
 
-function ensureOpencodeProviderInjection(bin) {
-  // `headroom wrap opencode --prepare-only` is the idempotent way to ensure
-  // global opencode.json has the headroom provider + MCP without launching.
-  // It snapshots the original to .headroom-backup for `headroom unwrap`.
-  const opencodeBin = hasBinary('opencode') ? 'opencode' : null;
-  if (!opencodeBin) {
-    vlog('opencode not found — skipping wrap prepare (install opencode: https://opencode.ai)');
-    return true;
+/**
+ * Other headroom deployment profiles (e.g. `headroom init` creates `init-user`, telemetry ON, mode token) hold the
+ * same port and make the `default` service exit 3 on start. Stop them so the posture we apply is the one in force.
+ */
+function stopStrayDeployments(bin) {
+  const deployDir = join(homedir(), '.headroom', 'deploy');
+  if (!existsSync(deployDir)) return;
+  for (const profile of readdirSync(deployDir)) {
+    if (profile === 'default') continue;
+    log(`stopping stray headroom deployment profile "${profile}" (holds the proxy port with its own posture)`);
+    const res = run(bin, ['install', 'stop', '--profile', profile], { encoding: 'utf-8' });
+    vlog(`install stop ${profile}: ${res.status} ${res.stdout?.slice(0, 200)} ${res.stderr?.slice(0, 200)}`);
   }
-  if (isCheck) {
-    const configPath = join(homedir(), '.config', 'opencode', 'opencode.json');
-    if (existsSync(configPath)) {
-      try {
-        const content = readFileSync(configPath, 'utf-8');
-        if (content.includes('"headroom"') && content.includes('127.0.0.1:8787')) {
-          vlog('opencode.json already contains headroom provider');
-          return true;
-        }
-        warn('opencode.json missing headroom provider — run setup without --check to inject');
-        return false;
-      } catch {
-        return false;
-      }
-    }
-    warn('opencode.json not found — will be created on first wrap/apply');
-    return false;
-  }
-
-  log('injecting headroom provider into opencode config (prepare-only) …');
-  // --prepare-only writes provider + mcp, does not launch or require proxy running
-  const res = run(bin, ['wrap', 'opencode', '--prepare-only', '--port', String(port)], { stdio: 'inherit' });
-  if (res.status !== 0) {
-    warn(`\`headroom wrap opencode --prepare-only\` failed (exit ${res.status})`);
-    // Non-fatal: project opencode.json already provides the provider for this repo.
-    warn('Project ./opencode.json still provides headroom inside this repo; global opencode routing may be incomplete.');
-    return false;
-  }
-  log('opencode provider injection done.');
-  return true;
 }
 
 async function main() {
   log(`Headroom setup${isCheck ? ' (check)' : ''} — port=${port} backend=${backend}${isVerbose ? ' verbose' : ''}`);
-
-  // 0. Verify project opencode.json exists (should be committed)
-  const projectConfig = join(root, 'opencode.json');
-  if (!existsSync(projectConfig)) {
-    warn(`project ${projectConfig} missing — expected to be committed (provides headroom provider for this repo)`);
-  } else {
-    vlog(`project opencode.json found`);
-  }
 
   const bin = ensureHeadroomBinary();
   if (!bin) {
@@ -373,21 +383,23 @@ async function main() {
   // 1. Persistent deployment (systemd/launchd/cron) so proxy survives reboots and `headroom wrap` reuses it
   const hadDeployment = ensurePersistentDeployment(bin);
 
-  // 2. Provider injection for opencode global config (idempotent, creates backup)
-  // Do this even if deployment failed, because wrap's ephemeral proxy still benefits.
-  ensureOpencodeProviderInjection(bin);
-
   // 3. Health check
   if (hadDeployment) {
     const healthy = checkHealth(bin);
     if (healthy) log(`Headroom is healthy (proxy reachable; dsh upstreams allowlisted: ${requiredUpstreamHosts().join(',')}).`);
     else warn('Headroom installed but doctor reports failures — run `headroom doctor` for details.');
   }
+  const live = await liveProxyConfig();
+  if (live) {
+    const problems = livePostureProblems(live);
+    if (problems.length) warn(`live proxy posture wrong: ${problems.join('; ')} — another headroom process may hold port ${port}; \`headroom install status\`, stop it, rerun setup`);
+    else log(`live proxy posture ok: tool results only (compress_user=${live.config?.compress_user_messages}, compress_system=${live.config?.compress_system_messages}), mode=${live.config?.mode ?? live.deployment?.preset ?? '?'}, telemetry off`);
+    if (isCheck && problems.length) process.exit(1);
+  }
 
-  log('Done. dsh + personas route via the proxy (see companai.dev.patch.yml); bypass with COMPANAI_HEADROOM_ENABLED=0.');
-  log('  headroom wrap opencode              # opencode (kept) with compression');
+  log('Done. dsh + personas route via the proxy (see companai.dev.patch.yml); bypass with COMPANAI_HEADROOM_ENABLED=0 (automatic when the proxy is down at launch).');
   log('  headroom doctor                     # health check');
-  log('  headroom unwrap opencode            # remove Headroom from opencode.json');
+  log('  headroom install status             # persistent deployment (must be profile "default", telemetry off)');
   if (isCheck && !hadDeployment) process.exit(1);
 }
 

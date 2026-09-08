@@ -14,7 +14,7 @@
     "build:ui": "pnpm --filter companai-ui run build",
     "dsh": "bash scripts/dsh.sh",
     "dsh:dump": "bash scripts/dsh.sh --dump-config",
-    "postinstall": "node scripts/link-harness.mjs; node scripts/setup-headroom.mjs || true",
+    "postinstall": "node scripts/link-harness.mjs",
     "headroom": "node scripts/setup-headroom.mjs",
     "headroom:check": "node scripts/setup-headroom.mjs --check",
     "headroom:wrap": "headroom wrap opencode",

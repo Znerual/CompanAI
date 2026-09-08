@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
+import YAML from 'yaml'
 import { costUsd, parsePricingYaml } from '@companai/domain'
 import { normalizeQuestions } from '../src/engine.ts'
 import { inbox, timeline, parentRunId } from '../src/api.ts'
@@ -12,6 +13,16 @@ import { bashWriteTargets } from '../src/workspace.ts'
 /** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
 function channelsFromPrompt(prompt: string) {
   return prompt.split('\n').filter(l => /^- [\w-]+ \| /.test(l)).map(l => { const [id, name, kind, members, purpose] = l.slice(2).split('|').map(x => x.trim()); return { id, name, kind, members: members!.split(',').map(x => x.trim()).filter(Boolean), purpose: purpose ?? '' } })
+}
+
+/** Evaluate the dev overlay the way the harness does: `!!js` scalars are JS expressions over `process.env` (plus the
+ * harness helper `dshHomePath`). `insert:` groups are flattened so plugins can be looked up by id. */
+function evalPatch(text: string, env: Record<string, string>): { id: string; config?: unknown }[] {
+  const proc = { env: { ...env } }
+  const dshHomePath = (...parts: string[]) => ['<dsh-home>', ...parts].join('/')
+  const js = { tag: 'tag:yaml.org,2002:js', resolve: (src: string) => new Function('process', 'dshHomePath', `return (${src})`)(proc, dshHomePath) }
+  const entries = YAML.parse(text, { customTags: [js as never] }) as ({ id: string; config?: unknown } | { insert: { id: string; config?: unknown }[] })[]
+  return entries.flatMap(e => 'insert' in e ? e.insert : [e])
 }
 
 /** Step agents publish one markdown artefact and submit; jury votes approve; company-process tools are driven from the brief. */
@@ -409,17 +420,32 @@ describe('meetings (scripted agents)', () => {
       expect(md).toMatch(new RegExp(`^name: ${name}$`, 'm'))
       expect(md, `${name} must be loadable by the persona through the skill tool`).not.toMatch(/disable-model-invocation/)
     }
-    // large tier: GLM 5.2 served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model
+    // large tier: GLM 5.2 served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model.
+    // The overlay is evaluated (its `!!js` scalars run against a given env), not regexed: what matters is where each
+    // provider sends requests with Headroom on / off, not how the expression is spelled.
     const repo = join(import.meta.dirname, '../../..')
     const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
-    // dsh + personas route via the Headroom proxy; the real upstream rides in headers (origin + path)
-    expect(patch).toMatch(/baseURL: !!js \(process\.env\.COMPANAI_HEADROOM_ENABLED === '0' && \(process\.env\.COMPANAI_MISTRAL_BASE_URL \|\| 'https:\/\/api\.mistral\.ai\/v1'\)\)/)
-    expect(patch).toMatch(/x-headroom-base-url: !!js new URL\(process\.env\.COMPANAI_MISTRAL_BASE_URL \|\| 'https:\/\/api\.mistral\.ai\/v1'\)\.origin/)
-    expect(patch).toMatch(/x-headroom-original-path: !!js new URL\(process\.env\.COMPANAI_MISTRAL_BASE_URL \|\| 'https:\/\/api\.mistral\.ai\/v1'\)\.pathname/)
-    expect(patch).toMatch(/x-headroom-base-url: !!js new URL\(process\.env\.LMSTUDIO_BASE_URL \|\| 'http:\/\/10\.103\.251\.185:11242\/v1'\)\.origin/)
-    expect(patch).toMatch(/COMPANAI_HEADROOM_PROXY_URL \|\| 'http:\/\/127\.0\.0\.1:8787\/v1'/)
-    expect(patch).toMatch(/- \{ id: zai-glm-5-2,/)
-    expect(patch).toMatch(/- name: large\n\s+provider: !!js process\.env\.COMPANAI_LARGE_PROVIDER \|\| 'mistral'\n\s+model: !!js process\.env\.COMPANAI_LARGE_MODEL \|\| 'zai-glm-5-2'/)
+    const providersWith = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'llm-pi-ai') as { config: { providers: Record<string, { baseURL: string; apiKeyEnv: string; headers?: Record<string, string>; models: { id: string }[] }> } }).config.providers
+    const upstreams = { lmstudio: 'http://192.0.2.10:11242/v1', openrouter: 'https://openrouter.ai/api/v1', mistral: 'https://api.mistral.ai/v1' }
+    const viaProxy = providersWith({})
+    for (const [name, upstream] of Object.entries(upstreams)) {
+      const p = viaProxy[name]!
+      expect(p.baseURL, `${name} goes through the Headroom proxy by default`).toBe('http://127.0.0.1:8787/v1')
+      // the real upstream rides in headers: origin + full upstream path (OpenRouter's is /api/v1/..., not /v1/...)
+      expect(p.headers?.['x-headroom-base-url']).toBe(new URL(upstream).origin)
+      expect(p.headers?.['x-headroom-original-path']).toBe(new URL(upstream).pathname + '/chat/completions')
+    }
+    expect(providersWith({ COMPANAI_HEADROOM_PROXY_URL: 'http://127.0.0.1:8799/v1' }).mistral!.baseURL).toBe('http://127.0.0.1:8799/v1')
+    const direct = providersWith({ COMPANAI_HEADROOM_ENABLED: '0' })
+    for (const [name, upstream] of Object.entries(upstreams)) expect(direct[name]!.baseURL, `${name} direct when the proxy is bypassed`).toBe(upstream)
+    expect(providersWith({ COMPANAI_HEADROOM_ENABLED: '0', LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.baseURL).toBe('http://lm.local:1234/v1')
+    expect(providersWith({ COMPANAI_HEADROOM_ENABLED: '0', COMPANAI_MISTRAL_BASE_URL: 'https://mistral.example/v1' }).mistral!.baseURL).toBe('https://mistral.example/v1')
+    expect(providersWith({ LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.headers?.['x-headroom-base-url']).toBe('http://lm.local:1234')
+    expect(viaProxy.mistral!.apiKeyEnv).toBe('MISTRAL_API_KEY')
+    expect(viaProxy.mistral!.models.map(m => m.id)).toContain('zai-glm-5-2')
+    const tiers = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: { name: string; provider: string; model: string }[] } } }).config.models.tiers
+    expect(tiers({}).find(t => t.name === 'large')).toMatchObject({ provider: 'mistral', model: 'zai-glm-5-2' })
+    expect(tiers({ COMPANAI_LARGE_PROVIDER: 'openrouter', COMPANAI_LARGE_MODEL: 'deepseek/deepseek-v4-flash' }).find(t => t.name === 'large')).toMatchObject({ provider: 'openrouter', model: 'deepseek/deepseek-v4-flash' })
     const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))
     expect(pricing.models['mistral/zai-glm-5-2']).toMatchObject({ input_per_1k: 0.0014, output_per_1k: 0.0044 })
     expect(costUsd(pricing, 'mistral', 'zai-glm-5-2', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.0058, 6)

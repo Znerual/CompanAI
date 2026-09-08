@@ -43,6 +43,7 @@ restart: stop start-bg
 
 status:
 	@if [ -f $(PIDFILE) ] && kill -0 $$(cat $(PIDFILE)) 2>/dev/null; then echo "running (pid $$(cat $(PIDFILE)))"; grep -ao "http://127.0.0.1:[0-9]*/?token=[A-Za-z0-9_-]*" $(LOG) | head -1; else echo "not running"; fi
+	@if grep -aq "HEADROOM STILL DOWN" $(LOG) 2>/dev/null; then echo "!! headroom: launched WITHOUT the proxy (no compression) — fix: node scripts/setup-headroom.mjs && make restart"; elif curl -s --max-time 2 http://127.0.0.1:$${HEADROOM_PORT:-8787}/health >/dev/null 2>&1; then echo "headroom: proxy up"; else echo "!! headroom: proxy DOWN now (personas will fail until restarted: headroom install start, or make restart for automatic bypass)"; fi
 
 logs:
 	@tail -f $(LOG)
@@ -67,8 +68,9 @@ deps:
 ui:
 	@if [ ! -f ui/dist/index.html ] || [ -n "$$(find ui/src -newer ui/dist/index.html -type f 2>/dev/null | head -1)" ]; then echo ">> building console"; pnpm build:ui; fi
 
+## headroom: persistent proxy (tool-result compression only, telemetry off) — part of `make setup`, never of `pnpm install`
 headroom:
-	@echo ">> headroom setup (proxy + opencode provider)"
+	@echo ">> headroom setup (persistent proxy, tool-result compression only, telemetry off)"
 	@node scripts/setup-headroom.mjs || echo ">> headroom setup skipped (install with: uv tool install headroom-ai)"
 
 headroom-check:
