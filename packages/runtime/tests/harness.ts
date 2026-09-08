@@ -37,6 +37,16 @@ export function makeServices(script: Script, llm: { json?: (system: string, user
     hooks.onText?.(out.text ?? '')
     return { sessionId, text: out.text ?? '', usage: { input_tokens: 1000, output_tokens: 200, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls, retries: 0, turnEnd: out.error ? 'error' : 'completed', route: spec.route, startSeq: 0, endSeq: 1, ...(out.structured !== undefined ? { structured: out.structured } : {}), ...(out.error ? { error: out.error } : {}) }
   }
+  // Persistent agents (meetings, scheduled replies) run through the same script, one call per turn.
+  services.core.createPersistentAgent = async (spec, attribution) => {
+    const route = spec.route ?? { provider: 'test', model: 'fake-model' }
+    let sessionId = 'ses_test_persistent'
+    return {
+      get sessionId() { return sessionId }, agent: undefined as never, route,
+      async send(prompt: string, hooks?: TurnHooks) { const r = await services.core.runAgent({ ...spec, route } as never, prompt, attribution, hooks); sessionId = r.sessionId; return r },
+      inject() {}, cancel() {}, async dispose() {},
+    }
+  }
   services.core.llm.json = (async (_route: unknown, system: string, user: string, validate: (v: unknown) => unknown) => ({ value: validate(llm.json ? llm.json(system, user) : {}), raw: '' })) as never
   services.core.llm.text = (async (_route: unknown, system: string, user: string) => ({ text: llm.text ? llm.text(system, user) : 'What should we decide next?', route: { provider: 'test', model: 'fake-model' }, finish: 'stop' })) as never
   services.engine.loadProcessDir()

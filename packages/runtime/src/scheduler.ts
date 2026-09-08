@@ -14,6 +14,7 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { shortName, type Message } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { Companai } from './core.ts'
+import type { TurnResult } from './agents.ts'
 import { KeyedMutex } from './mutex.ts'
 
 const REPLY_SCHEMA = {
@@ -23,6 +24,9 @@ const REPLY_SCHEMA = {
     reason: { type: 'string', description: 'For decline/defer: one sentence the requester will read.' },
   },
 } as const
+
+/** One more short turn, tools closed, when the reply budget went into reading and no answer came out (as in meetings). */
+const REPLY_WRAPUP_TIMEOUT_MS = 90_000
 
 export class Scheduler {
   /** Per-persona lock: a persona never runs two things at once. */
@@ -123,11 +127,19 @@ export class Scheduler {
           async execute(args) { const list = collab.visible(fresh.project_id, actor.actor, { limit: args.limit ?? 20 }); collab.markRead(actor.actor, list, 'tool', { message_id: fresh.id }); return list.map(x => `- ${x.id} [${x.kind}] ${x.from}${x.to ? ` → ${x.to}` : ''}: ${x.text}`).join('\n') || 'none' },
         }),
       ]
-      const r = await core.runAgent(
-        { label: `reply/${fresh.project_id}/${actor.actor}/${fresh.id}`, persona, route: core.specialists.routeFor(actor, core.route()), allowTools: [], scopedTools: tools, outputSchema: REPLY_SCHEMA as never },
-        `${shortName(fresh.from)} wrote (${fresh.kind}, message ${fresh.id}):\n\n${fresh.text}${fresh.artefact_ids.length ? `\n\nArtefacts: ${fresh.artefact_ids.join(', ')}` : ''}\n\nDecide: reply now (send it, then submit action=reply), decline (submit action=decline with a reason), or defer to your next task (submit action=defer with a reason).`,
-        { actor: actor.actor, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) },
-        { timeoutMs: core.config.collaboration.replyTimeoutMs })
+      // A persistent agent, so a reply that spent its whole budget on reading (a grilling round asks for several design
+      // decisions; a local 27B model thinks for minutes) gets one short wrap-up turn with tools closed instead of silence.
+      const agent = await core.createPersistentAgent({ label: `reply/${fresh.project_id}/${actor.actor}/${fresh.id}`, persona, route: core.specialists.routeFor(actor, core.route()), allowTools: [], scopedTools: tools, outputSchema: REPLY_SCHEMA as never }, { actor: actor.actor, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
+      let r: TurnResult
+      let wrappedUpAfter: string | undefined
+      try {
+        r = await agent.send(`${shortName(fresh.from)} wrote (${fresh.kind}, message ${fresh.id}):\n\n${fresh.text}${fresh.artefact_ids.length ? `\n\nArtefacts: ${fresh.artefact_ids.join(', ')}` : ''}\n\nDecide: reply now (send it, then submit action=reply), decline (submit action=decline with a reason), or defer to your next task (submit action=defer with a reason).`, { timeoutMs: core.config.collaboration.replyTimeoutMs })
+        if (!answered && r.error && /timeout/i.test(r.error) && !r.text.trim()) {
+          wrappedUpAfter = r.error
+          const wrap = await agent.send('Time for this exchange is up and your tools are closed. Answer now in text from what you already know: one short decision per question (take the recommended answer where you have no objection), or say in one sentence why you decline.', { timeoutMs: REPLY_WRAPUP_TIMEOUT_MS, toolsClosed: 'Tools are closed: the reply budget is spent. Answer in text now from what you already found.' })
+          if (wrap.text.trim()) { const { error: _dropped, ...rest } = wrap; r = { ...rest, toolCalls: [...r.toolCalls, ...wrap.toolCalls] } }
+        }
+      } finally { await agent.dispose().catch(() => undefined) }
       const s = (r.structured ?? {}) as { action?: string; reason?: string }
       const action = answered ? 'reply' : s.action === 'decline' || s.action === 'defer' ? s.action : r.error ? 'failed' : 'reply'
       if (action === 'decline' || action === 'defer') {
@@ -139,7 +151,7 @@ export class Scheduler {
       const replyText = answered ? this.store.messages.list({ in_reply_to: fresh.id, from_actor: actor.actor }).map(x => x.text).join('\n\n') : action === 'reply' ? r.text.trim().slice(0, 2000) : undefined
       try { collab.engine?.onForwardOutcome(fresh.id, action as never, replyText, actor.actor, s.reason) } catch (error) { this.ctx.logger.warn('companai forward outcome failed: %o', error) }
       collab.markRead(actor.actor, [fresh], 'tool', { message_id: fresh.id, via_reply_job: true })
-      core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
+      core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, ...(wrappedUpAfter ? { wrapped_up_after: wrappedUpAfter } : {}), reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
       return { action, reason: s.reason ?? null, session_id: r.sessionId }
     }
   }
@@ -159,10 +171,10 @@ export class Scheduler {
     return defineTool({
       name: 'companai_await_reply',
       description: 'Wait for a colleague\'s answer to a message you sent (they are scheduled to answer, decline or defer). Returns at once if the colleague is busy in a step of their own: then continue with other work and read the answer in your next task. Bounded otherwise.',
-      parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 240' } },
+      parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 300' } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
       async execute(args) {
-        const deadline = Date.now() + Math.min(900, Math.max(5, args.timeout_seconds ?? 240)) * 1000
+        const deadline = Date.now() + Math.min(900, Math.max(5, args.timeout_seconds ?? 300)) * 1000
         for (;;) {
           const m = store.messages.get(args.message_id)
           if (!m) return `message ${args.message_id} not found`
