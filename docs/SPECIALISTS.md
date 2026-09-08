@@ -97,7 +97,7 @@ with a `project_id` resolve `agent_role` to the most senior instance of that rol
 ## Model tiers and staffing
 
 `models.tiers` (plugin config) is an ordered list small → large, e.g. `small` = local Gemma 4 26B MoE, `medium` = local 27B,
-`large` = hosted frontier model. Every persona runs on a tier (`tier`, `tier_source`); its route is used for all its
+`large` = hosted frontier model (GLM 5.2 served by Mistral La Plateforme, provider `mistral`, `MISTRAL_API_KEY`; override with `COMPANAI_LARGE_PROVIDER/MODEL`). Every persona runs on a tier (`tier`, `tier_source`); its route is used for all its
 agent runs and shows up in participant snapshots, votes and the ledger.
 
 - **Tier table changes follow through**: a persona stores its tier's provider/model as a snapshot; at boot

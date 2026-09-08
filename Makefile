@@ -70,6 +70,7 @@ ui:
 check-env:
 	@if [ -z "$$LM_STUDIO_API_KEY" ] && ! grep -qE '^export LM_STUDIO_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^LM_STUDIO_API_KEY=.+' .env 2>/dev/null; then echo "warning: LM_STUDIO_API_KEY not found (env, ~/.bashrc or .env) — LM Studio route will fail, runs fall back to OpenRouter"; fi
 	@if [ -z "$$OPENROUTER_API_KEY" ] && ! grep -qE '^OPENROUTER_API_KEY=.+' .env 2>/dev/null; then echo "note: OPENROUTER_API_KEY not set — no fallback route"; fi
+	@if [ -z "$$MISTRAL_API_KEY" ] && ! grep -qE '^MISTRAL_API_KEY=.+' .env 2>/dev/null; then echo "note: MISTRAL_API_KEY not set — large tier (GLM 5.2 on Mistral) unavailable, large personas fall back to OpenRouter"; fi
 
 dump-config: deps
 	@bash scripts/dsh.sh --dump-config

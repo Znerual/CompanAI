@@ -147,7 +147,7 @@ export class Companai extends Service {
   }
   providerHealth(): Record<string, { healthy: boolean; until?: number }> {
     const out: Record<string, { healthy: boolean; until?: number }> = {}
-    for (const r of [this.models.primary, this.models.fallback, this.models.utility]) {
+    for (const r of [this.models.primary, this.models.fallback, this.models.utility, ...this.models.tiers]) {
       if (r) { const until = this.unhealthy.get(r.provider); out[r.provider] = { healthy: this.isHealthy(r.provider), ...(until !== undefined ? { until } : {}) } }
     }
     return out

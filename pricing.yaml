@@ -25,6 +25,28 @@ models:
     mem_mb_per_1k: 0.5
     compute_ms_per_1k: 75
 
+  # Mistral La Plateforme (list prices 2026-09, per 1k tokens)
+  mistral/zai-glm-5-2:
+    input_per_1k: 0.0014
+    output_per_1k: 0.0044
+    mem_mb_per_1k: 0.5
+    compute_ms_per_1k: 90
+  mistral/mistral-medium-latest:
+    input_per_1k: 0.0015
+    output_per_1k: 0.0075
+    mem_mb_per_1k: 0.5
+    compute_ms_per_1k: 80
+  mistral/mistral-large-latest:
+    input_per_1k: 0.0005
+    output_per_1k: 0.0015
+    mem_mb_per_1k: 0.5
+    compute_ms_per_1k: 80
+  mistral/devstral-latest:
+    input_per_1k: 0.0004
+    output_per_1k: 0.002
+    mem_mb_per_1k: 0.4
+    compute_ms_per_1k: 70
+
   gpt-oss-20b:
     input_per_1k: 0.0005
     output_per_1k: 0.0015

@@ -41,7 +41,7 @@ Prerequisites: Node ≥ 24, pnpm 11 (corepack), a built checkout of DeepSeek Har
 ```bash
 pnpm install                 # also symlinks harness packages into node_modules (scripts/link-harness.mjs)
 pnpm build:ui                # build the console once (rebuild after UI changes)
-cp .env.example .env         # set LM_STUDIO_API_KEY / OPENROUTER_API_KEY
+cp .env.example .env         # set LM_STUDIO_API_KEY / OPENROUTER_API_KEY / MISTRAL_API_KEY
 pnpm dsh                     # = pnpm dsh in ../deepseek-harness with companai.dev.patch.yml, DSH_HOME=./dsh_home
 ```
 
@@ -49,7 +49,7 @@ The harness web app listens on http://127.0.0.1:3080 (the launch URL with `?toke
 The CompanAI console is at **/companai/** (same cookie auth). The runtime is loaded from source (`tsx`), so edit
 and restart — no build step. `pnpm dsh --dump-config` prints the composed plugin tree.
 
-Model routes: LM Studio primary (`qwen3.8-27b@q4_k_s`), OpenRouter fallback, LM Studio embeddings (see `companai.dev.patch.yml`; override with `COMPANAI_*` env, e.g. `COMPANAI_PRIMARY_MODEL=gpt-oss-20b`).
+Model routes: LM Studio primary (`qwen3.8-27b@q4_k_s`), OpenRouter fallback, Mistral La Plateforme for the large tier (GLM 5.2, `zai-glm-5-2`; `COMPANAI_LARGE_PROVIDER/MODEL`), LM Studio embeddings (see `companai.dev.patch.yml`; override with `COMPANAI_*` env, e.g. `COMPANAI_PRIMARY_MODEL=gpt-oss-20b`).
 When the primary route fails before producing anything (auth, connectivity) the run is retried on the fallback
 and the provider is marked unhealthy for 5 minutes — visible in the audit log (`agent/fallback`).
 

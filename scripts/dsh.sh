@@ -3,7 +3,7 @@
 #   pnpm dsh                      # web UI on http://127.0.0.1:3080 (console at /companai/)
 #   pnpm dsh --dump-config        # show the composed plugin tree
 #   pnpm dsh -- --port 3090 --no-open
-# Env (or ./.env): LM_STUDIO_API_KEY, OPENROUTER_API_KEY, COMPANAI_PRIMARY_PROVIDER/MODEL, COMPANAI_FALLBACK_*, COMPANAI_EMBEDDINGS_*
+# Env (or ./.env): LM_STUDIO_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY, COMPANAI_PRIMARY_PROVIDER/MODEL, COMPANAI_FALLBACK_*, COMPANAI_LARGE_*, COMPANAI_EMBEDDINGS_*
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HARNESS="${COMPANAI_HARNESS_DIR:-$ROOT/../deepseek-harness}"

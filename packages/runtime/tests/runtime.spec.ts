@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
+import { costUsd, parsePricingYaml } from '@companai/domain'
 import { normalizeQuestions } from '../src/engine.ts'
 import { inbox, timeline, parentRunId } from '../src/api.ts'
 import { bashWriteTargets } from '../src/workspace.ts'
@@ -408,6 +409,16 @@ describe('meetings (scripted agents)', () => {
       expect(md).toMatch(new RegExp(`^name: ${name}$`, 'm'))
       expect(md, `${name} must be loadable by the persona through the skill tool`).not.toMatch(/disable-model-invocation/)
     }
+    // large tier: GLM 5.2 served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model
+    const repo = join(import.meta.dirname, '../../..')
+    const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
+    expect(patch).toMatch(/^      mistral:\n(?:.*\n){1,3}?        api: openai-completions\n        baseURL: https:\/\/api\.mistral\.ai\/v1\n        apiKeyEnv: MISTRAL_API_KEY$/m)
+    expect(patch).toMatch(/- \{ id: zai-glm-5-2,/)
+    expect(patch).toMatch(/- name: large\n\s+provider: !!js process\.env\.COMPANAI_LARGE_PROVIDER \|\| 'mistral'\n\s+model: !!js process\.env\.COMPANAI_LARGE_MODEL \|\| 'zai-glm-5-2'/)
+    const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))
+    expect(pricing.models['mistral/zai-glm-5-2']).toMatchObject({ input_per_1k: 0.0014, output_per_1k: 0.0044 })
+    expect(costUsd(pricing, 'mistral', 'zai-glm-5-2', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.0058, 6)
+    expect(readFileSync(join(repo, '.env.example'), 'utf8')).toMatch(/^MISTRAL_API_KEY=/m)
     // gate types: config overrides the domain defaults field by field
     expect(core.gateTypes.peer_review).toEqual({ jury: ['scientific'], deciders: ['management', 'chairman'], risk: 'high' })
     expect(core.gateTypes.chairman.deciders).toEqual(['chairman'])

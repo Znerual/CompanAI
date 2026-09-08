@@ -26,6 +26,24 @@
           - { id: qwen/qwen3.8-flash, name: Qwen 3.8 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
           - { id: deepseek/deepseek-v4-flash, name: DeepSeek V4 Flash (OpenRouter), contextWindow: 131072, maxTokens: 16384 }
           - { id: anthropic/claude-sonnet-4.6, name: Claude Sonnet 4.6 (OpenRouter), contextWindow: 200000, maxTokens: 16384 }
+      # Mistral La Plateforme (EU-hosted, OpenAI-compatible chat completions). Serves Mistral's own models and, as a
+      # third-party public preview, Z.ai's GLM 5.2 (`zai-glm-5-2`), which is the large tier. Needs MISTRAL_API_KEY.
+      mistral:
+        displayName: Mistral (La Plateforme)
+        api: openai-completions
+        baseURL: https://api.mistral.ai/v1
+        apiKeyEnv: MISTRAL_API_KEY
+        streamIdleTimeoutMs: 90000
+        compat:
+          supportsStore: false            # Mistral rejects OpenAI's `store`
+          supportsDeveloperRole: false    # system role only
+          supportsReasoningEffort: false  # reasoning is model-side (GLM, Magistral); no `reasoning_effort` field
+          supportsUsageInStreaming: true
+        models:
+          - { id: zai-glm-5-2, name: GLM 5.2 (Z.ai via Mistral, preview), contextWindow: 1000000, maxTokens: 65536 }
+          - { id: mistral-medium-latest, name: Mistral Medium 3.5, contextWindow: 262144, maxTokens: 32768, input: [text, image] }
+          - { id: mistral-large-latest, name: Mistral Large 3, contextWindow: 262144, maxTokens: 32768, input: [text, image] }
+          - { id: devstral-latest, name: Devstral (coding), contextWindow: 262144, maxTokens: 32768 }
 # Tools for the personas. The web-app bundle moves bash and web tools into its chat presets and disables the host-plane
 # rows (file, search, bash, web); CompanAI agents are host-plane sessions, so they are switched back on here. Reads are unconfined by the file
 # sandbox (writes outside a project folder are held for management by CompanAI's own guard); bash is confined the same way.
@@ -99,7 +117,10 @@
           tiers:
             - { name: small, provider: lmstudio, model: gemma-4-26b-a4b-it, description: fast local model for coordination, review and routine drafting }
             - { name: medium, provider: lmstudio, model: qwen3.8-27b@q4_k_s, description: local workhorse for analysis, code and long documents }
-            - { name: large, provider: openrouter, model: deepseek/deepseek-v4-flash, description: hosted frontier-class model for hard reasoning; costs real money }
+            - name: large
+              provider: !!js process.env.COMPANAI_LARGE_PROVIDER || 'mistral'
+              model: !!js process.env.COMPANAI_LARGE_MODEL || 'zai-glm-5-2'
+              description: hosted frontier-class model for hard reasoning (GLM 5.2 on Mistral, EU); costs real money
         embeddings:
           # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
           provider: !!js process.env.COMPANAI_EMBEDDINGS_PROVIDER || 'openai-compatible'
