@@ -253,11 +253,15 @@ export class Collaboration {
   spawnWorker(input: { actor: string; run: ProcessRun; stage_id: string; step_id: string; step_run_id: string; stage_run_id: string; process_id: string; process_version: string; title: string; brief: string; expected: string; allowTools: string[] }): Job {
     const core = this.core
     const a = core.specialists.resolveActor(input.actor, input.run.project_id)
+    // Workers run as their own persona, so they inherit that role's tools: a software engineer worker writes
+    // code and uses skills, a researcher reads and browses, a manager synthesises — plus any extras the caller
+    // passes. (Previously step workers ran on scoped tools alone.)
+    const allowTools = [...new Set([...input.allowTools, ...a.role.tools])]
     const published: string[] = []
     const { job } = core.startJob('step-worker', input.title.slice(0, 100), input.actor, { run_id: input.run.id, stage_id: input.stage_id, step_id: input.step_id, step_run_id: input.step_run_id, actor: input.actor, brief: input.brief.slice(0, 2000) }, async job => {
       const persona = core.specialists.prompt(a, [{ title: 'Assignment', text: `You are a focused worker spawned by your own persona for ONE narrow sub-task of step "${input.step_id}" in stage "${input.stage_id}". Do only this; do not widen scope. Expected result: ${input.expected}` }])
       const r = await core.runAgent(
-        { label: `worker/${input.run.id}/${input.step_id}/${job.id}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: input.allowTools, outputSchema: WORKER_SCHEMA as never, scopedTools: this.workerTools(input, published) },
+        { label: `worker/${input.run.id}/${input.step_id}/${job.id}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools, outputSchema: WORKER_SCHEMA as never, scopedTools: this.workerTools(input, published) },
         `# Sub-task: ${input.title}\n\n${input.brief}\n\nFinish by calling companai_submit with a summary (and artefact ids if you published any).`,
         { run_id: input.run.id, stage_id: input.stage_id, stage_run_id: input.stage_run_id, step_run_id: input.step_run_id, actor: input.actor },
         { timeoutMs: core.config.agents.stepTimeoutMs, ...core.traceHooks(job.id, { kind: 'run', id: input.run.id }, a.actor) })
@@ -269,7 +273,7 @@ export class Collaboration {
       if (r.error) throw new Error(r.error)
       return { summary, artefact_ids: ids, session_id: r.sessionId }
     })
-    this.core.record('worker/spawned', input.actor, { job_id: job.id, run_id: input.run.id, stage_id: input.stage_id, step_id: input.step_id, step_run_id: input.step_run_id, title: input.title, brief: input.brief.slice(0, 1000), expected: input.expected }, { kind: 'run', id: input.run.id })
+    this.core.record('worker/spawned', input.actor, { job_id: job.id, run_id: input.run.id, stage_id: input.stage_id, step_id: input.step_id, step_run_id: input.step_run_id, title: input.title, brief: input.brief.slice(0, 1000), expected: input.expected, allow_tools: allowTools }, { kind: 'run', id: input.run.id })
     return job
   }
 

@@ -7,7 +7,7 @@
 
 | Role | File | Owns | Default harness tools |
 |---|---|---|---|
-| `scientific` | `specialists_configs/scientific.md` | evidence, papers, validation gates | web_search, web_fetch, read, grep, glob |
+| `scientific` | `specialists_configs/scientific.md` | evidence, papers, validation gates, reproduction scripts and analysis | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
 | `engineering` | `specialists_configs/engineering.md` | contracts, review, prototyping, tests | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
 | `business` | `specialists_configs/business.md` | exploitation, market | web_search, web_fetch, read |
 | `budget` | `specialists_configs/budget.md` | budget gates, veto | read |
@@ -31,7 +31,9 @@ file; `roles.reload` (console: Personas → reload) re-reads files and guideline
 ## Tools
 
 `tools:` in the role front matter names harness tools the role may use (unknown names are dropped). Every role reads
-anywhere (`read`, `glob`, `grep`, `bash`) and browses (`web_search`, `web_fetch`); only engineering and the software engineer get `write`/`edit`.
+anywhere (`read`, `glob`, `grep`, `bash`) and browses (`web_search`, `web_fetch`); the maker roles (engineering,
+software engineer) and research (scientific) also get `write`/`edit` plus the vendored `skill` catalogue, so the
+scientist can run reproductions and analyses itself instead of describing them.
 `bash` runs under the harness process sandbox: reads anywhere, writes only inside the session workspace (mode
 `workspace-write`). On Linux the sandbox is bwrap or, where AppArmor blocks user namespaces (Ubuntu 24.04+), the Landlock
 launcher, which `make setup`/`make sandbox` builds (`scripts/sandbox.sh`, musl-gcc or zig). Without a usable sandbox
@@ -59,7 +61,7 @@ and the tool; `companai.dev.patch.yml` switches them back on with `includeDefaul
 diagnosing-bugs, wayfinder, …) vendored by `scripts/skills-sync.sh` (`skills/mattpocock/UPSTREAM.md` records version and
 commit). The sync drops upstream's `disable-model-invocation: true`: those skills are human-only slash commands upstream, but
 here the persona is the user and loads them itself. An agent sees the catalogue only when its role lists `skill` in
-`tools:` (software_engineer, engineering); the catalogue arrives as a durable message before the first step and a skill's
+`tools:` (software_engineer, engineering, scientific); the catalogue arrives as a durable message before the first step and a skill's
 full text on `skill {name}`.
 
 The software engineer's file says how to use them without a human: on the first step in a project run

@@ -95,6 +95,9 @@ Events: `topology/change-requested`, `topology/proposed`, `jury/vote`, `decision
 The step owner does the work. To avoid flooding its own context it may spawn **short, specialised workers**:
 `companai_spawn_worker(title, brief, expected)` starts a one-shot agent with the *same persona*, a narrow brief and a
 fresh context; it can read and publish artefacts (attributed to the owner's step) and returns a summary.
+The worker inherits its persona's role tools (plus any extras the step passes), so a software engineer worker writes
+code and uses skills while e.g. a management worker synthesises with read-only tools — check `worker/spawned`
+(`allow_tools`) for what a given worker held. Meeting workers work the same way (`allowTools: role.tools`).
 `companai_await_worker(job_id)` blocks the owner's tool call until the worker is done (bounded). Workers appear as
 jobs of kind `step-worker` with `worker/spawned`, `worker/done` / `worker/failed` events carrying brief, summary,
 artefact ids, cost and the worker's harness session id.

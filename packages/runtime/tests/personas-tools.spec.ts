@@ -4,10 +4,16 @@ import { join } from 'node:path'
 import { callTool, makeServices, ROOT, type Script } from './harness.ts'
 import type { AgentSpec } from '../src/agents.ts'
 
-/** Steps and meeting workers publish one markdown artefact and submit; jurors approve; briefs are one-liners. */
+/** Steps and meeting workers publish one markdown artefact and submit; jurors approve; briefs are one-liners. Steps also spawn one worker each so the worker tool wiring is exercised. */
 const script: Script = async (call, tools) => {
   if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: `fine (${call.spec.label})`, confidence: 0.9, missing: [] } }
   if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: [] } }
+  if (tools.has('companai_spawn_worker') && (call.spec.label.endsWith('/build-step') || call.spec.label.endsWith('/decide-step'))) {
+    const started = String(await callTool(tools, 'companai_spawn_worker', { title: `subtask for ${call.spec.label}`, brief: 'Narrow sub-task with a verifiable output.', expected: 'A short summary.' }))
+    const jobId = /worker (job_\w+) started/.exec(started)?.[1]
+    if (!jobId) throw new Error(`spawn message without job id: ${started}`)
+    await callTool(tools, 'companai_await_worker', { job_id: jobId, timeout_seconds: 30 })
+  }
   if (tools.has('companai_publish_artefact')) {
     const r = await callTool(tools, 'companai_publish_artefact', { kind: 'markdown', title: `Report ${call.spec.label}`, content: `# Report\n\nEvidence for ${call.spec.label}.` }) as { artefact_id: string }
     if (call.spec.label.startsWith('worker/')) return { structured: { summary: 'worker done', artefact_ids: [r.artefact_id] } }
@@ -57,19 +63,20 @@ describe('personas use their own tools and skills', () => {
     const roles = core.specialists.listRoles().map(r => r.role)
     expect(roles).toEqual(expect.arrayContaining(['scientific', 'engineering', 'software_engineer', 'business', 'budget', 'management', 'chairman', 'librarian']))
     const withSkill = roles.filter(r => core.specialists.role(r).tools.includes('skill')).sort()
-    expect(withSkill).toEqual(['engineering', 'software_engineer'])
+    expect(withSkill).toEqual(['engineering', 'scientific', 'software_engineer'])
     const withWrite = roles.filter(r => core.specialists.role(r).tools.includes('write')).sort()
-    expect(withWrite).toEqual(['engineering', 'software_engineer'])
+    expect(withWrite).toEqual(['engineering', 'scientific', 'software_engineer'])
     const withEdit = roles.filter(r => core.specialists.role(r).tools.includes('edit')).sort()
-    expect(withEdit).toEqual(['engineering', 'software_engineer'])
+    expect(withEdit).toEqual(['engineering', 'scientific', 'software_engineer'])
     for (const r of roles) {
       const tools = core.specialists.role(r).tools
       for (const t of ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch']) expect(tools, `${r} must ${t}`).toContain(t)
     }
-    // only the engineering doctrine promises the skill catalogue; other roles never see the `skill` tool
-    expect(core.specialists.role('engineering').persona_md).toMatch(/`skill` tool/)
-    expect(core.specialists.role('software_engineer').persona_md).toMatch(/`skill` tool/)
-    for (const r of ['management', 'scientific', 'chairman', 'budget', 'business', 'librarian']) {
+    // the maker and research doctrine promises the skill catalogue; other roles never see the `skill` tool
+    for (const r of ['engineering', 'software_engineer', 'scientific']) {
+      expect(core.specialists.role(r).persona_md, `${r} must point at the skill catalogue`).toMatch(/`skill` tool/)
+    }
+    for (const r of ['management', 'chairman', 'budget', 'business', 'librarian']) {
       expect(core.specialists.role(r).persona_md, `${r} must not promise skill usage`).not.toMatch(/`skill` tool/)
     }
   })
@@ -101,7 +108,8 @@ describe('personas use their own tools and skills', () => {
 
     const science = byStep(calls, 'science-step')
     expect([...science.allowTools ?? []].sort()).toEqual([...core.specialists.role('scientific').tools].sort())
-    for (const t of ['skill', 'write', 'edit', 'todo_write']) expect(science.allowTools, `scientific must not hold ${t}`).not.toContain(t)
+    for (const t of ['skill', 'write', 'edit']) expect(science.allowTools, `scientific must hold ${t}`).toContain(t)
+    expect(science.allowTools, 'scientific must not hold todo_write').not.toContain('todo_write')
 
     const build = byStep(calls, 'build-step')
     expect([...build.allowTools ?? []].sort()).toEqual([...core.specialists.role('software_engineer').tools].sort())
@@ -114,6 +122,22 @@ describe('personas use their own tools and skills', () => {
     expect([...decide.allowTools ?? []].sort()).toEqual([...new Set([...core.specialists.role('management').tools, 'todo_write'])].sort())
     for (const t of ['skill', 'write', 'edit']) expect(decide.allowTools, `management must not hold ${t}`).not.toContain(t)
     expect(decide.persona).toContain('Council')
+
+    // workers inherit their own persona's role tools: the software engineer worker writes and uses
+    // skills, the management worker synthesises with read-only tools — and the audit says what each held
+    const workerSpecs = calls.map(c => c.spec).filter(s => s.label.startsWith('worker/'))
+    expect(workerSpecs).toHaveLength(2)
+    const sweWorker = workerSpecs.find(w => w.label.includes('/build-step/'))!
+    expect(sweWorker).toBeDefined()
+    expect([...sweWorker.allowTools ?? []].sort()).toEqual([...core.specialists.role('software_engineer').tools].sort())
+    expect(sweWorker.allowTools).toContain('skill')
+    const mgmtWorker = workerSpecs.find(w => w.label.includes('/decide-step/'))!
+    expect(mgmtWorker).toBeDefined()
+    expect([...mgmtWorker.allowTools ?? []].sort()).toEqual([...core.specialists.role('management').tools].sort())
+    for (const t of ['skill', 'write', 'edit']) expect(mgmtWorker.allowTools, `management worker must not hold ${t}`).not.toContain(t)
+    const spawned = core.store.audit.list({ type: 'worker/spawned' }) as { payload: { allow_tools?: string[] } }[]
+    expect(spawned).toHaveLength(2)
+    for (const e of spawned) expect(e.payload.allow_tools?.length).toBeGreaterThan(0)
 
     // the peer_review gate stays pending and both jurors vote with read-only tools, whatever their role grants
     const proposal = await engine.proposeGate(run.id, { confidence: 0.9 })
