@@ -113,7 +113,7 @@ export class MeetingEngine {
       const context = this.linkedContext(m)
       const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
         const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
-        const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
+        const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md, this.core.config.memory.maxPerScope, memoryScope(m)), this.core.config.memory.promptChars) : ''
         const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, LINKED_CONTEXT_CHARS) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
         const r = await this.core.runAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: BRIEF_SCHEMA }, `Prepare your pre-read for this meeting.\n\n# Agenda\n${m.agenda_md}\n\nTemplate: ${m.template}. Then call companai_submit.`, { meeting_id: m.id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs, ...this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name) })
         this.core.noteJobSession(job.id, part.display_name, r.sessionId)
@@ -275,7 +275,7 @@ export class MeetingEngine {
     const n = m.settings.reply_sentences
     {
       const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
-      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
+      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${m.title}\n${m.agenda_md}`, this.core.config.memory.maxPerScope, memoryScope(m)), this.core.config.memory.promptChars) : ''
       const roster = m.participants.filter(p => p.actor !== part.actor).map(p => `@${handle(p)} (${p.display_name}, ${p.role})`).join(', ')
       const own = this.briefText(part, OWN_BRIEF_CHARS)
       const peers = m.participants.filter(p => p.actor !== part.actor)
@@ -737,6 +737,15 @@ function partial(text: string, max: number): string {
   const cut = t.slice(0, max)
   const stop = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('\n'))
   return `${cut.slice(0, stop > max * 0.6 ? stop : max).trimEnd()}… (unfinished)`
+}
+
+/**
+ * A meeting's memory scope. `Specialists.recall` keeps a process- or stage-specific memory only when the caller names
+ * that process or stage, so a meeting that never named its own linked process silently dropped exactly the memories
+ * written about it — the ones a process-change or gate meeting is held to discuss.
+ */
+function memoryScope(m: Meeting): { process_id?: string; stage_id?: string } {
+  return { ...(m.linked_process_id ? { process_id: m.linked_process_id } : {}), ...(m.linked_stage_id ? { stage_id: m.linked_stage_id } : {}) }
 }
 
 /**

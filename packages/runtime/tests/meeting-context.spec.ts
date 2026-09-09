@@ -37,6 +37,16 @@ async function liveMeeting() {
   return { services, meeting: services.meetings.meeting(meeting.id), promptOf, specs, injected }
 }
 
+/** A memory the persona is meant to recall, scoped the way reflection writes them at a gate. */
+async function remember(services: ReturnType<typeof makeServices>['services'], owner: string, opts: { title: string; content: string; specificity?: 'general' | 'process' | 'stage'; process_id?: string; stage_id?: string }) {
+  const { core } = services
+  core.store.knowledge.put({
+    id: `kn_${opts.title.replace(/\W+/g, '').slice(0, 12)}${Math.random().toString(36).slice(2, 6)}`, title: opts.title, content: opts.content, kind: 'lesson',
+    scope: 'instance', owner, specificity: opts.specificity ?? 'general', status: 'active', source: 'reflection', significance: 0.9, tags: [], review_count: 0, created_by: owner,
+    created_at: Date.now(), origin: {}, ...(opts.process_id ? { process_id: opts.process_id } : {}), ...(opts.stage_id ? { stage_id: opts.stage_id } : {}),
+  } as never, await core.embeddings.embed(`${opts.title} ${opts.content}`))
+}
+
 describe('what a meeting participant is actually told', () => {
   it('gives every participant its own pre-read in full and its colleagues’ in short, with the artefact to read the rest', async () => {
     const { meeting, promptOf } = await liveMeeting()
@@ -89,6 +99,41 @@ describe('what a meeting participant is actually told', () => {
     expect(huge.omitted).toBe(0)
     expect(huge.text).toContain('q'.repeat(20_000))
     expect(recentTurnLines([], name, 1200)).toEqual({ text: '', omitted: 0 })
+  })
+
+  it('recalls what the persona learned, including the memories written about the linked process', async () => {
+    const { services } = makeServices(script, {
+      json: (system: string) => system.includes('facilitate') ? { speakers: [] } : { summary_md: 'Agreed.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] },
+      text: () => 'No further questions.',
+    })
+    const specs: AgentSpec[] = []
+    const orig = services.core.createPersistentAgent.bind(services.core)
+    services.core.createPersistentAgent = (async (spec: AgentSpec, attr: never) => { specs.push(spec); return orig(spec, attr) }) as never
+    const { core, meetings } = services
+    core.specialists.createProject({ id: 'mem-p', display_name: 'Memory project' })
+    const inst = core.specialists.resolveActor('scientific', 'mem-p')
+    // Two lessons about the same subject as the agenda (recall is a similarity search): one general, one written about
+    // a specific process. Only the second depends on the meeting naming its linked process.
+    await remember(services, inst.instance!.id, { title: 'An evidence stage without a strong baseline is rejected', content: 'Every evidence stage we ran without a strong baseline was sent back at the gate.' })
+    await remember(services, inst.instance!.id, { title: 'experiment-series requires the baseline before the evidence stage', content: 'In experiment-series the evidence stage requires a strong baseline first, or the gate rejects it.', specificity: 'process', process_id: 'experiment-series' })
+    const promptFor = (id: string) => specs.find(s => s.label.startsWith(`meeting/${id}/`))!.persona
+    const agenda = 'Should the evidence stage require a strong baseline?'
+
+    const linked = meetings.schedule({ title: 'Process change', agenda_md: agenda, participants: ['scientific'], project_id: 'mem-p', linked_process_id: 'experiment-series', prepare: false }).meeting
+    await meetings.prepare(linked.id).done
+    await meetings.start(linked.id)
+    const withProcess = promptFor(linked.id)
+    expect(withProcess).toContain('Your relevant memory')
+    expect(withProcess).toContain('without a strong baseline is rejected')                    // the general lesson
+    expect(withProcess).toContain('experiment-series requires the baseline')                  // …and the process-scoped one
+
+    // The same agenda without the link: the general lesson still applies, the process-specific one is not this
+    // meeting's business. That one used to be dropped even when the meeting WAS about that process.
+    const unlinked = meetings.schedule({ title: 'Same question, no process linked', agenda_md: agenda, participants: ['scientific'], project_id: 'mem-p', prepare: false }).meeting
+    await meetings.prepare(unlinked.id).done
+    await meetings.start(unlinked.id)
+    expect(promptFor(unlinked.id)).toContain('without a strong baseline is rejected')
+    expect(promptFor(unlinked.id)).not.toContain('experiment-series requires the baseline')
   })
 
   it('the pre-reads reach a room that is already live, with the same budgets', async () => {

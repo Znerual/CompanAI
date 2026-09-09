@@ -187,7 +187,7 @@ export class DecisionChain {
     this.core.record('jury/started', requestedBy, { proposal_id: p.id, actors: roster }, { kind: 'proposal', id: p.id })
     const votes = await mapLimit(roster, this.core.config.agents.maxParallel, async ref => {
       const actor = this.core.specialists.resolveActor(ref, run.project_id)
-      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${p.payload.stage_display} ${p.payload.management_card}`.slice(0, 2000))) : ''
+      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${p.payload.stage_display} ${p.payload.management_card}`.slice(0, 2000), this.core.config.memory.maxPerScope, { process_id: run.process_id, stage_id: p.stage_id }), this.core.config.memory.promptChars) : ''
       const isForm = actor.role.capabilities.includes('form_review')
       const templateNote = isForm ? `\n\nYou are the consistency check: compare each artefact with the template it names (tag template:…; read templates with companai_read_template) and with the guidelines that apply. A stated, sensible deviation is fine — approve and note it. Block only for unjustified inconsistency that costs the reader, naming the section or rule. Never reject on form.` : ''
       const persona = this.core.specialists.prompt(actor, [
