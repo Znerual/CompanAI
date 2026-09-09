@@ -547,14 +547,14 @@ function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
       ? <div key={r.key}><span className="muted">#{r.event.seq} {fmtDate(r.event.ts)}</span> <b>{r.event.type}</b> <span className="muted">{r.event.actor}</span> {r.event.ref_id ? <a href={r.event.ref_kind === 'run' ? `#/run/${r.event.ref_id}` : r.event.ref_kind === 'proposal' ? `#/proposal/${r.event.ref_id}` : r.event.ref_kind === 'meeting' ? `#/meeting/${r.event.ref_id}` : undefined}>{r.event.ref_id}</a> : null}<div className="faint" style={{ paddingLeft: 12 }}>{summarize(r.event.payload)}</div></div>
       : <div key={r.key} className={`llmrow${open === r.session.session_id ? ' open' : ''}`}>
         <div className="llmhead" onClick={() => setOpen(open === r.session.session_id ? '' : r.session.session_id)} title={open === r.session.session_id ? 'Close the messages' : 'Read what was sent to the model'}>
-          <span className="muted">{fmtDate(r.session.last_at)}</span> <b>{open === r.session.session_id ? '▾' : '▸'} llm/{r.session.kind}</b> <span className="llmlabel">{r.session.label}</span> <span className="muted">{r.session.actor ?? ''}</span>{r.session.failed ? <span className="state failed" style={{ marginLeft: 6 }}>turn failed</span> : null}
-          <div className="faint">{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} request{r.session.requests === 1 ? '' : 's'} · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)} · session {short(r.session.session_id, 8)} · {open === r.session.session_id ? 'close' : 'open the messages'}</div>
+          <span className="muted">{fmtDate(r.session.last_at)}</span> <button className="disclose">{open === r.session.session_id ? '▾ close' : '▸ open'}</button> <b>llm/{r.session.kind}</b> <span className="llmlabel">{r.session.label}</span> <span className="muted">{r.session.actor ?? ''}</span>{r.session.failed ? <span className="state failed" style={{ marginLeft: 6 }}>turn failed</span> : null}
+          <div className="faint">{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} request{r.session.requests === 1 ? '' : 's'} · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)} · session {short(r.session.session_id, 8)}</div>
         </div>
         {r.session.run_id ? <div className="faint" style={{ paddingLeft: 12 }}><a href={`#/run/${r.session.run_id}`}>{r.session.run_id}</a></div> : null}
         {open === r.session.session_id ? <LlmCall sessionId={r.session.session_id} kinds={kinds} /> : null}
       </div>)}
     </div>
-    {rows.length === 0 ? <div className="empty">Nothing matches — every row kind is switched off, or the filter excludes them all.</div> : null}
+    {rows.length === 0 ? <div className="empty">{!showAudit && !showLlm ? 'Both row kinds are switched off: switch on “audit events” or “LLM calls” above.' : 'Nothing matches this filter.'}</div> : null}
   </div>
 }
 
@@ -581,7 +581,9 @@ function LlmCall({ sessionId, kinds }: { sessionId: string; kinds: LlmKind[] }) 
       <a onClick={() => setUnfolded(Object.fromEntries(messages.map((m, i) => [`${m.seq}-${i}`, true])))}>unfold all</a>
       <a onClick={() => setUnfolded({})}>fold all</a>
     </div>
-    {messages.length === 0 ? <div className="empty">This call has none of the switched-on kinds.</div> : null}
+    {messages.length === 0 ? <div className="empty">{kinds.length === 0
+      ? <>Every message kind is switched off, so there is nothing to show. Switch one on above (<b>request</b> is what was sent, <b>answer</b> what came back).</>
+      : <>This call has no {kinds.map(k => KIND_LABEL[k]).join(', ')} message — it holds {LLM_KINDS.filter(k => counts[k]).map(k => `${counts[k]} ${KIND_LABEL[k]}`).join(', ') || 'nothing'}.</>}</div> : null}
     {messages.map((m, i) => {
       const key = `${m.seq}-${i}`
       const lines = String(m.text).split('\n')

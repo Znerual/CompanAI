@@ -406,6 +406,8 @@ table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1p
    instead of hiding behind an inner scrollbar, and the log's own cap lifts while a call is open. */
 .log.open { max-height: none; overflow: visible; }
 .llmrow .llmhead { cursor: pointer; }
+.llmrow .disclose { font-family: var(--mono); font-size: 11px; padding: 0 6px; line-height: 17px; }
+.llmrow .llmhead:hover .disclose { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .llmrow .llmhead:hover .llmlabel { text-decoration: underline; }
 .llmrow .llmlabel { color: var(--accent); }
 .llmrow .llmhead .faint { padding-left: 12px; }
