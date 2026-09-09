@@ -4,7 +4,7 @@
  *   GET      /companai/api/events SSE stream of CompanAI events (?since=<seq> replays durable audit events)
  *   GET      /companai/…          the built React console (SPA fallback to index.html)
  */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, normalize } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -12,9 +12,8 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
 import { artefactTitleKey, compareSemver, gateHeadline, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
-import { zstdDecompressSync } from 'node:zlib'
-import { execFileSync } from 'node:child_process'
 import { Companai } from './core.ts'
+import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
 import type { DecisionChain } from './decisions.ts'
 import { ProcessError, normalizeQuestions, type ProcessEngine } from './engine.ts'
 import type { MeetingEngine } from './meetings.ts'
@@ -74,7 +73,19 @@ export class CompanaiApi {
     o('proposals.tick', () => decisions.tick())
     // -- inspecting a gate: what happened in the stage, the actual turn of a step, what changed between artefact versions --
     o('runs.stage_timeline', p => stageTimeline(core, engine, s(p.run_id, 'run_id'), s(p.stage_id, 'stage_id')))
-    o('sessions.transcript', p => sessionTranscript(core, s(p.session_id, 'session_id'), num(p.max_chars) ?? 4000))
+    o('sessions.transcript', p => llmTranscript(this.ctx, s(p.session_id, 'session_id'), num(p.max_chars) ?? 4000))
+    // LLM traffic: the index of model sessions (ours), one session's messages (the harness's own log via sessionQuery).
+    o('llm.kinds', () => LLM_KINDS)
+    o('llm.sessions', p => llmSessions(core, {
+      ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}),
+      ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}), ...(opt(p.actor) ? { actor: opt(p.actor)! } : {}),
+      ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}),
+    }))
+    o('llm.session', p => llmSession(this.ctx, core, s(p.session_id, 'session_id'), {
+      ...(Array.isArray(p.kinds) ? { kinds: (p.kinds as unknown[]).map(String) } : {}),
+      ...(num(p.max_chars) !== undefined ? { max_chars: num(p.max_chars)! } : {}),
+      ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}),
+    }))
     o('artefacts.diff', p => { const a = core.store.artefacts.require(s(p.a, 'a')); const b = core.store.artefacts.require(s(p.b, 'b')); return { a: { id: a.id, title: a.title, created_at: a.created_at }, b: { id: b.id, title: b.title, created_at: b.created_at }, lines: lineDiff(a.content.split('\n'), b.content.split('\n')) } })
     o('decisions.list', p => core.store.decisions.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, num(p.limit) ?? 200))
     o('decisions.verify', () => core.store.decisions.verify())
@@ -481,37 +492,6 @@ function voteFindingSafe(v: { vote: string; rationale: string; finding?: string 
   return voteFinding(v as never)
 }
 
-/**
- * A harness session as a readable transcript: the system prompt, the task, what the agent said, which tools it called with
- * what, and what came back (truncated). Read from the zstd session log the harness keeps; reasoning is included, marked.
- */
-export function sessionTranscript(core: Companai, sessionId: string, maxChars: number) {
-  if (!/^[0-9a-f-]{8,64}$/i.test(sessionId)) throw new ProcessError('bad session id', 'BAD_REQUEST')
-  const candidates = [process.env.DSH_HOME, join(core.paths.rootDir, 'dsh_home'), join(process.cwd(), 'dsh_home')].filter((x): x is string => Boolean(x)).map(d => join(d, 'sessions'))
-  let file: string | undefined
-  for (const dir of candidates) { if (!existsSync(dir)) continue; for (const ws of readdirSync(dir)) { const f = join(dir, ws, sessionId, 'session.jsonl.zstd'); if (existsSync(f)) { file = f; break } } if (file) break }
-  if (!file) throw new ProcessError(`session ${sessionId} not found on this host`, 'NOT_FOUND')
-  const text = decompressSessionLog(file)
-  const cut = (t: unknown, n = maxChars) => { const x = typeof t === 'string' ? t : JSON.stringify(t); return x.length > n ? `${x.slice(0, n)}… [${x.length - n} more chars]` : x }
-  const turns: { at: number; role: string; text: string; name?: string; is_error?: boolean }[] = []
-  let system = ''; let model = ''
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue
-    let e: { type: string; time?: number; data?: Record<string, unknown> }
-    try { e = JSON.parse(line) } catch { continue }
-    const d = e.data ?? {}
-    const at = e.time ?? 0
-    if (e.type === 'request/header') { const h = d.header as { system?: string; config?: { provider?: string; model?: string } } | undefined; system = cut(h?.system ?? '', maxChars); model = `${h?.config?.provider ?? ''}/${h?.config?.model ?? ''}` }
-    else if (e.type === 'user/message') { const c = d.content as { type: string; text?: string }[] | undefined; turns.push({ at, role: 'user', text: cut((c ?? []).map(x => x.text ?? '').join('\n')) }) }
-    else if (e.type === 'assistant/message') { const m = d.message as { content?: { type: string; text?: string; name?: string; input?: unknown }[] } | undefined; for (const b of m?.content ?? []) { if (b.type === 'reasoning' && b.text) turns.push({ at, role: 'reasoning', text: cut(b.text, Math.min(maxChars, 1200)) }); else if (b.type === 'text' && b.text) turns.push({ at, role: 'assistant', text: cut(b.text) }) } }
-    else if (e.type === 'tool/call') turns.push({ at, role: 'tool-call', name: String(d.name ?? ''), text: cut(d.arguments ?? '', Math.min(maxChars, 1500)) })
-    else if (e.type === 'tool/result') { const m = d.message as { content?: { content?: { text?: string }[]; text?: string; isError?: boolean }[] } | undefined; const blocks = m?.content ?? []; const t = blocks.flatMap(b => Array.isArray(b.content) ? b.content.map(c => c.text ?? '') : [b.text ?? '']).join('\n'); turns.push({ at, role: 'tool-result', text: cut(t, Math.min(maxChars, 2000)), is_error: blocks.some(b => b.isError) }) }
-    else if (e.type === 'approval/asked') turns.push({ at, role: 'approval', name: String(d.toolName ?? ''), text: cut(d.reason ?? '', 600) })
-    else if (e.type === 'turn/error' || e.type === 'error' || e.type === 'agent/error') turns.push({ at, role: 'error', text: cut(d, 1200), is_error: true })
-  }
-  return { session_id: sessionId, model, system, turns, tool_calls: turns.filter(t => t.role === 'tool-call').length }
-}
-
 /** A proposal for the console: the shared one-line headline and each vote's decisive clause, computed once here. */
 function viewProposal(core: Companai, p: Proposal) {
   // Which proposal of this stage this is (reworks propose again), and the latest one when this is not it.
@@ -520,10 +500,3 @@ function viewProposal(core: Companai, p: Proposal) {
   const latest = siblings[siblings.length - 1]
   return { ...p, headline: gateHeadline(p), sequence: { index: index + 1, total: siblings.length, latest_id: latest?.id ?? p.id, is_latest: latest?.id === p.id }, ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
 }
-
-/** The harness appends one zstd frame per write; Node's zstdDecompressSync stops after the first frame, so the zstd binary is preferred. */
-function decompressSessionLog(file: string): string {
-  try { return execFileSync('zstd', ['-dc', file], { maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).toString('utf8') } catch { /* no zstd binary: fall back to node (first frame only) */ }
-  return zstdDecompressSync(readFileSync(file)).toString('utf8')
-}
-

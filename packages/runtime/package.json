@@ -33,6 +33,7 @@
     "@deepseek-ai/schemastery": "*",
     "@deepseek-ai/dsh-agent": "*",
     "@deepseek-ai/dsh-session": "*",
+    "@deepseek-ai/dsh-session-query": "*",
     "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/dsh-attachment": "*",
     "@deepseek-ai/dsh-system-prompt": "*",
