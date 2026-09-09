@@ -19,11 +19,11 @@ if [ -f "$ROOT/.env" ]; then set -a; . "$ROOT/.env"; set +a; fi
 # because non-interactive shells do not source .bashrc.
 if [ -z "${LM_STUDIO_API_KEY:-}" ] && [ -n "${LMSTUDIO_API_KEY:-}" ]; then export LM_STUDIO_API_KEY="$LMSTUDIO_API_KEY"; fi
 if [ -z "${LM_STUDIO_API_KEY:-}" ] && [ -f "$HOME/.bashrc" ]; then eval "$(grep -E '^export LM_STUDIO_API_KEY=' "$HOME/.bashrc" | tail -1)" || true; fi
-# Same for the hosted routes: an `export MISTRAL_API_KEY=` / `export OPENROUTER_API_KEY=` line in ~/.bashrc is picked up.
+# Same for the hosted keys: an `export MISTRAL_API_KEY=` (large tier) / `export OPENROUTER_API_KEY=` (Sonar web search) line in ~/.bashrc is picked up.
 for k in MISTRAL_API_KEY OPENROUTER_API_KEY; do
   if [ -z "$(eval echo "\${$k:-}")" ] && [ -f "$HOME/.bashrc" ]; then eval "$(grep -E "^export $k=" "$HOME/.bashrc" | tail -1)" || true; fi
 done
-[ -n "${LM_STUDIO_API_KEY:-}" ] || echo "warning: LM_STUDIO_API_KEY not set — the lmstudio route will fail and runs fall back to OpenRouter" >&2
+[ -n "${LM_STUDIO_API_KEY:-}" ] || echo "warning: LM_STUDIO_API_KEY not set — the lmstudio route will fail; only the large tier (Mistral) has a route, so most runs fail" >&2
 # Headroom proxy: all llm-pi-ai providers route through it unless COMPANAI_HEADROOM_ENABLED=0.
 # Down → try to restart the persistent deployment; still down → launch WITHOUT the proxy (direct upstreams) and say so
 # loudly. Never launch pointed at a dead proxy: every persona call would fail, including the free LM Studio route.
@@ -39,7 +39,7 @@ if [ "${COMPANAI_HEADROOM_ENABLED:-1}" != "0" ]; then
   if _hr_up; then
     echo "headroom proxy up at $_hr_url (tool-result compression only; COMPANAI_HEADROOM_ENABLED=0 bypasses)" >&2
   else
-    echo "!! HEADROOM STILL DOWN — launching WITHOUT the proxy: personas talk to LM Studio/OpenRouter/Mistral directly, no context compression." >&2
+    echo "!! HEADROOM STILL DOWN — launching WITHOUT the proxy: personas talk to LM Studio/Mistral directly, no context compression." >&2
     echo "!! Fix: node scripts/setup-headroom.mjs   (then make restart). Check: headroom install status / headroom doctor." >&2
     export COMPANAI_HEADROOM_ENABLED=0
   fi

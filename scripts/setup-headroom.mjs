@@ -3,7 +3,7 @@
  * setup-headroom.mjs — idempotent Headroom integration for a blank clone.
  *
  * Primary: dsh + CompanAI personas. The persistent proxy must accept the dsh
- * upstreams (LMStudio LAN, OpenRouter, Mistral) as per-request
+ * upstreams (LMStudio LAN, Mistral) as per-request
  * `x-headroom-base-url` targets, so this script sets HEADROOM_ALLOWED_BASE_URLS
  * on the deployment (the proxy's SSRF guard rejects private hosts otherwise).
  * `companai.dev.patch.yml` routes every llm-pi-ai provider through the proxy.
@@ -176,7 +176,7 @@ function hostOf(url) {
 
 /**
  * Hosts the Headroom proxy must accept as per-request `x-headroom-base-url` upstreams.
- * dsh routes lmstudio/openrouter/mistral through the proxy; LMStudio is a private LAN IP
+ * dsh routes lmstudio/mistral through the proxy; LMStudio is a private LAN IP
  * which headroom's SSRF guard rejects unless allowlisted via HEADROOM_ALLOWED_BASE_URLS.
  * When that env is set, ONLY allowlisted hosts pass — so public upstreams must be listed too.
  */
@@ -184,7 +184,6 @@ function requiredUpstreamHosts() {
   const hosts = new Set(['api.openai.com', 'api.anthropic.com']);
   const urls = [
     envVal('LMSTUDIO_BASE_URL', 'http://192.0.2.10:11242/v1'),
-    envVal('COMPANAI_OPENROUTER_BASE_URL', 'https://openrouter.ai/api/v1'),
     envVal('COMPANAI_MISTRAL_BASE_URL', 'https://api.mistral.ai/v1'),
   ];
   for (const u of urls) {

@@ -33,12 +33,6 @@ importers:
         specifier: ^4.4.3
         version: 4.5.4
 
-  dsh_home/profiles/companai:
-    dependencies:
-      '@companai/dsh-bundle':
-        specifier: link:/home/ruzickal/Code/Privat/CompanAI/packages/bundle
-        version: link:../../../packages/bundle
-
   packages/bundle:
     dependencies:
       '@companai/runtime':
