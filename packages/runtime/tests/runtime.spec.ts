@@ -529,7 +529,10 @@ describe('meet now', () => {
     expect(meetings.turns(meeting.id).filter(t => t.kind === 'worker').length).toBe(0)
     expect(core.store.audit.list({ type: 'meeting/brief-ready' }).filter(e => e.payload.meeting_id === meeting.id).length).toBe(2)
     expect(meetings.meeting(meeting.id).participants.every(p => p.brief_artefact_id)).toBe(true)
-    expect(injected.some(t => t.startsWith('[brief from'))).toBe(true)
+    // a brief landing in a live room reaches its author as its own and the others as a colleague's, each with the artefact id
+    expect(injected.some(t => t.startsWith('[pre-read you wrote'))).toBe(true)
+    expect(injected.some(t => /^\[pre-read from /.test(t))).toBe(true)
+    for (const t of injected.filter(x => x.startsWith('[pre-read'))) expect(t).toMatch(/artefact art_\w+/)
     expect(meetings.meeting(meeting.id).deck_artefact_id).toBeDefined()
   })
 })

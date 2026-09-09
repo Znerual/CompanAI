@@ -21,6 +21,17 @@ import { KeyedMutex, mapLimit } from './mutex.ts'
 
 /** After a timed-out reply: one short turn with tools closed so the persona answers from what it found. */
 const WRAPUP_TIMEOUT_MS = 60_000
+/**
+ * Context budgets for a meeting, in characters. A participant used to get `deck.slice(0, 5000)` — which spent its
+ * budget on a second copy of the agenda and the linked context and then cut off inside the first colleague's
+ * pre-read, so six of seven briefs (its own included) never reached anybody. Each part now has its own budget, the
+ * artefact id travels with every shortened text, and participants hold `companai_read_artefact` to fetch the rest.
+ */
+const OWN_BRIEF_CHARS = 4_000
+const PEER_BRIEF_CHARS = 1_200
+const LINKED_CONTEXT_CHARS = 12_000
+/** A joining or rejoining agent gets whole turns within this budget, oldest dropped first — never clipped turns. */
+const TRANSCRIPT_CHARS = 12_000
 
 const BRIEF_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['brief_md'],
@@ -103,7 +114,7 @@ export class MeetingEngine {
       const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
         const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
         const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
-        const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, 12000) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
+        const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, LINKED_CONTEXT_CHARS) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
         const r = await this.core.runAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: BRIEF_SCHEMA }, `Prepare your pre-read for this meeting.\n\n# Agenda\n${m.agenda_md}\n\nTemplate: ${m.template}. Then call companai_submit.`, { meeting_id: m.id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs, ...this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name) })
         this.core.noteJobSession(job.id, part.display_name, r.sessionId)
         const s = r.structured as { brief_md?: string; questions?: string[] } | undefined
@@ -114,7 +125,12 @@ export class MeetingEngine {
           if (fresh.status === 'live') {
             // A brief is the persona's own preparation, not a message to the room: no turn in the chat. It is listed under the
             // meeting's artefacts and linked from the people bar; the other participants get it injected into their session.
-            for (const [id, ag] of this.live.get(m.id) ?? []) ag.inject(`[brief from ${id === actor.actor ? 'you' : part.display_name}] ${briefMd.slice(0, 1500)}`)
+            for (const [id, ag] of this.live.get(m.id) ?? []) {
+              const own = id === actor.actor
+              const max = own ? OWN_BRIEF_CHARS : PEER_BRIEF_CHARS
+              const body = briefMd.length <= max ? briefMd : `${briefMd.slice(0, max).trimEnd()}… (read the rest with companai_read_artefact on \`${art.id}\`)`
+              ag.inject(`[pre-read ${own ? 'you wrote' : `from ${part.display_name}`}, artefact ${art.id}] ${body}`)
+            }
             this.core.record('meeting/brief-ready', actor.actor, { meeting_id: m.id, artefact_id: art.id, title: art.title }, { kind: 'meeting', id: m.id }, r.sessionId)
           }
         }
@@ -223,29 +239,54 @@ export class MeetingEngine {
     agents = new Map()
     this.live.set(m.id, agents)
     for (const part of m.participants) agents.set(part.actor, await this.createParticipantAgent(m, part))
-    const history = this.publicTurns(m.id).filter(t => t.kind !== 'system').slice(-40)
+    const history = this.recentTranscript(m, TRANSCRIPT_CHARS)
     const rejoining = this.rejoin.delete(m.id)
-    if (history.length && (briefing || rejoining)) {
-      const text = `${briefing ?? 'You rejoin this meeting in progress (the company was restarted).'} What was said before:\n${history.map(t => `- ${this.name(m, t.speaker)}: ${t.text.slice(0, 400)}`).join('\n')}`
+    if (history.text && (briefing || rejoining)) {
+      const text = `${briefing ?? 'You rejoin this meeting in progress (the company was restarted).'} What was said before${history.omitted ? ` (the ${history.omitted} oldest turn${history.omitted === 1 ? '' : 's'} are left out; the meeting page has all of them)` : ''}:\n${history.text}`
       for (const ag of agents.values()) ag.inject(text)
       if (rejoining) this.addTurn(m, 'system', 'facilitator', 'The company was restarted; the participants rejoined with the conversation so far.', this.currentRound(m.id))
     }
     return agents
   }
 
+  /**
+   * A pre-read for the system prompt: the brief's own text (its `# Briefing — …` heading dropped, the deck already
+   * names the author), shortened to `max` with the artefact id so the agent can read the rest with
+   * `companai_read_artefact`. Returns undefined when that participant has no brief.
+   */
+  private briefText(part: MeetingParticipant, max: number): string | undefined {
+    const id = part.brief_artefact_id
+    const content = id ? this.store.artefacts.get(id)?.content : undefined
+    if (!content) return undefined
+    const body = content.replace(/^#\s+Briefing —[^\n]*\n+/, '').trim()
+    if (!body) return undefined
+    if (body.length <= max) return `${body}\n\n(full text: artefact \`${id}\`)`
+    return `${body.slice(0, max).trimEnd()}…\n\n(shortened here — read the rest with companai_read_artefact on \`${id}\`)`
+  }
+
+  /** The public, non-system turns of a meeting as a transcript for a joining agent. */
+  private recentTranscript(m: Meeting, budget: number): { text: string; omitted: number } {
+    return recentTurnLines(this.publicTurns(m.id).filter(t => t.kind !== 'system'), a => this.name(m, a), budget)
+  }
+
   private async createParticipantAgent(m: Meeting, part: MeetingParticipant): Promise<PersonaAgent> {
     if (m.project_id) this.core.collaboration.ensureTopology(m.project_id)
-    const deck = m.deck_artefact_id ? this.store.artefacts.get(m.deck_artefact_id)?.content ?? '' : ''
     const context = this.linkedContext(m)
     const n = m.settings.reply_sentences
     {
       const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
       const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md)) : ''
       const roster = m.participants.filter(p => p.actor !== part.actor).map(p => `@${handle(p)} (${p.display_name}, ${p.role})`).join(', ')
+      const own = this.briefText(part, OWN_BRIEF_CHARS)
+      const peers = m.participants.filter(p => p.actor !== part.actor)
+        .map(p => ({ p, text: this.briefText(p, PEER_BRIEF_CHARS) }))
+        .filter((x): x is { p: MeetingParticipant; text: string } => Boolean(x.text))
       const persona = this.core.specialists.prompt(actor, [
-        { title: 'Meeting', text: `You are in a live meeting: **${m.title}**.\n\n${m.agenda_md}\n\nColleagues present: ${roster || 'none'}.` },
-        ...(deck ? [{ title: 'Deck (pre-reads)', text: deck.slice(0, 5000) }] : []),
-        ...(context ? [{ title: 'Linked context', text: context.slice(0, 4000) }] : []),
+        { title: 'Meeting', text: `You are in a live meeting: **${m.title}**.\n\n${m.agenda_md}\n\nColleagues present: ${roster || 'none'}.${m.deck_artefact_id ? `\n\nThe full deck (agenda, every pre-read, the structure) is artefact \`${m.deck_artefact_id}\` — read it with companai_read_artefact when you need a colleague's reasoning in full.` : ''}` },
+        // Your own pre-read, whole: you wrote it for this meeting, in a separate session you do not remember.
+        ...(own ? [{ title: 'Your pre-read (you wrote this before the meeting)', text: own }] : []),
+        ...(peers.length ? [{ title: 'Pre-reads of your colleagues', text: peers.map(x => `### ${x.p.display_name} (${x.p.role})\n${x.text}`).join('\n\n') }] : []),
+        ...(context ? [{ title: 'Linked context', text: context.slice(0, LINKED_CONTEXT_CHARS) }] : []),
         ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
       ], [
         `- This is a live conversation: answer immediately and briefly, do not deliberate at length. Reply in at most ${n} sentence${n === 1 ? '' : 's'}: ONE point, concrete, grounded in an artefact or number.`,
@@ -277,8 +318,8 @@ export class MeetingEngine {
         const agents = await this.ensureAgents(next)
         const agent = await this.createParticipantAgent(next, part)
         agents.set(part.actor, agent)
-        const history = this.publicTurns(meetingId).filter(t => t.kind !== 'system').slice(-30)
-        if (history.length) agent.inject(`You joined this meeting late. What was said so far:\n${history.map(t => `- ${this.name(next, t.speaker)}: ${t.text.slice(0, 400)}`).join('\n')}`)
+        const history = this.recentTranscript(next, TRANSCRIPT_CHARS)
+        if (history.text) agent.inject(`You joined this meeting late. What was said so far${history.omitted ? ` (the ${history.omitted} oldest turn${history.omitted === 1 ? '' : 's'} are left out)` : ''}:\n${history.text}`)
         next = this.save({ ...next, participants: next.participants.map(p => p.actor === part.actor ? { ...p, agent_session_id: agent.sessionId } : p) })
         for (const [id, ag] of agents) if (id !== part.actor) ag.inject(`[${part.display_name} (@${handle(part)}, ${part.role}) joined the meeting]`)
         this.addTurn(next, 'system', 'facilitator', `${part.display_name} (@${handle(part)}) joined the meeting.`, this.currentRound(meetingId))
@@ -696,6 +737,25 @@ function partial(text: string, max: number): string {
   const cut = t.slice(0, max)
   const stop = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('\n'))
   return `${cut.slice(0, stop > max * 0.6 ? stop : max).trimEnd()}… (unfinished)`
+}
+
+/**
+ * The conversation so far for an agent that joins or rejoins: the most recent turns **whole**, oldest dropped until
+ * the text fits `budget`. Clipping every turn to 400 characters instead cut the substantive ones mid-sentence — a
+ * rejoining participant read half of what its colleagues had actually said.
+ */
+export function recentTurnLines(turns: readonly { speaker: string; text: string }[], name: (actor: string) => string, budget: number): { text: string; omitted: number } {
+  const line = (t: { speaker: string; text: string }) => `- ${name(t.speaker)}: ${t.text}`
+  const kept: { speaker: string; text: string }[] = []
+  let used = 0
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const l = line(turns[i]!)
+    // Nothing is clipped: an oversized newest turn is kept whole, everything older is dropped instead.
+    if (kept.length && used + l.length + 1 > budget) break
+    kept.unshift(turns[i]!)
+    used += l.length + 1
+  }
+  return { text: kept.map(line).join('\n'), omitted: turns.length - kept.length }
 }
 
 /** Abbreviations (English and German, dots stripped) whose trailing period never ends a sentence. */

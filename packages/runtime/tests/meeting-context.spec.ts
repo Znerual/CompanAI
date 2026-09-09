@@ -1,0 +1,103 @@
+import { describe, expect, it } from 'vitest'
+import { makeServices, type Script } from './harness.ts'
+import { recentTurnLines } from '../src/meetings.ts'
+import type { AgentSpec } from '../src/agents.ts'
+
+/** Each participant writes a pre-read of its own length; the room itself answers in one line. */
+const BRIEFS: Record<string, string> = {
+  scientific: `## Position\nThe evidence gap is the falsifier.\n${'S'.repeat(6000)}`,   // longer than OWN_BRIEF_CHARS
+  engineering: '## Position\nApprove the frame; no claim ships without a capability card.',
+  budget: '## Position\nNeeds a per-stage cap above the governor default.',
+}
+const script: Script = async call => {
+  const role = call.spec.label.split('/')[2]?.split(':')[0] ?? ''
+  if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: BRIEFS[role] ?? 'placeholder', questions: [] } }
+  if (call.spec.label.startsWith('meeting/')) return { text: 'Noted.' }
+  return { text: 'ok' }
+}
+
+async function liveMeeting() {
+  const { services } = makeServices(script, {
+    json: (system: string) => system.includes('facilitate') ? { speakers: [] } : { summary_md: 'Agreed.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] },
+    text: () => 'No further questions.',
+  })
+  const specs: AgentSpec[] = []
+  const injected: string[] = []
+  const orig = services.core.createPersistentAgent.bind(services.core)
+  services.core.createPersistentAgent = (async (spec: AgentSpec, attr: never) => {
+    specs.push(spec)
+    const agent = await orig(spec, attr)
+    return { ...agent, get sessionId() { return agent.sessionId }, inject: (text: string) => { injected.push(text); return agent.inject(text) } }
+  }) as never
+  const { meeting } = services.meetings.schedule({ title: 'Funding frame', agenda_md: 'Which calls fit our fingerprint work?', participants: ['scientific', 'engineering', 'budget'], prepare: false })
+  await services.meetings.prepare(meeting.id).done
+  await services.meetings.start(meeting.id)
+  // `meeting/<id>/<actor>`; a meeting without a project resolves an actor to its bare role
+  const promptOf = (role: string) => specs.find(s => s.label.startsWith('meeting/') && (s.label.split('/')[2] ?? '').startsWith(role))!.persona
+  return { services, meeting: services.meetings.meeting(meeting.id), promptOf, specs, injected }
+}
+
+describe('what a meeting participant is actually told', () => {
+  it('gives every participant its own pre-read in full and its colleagues’ in short, with the artefact to read the rest', async () => {
+    const { meeting, promptOf } = await liveMeeting()
+    const eng = promptOf('engineering')
+    // its own brief, whole, named as its own
+    expect(eng).toContain('Your pre-read (you wrote this before the meeting)')
+    expect(eng).toContain('no claim ships without a capability card')
+    // the colleagues', with their names — this is what the 5 000-char deck cut used to drop
+    expect(eng).toContain('Pre-reads of your colleagues')
+    expect(eng).toContain('Budget & Resource Controller')
+    expect(eng).toContain('per-stage cap above the governor default')
+    expect(eng).toContain('Scientific & Research Lead')
+    // the agenda is in the prompt once, at the top, and the deck is reachable by id instead of pasted
+    expect(eng).toContain('Which calls fit our fingerprint work?')
+    expect(eng).not.toContain('Deck (pre-reads)')
+    expect(eng).toContain(meeting.deck_artefact_id!)
+    expect(eng).toContain('companai_read_artefact')
+  })
+
+  it('shortens an oversized pre-read instead of dropping it, and says where the rest is', async () => {
+    const { meeting, promptOf } = await liveMeeting()
+    const sci = promptOf('scientific')
+    const brief = meeting.participants.find(p => p.actor.startsWith('scientific'))!.brief_artefact_id!
+    expect(sci).toContain('The evidence gap is the falsifier')          // its own, kept
+    expect(sci).toContain('read the rest with companai_read_artefact')  // …but shortened
+    expect(sci).toContain(brief)
+    // a colleague reading it gets the short form, not 6 000 characters of it
+    const eng = promptOf('engineering')
+    expect(eng.match(/S{1000,}/)?.[0].length ?? 0).toBeLessThan(1400)
+    expect(sci.match(/S{1000,}/)?.[0].length ?? 0).toBeLessThan(4100)
+  })
+
+  it('a rejoining participant gets whole turns, oldest dropped — never a turn clipped mid-sentence', () => {
+    const name = (a: string) => a
+    const turns = [
+      { speaker: 'a', text: 'x'.repeat(500) },
+      { speaker: 'b', text: 'y'.repeat(500) },
+      { speaker: 'human', text: 'z'.repeat(500) },
+    ]
+    const tight = recentTurnLines(turns, name, 1200)
+    expect(tight.omitted).toBe(1)                        // the oldest is dropped…
+    expect(tight.text).not.toContain('x'.repeat(500))
+    expect(tight.text).toContain('y'.repeat(500))        // …the rest are whole
+    expect(tight.text).toContain('z'.repeat(500))
+    const roomy = recentTurnLines(turns, name, 12_000)
+    expect(roomy.omitted).toBe(0)
+    expect(roomy.text.split('\n')).toHaveLength(3)
+    // one turn larger than the whole budget is still handed over whole rather than cut
+    const huge = recentTurnLines([{ speaker: 'a', text: 'q'.repeat(20_000) }], name, 1200)
+    expect(huge.omitted).toBe(0)
+    expect(huge.text).toContain('q'.repeat(20_000))
+    expect(recentTurnLines([], name, 1200)).toEqual({ text: '', omitted: 0 })
+  })
+
+  it('the pre-reads reach a room that is already live, with the same budgets', async () => {
+    const { services, meeting, injected } = await liveMeeting()
+    await services.meetings.prepare(meeting.id).done   // re-prepare while live
+    const notes = injected.filter(t => t.startsWith('[pre-read'))
+    expect(notes.length).toBeGreaterThan(0)
+    expect(notes.some(t => t.startsWith('[pre-read you wrote'))).toBe(true)
+    expect(notes.some(t => /^\[pre-read from /.test(t))).toBe(true)
+    for (const n of notes) expect(n).toMatch(/artefact art_\w+/)
+  })
+})
