@@ -86,3 +86,27 @@ describe('LLM traffic (the harness log, read through sessionQuery)', () => {
     expect(newest[2]!.seq).toBeGreaterThan(oldest[2]!.seq)
   })
 })
+
+describe('query embeddings are cached', () => {
+  it('asks the server once per distinct text and keeps the newest 512', async () => {
+    let calls = 0
+    const ctx = { logger: { warn() {}, info() {}, debug() {} } } as never
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async () => { calls++; return { ok: true, async json() { return { data: [{ embedding: [1, 0, 0, 0] }] } } } }) as never
+    try {
+      const { OpenAiCompatibleEmbeddings } = await import('../src/embeddings.ts')
+      const e = new OpenAiCompatibleEmbeddings(ctx, { provider: 'openai-compatible', baseURL: 'http://x/v1', model: 'm' } as never)
+      const a = await e.embed('which calls fit our fingerprint work?')
+      const b = await e.embed('which calls fit our fingerprint work?')
+      expect(calls, 'the same question is embedded once').toBe(1)
+      expect([...b]).toEqual([...a])
+      await e.embed('a different question')
+      expect(calls).toBe(2)
+      // the cache is bounded: 512 distinct texts later, the first one is gone
+      for (let i = 0; i < 512; i++) await e.embed(`filler ${i}`)
+      const before = calls
+      await e.embed('which calls fit our fingerprint work?')
+      expect(calls, 'the oldest entry was evicted, so it is fetched again').toBe(before + 1)
+    } finally { globalThis.fetch = originalFetch }
+  })
+})

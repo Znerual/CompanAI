@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { makeServices, type Script } from './harness.ts'
+import { callTool, makeServices, type Script } from './harness.ts'
 import { recentTurnLines } from '../src/meetings.ts'
 import type { AgentSpec } from '../src/agents.ts'
 
@@ -178,5 +178,30 @@ describe('what a meeting participant is actually told', () => {
     expect(notes.some(t => t.startsWith('[pre-read you wrote'))).toBe(true)
     expect(notes.some(t => /^\[pre-read from /.test(t))).toBe(true)
     for (const n of notes) expect(n).toMatch(/artefact art_\w+/)
+  })
+})
+
+describe('a turn with its tools closed can still report', () => {
+  it('keeps companai_submit callable so a wrapped-up pre-read hands back a brief, not narration', async () => {
+    const seen: { toolsClosed?: string; submitted?: boolean }[] = []
+    const { services } = makeServices(async (call, tools) => {
+      if (!call.spec.label.startsWith('brief/')) return { text: 'ok' }
+      // First turn: spend the budget on lookups and answer nothing. Second turn: tools are closed, so submit.
+      const closed = Boolean(call.toolsClosed)
+      seen.push({ ...(call.toolsClosed ? { toolsClosed: call.toolsClosed } : {}), submitted: closed })
+      if (!closed) { await callTool(tools, 'companai_catalogue_search', { query: 'anything' }); return { text: '' } }
+      return { structured: { brief_md: '## Position\nWritten after the budget ran out.', questions: ['Is the deadline confirmed?'] } }
+    }, {
+      json: (system: string) => system.includes('facilitate') ? { speakers: [] } : { summary_md: 'x', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] },
+      text: () => 'q',
+    })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ title: 'Wrapped', agenda_md: 'A', participants: ['scientific'], prepare: false })
+    await meetings.prepare(meeting.id).done
+    const brief = core.store.artefacts.list({ meeting_id: meeting.id }, { limit: 20 }).find(a => a.title.startsWith('Briefing'))!
+    expect(brief.content).toContain('Written after the budget ran out')
+    expect(brief.content).toContain('Is the deadline confirmed?')
+    expect(seen.map(x => x.submitted)).toEqual([false, true])
+    expect(seen[1]!.toolsClosed).toMatch(/companai_submit still works/)
   })
 })

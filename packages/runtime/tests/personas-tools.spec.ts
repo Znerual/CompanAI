@@ -183,8 +183,10 @@ describe('personas use their own tools and skills', () => {
     // A pre-read writer looks things up (read-only files plus the company's own catalogue), and changes nothing:
     // without any tool at all the personas used to submit `placeholder` instead of a brief.
     for (const b of created.filter(s => s.label.startsWith('brief/'))) {
-      expect([...b.allowTools ?? []].sort()).toEqual(['bash', 'glob', 'grep', 'read', 'read_image'])
-      for (const t of ['write', 'edit', 'skill', 'web_search', 'web_fetch']) expect(b.allowTools, `a pre-read must not hold ${t}`).not.toContain(t)
+      expect([...b.allowTools ?? []].sort()).toEqual(['bash', 'glob', 'grep', 'read', 'read_image', 'web_fetch', 'web_search'])
+      // it researches, it does not change anything: no write, no edit, no skills, no worker to delegate to
+      for (const t of ['write', 'edit', 'skill']) expect(b.allowTools, `a pre-read must not hold ${t}`).not.toContain(t)
+      expect(b.scopedTools?.map(t => t.name)).not.toContain('companai_spawn_worker')
       expect(b.scopedTools?.map(t => t.name).sort()).toEqual(['companai_catalogue_search', 'companai_library_index', 'companai_read_artefact'])
     }
 

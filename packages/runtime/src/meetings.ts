@@ -20,7 +20,11 @@ import { ProcessError } from './engine.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 
 /** After a timed-out reply: one short turn with tools closed so the persona answers from what it found. */
-const WRAPUP_TIMEOUT_MS = 60_000
+/**
+ * The wrap-up turn's own budget. One turn on a local 27B measured 34–88 s (median ~55 s), so 60 s cut the wrap-up off
+ * mid-sentence and a pre-read that had researched for four minutes came back as `(no brief: aborted … 60000ms)`.
+ */
+const WRAPUP_TIMEOUT_MS = 150_000
 /**
  * Context budgets for a meeting, in characters. A participant used to get `deck.slice(0, 5000)` — which spent its
  * budget on a second copy of the agenda and the linked context and then cut off inside the first colleague's
@@ -36,12 +40,15 @@ const TRANSCRIPT_CHARS = 12_000
 const TURN_RECALL_CHARS = 1_200
 
 /**
- * A pre-read may look things up: the company's own catalogue, index and artefacts, and the file system read-only.
- * Without them the persona planned to explore the workspace, found it had nothing but `companai_submit`, and
- * submitted `{"brief_md":"placeholder"}` — six of seven briefs in one live meeting. Deliberately no web: a brief runs
- * before the meeting may start, and web research is what makes a worker spend its whole budget.
+ * A pre-read may look things up: the company's own catalogue, index and artefacts, the file system read-only, and the
+ * web. Without any tools the persona planned to explore the workspace, found it had nothing but `companai_submit`,
+ * and submitted `{"brief_md":"placeholder"}` — six of seven briefs in one live meeting.
+ *
+ * The web is the expensive one: `web_search` is an LLM-backed Sonar call at ~7 s each (measured), against ~0 s for
+ * every local tool. That is what the research budget below bounds — a couple of searches fit, an investigation does
+ * not, and the wrap-up turn turns whatever was found into a brief either way.
  */
-const BRIEF_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash']
+const BRIEF_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash', 'web_search', 'web_fetch']
 /**
  * A pre-read's research budget. Generous enough for a handful of lookups, short enough that seven of them in parallel
  * do not hold the meeting for ten minutes — and when it runs out the persona gets one turn with the tools closed to
@@ -136,8 +143,8 @@ export class MeetingEngine {
           'Prepare your pre-read for this meeting.', '', '# Agenda', m.agenda_md, '',
           `Template: ${m.template}.`, '',
           `You have about ${Math.round(BRIEF_TIMEOUT_MS / 60_000)} minutes — a handful of lookups, not an investigation. Colleagues are preparing in parallel and the meeting waits for all of them.`,
-          'You can look things up first: `companai_search_knowledge` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, and read/glob/grep/bash for files (read-only — do not change anything).',
-          'There is no web access in a pre-read. A fact that needs the web is a question, not a claim.',
+          'You can look things up first: `companai_search_knowledge` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, read/glob/grep/bash for files (read-only — do not change anything), and `web_search` / `web_fetch` for anything outside the company.',
+          'A web search costs about seven seconds, so spend two or three at most on the facts that decide your position — deadlines, eligibility, whether a call is still open. Cite what you found; a fact you could not verify is a question, not a claim.',
           'Then call companai_submit with the pre-read itself. Never submit a stub or a placeholder: if you could not verify something, write what you do know, say plainly what is unverified, and put the rest in `questions`.',
         ].join('\n')
         // A persistent agent, not a one-shot: research can overrun, and then the wrap-up turn below is the only way
@@ -148,7 +155,7 @@ export class MeetingEngine {
         let s = r.structured as { brief_md?: string; questions?: string[] } | undefined
         if (!s?.brief_md?.trim()) {
           const wrap = await agent.send('Your research time is up and your tools are closed. Write the pre-read NOW from what you already found and call companai_submit. Anything you could not verify goes into `questions` — never submit a placeholder.', {
-            timeoutMs: WRAPUP_TIMEOUT_MS, toolsClosed: 'Tools are closed: the pre-read budget is spent. Submit the brief from what you already found.', ...trace,
+            timeoutMs: WRAPUP_TIMEOUT_MS, toolsClosed: 'Research tools are closed: the pre-read budget is spent. companai_submit still works — submit the brief from what you already found.', ...trace,
           })
           s = (wrap.structured as { brief_md?: string; questions?: string[] } | undefined) ?? s
           r = { ...wrap, sessionId: r.sessionId, ...(wrap.text || r.text ? { text: wrap.text || r.text } : {}) }

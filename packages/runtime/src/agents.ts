@@ -123,7 +123,10 @@ export class AgentRunner {
         agentCtx.systemPrompt.section({ name: PERSONA_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA'), text: spec.persona })
         agentCtx.tools.restrict({ allow })
         if (spec.guard) agentCtx.tools.guard(spec.guard)
-        agentCtx.tools.guard(() => hooks.current.toolsClosed)
+        // `toolsClosed` shuts the research tools for a turn, never the reporting channel: a structured agent that
+        // cannot call `companai_submit` can only narrate, which is exactly what a timed-out pre-read did — it
+        // researched, was asked to wrap up, and had no way to hand the brief back.
+        agentCtx.tools.guard(execution => execution.name === SUBMIT_TOOL ? undefined : hooks.current.toolsClosed)
         for (const tool of spec.scopedTools ?? []) agentCtx.tools.register(tool)
         if (spec.outputSchema) capture = attachStructured(agentCtx, spec.outputSchema)
         agentCtx.on('session/event', (_session, event) => {

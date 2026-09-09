@@ -11,7 +11,9 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 export const ROOT = resolve(import.meta.dirname, '../../..')
 
-export interface ScriptedCall { spec: Omit<AgentSpec, 'onUsage'>; prompt: string; attribution: Attribution }
+export interface ScriptedCall { spec: Omit<AgentSpec, 'onUsage'>; prompt: string; attribution: Attribution
+  /** Set when the caller closed the research tools for this turn (a wrap-up). */
+  toolsClosed?: string }
 export type Script = (call: ScriptedCall, tools: Map<string, ToolDefinition>) => Promise<Partial<TurnResult> & { structured?: unknown; text?: string; error?: string }>
 
 export function makeServices(script: Script, llm: { json?: (system: string, user: string) => unknown; text?: (system: string, user: string) => string } = {}, overrides: Record<string, unknown> = {}): { services: CompanaiServices; ctx: Context; calls: ScriptedCall[]; dir: string } {
@@ -26,7 +28,7 @@ export function makeServices(script: Script, llm: { json?: (system: string, user
   const calls: ScriptedCall[] = []
   let n = 0
   services.core.runAgent = async (spec, prompt, attribution, hooks: TurnHooks = {}) => {
-    const call = { spec, prompt, attribution }
+    const call = { spec, prompt, attribution, ...(hooks.toolsClosed ? { toolsClosed: hooks.toolsClosed } : {}) }
     calls.push(call)
     // Tool calls the script makes are counted like the harness would report them (the engine reads toolCalls as an activity signal).
     const toolCalls: { name: string; arguments: string }[] = []
