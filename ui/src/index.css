@@ -402,7 +402,13 @@ table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1p
 .decision-row.latest > .row { font-size: 14px; }
 .decision-row:not(.latest) > .row { color: var(--ink-2); }
 
-/* Audit pane: LLM traffic rows reuse the transcript look; usage lines are bookkeeping, not content. */
-.transcript .turn-line.system pre { color: var(--ink-3); max-height: 320px; overflow: auto; }
-.transcript .turn-line.usage .turn-role, .transcript .turn-line.usage pre { color: var(--ink-3); font-size: 11px; }
-.transcript .turn-line.tool-result pre { max-height: 260px; overflow: auto; }
+/* Audit pane: LLM traffic rows reuse the transcript look. Nothing is clipped — long messages fold with a toggle
+   instead of hiding behind an inner scrollbar, and the log's own cap lifts while a call is open. */
+.log.open { max-height: none; overflow: visible; }
+.llmrow .llmhead { cursor: pointer; }
+.llmrow .llmhead:hover .llmlabel { text-decoration: underline; }
+.llmrow .llmlabel { color: var(--accent); }
+.llmrow .llmhead .faint { padding-left: 12px; }
+.llmrow.open { background: var(--paper-2); }
+.transcript .turn-line.system pre, .transcript .turn-line.usage pre { color: var(--ink-3); }
+.transcript .turn-line.usage .turn-role, .transcript .turn-line.usage pre { font-size: 11px; }

@@ -543,11 +543,14 @@ function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
     <p className="small muted">The LLM rows are the harness's own session log — the system prompt, the tool schemas, every message sent and received. Open one to read it.</p>
     <div className="filter"><input placeholder="Filter by event type, actor, model, run or session id" value={filter} onChange={e => setFilter(e.target.value)} /></div>
     {llm.error ? <p className="small error">LLM traffic unavailable: {llm.error}</p> : null}
-    <div className="log">{rows.map(r => r.event
+    <div className={`log${open ? ' open' : ''}`}>{rows.map(r => r.event
       ? <div key={r.key}><span className="muted">#{r.event.seq} {fmtDate(r.event.ts)}</span> <b>{r.event.type}</b> <span className="muted">{r.event.actor}</span> {r.event.ref_id ? <a href={r.event.ref_kind === 'run' ? `#/run/${r.event.ref_id}` : r.event.ref_kind === 'proposal' ? `#/proposal/${r.event.ref_id}` : r.event.ref_kind === 'meeting' ? `#/meeting/${r.event.ref_id}` : undefined}>{r.event.ref_id}</a> : null}<div className="faint" style={{ paddingLeft: 12 }}>{summarize(r.event.payload)}</div></div>
-      : <div key={r.key}>
-        <span className="muted">{fmtDate(r.session.last_at)}</span> <b>{open === r.session.session_id ? '▾' : '▸'} llm/{r.session.kind}</b> <a onClick={() => setOpen(open === r.session.session_id ? '' : r.session.session_id)}>{r.session.label}</a> <span className="muted">{r.session.actor ?? ''}</span>{r.session.failed ? <span className="state failed" style={{ marginLeft: 6 }}>turn failed</span> : null}
-        <div className="faint" style={{ paddingLeft: 12 }}>{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} request{r.session.requests === 1 ? '' : 's'} · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)} · session {short(r.session.session_id, 8)}{r.session.run_id ? <> · <a href={`#/run/${r.session.run_id}`}>{r.session.run_id}</a></> : null}</div>
+      : <div key={r.key} className={`llmrow${open === r.session.session_id ? ' open' : ''}`}>
+        <div className="llmhead" onClick={() => setOpen(open === r.session.session_id ? '' : r.session.session_id)} title={open === r.session.session_id ? 'Close the messages' : 'Read what was sent to the model'}>
+          <span className="muted">{fmtDate(r.session.last_at)}</span> <b>{open === r.session.session_id ? '▾' : '▸'} llm/{r.session.kind}</b> <span className="llmlabel">{r.session.label}</span> <span className="muted">{r.session.actor ?? ''}</span>{r.session.failed ? <span className="state failed" style={{ marginLeft: 6 }}>turn failed</span> : null}
+          <div className="faint">{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} request{r.session.requests === 1 ? '' : 's'} · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)} · session {short(r.session.session_id, 8)} · {open === r.session.session_id ? 'close' : 'open the messages'}</div>
+        </div>
+        {r.session.run_id ? <div className="faint" style={{ paddingLeft: 12 }}><a href={`#/run/${r.session.run_id}`}>{r.session.run_id}</a></div> : null}
         {open === r.session.session_id ? <LlmCall sessionId={r.session.session_id} kinds={kinds} /> : null}
       </div>)}
     </div>
@@ -555,20 +558,41 @@ function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   </div>
 }
 
-/** One agent session's traffic, read through the harness (`llm.session`), showing only the switched-on kinds. */
+/**
+ * One agent session's traffic, read through the harness (`llm.session`), showing only the switched-on kinds. Long
+ * messages (a 20 000-character system prompt) are folded to a few lines with a click to unfold, and the server's
+ * per-message truncation can be lifted for the whole call — nothing is only reachable by scrolling inside a box.
+ */
 function LlmCall({ sessionId, kinds }: { sessionId: string; kinds: LlmKind[] }) {
-  const q = useAsync(() => call<Any>('llm.session', { session_id: sessionId, kinds, max_chars: 4000 }), [sessionId, kinds.join(',')])
+  const [maxChars, setMaxChars] = useState(4000)
+  const [unfolded, setUnfolded] = useState<Record<string, boolean>>({})
+  const q = useAsync(() => call<Any>('llm.session', { session_id: sessionId, kinds, max_chars: maxChars }), [sessionId, kinds.join(','), maxChars])
   if (q.error) return <div className="error small" style={{ paddingLeft: 12 }}>{q.error}</div>
   if (!q.data) return <div className="muted small" style={{ paddingLeft: 12 }}>Reading the session log…</div>
   const d = q.data
   const counts = d.counts as Record<LlmKind, number>
+  const messages = d.messages as Any[]
+  const cut = messages.reduce((n, m) => n + (m.cut ?? 0), 0)
   return <div className="transcript">
-    <div className="row small muted" style={{ gap: 12 }}><span>{d.model}</span><span>{d.tools.length} tool schemas</span><span>{d.messages.length} of {d.total} messages</span><span className="faint">{LLM_KINDS.filter(k => counts[k]).map(k => `${KIND_LABEL[k]} ${counts[k]}`).join(' · ')}</span></div>
-    {d.messages.length === 0 ? <div className="empty">This call has none of the switched-on kinds.</div> : null}
-    {(d.messages as Any[]).map((m, i) => <div key={`${m.seq}-${m.kind}-${i}`} className={`turn-line ${KIND_CLASS[m.kind as LlmKind]}${m.is_error ? ' err' : ''}`}>
-      <span className="turn-role">{m.name ? `${KIND_LABEL[m.kind as LlmKind]} ${m.name}` : KIND_LABEL[m.kind as LlmKind]}</span>
-      <pre>{m.text}{m.cut ? `\n… [${m.cut} more chars]` : ''}</pre>
-    </div>)}
+    <div className="row small muted" style={{ gap: 12, flexWrap: 'wrap' }}>
+      <span>{d.model}</span><span>{d.tools.length} tool schemas</span><span>{messages.length} of {d.total} messages</span>
+      <span className="faint">{LLM_KINDS.filter(k => counts[k]).map(k => `${KIND_LABEL[k]} ${counts[k]}`).join(' · ')}</span>
+      {cut ? <a onClick={() => setMaxChars(200_000)}>load the full text ({cut} chars cut)</a> : null}
+      <a onClick={() => setUnfolded(Object.fromEntries(messages.map((m, i) => [`${m.seq}-${i}`, true])))}>unfold all</a>
+      <a onClick={() => setUnfolded({})}>fold all</a>
+    </div>
+    {messages.length === 0 ? <div className="empty">This call has none of the switched-on kinds.</div> : null}
+    {messages.map((m, i) => {
+      const key = `${m.seq}-${i}`
+      const lines = String(m.text).split('\n')
+      const long = lines.length > 8 || String(m.text).length > 700
+      const showAll = unfolded[key] || !long
+      return <div key={key} className={`turn-line ${KIND_CLASS[m.kind as LlmKind]}${m.is_error ? ' err' : ''}`}>
+        <span className="turn-role">{m.name ? `${KIND_LABEL[m.kind as LlmKind]} ${m.name}` : KIND_LABEL[m.kind as LlmKind]}
+          {long ? <><br /><a onClick={() => setUnfolded(u => ({ ...u, [key]: !showAll }))}>{showAll ? 'fold' : `unfold ${lines.length} lines`}</a></> : null}</span>
+        <pre>{showAll ? m.text : `${lines.slice(0, 8).join('\n').slice(0, 700)}`}{showAll ? '' : ' …'}{m.cut ? `\n… [${m.cut} more chars — use “load the full text”]` : ''}</pre>
+      </div>
+    })}
   </div>
 }
 function summarize(p: Any): string {

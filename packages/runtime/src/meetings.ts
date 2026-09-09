@@ -401,7 +401,9 @@ export class MeetingEngine {
             core.noteJobSession(job.id, a.actor, r.sessionId)
             const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
             const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
-            const summary = s?.summary ?? r.text.slice(0, 400) ?? ''
+            // No structured summary (the worker was cut off before it could submit): keep its own words, but end on a
+            // word boundary and say it is partial, rather than stopping mid-word at character 400.
+            const summary = s?.summary ?? partial(r.text ?? '', 400)
             const fresh = self.meeting(m.id)
             if (fresh.status === 'live') {
               const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${summary}${ids.length ? ` Artefacts: ${ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), ids, r.sessionId)
@@ -687,8 +689,58 @@ export function handle(p: MeetingParticipant): string {
   return character && character !== 'default' ? character : p.role
 }
 
+/** A long text cut at the last word boundary before `max`, marked as unfinished. */
+function partial(text: string, max: number): string {
+  const t = text.trim()
+  if (t.length <= max) return t
+  const cut = t.slice(0, max)
+  const stop = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('\n'))
+  return `${cut.slice(0, stop > max * 0.6 ? stop : max).trimEnd()}… (unfinished)`
+}
+
+/** Abbreviations (English and German, dots stripped) whose trailing period never ends a sentence. */
+const ABBREVIATIONS = new Set(['eg', 'ie', 'etc', 'approx', 'ca', 'cf', 'vs', 'no', 'nos', 'fig', 'figs', 'al', 'incl', 'excl', 'inkl', 'exkl', 'ref', 'vol', 'pp', 'dr', 'prof', 'mr', 'mrs', 'ms', 'st', 'jr', 'sr', 'univ', 'dept', 'est', 'max', 'min', 'sec', 'mio', 'mrd', 'bzw', 'ggf', 'evtl', 'usw', 'zb', 'dh', 'nr', 'abs', 'art', 'bspw', 'sog', 'vgl', 'ua', 'zzgl', 'ggü'])
+
+/**
+ * Sentence ends the way a reader sees them: a period only ends a sentence when whitespace (or the end of the text)
+ * follows it, the token before it is not an abbreviation or an initial, and what follows starts like a new sentence.
+ *
+ * Splitting on every period instead cut meeting turns inside the things a funding answer is made of — `26.02.2027`,
+ * `https://www.kiras.at/…`, `foerderkompass.at` — so a two-sentence reply lost its deadline and its link.
+ */
+export function splitSentences(text: string): string[] {
+  const out: string[] = []
+  let start = 0
+  const TERMINATORS = '.!?…'  // `…` is one character, not three dots
+  for (let i = 0; i < text.length; i++) {
+    if (!TERMINATORS.includes(text[i]!)) continue
+    let end = i
+    while (end + 1 < text.length && TERMINATORS.includes(text[end + 1]!)) end++      // "...", "?!"
+    while (end + 1 < text.length && '"\'”’)]»'.includes(text[end + 1]!)) end++       // closing quote or bracket
+    const after = text.slice(end + 1)
+    // Inside a token: `26.02`, `www.kiras`, `mail@x.at`. Not an end.
+    if (after && !/^\s/.test(after)) { i = end; continue }
+    if (text[i] === '.' && end === i) {
+      const word = /(\S+)$/.exec(text.slice(start, i))?.[1] ?? ''
+      const bare = word.replace(/[^\p{L}\p{N}.]/gu, '').replace(/\./g, '').toLowerCase()
+      if (ABBREVIATIONS.has(bare)) { i = end; continue }
+      if (/^\p{Lu}$/u.test(word)) { i = end; continue }                              // initial, "J. Grosz"
+      if (after.trim() && /^\d{1,3}$/.test(bare)) { i = end; continue }               // list marker or "28. Februar"
+    }
+    const next = after.trim()
+    // A lowercase continuation means the period was not an end after all (an unlisted abbreviation, say).
+    if (next && !/^["'(\[«„•\-—*#>`]?[\p{Lu}\p{N}]/u.test(next)) { i = end; continue }
+    out.push(text.slice(start, end + 1))
+    start = end + 1
+  }
+  const rest = text.slice(start)
+  if (rest.trim()) out.push(rest)
+  return out.length ? out : [text]
+}
+
+/** Keep at most `max` sentences of a turn; a turn that is already short is returned untouched. */
 function clampSentences(text: string, max: number): string {
-  const sentences = text.match(/[^.!?]+[.!?]+["')\]]*|[^.!?]+$/g) ?? [text]
+  const sentences = splitSentences(text)
   if (sentences.length <= max) return text
   return sentences.slice(0, max).join('').trim()
 }
