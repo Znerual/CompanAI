@@ -32,6 +32,8 @@ const PEER_BRIEF_CHARS = 1_200
 const LINKED_CONTEXT_CHARS = 12_000
 /** A joining or rejoining agent gets whole turns within this budget, oldest dropped first — never clipped turns. */
 const TRANSCRIPT_CHARS = 12_000
+/** Per-turn recall: what the question at hand brings up, on top of the memory already in the system prompt. */
+const TURN_RECALL_CHARS = 1_200
 
 const BRIEF_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['brief_md'],
@@ -230,6 +232,25 @@ export class MeetingEngine {
   markRejoin(meetingId: string): void { this.rejoin.add(meetingId) }
 
   /**
+   * Record the memories a rendered block really contains. `recall()` also returns hits that `renderRecall` drops (a
+   * zero score) or cuts off at the budget; marking those as shown would silence the refresh for exactly the memories
+   * the participant never saw.
+   */
+  private markShown(seen: Set<string>, rendered: string, hits: readonly { item: { id: string; title: string } }[]): void {
+    for (const h of hits) if (rendered.includes(h.item.title)) seen.add(h.item.id)
+  }
+
+  /** Memory ids each participant has already been shown in this meeting, so a refresh only ever adds. */
+  private readonly recalled = new Map<string, Map<string, Set<string>>>()
+  private shown(meetingId: string, actor: string): Set<string> {
+    const perMeeting = this.recalled.get(meetingId) ?? new Map<string, Set<string>>()
+    this.recalled.set(meetingId, perMeeting)
+    const set = perMeeting.get(actor) ?? new Set<string>()
+    perMeeting.set(actor, set)
+    return set
+  }
+
+  /**
    * The meeting's agents, created on demand. Fresh agents of a meeting that already has a conversation (after a restart,
    * or a reopen) are briefed with the last public turns so they can continue rather than start over.
    */
@@ -275,7 +296,12 @@ export class MeetingEngine {
     const n = m.settings.reply_sentences
     {
       const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
-      const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, `${m.title}\n${m.agenda_md}`, this.core.config.memory.maxPerScope, memoryScope(m)), this.core.config.memory.promptChars) : ''
+      // Recall for the agenda, and remember which memories that was: the per-turn refresh only adds what is new.
+      const seen = this.shown(m.id, part.actor)
+      seen.clear()
+      const recalled = actor.instance ? await this.core.specialists.recall(actor.instance.id, `${m.title}\n${m.agenda_md}`, this.core.config.memory.maxPerScope, memoryScope(m)) : undefined
+      const recall = recalled ? this.core.specialists.renderRecall(recalled, this.core.config.memory.promptChars) : ''
+      if (recalled) this.markShown(seen, recall, [...recalled.global, ...recalled.instance, ...recalled.project, ...recalled.shared])
       const roster = m.participants.filter(p => p.actor !== part.actor).map(p => `@${handle(p)} (${p.display_name}, ${p.role})`).join(', ')
       const own = this.briefText(part, OWN_BRIEF_CHARS)
       const peers = m.participants.filter(p => p.actor !== part.actor)
@@ -508,12 +534,14 @@ export class MeetingEngine {
     this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor), busy: speakers.filter(s => this.core.scheduler.busyInStep(s.actor)).map(s => s.actor) }, { kind: 'meeting', id: m.id })
     let crosstalkUsed = false
     for (const part of speakers) {
-      const reply = await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, produced), userTurn.speaker)
+      const recall = await this.turnRecall(m, part, `${userTurn.text}\n${produced.map(t => t.text).join('\n')}`)
+      const reply = await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, produced, recall), userTurn.speaker)
       produced.push(reply)
       const mention = this.mentioned(m, reply.text).find(p => p.actor !== part.actor)
       if (mention && m.settings.allow_crosstalk && !crosstalkUsed && !speakers.includes(mention)) {
         crosstalkUsed = true
-        const cross = await this.speak(m, agents, mention, round, `${part.display_name} said: "${reply.text}"\nRespond to them directly in one short point, then hand back to the human.`, part.actor, 'crosstalk')
+        const crossRecall = await this.turnRecall(m, mention, reply.text)
+        const cross = await this.speak(m, agents, mention, round, `${part.display_name} said: "${reply.text}"\nRespond to them directly in one short point, then hand back to the human.${crossRecall ? `\n\nWhat you remember about this (not mentioned before in this meeting):\n${crossRecall}` : ''}`, part.actor, 'crosstalk')
         produced.push(cross)
       }
     }
@@ -557,7 +585,25 @@ export class MeetingEngine {
     return turn
   }
 
-  private turnPrompt(m: Meeting, part: MeetingParticipant, userTurn: MeetingTurn, produced: MeetingTurn[]): string {
+  /**
+   * What the question at hand brings up, beyond the memory the agenda recalled at the start. A meeting drifts — the
+   * agenda says "which calls fit our work", four rounds later the room is discussing a licence clause nobody recalled
+   * for. Only memories not yet shown to this participant are added, so nothing repeats.
+   */
+  private async turnRecall(m: Meeting, part: MeetingParticipant, query: string): Promise<string> {
+    const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
+    if (!actor.instance || !query.trim()) return ''
+    const r = await this.core.specialists.recall(actor.instance.id, query.slice(0, 2000), this.core.config.memory.maxPerScope, memoryScope(m))
+    const seen = this.shown(m.id, part.actor)
+    // Global lessons are unconditional and already in the system prompt; a refresh would only repeat them.
+    const fresh = { global: [], instance: r.instance.filter(h => !seen.has(h.item.id)), project: r.project.filter(h => !seen.has(h.item.id)), shared: r.shared.filter(h => !seen.has(h.item.id)) }
+    const text = this.core.specialists.renderRecall(fresh, TURN_RECALL_CHARS)
+    if (!text) return ''
+    this.markShown(seen, text, [...fresh.instance, ...fresh.project, ...fresh.shared])
+    return text
+  }
+
+  private turnPrompt(m: Meeting, part: MeetingParticipant, userTurn: MeetingTurn, produced: MeetingTurn[], recall = ''): string {
     const shared = this.publicTurns(m.id)
     const lastMine = [...shared].reverse().find(t => t.speaker === part.actor && t.kind !== 'worker')
     const since = shared.filter(t => t.seq > (lastMine?.seq ?? 0) && t.seq < userTurn.seq && t.kind !== 'system')
@@ -566,6 +612,7 @@ export class MeetingEngine {
     if (busy) lines.push(`Note: you are currently also working on ${busy.label}. This meeting turn is a short interruption; answer from what you know, do not start work here.`, '')
     if (since.length) lines.push('Since you last spoke:', ...since.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
     if (produced.length) lines.push('Earlier in this round:', ...produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
+    if (recall) lines.push('What you remember about this (not mentioned before in this meeting):', recall, '')
     lines.push(`${userTurn.speaker === 'human' ? 'The human' : userTurn.speaker} says: "${userTurn.text}"`, '', `Reply as ${part.display_name} — at most ${m.settings.reply_sentences} sentence(s), one point.`)
     return lines.join('\n')
   }

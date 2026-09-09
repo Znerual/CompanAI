@@ -136,6 +136,40 @@ describe('what a meeting participant is actually told', () => {
     expect(promptFor(unlinked.id)).not.toContain('experiment-series requires the baseline')
   })
 
+  it('recalls again for what the room turns to, and never repeats a memory it already gave', async () => {
+    const prompts: string[] = []
+    const { services } = makeServices(async call => {
+      if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: 'placeholder', questions: [] } }
+      if (call.spec.label.startsWith('meeting/')) { prompts.push(call.prompt); return { text: 'Noted.' } }
+      return { text: 'ok' }
+    }, {
+      json: (system: string) => system.includes('facilitate') ? { speakers: [] } : { summary_md: 'Agreed.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] },
+      text: () => 'No further questions.',
+    })
+    const specs: AgentSpec[] = []
+    const orig = services.core.createPersistentAgent.bind(services.core)
+    services.core.createPersistentAgent = (async (spec: AgentSpec, attr: never) => { specs.push(spec); return orig(spec, attr) }) as never
+    const { core, meetings } = services
+    core.specialists.createProject({ id: 'drift-p', display_name: 'Drift' })
+    const inst = core.specialists.resolveActor('scientific', 'drift-p')
+    // A lesson with no word in common with the agenda: only a later question can surface it.
+    await remember(services, inst.instance!.id, { title: 'Clause 7 forbids redistributing the licensed corpus', content: 'Clause 7 of the licence forbids redistributing the corpus to a partner; one proposal had to be rewritten.' })
+    const { meeting } = meetings.schedule({ title: 'Funding frame', agenda_md: 'Which grant deadlines suit our schedule?', participants: ['scientific'], project_id: 'drift-p', prepare: false })
+    await meetings.prepare(meeting.id).done
+    await meetings.start(meeting.id)
+    // the agenda did not bring it up, so it is not in the system prompt
+    expect(specs.find(x => x.label.startsWith('meeting/'))!.persona).not.toContain('Clause 7')
+
+    await meetings.say(meeting.id, 'May we redistribute the licensed corpus to a partner?').done
+    const first = prompts.at(-1)!
+    expect(first, 'the question recalls what the agenda did not').toContain('What you remember about this')
+    expect(first).toContain('Clause 7')
+
+    // asked again, the same memory is not handed over twice: the session already holds it
+    await meetings.say(meeting.id, 'And redistributing the licensed corpus to a second partner?').done
+    expect(prompts.at(-1)!).not.toContain('Clause 7')
+  })
+
   it('the pre-reads reach a room that is already live, with the same budgets', async () => {
     const { services, meeting, injected } = await liveMeeting()
     await services.meetings.prepare(meeting.id).done   // re-prepare while live
