@@ -180,8 +180,12 @@ describe('personas use their own tools and skills', () => {
     const prep = meetings.prepare(meeting.id)
     await prep.done
     expect(meetings.meeting(meeting.id).status).toBe('ready')
-    for (const b of calls.map(c => c.spec).filter(s => s.label.startsWith('brief/'))) {
-      expect(b.allowTools ?? []).toEqual([])
+    // A pre-read writer looks things up (read-only files plus the company's own catalogue), and changes nothing:
+    // without any tool at all the personas used to submit `placeholder` instead of a brief.
+    for (const b of created.filter(s => s.label.startsWith('brief/'))) {
+      expect([...b.allowTools ?? []].sort()).toEqual(['bash', 'glob', 'grep', 'read', 'read_image'])
+      for (const t of ['write', 'edit', 'skill', 'web_search', 'web_fetch']) expect(b.allowTools, `a pre-read must not hold ${t}`).not.toContain(t)
+      expect(b.scopedTools?.map(t => t.name).sort()).toEqual(['companai_catalogue_search', 'companai_library_index', 'companai_read_artefact'])
     }
 
     await meetings.start(meeting.id)
@@ -191,9 +195,10 @@ describe('personas use their own tools and skills', () => {
       expect(c.scopedTools?.map(t => t.name)).toEqual(expect.arrayContaining(['companai_spawn_worker', 'companai_read_artefact']))
     }
     // meeting workers are told their concrete inheritance too: engineering can delegate code, management cannot
-    const engSpawn = spawnDescription(created.find(c => c.label.includes('engineering'))!)
+    const participant = (role: string) => created.find(c => c.label.startsWith('meeting/') && c.label.includes(role))!
+    const engSpawn = spawnDescription(participant('engineering'))
     expect(engSpawn).toContain('skill')
-    const partMgmtSpawn = spawnDescription(created.find(c => c.label.includes('management'))!)
+    const partMgmtSpawn = spawnDescription(participant('management'))
     expect(partMgmtSpawn).toContain('read')
     for (const t of ['skill', 'write', 'edit']) expect(partMgmtSpawn, `management meeting worker description must not promise ${t}`).not.toContain(t)
 

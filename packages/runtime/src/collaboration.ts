@@ -262,9 +262,11 @@ export class Collaboration {
       const persona = core.specialists.prompt(a, [{ title: 'Assignment', text: `You are a focused worker spawned by your own persona for ONE narrow sub-task of step "${input.step_id}" in stage "${input.stage_id}". Do only this; do not widen scope. Expected result: ${input.expected}` }])
       const r = await core.runAgent(
         { label: `worker/${input.run.id}/${input.step_id}/${job.id}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools, outputSchema: WORKER_SCHEMA as never, scopedTools: this.workerTools(input, published) },
-        `# Sub-task: ${input.title}\n\n${input.brief}\n\nFinish by calling companai_submit with a summary (and artefact ids if you published any).`,
+        [`# Sub-task: ${input.title}`, '', input.brief, '',
+          `You have about ${Math.round(core.config.agents.workerTimeoutMs / 60_000)} minutes. Publish what you have as you go — a worker that runs out of time contributes only what it has already published — then finish by calling companai_submit with a summary (and artefact ids if you published any).`,
+        ].join('\n'),
         { run_id: input.run.id, stage_id: input.stage_id, stage_run_id: input.stage_run_id, step_run_id: input.step_run_id, actor: input.actor },
-        { timeoutMs: core.config.agents.stepTimeoutMs, ...core.traceHooks(job.id, { kind: 'run', id: input.run.id }, a.actor) })
+        { timeoutMs: core.config.agents.workerTimeoutMs, ...core.traceHooks(job.id, { kind: 'run', id: input.run.id }, a.actor) })
       core.noteJobSession(job.id, a.actor, r.sessionId)
       const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
       const ids = [...new Set([...published, ...(s?.artefact_ids ?? []).filter(id => core.store.artefacts.has(id))])]

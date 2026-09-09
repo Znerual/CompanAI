@@ -244,11 +244,11 @@ describe('meetings (scripted agents)', () => {
   it('a reply that spends its budget on tool calls gets one wrap-up turn with tools closed instead of an error line', async () => {
     const { services } = makeServices(cooperative, { json: () => ({ speakers: ['business:qwen-eval:default'] }), text: () => '' })
     const { meetings, core } = services
-    const sends: { prompt: string; toolsClosed?: string }[] = []
+    const sends: { label: string; prompt: string; toolsClosed?: string }[] = []
     core.createPersistentAgent = (async (spec) => ({
       sessionId: `ses_live_${spec.label}`, agent: {} as never, route: spec.route,
       async send(prompt: string, hooks: { onText?: (d: string) => void; toolsClosed?: string } = {}) {
-        sends.push({ prompt, ...(hooks.toolsClosed ? { toolsClosed: hooks.toolsClosed } : {}) })
+        sends.push({ label: spec.label, prompt, ...(hooks.toolsClosed ? { toolsClosed: hooks.toolsClosed } : {}) })
         const base = { sessionId: `ses_live_${spec.label}`, usage: { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0 }, retries: 0, route: spec.route, startSeq: 0, endSeq: 1 }
         if (!hooks.toolsClosed) return { ...base, text: '', toolCalls: [{ name: 'companai_catalogue_search', arguments: '{}' }, { name: 'companai_catalogue_search', arguments: '{}' }], turnEnd: 'aborted', error: 'aborted ({"kind":"hook","reason":"companai timeout after 240000ms"})' }
         const text = 'From the two searches: we hold drone-detection code and one NeurIPS paper; funding calls are not in the library yet.'
@@ -265,9 +265,16 @@ describe('meetings (scripted agents)', () => {
     const reply = meetings.turns(meeting.id).find(t => t.kind === 'agent')!
     expect(reply.text).toContain('From the two searches')
     expect(reply.text).not.toContain('could not answer')
-    expect(sends.length).toBe(2)
-    expect(sends[1]!.toolsClosed).toMatch(/closed/)
-    expect(sends[1]!.prompt).toMatch(/Time for this turn is up/)
+    // the pre-read writer is a persistent agent too now, so count this participant's turns only
+    const turnSends = sends.filter(x => x.label.startsWith('meeting/'))
+    expect(turnSends.length).toBe(2)
+    expect(turnSends[1]!.toolsClosed).toMatch(/closed/)
+    expect(turnSends[1]!.prompt).toMatch(/Time for this turn is up/)
+    // …and a pre-read that spent its budget on lookups gets the same second chance
+    const briefSends = sends.filter(x => x.label.startsWith('brief/'))
+    expect(briefSends.length).toBe(2)
+    expect(briefSends[1]!.toolsClosed).toMatch(/closed/)
+    expect(briefSends[1]!.prompt).toMatch(/research time is up/)
     const rec = core.store.audit.list({ type: 'meeting/turn' }).find(e => (e.payload as { turn_id: string }).turn_id === reply.id) as { payload: { wrapped_up_after?: string; tool_calls: string[] } } | undefined
     expect(rec?.payload.wrapped_up_after).toMatch(/timeout/)
     expect(rec?.payload.tool_calls).toEqual(['companai_catalogue_search', 'companai_catalogue_search'])

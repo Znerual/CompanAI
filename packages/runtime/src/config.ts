@@ -37,6 +37,8 @@ export interface Config {
     maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number; maxTokensFree: number
     /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
     maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
+    /** A spawned worker's wall clock. Longer than a step: it browses, downloads and reads before it can answer. */
+    workerTimeoutMs: number
   }
   /** Gate types: default jury, who may decide, risk. Keys are the DSL gate types; values override the domain defaults. */
   gates: Record<string, { jury: string[]; deciders: string[]; risk: string }>
@@ -85,7 +87,7 @@ export const Config: z<Config> = z.object({
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(300_000) }).default({} as never),
   autonomy: z.boolean().default(true),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2) }).default({} as never),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000) }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
   gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),
   defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']),

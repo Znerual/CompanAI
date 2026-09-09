@@ -35,6 +35,21 @@ const TRANSCRIPT_CHARS = 12_000
 /** Per-turn recall: what the question at hand brings up, on top of the memory already in the system prompt. */
 const TURN_RECALL_CHARS = 1_200
 
+/**
+ * A pre-read may look things up: the company's own catalogue, index and artefacts, and the file system read-only.
+ * Without them the persona planned to explore the workspace, found it had nothing but `companai_submit`, and
+ * submitted `{"brief_md":"placeholder"}` — six of seven briefs in one live meeting. Deliberately no web: a brief runs
+ * before the meeting may start, and web research is what makes a worker spend its whole budget.
+ */
+const BRIEF_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash']
+/**
+ * A pre-read's research budget. Generous enough for a handful of lookups, short enough that seven of them in parallel
+ * do not hold the meeting for ten minutes — and when it runs out the persona gets one turn with the tools closed to
+ * write the brief from what it found. Without that wrap-up a persona researched for seven minutes and submitted
+ * nothing at all.
+ */
+const BRIEF_TIMEOUT_MS = 240_000
+
 const BRIEF_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['brief_md'],
   properties: {
@@ -117,10 +132,31 @@ export class MeetingEngine {
         const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
         const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md, this.core.config.memory.maxPerScope, memoryScope(m)), this.core.config.memory.promptChars) : ''
         const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, LINKED_CONTEXT_CHARS) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
-        const r = await this.core.runAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], outputSchema: BRIEF_SCHEMA }, `Prepare your pre-read for this meeting.\n\n# Agenda\n${m.agenda_md}\n\nTemplate: ${m.template}. Then call companai_submit.`, { meeting_id: m.id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs, ...this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name) })
+        const briefPrompt = [
+          'Prepare your pre-read for this meeting.', '', '# Agenda', m.agenda_md, '',
+          `Template: ${m.template}.`, '',
+          `You have about ${Math.round(BRIEF_TIMEOUT_MS / 60_000)} minutes — a handful of lookups, not an investigation. Colleagues are preparing in parallel and the meeting waits for all of them.`,
+          'You can look things up first: `companai_search_knowledge` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, and read/glob/grep/bash for files (read-only — do not change anything).',
+          'There is no web access in a pre-read. A fact that needs the web is a question, not a claim.',
+          'Then call companai_submit with the pre-read itself. Never submit a stub or a placeholder: if you could not verify something, write what you do know, say plainly what is unverified, and put the rest in `questions`.',
+        ].join('\n')
+        // A persistent agent, not a one-shot: research can overrun, and then the wrap-up turn below is the only way
+        // the findings become a brief.
+        const agent = await this.core.createPersistentAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools.filter(t => BRIEF_FILE_TOOLS.includes(t)), scopedTools: this.briefTools(), outputSchema: BRIEF_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
+        const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
+        let r = await agent.send(briefPrompt, { timeoutMs: BRIEF_TIMEOUT_MS, ...trace })
+        let s = r.structured as { brief_md?: string; questions?: string[] } | undefined
+        if (!s?.brief_md?.trim()) {
+          const wrap = await agent.send('Your research time is up and your tools are closed. Write the pre-read NOW from what you already found and call companai_submit. Anything you could not verify goes into `questions` — never submit a placeholder.', {
+            timeoutMs: WRAPUP_TIMEOUT_MS, toolsClosed: 'Tools are closed: the pre-read budget is spent. Submit the brief from what you already found.', ...trace,
+          })
+          s = (wrap.structured as { brief_md?: string; questions?: string[] } | undefined) ?? s
+          r = { ...wrap, sessionId: r.sessionId, ...(wrap.text || r.text ? { text: wrap.text || r.text } : {}) }
+        }
+        await agent.dispose().catch(() => undefined)
         this.core.noteJobSession(job.id, part.display_name, r.sessionId)
-        const s = r.structured as { brief_md?: string; questions?: string[] } | undefined
-        const briefMd = s?.brief_md ?? r.text ?? `(no brief: ${r.error ?? 'empty'})`
+        // `||`, not `??`: an aborted turn hands back an empty string, and an empty brief is worse than a stated failure.
+        const briefMd = s?.brief_md?.trim() || r.text?.trim() || `(no brief: ${r.error ?? 'the persona submitted nothing'})`
         const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Briefing — ${part.display_name}`, content: `# Briefing — ${part.display_name} (${actor.actor})\n\n${briefMd}${s?.questions?.length ? `\n\n## Questions\n${s.questions.map(q => `- ${q}`).join('\n')}` : ''}`, created_by: actor.actor, meeting_id: m.id, agent_session_id: r.sessionId, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
         if (wasLive) {
           const fresh = this.meeting(meetingId)
@@ -419,6 +455,23 @@ export class MeetingEngine {
     return { present: m.participants, project, company }
   }
 
+  /** Read an artefact in full — the same tool for a participant, a pre-read writer and a worker. */
+  private readArtefactTool(): ToolDefinition {
+    const core = this.core
+    return defineTool({
+      name: 'companai_read_artefact',
+      description: 'Read an artefact in full by id.',
+      parameters: { artefact_id: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
+    })
+  }
+
+  /** What a pre-read writer may use: look up, never change. */
+  private briefTools(): ToolDefinition[] {
+    return [this.core.catalogue.searchTool(), this.core.catalogue.indexTool(), this.readArtefactTool()]
+  }
+
   private participantTools(m: Meeting, actor: string): ToolDefinition[] {
     const core = this.core
     const self = this
@@ -436,13 +489,7 @@ export class MeetingEngine {
           return `worker started (job ${job.id}); its result will appear in the meeting when done`
         },
       }),
-      defineTool({
-        name: 'companai_read_artefact',
-        description: 'Read an artefact in full by id.',
-        parameters: { artefact_id: { type: 'string', required: true } },
-        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
-      }),
+      this.readArtefactTool(),
     ]
   }
 
@@ -464,7 +511,9 @@ export class MeetingEngine {
             const published: string[] = []
             const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
             const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
-            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, `${task}\n\nPublish the deliverable with companai_publish_artefact, then call companai_submit with a 2-sentence summary.`, { meeting_id: m.id, actor: a.actor }, core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor))
+            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, [task, '',
+              `You have about ${Math.round(core.config.agents.workerTimeoutMs / 60_000)} minutes. Publish what you have as you go with companai_publish_artefact — a worker that runs out of time contributes only what it has already published — then call companai_submit with a 2-sentence summary.`,
+            ].join('\n'), { meeting_id: m.id, actor: a.actor }, { timeoutMs: core.config.agents.workerTimeoutMs, ...core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor) })
             core.noteJobSession(job.id, a.actor, r.sessionId)
             const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
             const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
@@ -532,11 +581,17 @@ export class MeetingEngine {
     // Someone mid-step still speaks (a meeting is a short interruption), but after the colleagues who are free.
     speakers.sort((a, b) => Number(Boolean(this.core.scheduler.busyInStep(a.actor))) - Number(Boolean(this.core.scheduler.busyInStep(b.actor))))
     this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor), busy: speakers.filter(s => this.core.scheduler.busyInStep(s.actor)).map(s => s.actor) }, { kind: 'meeting', id: m.id })
+    // Speakers answer in parallel. Sequential turns cost the sum of their latencies (~55 s each on a local 27B), and
+    // a round of two took two minutes before anyone could reply. The trade: nobody sees a colleague's answer from the
+    // same round any more — that is what the crosstalk turn below and the next round are for.
+    const replies = await mapLimit(speakers, Math.max(1, this.core.config.agents.maxParallel), async part => {
+      const recall = await this.turnRecall(m, part, userTurn.text)
+      return this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, [], recall), userTurn.speaker)
+    })
+    produced.push(...replies)
     let crosstalkUsed = false
-    for (const part of speakers) {
-      const recall = await this.turnRecall(m, part, `${userTurn.text}\n${produced.map(t => t.text).join('\n')}`)
-      const reply = await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, produced, recall), userTurn.speaker)
-      produced.push(reply)
+    for (const [i, part] of speakers.entries()) {
+      const reply = replies[i]!
       const mention = this.mentioned(m, reply.text).find(p => p.actor !== part.actor)
       if (mention && m.settings.allow_crosstalk && !crosstalkUsed && !speakers.includes(mention)) {
         crosstalkUsed = true

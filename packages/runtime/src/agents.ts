@@ -111,6 +111,9 @@ export class AgentRunner {
     const allow = (spec.allowTools ?? []).filter(name => ctx.tools.get(name) !== undefined)
     const dropped = (spec.allowTools ?? []).filter(name => !allow.includes(name))
     if (dropped.length) ctx.logger.debug('companai agent %s: unknown tools dropped from allowlist: %s', spec.label, dropped.join(', '))
+    // The route we ask for, logged before the harness resolves it: a persona staffed on the small tier was observed
+    // running on the primary model, and without this line there is no way to tell who changed it.
+    ctx.logger.info('companai agent %s → %s/%s (session %s)', spec.label, spec.route.provider, spec.route.model, sessionId.slice(0, 8))
 
     const handle: AgentHandle = await ctx.agents.create({
       sessionId,

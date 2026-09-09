@@ -286,6 +286,11 @@ export class Specialists {
   routeFor(actor: { role: RoleSpec; instance?: PersonaInstance }, fallback: ModelRoute): ModelRoute {
     const provider = actor.instance?.provider ?? actor.role.provider
     const model = actor.instance?.model ?? actor.role.model
+    if (!(provider && model) && actor.instance) {
+      // A staffed persona whose snapshot lost its route runs on the primary model instead of its tier's, silently.
+      // Seen once in a live meeting: every brief of a small-tier persona went out on the primary model.
+      this.store.audit.append({ type: 'persona/route-missing', actor: actor.instance.id, payload: { instance_id: actor.instance.id, tier: actor.instance.tier ?? null, tier_source: actor.instance.tier_source ?? null, fell_back_to: fallback }, ref_kind: 'persona', ref_id: actor.instance.id })
+    }
     return provider && model ? { provider, model } : fallback
   }
 
