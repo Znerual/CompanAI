@@ -1,7 +1,7 @@
 {
   "name": "@companai/runtime",
   "version": "0.2.0",
-  "description": "CompanAI harness plugin: process engine, decision chain, specialists, budget, knowledge, meetings, tools, API \u2014 mounts into DeepSeek Harness (Cordis)",
+  "description": "CompanAI harness plugin: process engine, decision chain, specialists, budget, knowledge, meetings, tools, API — mounts into DeepSeek Harness (Cordis)",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -25,22 +25,23 @@
   "dependencies": {
     "@companai/domain": "link:../domain",
     "@companai/store": "link:../store",
-    "zod": "^4.4.3",
-    "yaml": "^2.8.0"
+    "@huggingface/transformers": "^4.2.0",
+    "yaml": "^2.8.0",
+    "zod": "^4.4.3"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/schemastery": "*",
     "@deepseek-ai/dsh-agent": "*",
+    "@deepseek-ai/dsh-attachment": "*",
+    "@deepseek-ai/dsh-client-connection": "*",
+    "@deepseek-ai/dsh-home-paths": "*",
+    "@deepseek-ai/dsh-host-webserver": "*",
+    "@deepseek-ai/dsh-llm": "*",
     "@deepseek-ai/dsh-session": "*",
     "@deepseek-ai/dsh-session-query": "*",
-    "@deepseek-ai/dsh-tools": "*",
-    "@deepseek-ai/dsh-attachment": "*",
     "@deepseek-ai/dsh-system-prompt": "*",
-    "@deepseek-ai/dsh-llm": "*",
-    "@deepseek-ai/dsh-client-connection": "*",
-    "@deepseek-ai/dsh-host-webserver": "*",
-    "@deepseek-ai/dsh-home-paths": "*",
-    "@deepseek-ai/dsh-web": "*"
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/dsh-web": "*",
+    "@deepseek-ai/schemastery": "*"
   }
 }

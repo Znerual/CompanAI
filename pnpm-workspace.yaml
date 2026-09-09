@@ -8,3 +8,8 @@ strictPeerDependencies: false
 linkWorkspacePackages: true
 allowBuilds:
   esbuild: true
+  # In-process embeddings (@huggingface/transformers): onnxruntime-node ships the native runtime, protobufjs builds
+  # its model loader. `sharp` is transformers' optional image path, which CompanAI never uses for embeddings.
+  onnxruntime-node: true
+  protobufjs: true
+  sharp: false

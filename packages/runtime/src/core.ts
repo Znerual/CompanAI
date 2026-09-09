@@ -78,6 +78,9 @@ export class Companai extends Service {
   readonly models: ResolvedModels
   private unhealthy = new Map<string, number>()
 
+  /** The host logger, for the modules that hang off this service (re-embedding, recovery). */
+  get logger(): Context['logger'] { return this.ctx.logger }
+
   constructor(ctx: Context, readonly config: Config) {
     super(ctx, 'companai')
     this.models = resolveModels(config.models)

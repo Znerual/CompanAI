@@ -94,8 +94,9 @@ describe('query embeddings are cached', () => {
     const originalFetch = globalThis.fetch
     globalThis.fetch = (async () => { calls++; return { ok: true, async json() { return { data: [{ embedding: [1, 0, 0, 0] }] } } } }) as never
     try {
-      const { OpenAiCompatibleEmbeddings } = await import('../src/embeddings.ts')
-      const e = new OpenAiCompatibleEmbeddings(ctx, { provider: 'openai-compatible', baseURL: 'http://x/v1', model: 'm' } as never)
+      // The cache is a wrapper around any provider, which is how createEmbeddings composes them.
+      const { CachedEmbeddings, OpenAiCompatibleEmbeddings } = await import('../src/embeddings.ts')
+      const e = new CachedEmbeddings(new OpenAiCompatibleEmbeddings(ctx, { provider: 'openai-compatible', baseURL: 'http://x/v1', model: 'm' } as never))
       const a = await e.embed('which calls fit our fingerprint work?')
       const b = await e.embed('which calls fit our fingerprint work?')
       expect(calls, 'the same question is embedded once').toBe(1)

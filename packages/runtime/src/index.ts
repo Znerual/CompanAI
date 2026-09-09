@@ -16,10 +16,12 @@ import { MeetingEngine } from './meetings.ts'
 import { registerCompanaiTools } from './tools.ts'
 import { CompanaiApi } from './api.ts'
 import { recoverAfterRestart } from './recovery.ts'
+import { reembedIfModelChanged } from './reembed.ts'
 
 export { Config } from './config.ts'
 export type { Config as CompanaiConfig, ModelRoute } from './config.ts'
 export { Companai, BudgetExceededError } from './core.ts'
+export { reembedAll, reembedIfModelChanged } from './reembed.ts'
 export { ProcessEngine, ProcessError } from './engine.ts'
 export { DecisionChain } from './decisions.ts'
 export { MeetingEngine } from './meetings.ts'
@@ -92,6 +94,10 @@ export function apply(ctx: Context, config: Config): void {
   const envResume = process.env.COMPANAI_RESUME_ON_RESTART
   const recover = envResume !== undefined ? envResume !== '0' && envResume !== 'false' : config.resumeOnRestart
   if (!recover) ctx.logger.info('companai: restart recovery off (COMPANAI_RESUME_ON_RESTART / resumeOnRestart) — interrupted runs, meetings and jury gates wait for a human')
+  // An embedding-model change makes the stored corpus invisible to search (vectors are compared by dimension), so the
+  // conversion runs itself rather than waiting to be remembered.
+  const reindex = reembedIfModelChanged(core)
+  ctx.logger.info('companai embeddings: %s — %s', core.embeddings.describe(), reindex.started ? `re-embedding in job ${reindex.job}` : reindex.reason)
   const rec = recoverAfterRestart(services, { recover })
   if (rec.jobs_interrupted || rec.runs_reexecuted.length || rec.meetings_kept_live.length || rec.runs_continued || rec.requests_rescheduled) ctx.logger.info('companai: restart recovery — %d job(s) interrupted, %d run(s) re-executed, %d run(s) continue, %d meeting(s) kept live, %d worker(s) respawned, %d request(s) re-scheduled%s', rec.jobs_interrupted, rec.runs_reexecuted.length, rec.runs_continued, rec.meetings_kept_live.length, rec.workers_respawned.length, rec.requests_rescheduled, rec.runs_given_up.length ? `; given up on ${rec.runs_given_up.join(', ')}` : '')
 

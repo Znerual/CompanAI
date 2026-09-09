@@ -23,7 +23,8 @@ export interface Config {
     /** Ordered small → large. Personas are staffed on a tier; promotion/demotion moves along this list. */
     tiers: ModelTier[]
   }
-  embeddings: { provider: 'openai-compatible' | 'lexical'; baseURL?: string; apiKeyEnv?: string; model?: string }
+  /** `local` runs the model in this process (no GPU contention); `openai-compatible` calls a server; `lexical` is the no-model fallback. */
+  embeddings: { provider: 'local' | 'openai-compatible' | 'lexical'; baseURL?: string; apiKeyEnv?: string; model?: string; cacheDir?: string }
   budget: { defaultRunCapUsd: number; globalCapUsd?: number }
   meeting: { maxSpeakersPerTurn: number; replySentences: number; allowCrosstalk: boolean }
   memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
@@ -76,10 +77,12 @@ export const Config: z<Config> = z.object({
     tiers: z.array(z.object({ name: z.string().required(), provider: z.string().required(), model: z.string().required(), description: z.string() })).default([]),
   }).default({} as never),
   embeddings: z.object({
-    provider: z.union(['openai-compatible', 'lexical']).default('lexical'),
+    provider: z.union(['local', 'openai-compatible', 'lexical']).default('lexical'),
     baseURL: z.string(),
     apiKeyEnv: z.string(),
     model: z.string(),
+    /** Where the in-process model is cached on disk (default: the transformers cache). */
+    cacheDir: z.string(),
   }).default({ provider: 'lexical' } as never),
   budget: z.object({ defaultRunCapUsd: z.number().default(10), globalCapUsd: z.number() }).default({ defaultRunCapUsd: 10 } as never),
   meeting: z.object({ maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true) }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),

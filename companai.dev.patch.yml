@@ -123,7 +123,11 @@
           # Ordered small → large. Personas are staffed on a tier by the budget controller; workers may demote themselves,
           # promotions are decided by the next hierarchy level.
           tiers:
-            - { name: small, provider: lmstudio, model: gemma-4-26b-a4b-it, description: fast local model for coordination, review and routine drafting }
+            # One local chat model for both tiers. LM Studio serves one at a time: alternating models cost ~7 s per
+            # switch and, under a meeting's parallel turns, evicted a model mid-request ("Model is unloaded"), which
+            # sent every small-tier persona down the fallback route. Point COMPANAI_SMALL_MODEL at a second model
+            # once the server can hold two.
+            - { name: small, provider: lmstudio, model: !!js process.env.COMPANAI_SMALL_MODEL || 'qwen3.8-27b@q4_k_s', description: local model for coordination, review and routine drafting }
             - { name: medium, provider: lmstudio, model: qwen3.8-27b@q4_k_s, description: local workhorse for analysis, code and long documents }
             - name: large
               provider: !!js process.env.COMPANAI_LARGE_PROVIDER || 'mistral'
@@ -131,10 +135,16 @@
               description: hosted frontier-class model for hard reasoning (Mistral Medium on Mistral, EU); costs real money
         embeddings:
           # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
-          provider: !!js process.env.COMPANAI_EMBEDDINGS_PROVIDER || 'openai-compatible'
+          # In this process (@huggingface/transformers on onnxruntime): ~7 s to load once, then ~0.01 s per text on
+          # CPU. The LM Studio route measured the same warm but 1 s after each eviction, and every eviction cost
+          # ~7 s to reload the chat model on the one GPU that serves them. `openai-compatible` (with baseURL) and
+          # `lexical` stay available via COMPANAI_EMBEDDINGS_PROVIDER; a model change re-embeds the corpus itself.
+          provider: !!js process.env.COMPANAI_EMBEDDINGS_PROVIDER || 'local'
           baseURL: !!js process.env.COMPANAI_EMBEDDINGS_BASE_URL || process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
           apiKeyEnv: !!js process.env.COMPANAI_EMBEDDINGS_API_KEY_ENV || 'LM_STUDIO_API_KEY'
-          model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'text-embedding-nomic-embed-text-v1.5'
+          # Multilingual (the library holds German and English): 384 dims, ~120 MB, no query/passage prefixes.
+          model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
+          cacheDir: !!js dshHomePath('models')
         budget:
           defaultRunCapUsd: 10
         slaTickSeconds: 60
