@@ -129,7 +129,8 @@ export function parseSession(events: readonly SessionEvent[], maxChars: number):
       case 'tool/result': {
         const m = d.message as { content?: { isError?: boolean }[] } | undefined
         const blocks = m?.content ?? []
-        push(e.seq, at, 'tool_result', blockText(blocks), maxChars, { is_error: Boolean(d.error) || blocks.some(b => b?.isError) })
+        const failed = Boolean(d.error) || blocks.some(b => b?.isError)
+        push(e.seq, at, 'tool_result', blockText(blocks), maxChars, failed ? { is_error: true } : {})
         break
       }
       case 'approval/asked':

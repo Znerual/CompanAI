@@ -187,14 +187,18 @@ export class CompanaiStore {
         .run(base.seq, base.ts, base.type, base.actor, base.ref_kind ?? null, base.ref_id ?? null, base.session_id ?? null, canonicalJson(base.payload), base.prev_hash, hash)
       return { ...base, hash }
     }),
-    list: (opts: { since_seq?: number; type?: string; ref_id?: string; limit?: number } = {}): AuditEvent[] => {
+    /** `desc: true` takes the NEWEST `limit` events (still returned oldest-first) — a console showing the last 400 of
+     * 40 000 events would otherwise read the first 400 and never see today. */
+    list: (opts: { since_seq?: number; type?: string; ref_id?: string; limit?: number; desc?: boolean } = {}): AuditEvent[] => {
       const clauses: string[] = []
       const params: (string | number)[] = []
       if (opts.since_seq !== undefined) { clauses.push('seq > ?'); params.push(opts.since_seq) }
       if (opts.type) { clauses.push('type LIKE ?'); params.push(opts.type.replace(/\*/g, '%')) }
       if (opts.ref_id) { clauses.push('ref_id = ?'); params.push(opts.ref_id) }
-      const sql = `SELECT * FROM audit${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY seq ASC LIMIT ${Math.max(0, Math.floor(Number.isFinite(opts.limit ?? 1000) ? (opts.limit ?? 1000) : 1000))}`
-      return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToAudit)
+      const limit = Math.max(0, Math.floor(Number.isFinite(opts.limit ?? 1000) ? (opts.limit ?? 1000) : 1000))
+      const sql = `SELECT * FROM audit${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY seq ${opts.desc ? 'DESC' : 'ASC'} LIMIT ${limit}`
+      const rows = (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToAudit)
+      return opts.desc ? rows.reverse() : rows
     },
     verify: () => verifyAuditChain((this.db.prepare('SELECT * FROM audit ORDER BY seq ASC').all() as Record<string, unknown>[]).map(rowToAudit)),
     head: () => this.auditHeadNow(),

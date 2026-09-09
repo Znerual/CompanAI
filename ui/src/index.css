@@ -401,3 +401,8 @@ table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1p
 .decision-row { padding: 5px 0; border-bottom: 1px solid var(--rule-2); }
 .decision-row.latest > .row { font-size: 14px; }
 .decision-row:not(.latest) > .row { color: var(--ink-2); }
+
+/* Audit pane: LLM traffic rows reuse the transcript look; usage lines are bookkeeping, not content. */
+.transcript .turn-line.system pre { color: var(--ink-3); max-height: 320px; overflow: auto; }
+.transcript .turn-line.usage .turn-role, .transcript .turn-line.usage pre { color: var(--ink-3); font-size: 11px; }
+.transcript .turn-line.tool-result pre { max-height: 260px; overflow: auto; }

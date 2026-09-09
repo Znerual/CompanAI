@@ -490,20 +490,85 @@ function MentionInput({ onSubmit, disabled, candidates, placeholder }: { onSubmi
 }
 
 // ---- audit ---------------------------------------------------------------------------
+/**
+ * One log of everything the company did: the audit chain (what happened) and the LLM traffic (what was actually sent
+ * to a model and what came back, read from the harness's own session log). Per-kind toggles decide what is shown; an
+ * LLM row opens into its messages, filtered by the same toggles.
+ */
+const LLM_KINDS = ['request', 'prompt', 'reasoning', 'answer', 'tool_call', 'tool_result', 'usage', 'approval', 'error'] as const
+type LlmKind = (typeof LLM_KINDS)[number]
+const KIND_LABEL: Record<LlmKind, string> = { request: 'request', prompt: 'prompt', reasoning: 'reasoning', answer: 'answer', tool_call: 'tool call', tool_result: 'tool result', usage: 'usage', approval: 'approval', error: 'error' }
+/** Reuse the transcript's role styling: the kinds are ours, the look is the gate inspector's. */
+const KIND_CLASS: Record<LlmKind, string> = { request: 'system', prompt: 'user', reasoning: 'reasoning', answer: 'assistant', tool_call: 'tool-call', tool_result: 'tool-result', usage: 'usage', approval: 'approval', error: 'error' }
+
+/** A toggle that survives a reload, per browser (never read back by the server). */
+function usePersisted<T>(key: string, initial: T): [T, (next: T) => void] {
+  const [value, setValue] = useState<T>(() => {
+    try { const raw = localStorage.getItem(key); return raw === null ? initial : JSON.parse(raw) as T } catch { return initial }
+  })
+  return [value, (next: T) => { setValue(next); try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* private window */ } }]
+}
+
 function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
-  const audit = useAsync(() => call<Any[]>('audit.list', { limit: 400 }), [tick])
+  const audit = useAsync(() => call<Any[]>('audit.list', { limit: 400, desc: true }), [tick])
+  const llm = useAsync(() => call<Any[]>('llm.sessions', { limit: 200 }), [tick])
   const budget = useAsync(() => call<Any>('budget.summary'), [tick])
   const [verify, setVerify] = useState<{ audit?: Any; decisions?: Any }>({})
   const [filter, setFilter] = useState('')
+  const [showAudit, setShowAudit] = usePersisted('audit.show.events', true)
+  const [showLlm, setShowLlm] = usePersisted('audit.show.llm', true)
+  const [kinds, setKinds] = usePersisted<LlmKind[]>('audit.kinds', [...LLM_KINDS])
+  const [open, setOpen] = useState('')
   const [liveN, setLiveN] = useState(0)
   useEffect(() => onEvent(e => { if (e.ephemeral) setLiveN(n => n + 1) }), [onEvent])
-  const rows = (audit.data ?? []).filter(e => !filter || e.type.includes(filter) || String(e.ref_id ?? '').includes(filter) || e.actor.includes(filter))
+  const q = filter.toLowerCase()
+  const events = showAudit ? (audit.data ?? []).filter(e => !q || [e.type, e.actor, e.ref_id, e.session_id].some(v => String(v ?? '').toLowerCase().includes(q))) : []
+  const sessions = showLlm ? (llm.data ?? []).filter(x => !q || [x.label, x.actor, x.model, x.provider, x.session_id, x.run_id, x.kind].some((v: unknown) => String(v ?? '').toLowerCase().includes(q))) : []
+  const rows = [
+    ...events.map(e => ({ at: e.ts as number, key: `a${e.seq}`, event: e as Any, session: undefined })),
+    ...sessions.map(x => ({ at: x.last_at as number, key: `s${x.session_id}`, event: undefined, session: x as Any })),
+  ].sort((a, b) => b.at - a.at)
+  const toggleKind = (k: LlmKind) => setKinds(kinds.includes(k) ? kinds.filter(x => x !== k) : [...LLM_KINDS].filter(x => x === k || kinds.includes(x)))
   return <div>
     <div className="row between"><h2>Audit</h2><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
     {verify.audit ? <p className={`small ${verify.audit.ok && verify.decisions?.ok ? 'muted' : 'error'}`}>Audit chain: {verify.audit.ok ? `${verify.audit.count} events intact` : verify.audit.error} · head {short(verify.audit.head, 16)}. Decision chain: {verify.decisions?.ok ? `${verify.decisions.count} records intact` : verify.decisions?.error}.</p> : null}
     {budget.data ? <p className="small muted">Spent {fmtUsd(budget.data.total_usd)} in total · default run cap {fmtUsd(budget.data.default_run_cap_usd)} · providers {Object.entries(budget.data.providers as Record<string, Any>).map(([k, v]) => `${k} ${v.healthy ? 'healthy' : 'unhealthy'}`).join(', ')} · {liveN} live events this session</p> : null}
-    <div className="filter"><input placeholder="Filter by event type, id or actor (e.g. user/action, decision, run_…)" value={filter} onChange={e => setFilter(e.target.value)} /></div>
-    <div className="log">{rows.slice().reverse().map(e => <div key={e.seq}><span className="muted">#{e.seq} {fmtDate(e.ts)}</span> <b>{e.type}</b> <span className="muted">{e.actor}</span> {e.ref_id ? <a href={e.ref_kind === 'run' ? `#/run/${e.ref_id}` : e.ref_kind === 'proposal' ? `#/proposal/${e.ref_id}` : e.ref_kind === 'meeting' ? `#/meeting/${e.ref_id}` : undefined}>{e.ref_id}</a> : null}<div className="faint" style={{ paddingLeft: 12 }}>{summarize(e.payload)}</div></div>)}</div>
+    <div className="chips" style={{ margin: '8px 0 4px' }}>
+      <button className={showAudit ? 'on' : ''} onClick={() => setShowAudit(!showAudit)}>audit events {events.length ? `(${events.length})` : ''}</button>
+      <button className={showLlm ? 'on' : ''} onClick={() => setShowLlm(!showLlm)}>LLM calls {sessions.length ? `(${sessions.length})` : ''}</button>
+      <span className="faint" style={{ alignSelf: 'center', padding: '0 4px' }}>messages in a call:</span>
+      {LLM_KINDS.map(k => <button key={k} className={kinds.includes(k) ? 'on' : ''} onClick={() => toggleKind(k)}>{KIND_LABEL[k]}</button>)}
+      <button onClick={() => setKinds(kinds.length === LLM_KINDS.length ? [] : [...LLM_KINDS])}>{kinds.length === LLM_KINDS.length ? 'none' : 'all'}</button>
+    </div>
+    <p className="small muted">The LLM rows are the harness's own session log — the system prompt, the tool schemas, every message sent and received. Open one to read it.</p>
+    <div className="filter"><input placeholder="Filter by event type, actor, model, run or session id" value={filter} onChange={e => setFilter(e.target.value)} /></div>
+    {llm.error ? <p className="small error">LLM traffic unavailable: {llm.error}</p> : null}
+    <div className="log">{rows.map(r => r.event
+      ? <div key={r.key}><span className="muted">#{r.event.seq} {fmtDate(r.event.ts)}</span> <b>{r.event.type}</b> <span className="muted">{r.event.actor}</span> {r.event.ref_id ? <a href={r.event.ref_kind === 'run' ? `#/run/${r.event.ref_id}` : r.event.ref_kind === 'proposal' ? `#/proposal/${r.event.ref_id}` : r.event.ref_kind === 'meeting' ? `#/meeting/${r.event.ref_id}` : undefined}>{r.event.ref_id}</a> : null}<div className="faint" style={{ paddingLeft: 12 }}>{summarize(r.event.payload)}</div></div>
+      : <div key={r.key}>
+        <span className="muted">{fmtDate(r.session.last_at)}</span> <b>{open === r.session.session_id ? '▾' : '▸'} llm/{r.session.kind}</b> <a onClick={() => setOpen(open === r.session.session_id ? '' : r.session.session_id)}>{r.session.label}</a> <span className="muted">{r.session.actor ?? ''}</span>{r.session.failed ? <span className="state failed" style={{ marginLeft: 6 }}>turn failed</span> : null}
+        <div className="faint" style={{ paddingLeft: 12 }}>{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} request{r.session.requests === 1 ? '' : 's'} · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)} · session {short(r.session.session_id, 8)}{r.session.run_id ? <> · <a href={`#/run/${r.session.run_id}`}>{r.session.run_id}</a></> : null}</div>
+        {open === r.session.session_id ? <LlmCall sessionId={r.session.session_id} kinds={kinds} /> : null}
+      </div>)}
+    </div>
+    {rows.length === 0 ? <div className="empty">Nothing matches — every row kind is switched off, or the filter excludes them all.</div> : null}
+  </div>
+}
+
+/** One agent session's traffic, read through the harness (`llm.session`), showing only the switched-on kinds. */
+function LlmCall({ sessionId, kinds }: { sessionId: string; kinds: LlmKind[] }) {
+  const q = useAsync(() => call<Any>('llm.session', { session_id: sessionId, kinds, max_chars: 4000 }), [sessionId, kinds.join(',')])
+  if (q.error) return <div className="error small" style={{ paddingLeft: 12 }}>{q.error}</div>
+  if (!q.data) return <div className="muted small" style={{ paddingLeft: 12 }}>Reading the session log…</div>
+  const d = q.data
+  const counts = d.counts as Record<LlmKind, number>
+  return <div className="transcript">
+    <div className="row small muted" style={{ gap: 12 }}><span>{d.model}</span><span>{d.tools.length} tool schemas</span><span>{d.messages.length} of {d.total} messages</span><span className="faint">{LLM_KINDS.filter(k => counts[k]).map(k => `${KIND_LABEL[k]} ${counts[k]}`).join(' · ')}</span></div>
+    {d.messages.length === 0 ? <div className="empty">This call has none of the switched-on kinds.</div> : null}
+    {(d.messages as Any[]).map((m, i) => <div key={`${m.seq}-${m.kind}-${i}`} className={`turn-line ${KIND_CLASS[m.kind as LlmKind]}${m.is_error ? ' err' : ''}`}>
+      <span className="turn-role">{m.name ? `${KIND_LABEL[m.kind as LlmKind]} ${m.name}` : KIND_LABEL[m.kind as LlmKind]}</span>
+      <pre>{m.text}{m.cut ? `\n… [${m.cut} more chars]` : ''}</pre>
+    </div>)}
   </div>
 }
 function summarize(p: Any): string {
