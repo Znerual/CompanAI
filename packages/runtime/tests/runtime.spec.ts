@@ -7,6 +7,7 @@ import { callTool, makeServices, type Script } from './harness.ts'
 import YAML from 'yaml'
 import { costUsd, parsePricingYaml } from '@companai/domain'
 import { normalizeQuestions } from '../src/engine.ts'
+import type { ModelRoute } from '../src/config.ts'
 import { inbox, timeline, parentRunId } from '../src/api.ts'
 import { bashWriteTargets } from '../src/workspace.ts'
 
@@ -422,18 +423,20 @@ describe('meetings (scripted agents)', () => {
       expect(md).toMatch(new RegExp(`^name: ${name}$`, 'm'))
       expect(md, `${name} must be loadable by the persona through the skill tool`).not.toMatch(/disable-model-invocation/)
     }
-    // large tier: GLM 5.2 served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model.
+    // large tier: Mistral Medium served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model.
     // The overlay is evaluated (its `!!js` scalars run against a given env), not regexed: what matters is where each
     // provider sends requests with Headroom on / off, not how the expression is spelled.
     const repo = join(import.meta.dirname, '../../..')
     const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
     const providersWith = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'llm-pi-ai') as { config: { providers: Record<string, { baseURL: string; apiKeyEnv: string; headers?: Record<string, string>; models: { id: string }[] }> } }).config.providers
-    const upstreams = { lmstudio: 'http://192.0.2.10:11242/v1', openrouter: 'https://openrouter.ai/api/v1', mistral: 'https://api.mistral.ai/v1' }
+    const upstreams = { lmstudio: 'http://192.0.2.10:11242/v1', mistral: 'https://api.mistral.ai/v1' }
     const viaProxy = providersWith({})
+    // LM Studio for everything local, Mistral for the large tier; no third provider carries an LLM route.
+    expect(Object.keys(viaProxy).sort()).toEqual(['lmstudio', 'mistral'])
     for (const [name, upstream] of Object.entries(upstreams)) {
       const p = viaProxy[name]!
       expect(p.baseURL, `${name} goes through the Headroom proxy by default`).toBe('http://127.0.0.1:8787/v1')
-      // the real upstream rides in headers: origin + full upstream path (OpenRouter's is /api/v1/..., not /v1/...)
+      // the real upstream rides in headers: origin + full upstream path
       expect(p.headers?.['x-headroom-base-url']).toBe(new URL(upstream).origin)
       expect(p.headers?.['x-headroom-original-path']).toBe(new URL(upstream).pathname + '/chat/completions')
     }
@@ -444,13 +447,26 @@ describe('meetings (scripted agents)', () => {
     expect(providersWith({ COMPANAI_HEADROOM_ENABLED: '0', COMPANAI_MISTRAL_BASE_URL: 'https://mistral.example/v1' }).mistral!.baseURL).toBe('https://mistral.example/v1')
     expect(providersWith({ LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.headers?.['x-headroom-base-url']).toBe('http://lm.local:1234')
     expect(viaProxy.mistral!.apiKeyEnv).toBe('MISTRAL_API_KEY')
-    expect(viaProxy.mistral!.models.map(m => m.id)).toContain('zai-glm-5-2')
-    const tiers = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: { name: string; provider: string; model: string }[] } } }).config.models.tiers
-    expect(tiers({}).find(t => t.name === 'large')).toMatchObject({ provider: 'mistral', model: 'zai-glm-5-2' })
-    expect(tiers({ COMPANAI_LARGE_PROVIDER: 'openrouter', COMPANAI_LARGE_MODEL: 'deepseek/deepseek-v4-flash' }).find(t => t.name === 'large')).toMatchObject({ provider: 'openrouter', model: 'deepseek/deepseek-v4-flash' })
+    const tiers = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: { name: string; provider: string; model: string }[]; primary: ModelRoute; fallback?: ModelRoute } } }).config.models
+    expect(tiers({}).tiers.find(t => t.name === 'large')).toMatchObject({ provider: 'mistral', model: 'mistral-medium-latest' })
+    expect(tiers({ COMPANAI_LARGE_PROVIDER: 'mistral', COMPANAI_LARGE_MODEL: 'zai-glm-5-2' }).tiers.find(t => t.name === 'large')).toMatchObject({ provider: 'mistral', model: 'zai-glm-5-2' })
     const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))
-    expect(pricing.models['mistral/zai-glm-5-2']).toMatchObject({ input_per_1k: 0.0014, output_per_1k: 0.0044 })
-    expect(costUsd(pricing, 'mistral', 'zai-glm-5-2', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.0058, 6)
+    // Every model that costs money must be priced: costUsd falls back to `pricing.default` silently, so a catalogue
+    // entry without a row books a made-up cost for as long as nobody notices. Free providers are metered at 0 and
+    // never consult the table.
+    const free = new Set(core.config.freeProviders) // schema default ['lmstudio']; the overlay does not override it
+    expect(free, 'the local route is metered at zero').toContain('lmstudio')
+    for (const [name, provider] of Object.entries(viaProxy)) {
+      if (free.has(name)) continue
+      for (const m of provider.models) {
+        expect(pricing.models[`${name}/${m.id}`] ?? pricing.models[m.id], `${name}/${m.id} needs a pricing.yaml row`).toBeDefined()
+      }
+    }
+    expect(pricing.models['mistral/mistral-medium-latest']).toMatchObject({ input_per_1k: 0.0015, output_per_1k: 0.0075 })
+    expect(costUsd(pricing, 'mistral', 'mistral-medium-latest', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.009, 6)
+    // Both tiers of every persona run on the local route, and the fallback names it too — so `runAgent`'s
+    // cross-provider retry is inert by construction (it requires a differing route). Stated, not accidental.
+    expect(tiers({}).fallback).toEqual(tiers({}).primary)
     expect(readFileSync(join(repo, '.env.example'), 'utf8')).toMatch(/^MISTRAL_API_KEY=/m)
     // gate types: config overrides the domain defaults field by field
     expect(core.gateTypes.peer_review).toEqual({ jury: ['scientific'], deciders: ['management', 'chairman'], risk: 'high' })
