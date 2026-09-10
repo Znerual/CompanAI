@@ -193,7 +193,8 @@ describe('personas use their own tools and skills', () => {
     await meetings.start(meeting.id)
     expect(created.map(c => c.label).filter(l => l.startsWith('meeting/'))).toHaveLength(2)
     for (const c of created.filter(c => c.label.startsWith('meeting/'))) {
-      expect(c.allowTools ?? []).toEqual([])
+      // In a turn a participant may look one thing up outside the company; everything else is a worker's job.
+      for (const t of c.allowTools ?? []) expect(['web_search', 'web_fetch'], `a participant must not hold ${t} in a turn`).toContain(t)
       expect(c.scopedTools?.map(t => t.name)).toEqual(expect.arrayContaining(['companai_spawn_worker', 'companai_read_artefact']))
     }
     // meeting workers are told their concrete inheritance too: engineering can delegate code, management cannot

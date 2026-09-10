@@ -56,7 +56,8 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const loose: Any[] = []
   for (const m of d?.meetings ?? []) {
     if (focusProject && m.project_id !== focusProject) continue
-    const lane = lanes.find(l => l.run_id === m.linked_run_id) ?? lanes.find(l => l.project_id && l.project_id === m.project_id)
+    // `lane_run_id` comes with the meeting; a lane filtered out of this view leaves the meeting loose.
+    const lane = lanes.find(l => l.run_id === m.lane_run_id)
     if (lane) meetingsByLane.set(lane.run_id, [...(meetingsByLane.get(lane.run_id) ?? []), m]); else loose.push(m)
   }
   // One group per project (label written once), each of its runs on its own thin line; housekeeping runs sit as ticks on their parent.

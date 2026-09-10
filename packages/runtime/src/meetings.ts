@@ -17,7 +17,9 @@ import type { PersonaAgent } from './agents.ts'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
+import * as floor from './floor.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
+import { publishArtefactTool, readArtefactTool, runWorker } from './worker.ts'
 
 /** After a timed-out reply: one short turn with tools closed so the persona answers from what it found. */
 /**
@@ -50,12 +52,35 @@ const TURN_RECALL_CHARS = 1_200
  */
 const BRIEF_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash', 'web_search', 'web_fetch']
 /**
- * A pre-read's research budget. Generous enough for a handful of lookups, short enough that seven of them in parallel
- * do not hold the meeting for ten minutes — and when it runs out the persona gets one turn with the tools closed to
- * write the brief from what it found. Without that wrap-up a persona researched for seven minutes and submitted
- * nothing at all.
+ * A pre-read's research budget, and the wall the wrap-up turn exists for. At four minutes every persona of a live test
+ * was cut off — all three briefs came out of the wrap-up, so the cut-off was the rule and not the exception. Ten
+ * minutes is the immediate-meeting budget; a meeting scheduled for later gives its participants the time until it
+ * actually starts (minus a margin for the wrap-up and the deck), capped so a meeting three days out does not hold a
+ * persona for three days.
  */
-const BRIEF_TIMEOUT_MS = 240_000
+const BRIEF_BUDGET_MS = 600_000
+const BRIEF_MAX_BUDGET_MS = 3_600_000
+const BRIEF_START_MARGIN_MS = 180_000
+
+/** Meeting-time web access: one lookup in the room, not an investigation — that is still a worker's job. */
+const MEETING_WEB_TOOLS = ['web_search', 'web_fetch']
+
+/**
+ * How far an exchange between two participants may run inside one round, and how often one of them may take the
+ * floor in it. One hop was a ping, never a dialog: the addressed colleague answered and the round ended, so a
+ * correction could not be answered. Two turns each and three hops end it before it becomes a ping-pong.
+ */
+/** Rounds of silence after which a participant is given the floor (and may decline it with PASS). */
+
+/**
+ * How long a participant has to research its pre-read, and by when. A scheduled meeting hands out the time until it
+ * starts: the persona is told the clock time, so the deadline is a fact it can plan against instead of a surprise.
+ */
+export function briefBudget(m: Pick<Meeting, 'scheduled_at'>, now = Date.now()): { ms: number; startsAt?: number } {
+  const until = m.scheduled_at ? m.scheduled_at - now - BRIEF_START_MARGIN_MS : 0
+  if (until <= BRIEF_BUDGET_MS) return { ms: BRIEF_BUDGET_MS, ...(m.scheduled_at && m.scheduled_at > now ? { startsAt: m.scheduled_at } : {}) }
+  return { ms: Math.min(until, BRIEF_MAX_BUDGET_MS), startsAt: m.scheduled_at! }
+}
 
 const BRIEF_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['brief_md'],
@@ -135,6 +160,7 @@ export class MeetingEngine {
     if (!wasLive) this.save({ ...m, status: 'preparing' })
     return this.core.startJob('meeting-prepare', `Prepare ${m.title}`, requestedBy, { meeting_id: meetingId }, async job => {
       const context = this.linkedContext(m)
+      const budget = briefBudget(m)
       const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
         const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
         const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md, this.core.config.memory.maxPerScope, memoryScope(m)), this.core.config.memory.promptChars) : ''
@@ -142,8 +168,11 @@ export class MeetingEngine {
         const briefPrompt = [
           'Prepare your pre-read for this meeting.', '', '# Agenda', m.agenda_md, '',
           `Template: ${m.template}.`, '',
-          `You have about ${Math.round(BRIEF_TIMEOUT_MS / 60_000)} minutes — a handful of lookups, not an investigation. Colleagues are preparing in parallel and the meeting waits for all of them.`,
-          'You can look things up first: `companai_search_knowledge` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, read/glob/grep/bash for files (read-only — do not change anything), and `web_search` / `web_fetch` for anything outside the company.',
+          budget.startsAt
+            ? `The meeting starts at ${new Date(budget.startsAt).toLocaleString()}. You have until then — about ${Math.round(budget.ms / 60_000)} minutes of research — and colleagues are preparing in parallel, so submit before the meeting opens.`
+            : `You have about ${Math.round(budget.ms / 60_000)} minutes — a handful of lookups, not an investigation. Colleagues are preparing in parallel and the meeting waits for all of them.`,
+          'Watch the clock yourself and call companai_submit while you still have time. Being cut off is an exception, not the plan: it costs you the turn in which you would have shaped the brief.',
+          'You can look things up first: `companai_catalogue_search` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, read/glob/grep/bash for files (read-only — do not change anything), and `web_search` / `web_fetch` for anything outside the company.',
           'A web search costs about seven seconds, so spend two or three at most on the facts that decide your position — deadlines, eligibility, whether a call is still open. Cite what you found; a fact you could not verify is a question, not a claim.',
           'Then call companai_submit with the pre-read itself. Never submit a stub or a placeholder: if you could not verify something, write what you do know, say plainly what is unverified, and put the rest in `questions`.',
         ].join('\n')
@@ -151,7 +180,7 @@ export class MeetingEngine {
         // the findings become a brief.
         const agent = await this.core.createPersistentAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools.filter(t => BRIEF_FILE_TOOLS.includes(t)), scopedTools: this.briefTools(), outputSchema: BRIEF_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
         const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
-        let r = await agent.send(briefPrompt, { timeoutMs: BRIEF_TIMEOUT_MS, ...trace })
+        let r = await agent.send(briefPrompt, { timeoutMs: budget.ms, ...trace })
         let s = r.structured as { brief_md?: string; questions?: string[] } | undefined
         if (!s?.brief_md?.trim()) {
           const wrap = await agent.send('Your research time is up and your tools are closed. Write the pre-read NOW from what you already found and call companai_submit. Anything you could not verify goes into `questions` — never submit a placeholder.', {
@@ -361,11 +390,13 @@ export class MeetingEngine {
         `- This is a live conversation: answer immediately and briefly, do not deliberate at length. Reply in at most ${n} sentence${n === 1 ? '' : 's'}: ONE point, concrete, grounded in an artefact or number.`,
         '- Do not summarise what others said. Do not list options. If you need to hand over, mention exactly one colleague as @handle.',
         '- End with at most one short question when a decision needs the human; otherwise end with a statement.',
-        `- Your turn has about ${Math.round(this.core.config.agents.replyTimeoutMs / 60_000)} minutes of wall clock and colleagues are waiting. One quick lookup (a library search, the library index) is fine; a second search that did not find it means the answer is not at hand — do not keep searching.`,
+        `- Your turn has about ${Math.round(this.core.config.agents.replyTimeoutMs / 60_000)} minutes of wall clock and colleagues are waiting. One quick lookup (a library search, the library index, one \`web_search\` or \`web_fetch\` when the answer is outside the company) is fine; a second search that did not find it means the answer is not at hand — do not keep searching.`,
         '- Anything that takes real work (searching several places, reading documents, analysis, chart, memo) is NOT done in the conversation: call companai_spawn_worker with a precise task, then answer with what you know and say you started it. The worker reports back into this meeting.',
       ].join('\n'))
       const agent = await this.core.createPersistentAgent({
-        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: [], scopedTools: this.participantTools(m, actor.actor),
+        // The room gets the web, nothing else from the harness: asked for the link to a call text, a participant with
+        // only local tools could answer with a workspace file and no URL. Files, writing and the shell stay a worker's.
+        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools.filter(t => MEETING_WEB_TOOLS.includes(t)), scopedTools: this.participantTools(m, actor.actor),
       }, { meeting_id: m.id, actor: actor.actor })
       return agent
     }
@@ -462,21 +493,9 @@ export class MeetingEngine {
     return { present: m.participants, project, company }
   }
 
-  /** Read an artefact in full — the same tool for a participant, a pre-read writer and a worker. */
-  private readArtefactTool(): ToolDefinition {
-    const core = this.core
-    return defineTool({
-      name: 'companai_read_artefact',
-      description: 'Read an artefact in full by id.',
-      parameters: { artefact_id: { type: 'string', required: true } },
-      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-      async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
-    })
-  }
-
   /** What a pre-read writer may use: look up, never change. */
   private briefTools(): ToolDefinition[] {
-    return [this.core.catalogue.searchTool(), this.core.catalogue.indexTool(), this.readArtefactTool()]
+    return [this.core.catalogue.searchTool(), this.core.catalogue.indexTool(), readArtefactTool(this.core)]
   }
 
   private participantTools(m: Meeting, actor: string): ToolDefinition[] {
@@ -496,7 +515,7 @@ export class MeetingEngine {
           return `worker started (job ${job.id}); its result will appear in the meeting when done`
         },
       }),
-      this.readArtefactTool(),
+      readArtefactTool(this.core),
     ]
   }
 
@@ -516,39 +535,36 @@ export class MeetingEngine {
             const proc = run ? engine.process(run.process_id, run.process_version) : undefined
             const stage = run ? engine.currentStage(run) : undefined
             const published: string[] = []
-            const tools = run && proc && stage ? engine['stepTools'](run, proc, stage, { id: 'meeting-worker', name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, a.actor, published) : self.standaloneWorkerTools(m, a.actor, published)
+            const tools = run && proc && stage
+              ? engine.actorTools({ kind: 'worker', id: 'meeting-worker', task, run, proc, stage, actor: a.actor, published })
+              : self.standaloneWorkerTools(m, a.actor, published)
             const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
-            const r = await core.runAgent({ label: `worker/${m.id}/${a.actor}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools: a.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, [task, '',
-              `You have about ${Math.round(core.config.agents.workerTimeoutMs / 60_000)} minutes. Publish what you have as you go with companai_publish_artefact — a worker that runs out of time contributes only what it has already published — then call companai_submit with a 2-sentence summary.`,
-            ].join('\n'), { meeting_id: m.id, actor: a.actor }, { timeoutMs: core.config.agents.workerTimeoutMs, ...core.traceHooks(job.id, { kind: 'meeting', id: m.id }, a.actor) })
-            core.noteJobSession(job.id, a.actor, r.sessionId)
-            const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
-            const ids = [...new Set([...published, ...(s?.artefact_ids ?? [])])]
-            // No structured summary (the worker was cut off before it could submit): keep its own words, but end on a
-            // word boundary and say it is partial, rather than stopping mid-word at character 400.
-            const summary = s?.summary ?? partial(r.text ?? '', 400)
+            const r = await runWorker(core, {
+              label: `worker/${m.id}/${a.actor}`, actor: a, persona, task, tools, published, jobId: job.id,
+              attribution: { meeting_id: m.id, actor: a.actor },
+              traceRef: { kind: 'meeting', id: m.id },
+              // A cut-off worker keeps its own words, ended on a word boundary and marked partial, rather than
+              // stopping mid-word at character 400.
+              partialSummary: text => partial(text, 400),
+            })
             const fresh = self.meeting(m.id)
             if (fresh.status === 'live') {
-              const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${summary}${ids.length ? ` Artefacts: ${ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), ids, r.sessionId)
+              const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${r.summary}${r.artefact_ids.length ? ` Artefacts: ${r.artefact_ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), r.artefact_ids, r.session_id)
               for (const [id, ag] of self.live.get(m.id) ?? []) if (id !== a.actor) ag.inject(`[worker result from ${a.actor}] ${turn.text}`)
             }
-            return { summary, artefact_ids: ids, session_id: r.sessionId }
+            return { summary: r.summary, artefact_ids: r.artefact_ids, session_id: r.session_id }
     })
   }
 
+  /** The surface for a worker of a meeting that has no linked run: no process context, so no run tools. */
   private standaloneWorkerTools(m: Meeting, actor: string, published: string[]): ToolDefinition[] {
     const core = this.core
-    return [core.catalogue.searchTool(), core.catalogue.indexTool(), ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}), defineTool({
-      name: 'companai_publish_artefact',
-      description: 'Publish a human-readable artefact for this meeting (markdown, table, mermaid, json). Returns the artefact id.',
-      parameters: { kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text'], required: true }, title: { type: 'string', required: true }, content: { type: 'string', required: true } },
-      output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published ${v.artefact_id}.` }] },
-      async execute(args, exec) {
-        const art = core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: args.kind as never, title: args.title, content: args.content, created_by: actor, meeting_id: m.id, ...(m.project_id ? { project_id: m.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
-        published.push(art.id)
-        return { artefact_id: art.id }
-      },
-    })]
+    return [
+      core.catalogue.searchTool(), core.catalogue.indexTool(),
+      ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}),
+      publishArtefactTool(core, actor, { kind: 'meeting', process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, meeting_id: m.id, ...(m.project_id ? { project_id: m.project_id } : {}) }, published),
+      readArtefactTool(core),
+    ]
   }
 
   private currentRound(meetingId: string): number {
@@ -584,31 +600,52 @@ export class MeetingEngine {
     if (m.status !== 'live') return []
     const agents = await this.ensureAgents(m)
     const produced: MeetingTurn[] = []
-    const speakers = await this.pickSpeakers(m, userTurn)
+    const speakers = await this.pickSpeakers(m, userTurn, round)
     // Someone mid-step still speaks (a meeting is a short interruption), but after the colleagues who are free.
     speakers.sort((a, b) => Number(Boolean(this.core.scheduler.busyInStep(a.actor))) - Number(Boolean(this.core.scheduler.busyInStep(b.actor))))
     this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor), busy: speakers.filter(s => this.core.scheduler.busyInStep(s.actor)).map(s => s.actor) }, { kind: 'meeting', id: m.id })
     // Speakers answer in parallel. Sequential turns cost the sum of their latencies (~55 s each on a local 27B), and
     // a round of two took two minutes before anyone could reply. The trade: nobody sees a colleague's answer from the
     // same round any more — that is what the crosstalk turn below and the next round are for.
+    // `mayPass` is off here, so every one of these is a turn: only the floor offered to a silent colleague may decline.
     const replies = await mapLimit(speakers, Math.max(1, this.core.config.agents.maxParallel), async part => {
       const recall = await this.turnRecall(m, part, userTurn.text)
-      return this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, [], recall), userTurn.speaker)
+      return await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, [], recall), userTurn.speaker) as MeetingTurn
     })
     produced.push(...replies)
-    let crosstalkUsed = false
-    for (const [i, part] of speakers.entries()) {
-      const reply = replies[i]!
-      const mention = this.mentioned(m, reply.text).find(p => p.actor !== part.actor)
-      if (mention && m.settings.allow_crosstalk && !crosstalkUsed && !speakers.includes(mention)) {
-        crosstalkUsed = true
-        const crossRecall = await this.turnRecall(m, mention, reply.text)
-        const cross = await this.speak(m, agents, mention, round, `${part.display_name} said: "${reply.text}"\nRespond to them directly in one short point, then hand back to the human.${crossRecall ? `\n\nWhat you remember about this (not mentioned before in this meeting):\n${crossRecall}` : ''}`, part.actor, 'crosstalk')
-        produced.push(cross)
+    // A dialog, not a single ping: whoever was addressed answers, and if that answer addresses someone else the
+    // exchange continues — bounded by CROSSTALK_MAX_HOPS and two turns per person, so it ends instead of ping-ponging.
+    if (m.settings.allow_crosstalk) {
+      const turnsTaken = new Map<string, number>(speakers.map(p => [p.actor, 1]))
+      const addressed = (from: MeetingParticipant, text: string) => floor.nextInCrosstalk(m.participants, from, text, turnsTaken, handle)
+      let from = speakers.find((p, i) => addressed(p, replies[i]!.text))
+      let said = from ? replies[speakers.indexOf(from)]!.text : ''
+      for (let hop = 0; from && hop < floor.CROSSTALK_MAX_HOPS; hop++) {
+        const to = addressed(from, said)
+        if (!to) break
+        const crossRecall = await this.turnRecall(m, to, said)
+        const cross = await this.speak(m, agents, to, round, `${from.display_name} said: "${said}"\nRespond to them directly in one short point. Mention a colleague as @handle only if you genuinely need them; otherwise hand back to the human.${crossRecall ? `\n\nWhat you remember about this (not mentioned before in this meeting):\n${crossRecall}` : ''}`, from.actor, 'crosstalk')
+        produced.push(cross!)
+        turnsTaken.set(to.actor, (turnsTaken.get(to.actor) ?? 0) + 1)
+        from = to
+        said = cross!.text
       }
     }
-    const asked = produced.some(t => /\?\s*$/.test(t.text.trim()) || /\?/.test(t.text.slice(-120)))
-    if (!asked) {
+    // The exchange is over: the colleague who has been silent longest gets the floor, and may decline it. Without this
+    // a facilitator that keeps picking the same expert leaves pre-reads nobody ever hears — measured over five rounds.
+    const fresh = this.meeting(meetingId)
+    const silence = floor.silence(fresh.participants, this.publicTurns(meetingId), round)
+    const waiting = floor.offersFloor(fresh.participants, silence, new Set(produced.map(t => t.speaker)), produced.length)
+    if (waiting) {
+      const spaceRecall = await this.turnRecall(m, waiting, `${userTurn.text}\n${produced.map(t => t.text).join('\n')}`)
+      const space = await this.speak(m, agents, waiting, round,
+        [`The room has discussed this without you:`, ...produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '',
+          `Add the one point from your side (${waiting.role}) that has not been made yet — a risk, a number, a constraint. If you have nothing to add that is not already said, reply exactly PASS and nothing else.`,
+          ...(spaceRecall ? ['', 'What you remember about this (not mentioned before in this meeting):', spaceRecall] : [])].join('\n'),
+        'facilitator', 'agent', false, true)
+      if (space) produced.push(space)
+    }
+    if (!floor.roomAsked(produced.map(t => t.text))) {
       const q = await this.facilitatorQuestion(m, userTurn, produced)
       if (q) produced.push(this.addTurn(this.meeting(meetingId), 'question', 'facilitator', q, round, [], undefined, userTurn.speaker))
     }
@@ -618,7 +655,7 @@ export class MeetingEngine {
     return produced
   }
 
-  private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent', isPrivate = false): Promise<MeetingTurn> {
+  private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent', isPrivate = false, mayPass = false): Promise<MeetingTurn | undefined> {
     const agent = agents.get(part.actor)!
     const turnId = newId('turn')
     this.core.emitEphemeral('meeting/turn-start', part.actor, { meeting_id: m.id, turn_id: turnId, round, speaker: part.actor, display_name: part.display_name, private: isPrivate }, { kind: 'meeting', id: m.id })
@@ -639,6 +676,12 @@ export class MeetingEngine {
       text = (wrap.text || streamed).trim()
       const { error: _dropped, ...wrapRest } = wrap
       result = { ...wrapRest, toolCalls: [...result.toolCalls, ...wrap.toolCalls], usage: { input_tokens: result.usage.input_tokens + wrap.usage.input_tokens, output_tokens: result.usage.output_tokens + wrap.usage.output_tokens, cache_read_tokens: result.usage.cache_read_tokens + wrap.usage.cache_read_tokens, cache_write_tokens: result.usage.cache_write_tokens + wrap.usage.cache_write_tokens }, ...(wrap.error ? { error: wrap.error } : text ? {} : result.error ? { error: result.error } : {}) }
+    }
+    if (mayPass && floor.declined(text)) {
+      // The floor was offered and declined. A "PASS" in the transcript is noise; the audit keeps that it was offered.
+      this.core.emitEphemeral('meeting/turn-passed', part.actor, { meeting_id: m.id, turn_id: turnId, round }, { kind: 'meeting', id: m.id })
+      this.core.record('meeting/floor-declined', part.actor, { meeting_id: m.id, round, tool_calls: result.toolCalls.map(t => t.name) }, { kind: 'meeting', id: m.id }, result.sessionId)
+      return undefined
     }
     if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
     text = clampSentences(text, m.settings.reply_sentences + 1)
@@ -681,30 +724,32 @@ export class MeetingEngine {
 
   private name(m: Meeting, actor: string): string { return (m.participants.find(p => p.actor === actor) ?? m.former_participants?.find(p => p.actor === actor))?.display_name ?? actor }
 
-  private mentioned(m: Meeting, text: string): MeetingParticipant[] {
-    const low = text.toLowerCase()
-    return m.participants.filter(p => low.includes(`@${handle(p).toLowerCase()}`) || low.includes(`@${p.display_name.toLowerCase()}`) || low.includes(`@${p.role.toLowerCase()}`))
-  }
-
-  private async pickSpeakers(m: Meeting, userTurn: MeetingTurn): Promise<MeetingParticipant[]> {
+  private async pickSpeakers(m: Meeting, userTurn: MeetingTurn, round: number): Promise<MeetingParticipant[]> {
     const max = m.settings.max_speakers_per_turn
-    const explicit = this.mentioned(m, userTurn.text)
+    const explicit = floor.mentioned(m.participants, userTurn.text, handle)
     if (explicit.length) return explicit.slice(0, max)
     if (m.participants.length === 1) return m.participants
+    const silence = floor.silence(m.participants, this.publicTurns(m.id), round)
     const recent = this.publicTurns(m.id).slice(-8).map(t => `${this.name(m, t.speaker)}: ${t.text.slice(0, 200)}`).join('\n')
+    let picked: MeetingParticipant[] = []
     try {
       const { value } = await this.core.llm.json(this.core.route('utility'),
-        `You facilitate a short business meeting. Pick the ${max === 1 ? 'one participant' : `1 to ${max} participants`} best placed to answer the human's latest message, given roles and what was said. Return {"speakers": [actor ids], "rationale": "..."}.`,
-        `Participants:\n${m.participants.map(p => `- ${p.actor} — ${p.display_name} (${p.role})`).join('\n')}\n\nAgenda: ${m.agenda_md.slice(0, 800)}\n\nRecent turns:\n${recent}\n\nLatest human message: "${userTurn.text}"`,
+        [`You facilitate a short business meeting. Pick the ${max === 1 ? 'one participant' : `1 to ${max} participants`} who should speak on the human's latest message.`,
+          'Prefer the ones whose role owns the question. A colleague who answered the last round may continue when the exchange is unfinished — a direct answer, a correction, a question put to them.',
+          'When that exchange has reached its answer, hand the floor on: pick someone who has been silent and whose role has a stake in the agenda, so the room is not one voice.',
+          'Return {"speakers": [actor ids], "rationale": "..."}.'].join(' '),
+        `Participants (silence = rounds since they last spoke):\n${m.participants.map(p => `- ${p.actor} — ${p.display_name} (${p.role}), silent ${silence.get(p.actor) ?? 0} round(s)`).join('\n')}\n\nAgenda: ${m.agenda_md.slice(0, 800)}\n\nRecent turns:\n${recent}\n\nLatest human message: "${userTurn.text}"`,
         v => FacilitatorPick.parse(v))
-      const picked = value.speakers.map(id => m.participants.find(p => p.actor === id || handle(p) === id || p.display_name === id)).filter((p): p is MeetingParticipant => Boolean(p))
-      if (picked.length) return [...new Set(picked)].slice(0, max)
+      picked = [...new Set(value.speakers.map(id => m.participants.find(p => p.actor === id || handle(p) === id || p.display_name === id)).filter((p): p is MeetingParticipant => Boolean(p)))].slice(0, max)
     } catch (error) {
       this.ctx.logger.debug('companai facilitator pick failed, round robin: %s', String(error))
     }
-    const idx = this.roundRobin.get(m.id) ?? 0
-    this.roundRobin.set(m.id, idx + 1)
-    return [m.participants[idx % m.participants.length]!]
+    if (!picked.length) {
+      const idx = this.roundRobin.get(m.id) ?? 0
+      this.roundRobin.set(m.id, idx + 1)
+      picked = [m.participants[idx % m.participants.length]!]
+    }
+    return floor.balance(m.participants, picked, silence, max)
   }
 
   private async facilitatorQuestion(m: Meeting, userTurn: MeetingTurn, produced: MeetingTurn[]): Promise<string | undefined> {

@@ -172,13 +172,15 @@ export class Specialists {
     if (kind !== 'leit' && (input.charter || input.monthly_cap_usd !== undefined || input.default_booking)) throw new Error('charter, monthly cap and default booking belong to a Leitprojekt (kind: leit)')
     const project = this.store.transaction(() => {
       if (input.default_booking) for (const other of this.store.projects.list()) if (other.default_booking) this.store.projects.put({ ...other, default_booking: false })
-      return this.store.projects.put({
+      const created = this.store.projects.put({
         id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), kind,
         ...(kind === 'leit' ? { charter: { mission: input.charter?.mission ?? '', standing_questions: input.charter?.standing_questions ?? [], roots: (input.charter?.roots ?? []).map(r => r.trim()).filter(Boolean) }, default_booking: Boolean(input.default_booking), ...(input.monthly_cap_usd !== undefined ? { monthly_cap_usd: input.monthly_cap_usd } : {}) } : { default_booking: false }),
         process_ids: input.process_ids ?? [], template_review: {}, created_by: input.created_by ?? 'human', created_at: Date.now(),
       })
+      // The audit chain joins the caller's transaction, so the row and the event that describes it land together.
+      this.audit?.('project/created', input.created_by ?? 'human', { project_id: created.id, kind: created.kind, charter: created.charter ?? null, monthly_cap_usd: created.monthly_cap_usd ?? null, default_booking: created.default_booking }, { kind: 'project', id: created.id })
+      return created
     })
-    this.audit?.('project/created', input.created_by ?? 'human', { project_id: project.id, kind: project.kind, charter: project.charter ?? null, monthly_cap_usd: project.monthly_cap_usd ?? null, default_booking: project.default_booking }, { kind: 'project', id: project.id })
     this.onProjectCreated?.(project)
     return project
   }
@@ -190,14 +192,15 @@ export class Specialists {
     const next = this.store.transaction(() => {
       if (patch.default_booking) for (const other of this.store.projects.list()) if (other.default_booking && other.id !== id) this.store.projects.put({ ...other, default_booking: false })
       const { monthly_cap_usd: _cap, ...rest } = p
-      return this.store.projects.put({
+      const updated = this.store.projects.put({
         ...rest, ...(patch.display_name ? { display_name: patch.display_name } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}),
         ...(patch.charter ? { charter: { mission: patch.charter.mission ?? p.charter?.mission ?? '', standing_questions: patch.charter.standing_questions ?? p.charter?.standing_questions ?? [], roots: (patch.charter.roots ?? p.charter?.roots ?? []).map(r => r.trim()).filter(Boolean) } } : {}),
         ...(patch.monthly_cap_usd === null ? {} : patch.monthly_cap_usd !== undefined ? { monthly_cap_usd: patch.monthly_cap_usd } : p.monthly_cap_usd !== undefined ? { monthly_cap_usd: p.monthly_cap_usd } : {}),
         ...(patch.default_booking !== undefined ? { default_booking: patch.default_booking } : {}),
       })
+      this.audit?.('project/updated', actor, { project_id: id, patch }, { kind: 'project', id })
+      return updated
     })
-    this.audit?.('project/updated', actor, { project_id: id, patch }, { kind: 'project', id })
     return next
   }
   ensureProject(id: string): Project {

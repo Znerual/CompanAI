@@ -29,6 +29,10 @@ export interface Config {
   maxTokens?: number
   /** Recency window (`search_recency_filter`, Perplexity models honour it). */
   searchRecency?: 'day' | 'week' | 'month' | 'year'
+  /** Extra attempts after a transient failure (network error, 429, 5xx). Default 2 — three attempts at most. */
+  retries?: number
+  /** First backoff in ms, doubled per attempt and capped at ten times itself. `Retry-After` wins when the server sends one. */
+  retryBackoffMs?: number
 }
 export const Config: z<Config> = z.object({
   id: z.string().default('openrouter-sonar'),
@@ -37,6 +41,8 @@ export const Config: z<Config> = z.object({
   model: z.string().default('perplexity/sonar'),
   maxTokens: z.number().step(1).min(1).default(1024),
   searchRecency: z.union(['day', 'week', 'month', 'year'] as const),
+  retries: z.number().step(1).min(0).max(5).default(2),
+  retryBackoffMs: z.number().step(1).min(0).default(1_500),
 })
 export { Config as schema }
 
@@ -63,12 +69,49 @@ export function mapSonarResponse(r: SonarResponse): WebSearchResult {
   return { ...(content.length ? { content } : {}), sources, truncated: false }
 }
 
+/**
+ * A `WebError` that carries why it happened: the harness's error has a code and nothing else, but the retry
+ * decision needs two more facts — whether repeating the request is pointless, and how long to wait first.
+ */
+class SearchError extends WebError {
+  constructor(message: string, code: string, readonly data: { final?: boolean; retryAfterMs?: number } = {}, options?: ErrorOptions) {
+    super(message, code, options)
+  }
+}
+
 export class SonarSearchProvider implements WebSearchProvider {
   constructor(private readonly o: Required<Omit<Config, 'searchRecency'>> & Pick<Config, 'searchRecency'>) {}
   get id(): string { return this.o.id }
   available(): boolean { return this.o.apiKey.length > 0 && URL.canParse(this.o.baseURL) && Number.isInteger(this.o.maxTokens) && this.o.maxTokens > 0 }
 
+  /**
+   * One search, with a bounded retry. A single `TypeError: fetch failed` — one persona of three, while the other two
+   * searched fine — cost a pre-read every live deadline it was written to verify. Retried are the failures that pass
+   * on their own: a network error, 429, and 5xx. An abort, a 401/403 and a 4xx that is not 429 are final, so a wrong
+   * key or a malformed query is never hammered. Attempts are capped (`retries`, default 2 = three in total) and spaced
+   * by an exponential backoff that honours `Retry-After`, so a rate-limited endpoint is not spammed either.
+   */
   async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+    const attempts = 1 + Math.max(0, this.o.retries)
+    let last: WebError | undefined
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        return await this.attempt(request, signal)
+      } catch (error) {
+        const e = error instanceof WebError ? error : new WebError(String(error), 'WEB_PROVIDER_ERROR', { cause: error })
+        const facts = e instanceof SearchError ? e.data : {}
+        const retryable = e.code === 'WEB_RATE_LIMIT' || (e.code === 'WEB_PROVIDER_ERROR' && !facts.final)
+        if (!retryable || attempt === attempts || signal?.aborted) throw e
+        last = e
+        const backoff = Math.min(this.o.retryBackoffMs * 2 ** (attempt - 1), this.o.retryBackoffMs * 10)
+        const after = facts.retryAfterMs ?? 0
+        await new Promise<void>(resolve => { const t = setTimeout(resolve, Math.max(backoff, after)); t.unref?.() })
+      }
+    }
+    throw last ?? new WebError('web search failed', 'WEB_PROVIDER_ERROR')
+  }
+
+  private async attempt(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
     let res: Response
     try {
       res = await fetch(`${this.o.baseURL.replace(/\/$/, '')}/chat/completions`, {
@@ -84,16 +127,19 @@ export class SonarSearchProvider implements WebSearchProvider {
     if (!res.ok) {
       let message = `web search endpoint error (HTTP ${res.status})`
       try { const j = await res.json() as { error?: string | { message?: string }; message?: string }; const d = typeof j.error === 'string' ? j.error : j.error?.message ?? j.message; if (d) message = d } catch { /* keep the status message */ }
-      throw new WebError(message, res.status === 429 ? 'WEB_RATE_LIMIT' : res.status === 401 || res.status === 403 ? 'WEB_AUTH' : 'WEB_PROVIDER_ERROR')
+      const retryAfter = Number(res.headers.get('retry-after'))
+      const code = res.status === 429 ? 'WEB_RATE_LIMIT' : res.status === 401 || res.status === 403 ? 'WEB_AUTH' : 'WEB_PROVIDER_ERROR'
+      // `final`: a 4xx that is not 429 is the request's own fault and repeating it only spends quota.
+      throw new SearchError(message, code, { ...(res.status < 500 && res.status !== 429 ? { final: true } : {}), ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfterMs: Math.min(retryAfter, 30) * 1000 } : {}) })
     }
     let body: SonarResponse
-    try { body = await res.json() as SonarResponse } catch (error) { throw new WebError('web search returned no JSON', 'WEB_PROVIDER_ERROR', { cause: error }) }
+    try { body = await res.json() as SonarResponse } catch (error) { throw new SearchError('web search returned no JSON', 'WEB_PROVIDER_ERROR', { final: true }, { cause: error }) }
     const out = mapSonarResponse(body)
     return request.maxResults !== undefined && out.sources.length > request.maxResults ? { ...out, sources: out.sources.slice(0, request.maxResults), truncated: true } : out
   }
 }
 
 export function apply(ctx: Context, config: Config): void {
-  const o = { id: config.id ?? 'openrouter-sonar', apiKey: config.apiKey ?? '', baseURL: config.baseURL ?? 'https://openrouter.ai/api/v1', model: config.model ?? 'perplexity/sonar', maxTokens: config.maxTokens ?? 1024, ...(config.searchRecency ? { searchRecency: config.searchRecency } : {}) }
+  const o = { id: config.id ?? 'openrouter-sonar', apiKey: config.apiKey ?? '', baseURL: config.baseURL ?? 'https://openrouter.ai/api/v1', model: config.model ?? 'perplexity/sonar', maxTokens: config.maxTokens ?? 1024, retries: config.retries ?? 2, retryBackoffMs: config.retryBackoffMs ?? 1_500, ...(config.searchRecency ? { searchRecency: config.searchRecency } : {}) }
   ctx.web.registerSearchProvider(new SonarSearchProvider(o))
 }

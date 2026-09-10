@@ -6,9 +6,10 @@ import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
 import YAML from 'yaml'
 import { costUsd, parsePricingYaml } from '@companai/domain'
-import { normalizeQuestions } from '../src/engine.ts'
+import { parentRunId } from '../src/readmodels.ts'
+import { questions as openQuestions } from '../src/runcontext.ts'
 import type { ModelRoute } from '../src/config.ts'
-import { inbox, timeline, parentRunId } from '../src/api.ts'
+import { inbox, timeline } from '../src/api.ts'
 import { bashWriteTargets } from '../src/workspace.ts'
 
 /** Channel lines of the form `- id | name | kind | members | purpose` in a brief. */
@@ -717,7 +718,7 @@ describe('autonomy and human questions', () => {
     expect(core.store.decisions.list({ run_id: run.id }).every(d => d.decided_by !== 'human')).toBe(true)
     // the two questions went through triage: management answered one, the other was escalated to the human
     await until(() => core.store.runs.list({ process_id: 'human-question', project_id: 'auto-p' }).some(r => r.state === 'completed'), 'triage', 15000)
-    const qs = normalizeQuestions(engine.run(run.id).run_context.open_questions)
+    const qs = openQuestions(engine.run(run.id))
     expect(qs).toHaveLength(2)
     expect(qs.filter(q => q.answer && q.answered_by?.startsWith('management:'))).toHaveLength(1)
     expect(qs.filter(q => !q.answer && q.escalated_at)).toHaveLength(1)
@@ -726,7 +727,7 @@ describe('autonomy and human questions', () => {
     expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'answer' && m.text.includes('internal PDFs only'))).toBe(true)
     // the human forwards the escalated one: first to engineering, who declines (it comes back), then to scientific, who answers on the human's behalf
     const open = qs.find(q => !q.answer)!
-    const q = () => normalizeQuestions(engine.run(run.id).run_context.open_questions).find(x => x.id === open.id)!
+    const q = () => openQuestions(engine.run(run.id)).find(x => x.id === open.id)!
     engine.forwardQuestion(run.id, open.id, 'engineering', 'please decline', 'human')
     expect(q().forwarded_to).toBe('engineering:auto-p:default')
     expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'request' && m.from === 'human' && m.text.includes('on my behalf'))).toBe(true)
@@ -741,7 +742,7 @@ describe('autonomy and human questions', () => {
     expect(core.store.audit.list({ type: 'process/question-forward-returned' }).length).toBe(1)
     // the asker got the answer as a message
     expect(core.store.messages.list({ project_id: 'auto-p' }).some(m => m.kind === 'answer' && m.from === 'business:auto-p:default' && m.text.includes('engineer-minutes') && m.to !== 'human')).toBe(true)
-    expect(normalizeQuestions(engine.run(run.id).run_context.open_questions).every(x => x.answer)).toBe(true)
+    expect(openQuestions(engine.run(run.id)).every(x => x.answer)).toBe(true)
     // console grouping: housekeeping runs (question triage, reflections) hang off their parent run instead of getting their own calendar lane or inbox group
     const triage = core.store.runs.list({ process_id: 'human-question', project_id: 'auto-p' })
     expect(triage.length).toBeGreaterThan(0)

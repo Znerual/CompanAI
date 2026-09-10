@@ -20,11 +20,8 @@ import type { Job } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
-
-const WORKER_SCHEMA = {
-  type: 'object', additionalProperties: false, required: ['summary'],
-  properties: { summary: { type: 'string', description: 'What you found, in ≤ 200 words, with the concrete numbers/facts the owner needs.' }, artefact_ids: { type: 'array', items: { type: 'string' } } },
-} as const
+import { publishArtefactTool, readArtefactTool, runWorker } from './worker.ts'
+import * as runctx from './runcontext.ts'
 
 export class Collaboration {
   /** Set by createCompanai once the engine exists (runs of company processes are created through it). */
@@ -176,7 +173,7 @@ export class Collaboration {
           const completed: string[] = []
           if (management) for (const w of members) if (w !== management && !channels.some(c => c.members.includes(w) && c.members.includes(management))) { channels.push({ id: `report-${w.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`, name: `${shortName(w)} → management`, kind: 'report', members: [w, management], purpose: 'progress, blockers, escalation', cross_project: false }); completed.push(`report line for ${shortName(w)}`) }
           if (!channels.some(c => c.members.includes('human'))) { channels.push({ id: 'all-hands', name: 'all hands', kind: 'broadcast', members: [...members, 'human'], purpose: 'announcements to everyone including the human', cross_project: false }); completed.push('all-hands broadcast with the human') }
-          self.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, proposed_topology: { channels, rationale: args.rationale, by: actor } } }))
+          runctx.patch(self.store, run.id, { proposed_topology: { channels, rationale: args.rationale, by: actor } })
           self.core.record('topology/proposed', actor, { run_id: run.id, project_id: projectId, rationale: args.rationale, completed, channels: channels.map(c => ({ id: c.id, name: c.name, kind: c.kind, members: c.members })) }, { kind: 'project', id: projectId })
           return `topology proposal recorded (${channels.length} channels${completed.length ? `; added to satisfy the invariants: ${completed.join(', ')}` : ''}); it is applied when the gate approves`
         },
@@ -260,20 +257,17 @@ export class Collaboration {
     const published: string[] = []
     const { job } = core.startJob('step-worker', input.title.slice(0, 100), input.actor, { run_id: input.run.id, stage_id: input.stage_id, step_id: input.step_id, step_run_id: input.step_run_id, actor: input.actor, brief: input.brief.slice(0, 2000) }, async job => {
       const persona = core.specialists.prompt(a, [{ title: 'Assignment', text: `You are a focused worker spawned by your own persona for ONE narrow sub-task of step "${input.step_id}" in stage "${input.stage_id}". Do only this; do not widen scope. Expected result: ${input.expected}` }])
-      const r = await core.runAgent(
-        { label: `worker/${input.run.id}/${input.step_id}/${job.id}`, persona, route: core.specialists.routeFor(a, core.route()), allowTools, outputSchema: WORKER_SCHEMA as never, scopedTools: this.workerTools(input, published) },
-        [`# Sub-task: ${input.title}`, '', input.brief, '',
-          `You have about ${Math.round(core.config.agents.workerTimeoutMs / 60_000)} minutes. Publish what you have as you go — a worker that runs out of time contributes only what it has already published — then finish by calling companai_submit with a summary (and artefact ids if you published any).`,
-        ].join('\n'),
-        { run_id: input.run.id, stage_id: input.stage_id, stage_run_id: input.stage_run_id, step_run_id: input.step_run_id, actor: input.actor },
-        { timeoutMs: core.config.agents.workerTimeoutMs, ...core.traceHooks(job.id, { kind: 'run', id: input.run.id }, a.actor) })
-      core.noteJobSession(job.id, a.actor, r.sessionId)
-      const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
-      const ids = [...new Set([...published, ...(s?.artefact_ids ?? []).filter(id => core.store.artefacts.has(id))])]
-      const summary = s?.summary ?? r.text.slice(0, 1500)
-      core.record(r.error ? 'worker/failed' : 'worker/done', input.actor, { job_id: job.id, run_id: input.run.id, step_run_id: input.step_run_id, title: input.title, summary, artefact_ids: ids, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd, error: r.error ?? null }, { kind: 'run', id: input.run.id }, r.sessionId)
+      const r = await runWorker(core, {
+        label: `worker/${input.run.id}/${input.step_id}/${job.id}`, actor: a, persona,
+        task: [`# Sub-task: ${input.title}`, '', input.brief].join('\n'),
+        tools: this.workerTools(input, published), published, allowTools, jobId: job.id,
+        attribution: { run_id: input.run.id, stage_id: input.stage_id, stage_run_id: input.stage_run_id, step_run_id: input.step_run_id, actor: input.actor },
+        traceRef: { kind: 'run', id: input.run.id },
+      })
+      core.record(r.error ? 'worker/failed' : 'worker/done', input.actor, { job_id: job.id, run_id: input.run.id, step_run_id: input.step_run_id, title: input.title, summary: r.summary, artefact_ids: r.artefact_ids, cost_usd: core.store.ledger.sum({ agent_session_id: r.session_id }).cost_usd, error: r.error }, { kind: 'run', id: input.run.id }, r.session_id)
+      // A step worker that failed fails its job: its owner awaits it and must see the failure, not an empty summary.
       if (r.error) throw new Error(r.error)
-      return { summary, artefact_ids: ids, session_id: r.sessionId }
+      return { summary: r.summary, artefact_ids: r.artefact_ids, session_id: r.session_id }
     })
     this.core.record('worker/spawned', input.actor, { job_id: job.id, run_id: input.run.id, stage_id: input.stage_id, step_id: input.step_id, step_run_id: input.step_run_id, title: input.title, brief: input.brief.slice(0, 1000), expected: input.expected, allow_tools: allowTools }, { kind: 'run', id: input.run.id })
     return job
@@ -285,24 +279,8 @@ export class Collaboration {
       core.catalogue.searchTool(),
       core.catalogue.indexTool(),
       ...core.documents.tools(input.run.project_id ? { projectRoot: core.workspace.rootFor(input.run.project_id) } : {}),
-      defineTool({
-        name: 'companai_publish_artefact',
-        description: 'Publish a human-readable artefact (markdown report, table, mermaid, json). Returns the artefact id. Your owner will link it.',
-        parameters: { kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true }, title: { type: 'string', required: true }, content: { type: 'string', required: true }, lineage: { type: 'array', items: { type: 'string' } } },
-        output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published artefact ${v.artefact_id}.` }] },
-        async execute(args) {
-          const art = core.publishArtefact({ process_id: input.process_id, process_version: input.process_version, stage_id: input.stage_id, step_id: input.step_id, run_id: input.run.id, kind: args.kind as never, title: args.title, content: args.content, created_by: input.actor, participants: [], lineage: args.lineage ?? [], ...(input.run.project_id ? { project_id: input.run.project_id } : {}) })
-          published.push(art.id)
-          return { artefact_id: art.id }
-        },
-      }),
-      defineTool({
-        name: 'companai_read_artefact',
-        description: 'Read an artefact by id in full.',
-        parameters: { artefact_id: { type: 'string', required: true } },
-        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) { const a = core.store.artefacts.get(args.artefact_id); return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found` },
-      }),
+      publishArtefactTool(core, input.actor, { kind: 'run', process_id: input.process_id, process_version: input.process_version, stage_id: input.stage_id, step_id: input.step_id, run_id: input.run.id, ...(input.run.project_id ? { project_id: input.run.project_id } : {}) }, published),
+      readArtefactTool(core),
     ]
   }
 
@@ -316,7 +294,7 @@ export class Collaboration {
     }
   }
 
-  workers(runId: string): Job[] { return this.store.jobs.list({ kind: 'step-worker' }, { orderBy: 'created_at ASC' }).filter(j => j.ref.run_id === runId) }
+  workers(runId: string): Job[] { return this.store.jobs.list({ kind: 'step-worker', run_id: runId }, { orderBy: 'created_at ASC' }) }
 }
 
 /** Same channel set (ids, kinds and members), order-insensitive. */

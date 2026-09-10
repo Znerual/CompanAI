@@ -11,6 +11,7 @@ import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 import { mapLimit } from './mutex.ts'
+import { runWorker } from './worker.ts'
 
 const ASK_MAX_CHARS = 400
 
@@ -75,12 +76,18 @@ export class DecisionChain {
     const approved = outcome === 'approved' || outcome === 'amended' || outcome === 'auto_approved'
     const blocked = outcome === 'blocked'
     const status = outcome === 'aborted' ? 'rejected' : outcome
-    this.store.proposals.put({ ...p, status: status as Proposal['status'], updated_at: Date.now() })
-    const rec = this.store.decisions.append({
-      proposal_id: p.id, run_id: p.run_id, process_id: p.process_id, stage_id: p.stage_id, outcome, decided_by: decidedBy, reason, delta,
-      approved_payload_hash: approved ? proposalPromptHash(p.payload, p.confidence, p.risk) : undefined as never, jury: p.jury ?? undefined as never,
+    // One transaction: a decided proposal, its record in the decision chain, and the audit event are one fact. A
+    // crash between them used to leave a settled proposal with nothing in the chain to say who settled it.
+    const rec = this.store.transaction(() => {
+      this.store.proposals.put({ ...p, status: status as Proposal['status'], updated_at: Date.now() })
+      const record = this.store.decisions.append({
+        proposal_id: p.id, run_id: p.run_id, process_id: p.process_id, stage_id: p.stage_id, outcome, decided_by: decidedBy, reason, delta,
+        approved_payload_hash: approved ? proposalPromptHash(p.payload, p.confidence, p.risk) : undefined as never, jury: p.jury ?? undefined as never,
+      })
+      this.core.record(approved ? 'decision/approved' : blocked ? 'decision/blocked' : 'decision/rejected', decidedBy, { proposal_id: p.id, run_id: p.run_id, stage_id: p.stage_id, outcome, reason, decision_id: record.id, hash: record.hash, delta_ops: delta.length, jury: p.jury?.synthesis.recommendation ?? null }, { kind: 'proposal', id: p.id })
+      return record
     })
-    this.core.record(approved ? 'decision/approved' : blocked ? 'decision/blocked' : 'decision/rejected', decidedBy, { proposal_id: p.id, run_id: p.run_id, stage_id: p.stage_id, outcome, reason, decision_id: rec.id, hash: rec.hash, delta_ops: delta.length, jury: p.jury?.synthesis.recommendation ?? null }, { kind: 'proposal', id: p.id })
+    // The run moves outside that transaction: advancing a stage starts jobs and emits events, which no rollback undoes.
     try {
       this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury?.votes.filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.rationale}${v.missing?.length ? ` — missing: ${v.missing.join('; ')}` : ''}`) ?? [])
     } catch (error) {
@@ -228,7 +235,7 @@ export class DecisionChain {
     let jobId: string | undefined
     if (opts.spawnWorker) {
       const kind = opts.spawnWorker
-      const { job } = this.core.startJob(`gate-worker:${kind}`, `${kind} for "${question.slice(0, 60)}"`, opts.from ?? 'human', { proposal_id: p.id, run_id: p.run_id, actor: actor.actor }, async () => {
+      const { job } = this.core.startJob(`gate-worker:${kind}`, `${kind} for "${question.slice(0, 60)}"`, opts.from ?? 'human', { proposal_id: p.id, run_id: p.run_id, actor: actor.actor }, async job => {
         const workerPersona = this.core.specialists.prompt(actor, [{ title: 'Gate under discussion', text: `${p.payload.management_card}\n\n${String(p.payload.artefact_pack).slice(0, 12000)}` }])
         const task = kind === 'visual'
           ? `Build a visual artefact answering: "${question}". Publish ONE artefact of kind mermaid or table (markdown table) with a one-paragraph caption. Then submit.`
@@ -237,10 +244,14 @@ export class DecisionChain {
         const proc = this.engine.process(run.process_id, run.process_version)
         const stage = getStage(proc, p.stage_id) ?? this.engine.currentStage(run)
         if (!stage) throw new Error(`stage ${p.stage_id} of proposal ${p.id} not found in ${run.process_id}@${run.process_version}`)
-        const tools = this.engine['stepTools'](run, proc, stage, { id: `gate-${kind}`, name: task, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [] }, actor.actor, [])
-        const r = await this.core.runAgent({ label: `worker/${kind}/${p.id}`, persona: workerPersona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools, scopedTools: tools, outputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'artefact_ids'], properties: { summary: { type: 'string' }, artefact_ids: { type: 'array', items: { type: 'string' } } } } as unknown as ObjectJsonSchema }, task, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor })
-        const s = r.structured as { summary?: string; artefact_ids?: string[] } | undefined
-        return { summary: s?.summary ?? r.text.slice(0, 500), artefact_ids: s?.artefact_ids ?? [], session_id: r.sessionId, error: r.error ?? null }
+        const published: string[] = []
+        const tools = this.engine.actorTools({ kind: 'worker', id: `gate-${kind}`, task, run, proc, stage, actor: actor.actor, published })
+        return await runWorker(this.core, {
+          label: `worker/${kind}/${p.id}`, actor, persona: workerPersona, task, tools, published, jobId: job.id,
+          attribution: { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor },
+          traceRef: { kind: 'run', id: p.run_id },
+          partialSummary: text => text.slice(0, 500),
+        })
       })
       jobId = job.id
     }

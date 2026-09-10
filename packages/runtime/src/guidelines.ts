@@ -10,6 +10,7 @@ import { GuidelineAppliesTo, compareSemver, guidelineApplies, guidelineContentHa
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
+import * as runctx from './runcontext.ts'
 
 export class GuidelineEngine {
   engine!: ProcessEngine
@@ -149,7 +150,7 @@ export class GuidelineEngine {
           const target = run.run_context.guideline_id as string | null | undefined
           if (target && target !== args.guideline_id) return `not accepted: this run changes ${target}`
           const proposed = { guideline_id: args.guideline_id, version: args.version, title: args.title, body_md: args.body_md, applies_to: { roles: args.roles ?? [], processes: args.processes ?? [], stages: args.stages ?? [] }, change_summary: args.change_summary, on_demand: Boolean(args.on_demand), by: actor }
-          self.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, proposed_guideline: proposed } }))
+          runctx.patch(self.store, run.id, { proposed_guideline: proposed })
           self.core.record('guideline/proposed', actor, { run_id: run.id, guideline_id: args.guideline_id, version: args.version, title: args.title, applies_to: proposed.applies_to, change_summary: args.change_summary, chars: args.body_md.length }, { kind: 'run', id: run.id })
           return `guideline ${args.guideline_id}@${args.version} recorded; it becomes current when the gate approves`
         },
@@ -161,7 +162,7 @@ export class GuidelineEngine {
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
           if (!self.current(args.guideline_id)) return `guideline ${args.guideline_id} not found`
-          self.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, proposed_retirement: { guideline_id: args.guideline_id, replacement: args.replacement, by: actor } } }))
+          runctx.patch(self.store, run.id, { proposed_retirement: { guideline_id: args.guideline_id, replacement: args.replacement, by: actor } })
           return `retirement of ${args.guideline_id} recorded; applied when the gate approves`
         },
       }),

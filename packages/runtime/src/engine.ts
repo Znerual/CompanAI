@@ -10,23 +10,38 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, artefactTitleKey } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
+import * as read from './readmodels.ts'
+import * as runctx from './runcontext.ts'
+import * as policy from './steppolicy.ts'
+import type { OpenQuestion } from './runcontext.ts'
 
-/** Retries of a step whose agent failed on a transient provider error before making any progress. */
-export const STEP_TRANSIENT_RETRIES = 2
-const STEP_RETRY_DELAY_MS = 3_000
-/** Provider-side failures that are worth one more try: 5xx, dropped or idle streams, connection resets, malformed-output rejections. */
-export function transientError(message: string): boolean {
-  return /SERVER:|server_error|"code":5\d\d|HTTP 5\d\d|\b50[0234]\b|ECONNRESET|ECONNREFUSED|EPIPE|fetch failed|socket hang up|idle timeout|stream (returned an error|ended|closed)|peg-native|overloaded|rate.?limit|model is unloaded|model (is )?not loaded|no models? loaded/i.test(message)
+export { STEP_TRANSIENT_RETRIES, transientError } from './steppolicy.ts'
+
+/** A step run as the policy sees it. */
+function asAttempt(r: StepRun): policy.Attempt {
+  return { state: r.state, ...(r.error ? { error: r.error } : {}), artefacts: r.artefact_ids.length, toolCalls: r.tool_calls }
 }
 
 export class ProcessError extends Error {
   constructor(message: string, readonly code = 'PROCESS_ERROR') { super(message); this.name = 'ProcessError' }
 }
+
+/**
+ * A piece of work an actor does inside a run, for `ProcessEngine.actorTools`. Either a step of the process, or a
+ * worker that runs in the run's context without being one (a gate discussion's deep-think or visual worker, a
+ * meeting worker on a linked run). `id` names it in audit and in messages the worker sends.
+ */
+export type ActorWork =
+  & { run: ProcessRun; proc: Process; stage: Stage; actor: string; published: string[] }
+  & (
+    | { kind: 'step'; step: Step; stepRun?: StepRun }
+    | { kind: 'worker'; id: string; task: string; budgetMs?: number }
+  )
 
 const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
   type: 'object', additionalProperties: false, required: ['summary', 'artefact_ids'],
@@ -262,8 +277,13 @@ export class ProcessEngine {
         this.store.personas.delete(p.id); count('personas', 1)
       }
       count('memories', this.store.knowledge.deleteForProject(id, personas.map(p => p.id)))
-      const runIds = new Set(runs.map(r => r.id))
-      for (const j of this.store.jobs.list({}, { limit: 100000 })) if (runIds.has(String(j.ref.run_id)) || meetingIds.has(String(j.ref.meeting_id)) || j.ref.project_id === id) { this.store.jobs.delete(j.id); count('jobs', 1) }
+      // Jobs of this project: its own, plus everything booked on one of its runs or meetings.
+      const jobs = new Map(([] as Job[]).concat(
+        this.store.jobs.list({ project_id: id }),
+        this.store.jobs.list({ run_id: runs.map(r => r.id) }),
+        this.store.jobs.list({ meeting_id: [...meetingIds] }),
+      ).map(j => [j.id, j]))
+      for (const j of jobs.values()) { this.store.jobs.delete(j.id); count('jobs', 1) }
       this.store.projects.delete(id); count('projects', 1)
       this.core.record('project/removed', actor, { project_id: id, display_name: project.display_name, reason, removed, root_dir: project.root_dir ?? null, kept: ['audit', 'decisions', 'ledger'] }, { kind: 'project', id })
     })
@@ -366,10 +386,13 @@ export class ProcessEngine {
   }
 
   run(id: string): ProcessRun { return this.store.runs.require(id) }
-  listRuns(filter: { process_id?: string; project_id?: string; state?: string } = {}): ProcessRun[] { return this.store.runs.list(filter, { orderBy: 'created_at DESC' }) }
+  listRuns(filter: { process_id?: string; project_id?: string; state?: string } = {}): read.RunRow[] { return this.store.runs.list(filter, { orderBy: 'created_at DESC' }).map(read.runRow) }
   currentStage(run: ProcessRun): Stage | undefined { return run.current_stage_id ? getStage(this.process(run.process_id, run.process_version), run.current_stage_id) : undefined }
 
   private save(run: ProcessRun): ProcessRun { return this.store.runs.put({ ...run, updated_at: Date.now() }) }
+
+  /** How the engine waits between retries. Injectable so the retry path can be exercised without real seconds. */
+  sleep: (ms: number) => Promise<void> = ms => new Promise(resolve => { const t = setTimeout(resolve, ms); (t as unknown as { unref?: () => void }).unref?.() })
 
   /** Serialize all mutations of one run. */
   withRun<T>(runId: string, fn: (run: ProcessRun) => Promise<T>): Promise<T> {
@@ -423,7 +446,11 @@ export class ProcessEngine {
       let cost = 0
       let failed: string[] = []
       for (const group of groups) {
-        const results = await mapLimit(group, this.core.config.agents.maxParallel, step => this.executeStep(run, proc, stage, stageRun, step, produced, abort.signal))
+        const results = await mapLimit(group, this.core.config.agents.maxParallel, step => {
+          // One persona does one thing at a time: steps of the same persona (and its message replies) serialise on its lock.
+          const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
+          return this.core.scheduler.actorLock.run(actor.actor, () => this.runStep(run, proc, stage, stageRun, step, actor, produced, abort.signal))
+        })
         for (const r of results) {
           produced.push(...r.artefact_ids); cost += r.cost_usd
           if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
@@ -455,14 +482,13 @@ export class ProcessEngine {
     }
   }
 
-  /** One persona does one thing at a time: steps of the same persona (and its message replies) serialise on its lock. */
-  private executeStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
-    const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id).actor
-    return this.core.scheduler.actorLock.run(actor, () => this.executeStepNow(run, proc, stage, stageRun, step, priorInStage, signal))
-  }
-
-  private async executeStepNow(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
-    const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
+  /**
+   * Run one step until the tool sets say it is done: one attempt, a bounded retry of a transient provider failure
+   * that produced nothing, and continuations while a check still reports work outstanding. Every one of those
+   * decisions is `steppolicy`'s; this method does the I/O around them. The actor arrives resolved, because the
+   * caller needed it to take the persona's lock.
+   */
+  private async runStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, actor: ReturnType<Companai['specialists']['resolveActor']>, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
     if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
@@ -477,39 +503,40 @@ export class ProcessEngine {
       const hasCheck = sets.some(t => t.check)
       const check = () => sets.map(t => t.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
       let before = check()
-      // A provider hiccup (LM Studio 500 on a malformed tool call, a dropped stream, an idle timeout) before any progress is
-      // retried with a fresh agent a bounded number of times; the human is asked only when the error persists.
-      const body = async (prior: string[], continuation?: { n: number; reason: string }): Promise<StepRun> => {
-        let out = await this.executeStepBody(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
-        for (let attempt = 1; out.state === 'failed' && out.error && transientError(out.error) && out.artefact_ids.length === 0 && attempt <= STEP_TRANSIENT_RETRIES && !signal?.aborted; attempt++) {
-          this.core.record('process/step-retried', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, failed_step_run_id: out.id, attempt, of: STEP_TRANSIENT_RETRIES, error: out.error }, { kind: 'run', id: run.id })
-          await new Promise(r => setTimeout(r, STEP_RETRY_DELAY_MS * attempt))
+      // A provider hiccup (LM Studio 500 on a malformed tool call, a dropped stream, an idle timeout) before any progress
+      // is retried with a fresh agent a bounded number of times; the human is asked only when the error persists.
+      const attempts = async (prior: string[], continuation?: { n: number; reason: string }): Promise<StepRun> => {
+        let out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
+        for (let attempt = 1; policy.retryAttempt(asAttempt(out), attempt, signal?.aborted); attempt++) {
+          this.core.record('process/step-retried', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, failed_step_run_id: out.id, attempt, of: policy.STEP_TRANSIENT_RETRIES, error: out.error }, { kind: 'run', id: run.id })
+          await this.sleep(policy.retryDelayMs(attempt))
           run = this.store.runs.get(run.id) ?? run
-          out = await this.executeStepBody(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
+          out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
         }
         return out
       }
-      let done = await body(priorInStage)
+      let done = await attempts(priorInStage)
       for (let n = 1; !signal?.aborted; n++) {
         const after = check()
         // Any failure after real progress (no artefact, a model or provider error mid-way) keeps what was done and continues;
         // a failure with no progress stays a failure for the human to resume. Progress is judged only where a tool set can
         // judge it (a check exists): the check moved, or the agent worked the tools.
-        if (done.state === 'failed' && hasCheck && (after !== before || done.tool_calls > 0)) {
+        if (policy.progressDespiteFailure(asAttempt(done), { has: hasCheck, before, after })) {
           done = this.store.stepRuns.put({ ...done, state: 'done', error: undefined as never, summary: `${done.summary ? `${done.summary} ` : ''}(progress despite: ${done.error ?? 'no artefact'}; ${after ?? 'the tool set reports the work complete'})` })
           this.core.record('process/step-progress', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, before, after: after ?? null, error: done.error ?? null }, { kind: 'run', id: run.id })
         }
-        if (done.state !== 'done' || !after || n > step.max_continuations) break
+        if (!after || !policy.continues(asAttempt(done), { after, n, maxContinuations: step.max_continuations })) break
         this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: after }, { kind: 'run', id: run.id })
         run = this.store.runs.get(run.id) ?? run
         before = after
-        done = await body([...priorInStage, ...done.artefact_ids], { n, reason: after })
+        done = await attempts([...priorInStage, ...done.artefact_ids], { n, reason: after })
       }
       return done
     } finally { this.core.scheduler.activity.delete(actor.actor) }
   }
 
-  private async executeStepBody(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }): Promise<StepRun> {
+  /** One attempt: this persona, this prompt, one agent turn, whatever it published. */
+  private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }): Promise<StepRun> {
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
@@ -558,12 +585,31 @@ export class ProcessEngine {
     if (actor.instance && !run.participants.includes(actor.actor)) this.store.runs.update(run.id, r => ({ ...r, participants: [...r.participants, actor.actor] }))
     if (structured?.open_questions?.length) {
       const asked = structured.open_questions.map(q => ({ id: newId('job').replace('job_', 'q_'), text: q, stage_id: stage.id, step_id: step.id, actor: actor.actor, asked_at: Date.now() }))
-      this.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, open_questions: [...normalizeQuestions(r.run_context.open_questions), ...asked] } }))
+      runctx.patch(this.store, run.id, c => ({ open_questions: [...runctx.questions(c), ...asked] }))
       this.core.record('process/questions-asked', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, questions: asked.map(q => ({ id: q.id, text: q.text })) }, { kind: 'run', id: run.id })
       if (!hasCompanyRole(proc, 'human_question')) { try { this.triageQuestions(run, asked, actor.actor) } catch (error) { this.ctx.logger.warn('companai: question triage failed: %o', error) } }
     }
     this.core.record(error ? 'process/step-failed' : 'process/step-done', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, artefact_ids: artefactIds, cost_usd: spent, tokens: result.usage, tool_calls: result.toolCalls.length, turn_end: result.turnEnd, error: error ?? null, summary: done.summary }, { kind: 'run', id: run.id }, result.sessionId)
     return done
+  }
+
+  /**
+   * The tool surface an actor holds while it works inside a run.
+   *
+   * A step is the ordinary case, but a gate discussion's worker and a meeting worker do the same kind of work in
+   * the same run without being a step; they say so here instead of fabricating a `Step` of their own. This is the
+   * one door: `stepTools` stays private so no caller has to know that a synthetic step is what carries the
+   * request inwards.
+   */
+  actorTools(work: ActorWork): ToolDefinition[] {
+    const { run, proc, stage, actor, published } = work
+    if (work.kind === 'step') return this.stepTools(run, proc, stage, work.step, actor, published, work.stepRun)
+    const step: Step = {
+      id: work.id, name: work.task, inputs: [], outputs: [],
+      timeout_seconds: Math.round((work.budgetMs ?? this.core.config.agents.workerTimeoutMs) / 1000),
+      retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [],
+    }
+    return this.stepTools(run, proc, stage, step, actor, published)
   }
 
   /** CompanAI tools registered on the step agent's own scope. */
@@ -573,7 +619,8 @@ export class ProcessEngine {
     const participants = this.participantSnapshots(run, actor)
     const collab = this.core.collaboration
     const projectId = run.project_id
-    const stepRunId = stepRun?.id ?? 'meeting-worker'
+    // A worker has no step run of its own; it is named by the work it was spawned for (`meeting-worker`, `gate-visual`).
+    const stepRunId = stepRun?.id ?? step.id
     const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}), onPublished: id => { if (!published.includes(id)) published.push(id) } }))
     const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
     return [
@@ -821,7 +868,7 @@ export class ProcessEngine {
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
           if (!ids.has(args.question_id)) return `question ${args.question_id} is not part of this triage`
-          self.store.runs.update(triage.id, r => ({ ...r, run_context: { ...r.run_context, needs_human: { ...((r.run_context.needs_human as Record<string, string> | undefined) ?? {}), [args.question_id]: `${actor.split(':')[0]}: ${args.why}` } } }))
+          runctx.patch(self.store, triage.id, c => ({ needs_human: { ...(c.needs_human ?? {}), [args.question_id]: `${actor.split(':')[0]}: ${args.why}` } }))
           return `marked ${args.question_id} for the human`
         },
       }),
@@ -835,7 +882,7 @@ export class ProcessEngine {
     const source = this.run(sourceId)
     const now = Date.now()
     let n = 0
-    const qs = normalizeQuestions(source.run_context.open_questions).map(q => { if (marked[q.id] && !q.answer) { n++; return { ...q, escalated_at: now, escalation_reason: marked[q.id] } } return q })
+    const qs = runctx.questions(source).map(q => { if (marked[q.id] && !q.answer) { n++; return { ...q, escalated_at: now, escalation_reason: marked[q.id] } } return q })
     this.save({ ...source, run_context: { ...source.run_context, open_questions: qs } })
     this.core.record('process/questions-escalated', decidedBy, { run_id: sourceId, triage_run_id: triage.id, count: n, question_ids: Object.keys(marked) }, { kind: 'run', id: sourceId })
   }
@@ -843,7 +890,7 @@ export class ProcessEngine {
   /** The human (or a triaging persona) answers a question an agent asked; the answer is binding for later steps and is messaged to the asker. */
   answerQuestion(runId: string, questionId: string, answer: string, actor = 'human'): ProcessRun {
     const run = this.run(runId)
-    const qs = normalizeQuestions(run.run_context.open_questions)
+    const qs = runctx.questions(run)
     let q = qs.find(x => x.id === questionId)
     if (!q) throw new ProcessError(`question ${questionId} not found on run ${runId}`, 'NOT_FOUND')
     if (q.actor === 'unknown') { const sr = this.store.stepRuns.list({ run_id: runId }).find(x => x.step_id === q!.step_id); if (sr) q = { ...q, actor: sr.actor } }
@@ -863,7 +910,7 @@ export class ProcessEngine {
   forwardQuestion(runId: string, questionId: string, to: string, note = '', actor = 'human'): ProcessRun {
     const run = this.run(runId)
     if (!run.project_id) throw new ProcessError(`run ${runId} has no project; forwarding needs a project topology`, 'BAD_STATE')
-    const qs = normalizeQuestions(run.run_context.open_questions)
+    const qs = runctx.questions(run)
     const q = qs.find(x => x.id === questionId)
     if (!q) throw new ProcessError(`question ${questionId} not found on run ${runId}`, 'NOT_FOUND')
     if (q.answer) throw new ProcessError(`question ${questionId} is already answered`, 'BAD_STATE')
@@ -884,7 +931,7 @@ export class ProcessEngine {
     if (!m?.run_id) return
     let run: ProcessRun
     try { run = this.run(m.run_id) } catch { return }
-    const qs = normalizeQuestions(run.run_context.open_questions)
+    const qs = runctx.questions(run)
     const q = qs.find(x => x.forward_message_id === requestMessageId && !x.answer)
     if (!q) return
     if (action === 'reply' && replyText?.trim()) { this.answerQuestion(run.id, q.id, replyText.trim(), actor); return }
@@ -896,7 +943,7 @@ export class ProcessEngine {
 
   tickRequirement(runId: string, reqId: string, kind: 'checklist' | 'manual' | 'web_search', actor: string, done = true): ProcessRun {
     const key = `${kind}_done`
-    const run = this.store.runs.update(runId, r => ({ ...r, run_context: { ...r.run_context, [key]: { ...((r.run_context[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } } }))
+    const run = runctx.patch(this.store, runId, c => ({ [key]: { ...((c[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } }))
     this.core.record('process/requirement-ticked', actor, { run_id: runId, requirement_id: reqId, kind, done }, { kind: 'run', id: runId })
     return run
   }
@@ -910,7 +957,7 @@ export class ProcessEngine {
       const stage = getStage(proc, run.current_stage_id!)
       // A reworked stage republishes its deliverables: the gate judges the latest artefact per title; older versions are listed as superseded.
       const allStageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
-      const stageArtefacts = latestPerTitle(allStageArtefacts)
+      const stageArtefacts = read.latestPerTitle(allStageArtefacts)
       const superseded = allStageArtefacts.filter(a => !stageArtefacts.includes(a))
       if (stage.gate.type === 'none') {
         this.advance(run, proc, stage, 'no gate', stageArtefacts)
@@ -937,7 +984,7 @@ export class ProcessEngine {
         superseded_artefact_ids: superseded.map(a => a.id),
         requirements: evaluated, advisory_missing: evaluated.filter(e => !e.blocking && !e.satisfied).map(e => e.id),
         step_summaries: stepRuns.map(s => ({ step_id: s.step_id, actor: s.actor, state: s.state, summary: s.summary, session_id: s.agent_session_id, cost_usd: s.cost_usd, tools_used: s.tools_used })),
-        open_questions: normalizeQuestions(run.run_context.open_questions).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: normalizeQuestions(run.run_context.open_questions).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},
+        open_questions: runctx.questions(run).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: runctx.questions(run).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},
         participants: this.participantSnapshots(run), stage_cost_usd: stageRuns.reduce((s, r) => s + r.cost_usd, 0), run_cost_usd: this.core.runSpend(run.id), budget_cap_usd: this.core.runCap(run.id),
         notes: input.notes ?? '', gate: stage.gate,
       }
@@ -963,12 +1010,12 @@ export class ProcessEngine {
     const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
     if (outcome === 'blocked') {
       // Rework: the stage stays current, the feedback becomes binding for the rerun, and the stage executes again on its own.
-      const prior = ((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {})[stage.id] ?? []
+      const prior = (run.run_context.gate_feedback ?? {})[stage.id] ?? []
       const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1 }
       // A block is never a reason to stop: the personas keep reworking until the jury passes it or the budget (run cap,
       // monthly cap, global cap) says no; only a persona's undecided vote or a reject brings the human in.
       const reworks = prior.length + 1
-      run = this.save({ ...run, state: 'running', run_context: { ...run.run_context, gate_feedback: { ...((run.run_context.gate_feedback as Record<string, unknown[]> | undefined) ?? {}), [stage.id]: [...prior, entry] } } })
+      run = this.save({ ...run, state: 'running', run_context: { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] } } })
       this.core.record('process/gate-blocked', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks }, { kind: 'run', id: run.id })
       if (this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
       return run
@@ -1014,7 +1061,7 @@ export class ProcessEngine {
   // -- human intervention ---------------------------------------------------------------------------
   steer(runId: string, instruction: string, actor = 'human'): ProcessRun {
     let run = this.run(runId)
-    const steers = [...((run.run_context.steers as unknown[] | undefined) ?? []), { at: Date.now(), by: actor, text: instruction }]
+    const steers = [...(run.run_context.steers ?? []), { at: Date.now(), by: actor, text: instruction }]
     const unblock = STEERABLE_STATES.has(run.state)
     run = this.save({ ...run, run_context: { ...run.run_context, steers }, ...(unblock ? { state: 'running', last_error: undefined as never } : {}) })
     this.core.record('process/steered', actor, { run_id: runId, instruction, unblocked: unblock, state: run.state }, { kind: 'run', id: runId })
@@ -1066,12 +1113,16 @@ export class ProcessEngine {
     const decisions = this.store.decisions.list({ run_id: runId })
     const spend = this.core.store.ledger.sum({ run_id: runId })
     // Questions: normalise old string entries and backfill the asker from the step records.
-    const questions = normalizeQuestions(run.run_context.open_questions).map(q => q.actor === 'unknown' ? { ...q, actor: stepRuns.find(sr => sr.step_id === q.step_id && this.store.stageRuns.get(sr.stage_run_id)?.stage_id === q.stage_id)?.actor ?? 'unknown', asked_at: q.asked_at || (stepRuns.find(sr => sr.step_id === q.step_id)?.ended_at ?? 0) } : q)
+    const questions = runctx.questions(run).map(q => q.actor === 'unknown' ? { ...q, actor: stepRuns.find(sr => sr.step_id === q.step_id && this.store.stageRuns.get(sr.stage_run_id)?.stage_id === q.stage_id)?.actor ?? 'unknown', asked_at: q.asked_at || (stepRuns.find(sr => sr.step_id === q.step_id)?.ended_at ?? 0) } : q)
     return {
-      run: { ...run, run_context: { ...run.run_context, open_questions: questions } as typeof run.run_context }, process: proc, latest_version: this.store.processes.get(run.process_id)?.version ?? run.process_version, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
+      run: { ...read.runRow(run), run_context: { ...runctx.view(run), open_questions: questions } }, process: proc, latest_version: this.store.processes.get(run.process_id)?.version ?? run.process_version, stage, management_card: stage ? renderManagementCard(stage) : '', requirements: stage ? this.evaluateRequirements(stage, run) : [],
       stage_runs: stageRuns, step_runs: stepRuns, artefacts, proposals, decisions,
+      // Derived here rather than in the browser: one answer per question, one current version per deliverable,
+      // one account of where each stage stands.
+      questions: read.questionBuckets(questions),
+      by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals }),
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
-      jobs: this.store.jobs.list({ kind: 'stage-execution' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.ref.run_id === runId),
+      jobs: this.store.jobs.list({ kind: 'stage-execution', run_id: runId }, { orderBy: 'created_at DESC' }),
     }
   }
 }
@@ -1104,7 +1155,7 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
     const last = fb[fb.length - 1]!
     lines.push(`## Gate feedback to work in (rework ${fb.length}; this stage was BLOCKED at its gate — fix these points, then it is proposed again)`, `- Decision by ${last.by}: ${last.reason}`, ...last.feedback.map(f => `- ${f}`), fb.length > 1 ? `- Earlier rounds: ${fb.slice(0, -1).map(x => x.reason.slice(0, 160)).join(' | ')}` : '', 'Build on the existing artefacts of this stage (read them); publish corrected versions and say what changed.', '')
   }
-  const qs = normalizeQuestions(run.run_context.open_questions)
+  const qs = runctx.questions(run)
   const answered = qs.filter(q => q.answer).slice(-10)
   if (answered.length) lines.push('## Answers to earlier questions (binding)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${q.text}\n  A (${q.answered_by ?? 'human'}): ${q.answer}`), '')
   const open = qs.filter(q => !q.answer).slice(-10)
@@ -1131,18 +1182,8 @@ function lexicalQuery(q: string): Float32Array {
 }
 import { lexicalEmbedding as lexicalEmbed } from '@companai/domain'
 
-export interface OpenQuestion { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }
-/** Older runs stored questions as `[stage/step] text` strings; read both shapes. */
-export function normalizeQuestions(raw: unknown): OpenQuestion[] {
-  if (!Array.isArray(raw)) return []
-  return raw.map((q, i) => {
-    if (typeof q === 'string') { const m = /^\[([^/\]]+)\/([^\]]+)\]\s*(.*)$/s.exec(q); return { id: `legacy_${i}`, text: m?.[3] ?? q, stage_id: m?.[1] ?? '?', step_id: m?.[2] ?? '?', actor: 'unknown', asked_at: 0 } }
-    return q as OpenQuestion
-  })
-}
-
 /** The Leitprojekt's charter as a prompt section: mission, standing questions, the roots it may survey, this month's spend. */
-export function renderLeitCharter(p: Project | undefined): string {
+function renderLeitCharter(p: Project | undefined): string {
   if (!p || p.kind !== 'leit') return ''
   const c = p.charter
   return [
@@ -1155,8 +1196,3 @@ export function renderLeitCharter(p: Project | undefined): string {
 }
 
 /** One artefact per title (case-insensitive): the latest wins; earlier versions from reworked attempts are superseded. */
-export function latestPerTitle(artefacts: Artefact[]): Artefact[] {
-  const byTitle = new Map<string, Artefact>()
-  for (const a of artefacts) byTitle.set(artefactTitleKey(a.title), a)
-  return artefacts.filter(a => byTitle.get(artefactTitleKey(a.title)) === a)
-}

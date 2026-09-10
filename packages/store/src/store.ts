@@ -54,7 +54,16 @@ export class CompanaiStore {
     this.meetings = new JsonRepo(this.db, { table: 'meetings', schema: Meeting, indexes: { status: r => r.status, project_id: r => r.project_id ?? null, linked_run_id: r => r.linked_run_id ?? null, created_at: r => r.created_at } })
     this.turns = new JsonRepo(this.db, { table: 'meeting_turns', schema: MeetingTurn, indexes: { meeting_id: r => r.meeting_id, seq: r => r.seq, round: r => r.round } })
     this.deltas = new JsonRepo(this.db, { table: 'guideline_deltas', schema: GuidelineDelta, indexes: { meeting_id: r => r.meeting_id, status: r => r.status, kind: r => r.kind, run_id: r => r.run_id ?? null } })
-    this.jobs = new JsonRepo(this.db, { table: 'jobs', schema: Job, indexes: { status: r => r.status, kind: r => r.kind, created_at: r => r.created_at } })
+    // A job's `ref` is where it belongs — the run, meeting or project whose work it is. Those three are indexed,
+    // because every caller wants a job by them: without the columns each one fetched the newest N jobs and filtered
+    // `ref` in JS, so a busy company hid a meeting's own workers past the limit.
+    this.jobs = new JsonRepo(this.db, {
+      table: 'jobs', schema: Job,
+      indexes: {
+        status: r => r.status, kind: r => r.kind, created_at: r => r.created_at,
+        run_id: r => refId(r.ref.run_id), meeting_id: r => refId(r.ref.meeting_id), project_id: r => refId(r.ref.project_id),
+      },
+    })
     this.modelRequests = new JsonRepo(this.db, { table: 'model_requests', schema: ModelChangeRequest, indexes: { instance_id: r => r.instance_id, status: r => r.status, project_id: r => r.project_id, decider: r => r.decider ?? null } })
     this.topologies = new JsonRepo(this.db, { table: 'topologies', schema: Topology, indexes: { project_id: r => r.project_id, version: r => r.version, active: r => r.active ? 1 : 0 } })
     this.messages = new JsonRepo(this.db, { table: 'messages', schema: Message, indexes: { project_id: r => r.project_id, channel_id: r => r.channel_id, from_actor: r => r.from, to_actor: r => r.to ?? null, in_reply_to: r => r.in_reply_to ?? null, kind: r => r.kind, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
@@ -412,4 +421,9 @@ function catalogueWhere(filter: { kind?: CatalogueKind; project_id?: string; roo
 function ftsQuery(text: string): string {
   const words = text.toLowerCase().replace(/[^\p{L}\p{N}_\-./]+/gu, ' ').split(/\s+/).map(w => w.replace(/^[-./]+|[-./]+$/g, '')).filter(w => w.length >= 2)
   return [...new Set(words)].slice(0, 12).map(w => `"${w.replace(/"/g, '')}"*`).join(' OR ')
+}
+
+/** A job's `ref` is an open record; index only the ids, as text or not at all. */
+function refId(value: unknown): string | null {
+  return typeof value === 'string' && value ? value : null
 }

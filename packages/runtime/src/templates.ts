@@ -10,6 +10,7 @@ import { TemplateAppliesTo, compareSemver, parseTemplateFile, renderTemplate, te
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
+import * as runctx from './runcontext.ts'
 
 export class TemplateEngine {
   engine!: ProcessEngine
@@ -152,7 +153,7 @@ export class TemplateEngine {
           const cur = self.current(args.template_id, projectId, scope === 'project')
           if (cur && !args.retire && compareSemver(args.version, cur.version) <= 0) return `not accepted: version must be higher than the current ${cur.version}`
           const proposed = { template_id: args.template_id, version: args.version, title: args.title, kind: args.kind ?? cur?.kind ?? 'markdown', purpose: args.purpose ?? cur?.purpose ?? '', body_md: args.body_md, applies_to: { artefact_kinds: args.artefact_kinds ?? cur?.applies_to.artefact_kinds ?? [], processes: args.processes ?? cur?.applies_to.processes ?? [], stages: args.stages ?? cur?.applies_to.stages ?? [], steps: args.steps ?? cur?.applies_to.steps ?? [] }, change_summary: args.change_summary, retire: Boolean(args.retire), scope, project_id: projectId ?? null, by: actor }
-          self.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, proposed_template: proposed } }))
+          runctx.patch(self.store, run.id, { proposed_template: proposed })
           self.core.record('template/proposed', actor, { run_id: run.id, template_id: args.template_id, scope, project_id: projectId ?? null, version: args.version, retire: Boolean(args.retire), change_summary: args.change_summary, chars: args.body_md.length }, { kind: 'run', id: run.id })
           return `${args.retire ? 'retirement of' : 'template'} ${args.template_id}${args.retire ? '' : `@${args.version}`} recorded for ${scope === 'project' ? projectId : 'the company'}; applied when the gate approves`
         },

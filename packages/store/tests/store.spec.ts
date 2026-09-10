@@ -154,4 +154,41 @@ describe('ledger project booking and catalogue', () => {
     expect(s.catalogue.remove(a.entry.id)).toBe(true)
     expect(s.catalogue.search('optical flow', undefined)).toHaveLength(0)
   })
+
+  it('queries jobs by the run, meeting or project they belong to instead of scanning the newest N', () => {
+    const s = CompanaiStore.memory()
+    const job = (id: string, ref: Record<string, unknown>, kind = 'stage-execution') =>
+      s.jobs.put({ id, kind, title: id, status: 'done', requested_by: 'human', ref, created_at: Number(id.slice(-1)), updated_at: 1 })
+    job('job_1', { run_id: 'run_a' })
+    job('job_2', { run_id: 'run_b' })
+    job('job_3', { meeting_id: 'meet_a' }, 'meeting-worker')
+    job('job_4', { project_id: 'proj_a' })
+    expect(s.jobs.list({ run_id: 'run_a' }).map(j => j.id)).toEqual(['job_1'])
+    expect(s.jobs.list({ meeting_id: 'meet_a' }).map(j => j.id)).toEqual(['job_3'])
+    expect(s.jobs.list({ project_id: 'proj_a' }).map(j => j.id)).toEqual(['job_4'])
+    expect(s.jobs.list({ run_id: ['run_a', 'run_b'] }, { orderBy: 'created_at ASC' }).map(j => j.id)).toEqual(['job_1', 'job_2'])
+    // A job with no such ref is not matched by one, and asking for none matches none.
+    expect(s.jobs.list({ run_id: null }).map(j => j.id).sort()).toEqual(['job_3', 'job_4'])
+    expect(s.jobs.list({ run_id: [] })).toEqual([])
+  })
+
+  it('rolls a proposal, its decision record and its audit event back together when one of them fails', () => {
+    const s = CompanaiStore.memory()
+    const proposal = { id: 'prop_1', run_id: 'run_1', process_id: 'p', process_version: '1.0', stage_id: 'decide', gate_type: 'management', status: 'pending' as const, proposer: 'engineering', confidence: 0.9, risk: 'low' as const, payload: {}, prompt_hash: 'h', sla_seconds: 60, escalation: 'auto_approve' as const, escalated_level: 0, deadline_at: 2, created_at: 1, updated_at: 1 }
+    s.proposals.put(proposal)
+    const before = s.decisions.list({ run_id: 'run_1' }).length
+    const auditBefore = s.audit.count()
+    expect(() => s.transaction(() => {
+      s.proposals.put({ ...proposal, status: 'approved' })
+      s.decisions.append({ proposal_id: 'prop_1', run_id: 'run_1', process_id: 'p', stage_id: 'decide', outcome: 'approved', decided_by: 'management', reason: 'ok', delta: [] })
+      s.audit.append({ type: 'decision/approved', actor: 'management', payload: { proposal_id: 'prop_1' }, ref_kind: 'proposal', ref_id: 'prop_1' })
+      throw new Error('the run could not move')
+    })).toThrow('the run could not move')
+    expect(s.proposals.require('prop_1').status).toBe('pending')
+    expect(s.decisions.list({ run_id: 'run_1' }).length).toBe(before)
+    expect(s.audit.count()).toBe(auditBefore)
+    // The chain is still verifiable: a rolled-back append left no gap in it.
+    expect(s.decisions.verify().ok).toBe(true)
+    expect(s.audit.verify().ok).toBe(true)
+  })
 })

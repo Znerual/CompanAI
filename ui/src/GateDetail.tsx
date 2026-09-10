@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { call, fmtDate, fmtUsd, short } from './api.ts'
 import { State, useAction } from './App.tsx'
 import { Markdown } from './Markdown.tsx'
-import { ArtefactVersions, CrashLog, ReworkHistory, StageTimeline, VoteDetail, titleKey } from './GateInspect.tsx'
+import { ArtefactVersions, CrashLog, ReworkHistory, StageTimeline, VoteDetail } from './GateInspect.tsx'
 
 type Any = Record<string, any>
 
@@ -24,10 +24,11 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
   const gate = p.payload.gate as Any
   const pending = p.status === 'pending'
   const reqs = (p.payload.requirements as Any[]) ?? []
-  // Proposals made before the latest-per-deliverable rule carry every version; show them the same way as new ones.
+  // Which version of a deliverable is current comes with the proposal (`gate_artefacts`), decided in the runtime.
   const rawArtefacts: Any[] = (p.payload.artefacts as Any[]) ?? []
-  const artefacts: Any[] = [...new Map<string, Any>(rawArtefacts.map(a => [titleKey(a.title), a])).values()]
-  const superseded: string[] = [...((p.payload.superseded_artefact_ids as string[]) ?? []), ...rawArtefacts.filter(a => !artefacts.includes(a)).map(a => a.id)]
+  const current: string[] = p.gate_artefacts?.current ?? rawArtefacts.map(a => a.id)
+  const artefacts: Any[] = current.map(id => rawArtefacts.find(a => a.id === id)).filter(Boolean) as Any[]
+  const superseded: string[] = p.gate_artefacts?.superseded ?? []
   const votes: Any[] = p.jury?.votes ?? []
   const unmet = reqs.filter(r => !r.satisfied)
   const fixes = votes.filter(v => !v.crashed && v.fix).map(v => `${v.role}: ${v.fix}`)

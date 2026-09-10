@@ -4,6 +4,101 @@ import { z } from 'zod'
 export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
 
+/** One question a persona could not answer for itself, carried in the run context until someone answers it. */
+export interface OpenQuestion {
+  id: string
+  text: string
+  stage_id: string
+  step_id: string
+  actor: string
+  asked_at: number
+  answer?: string
+  answered_by?: string
+  answered_at?: number
+  escalated_at?: number
+  escalation_reason?: string
+  forwarded_to?: string
+  forwarded_at?: number
+  forward_message_id?: string
+  forward_note?: string
+  forward_declined?: string
+}
+
+/** A steer the human gave mid-run, waiting to reach the next step's prompt. */
+export interface Steer { text: string; by: string; at: number; stage_id?: string }
+
+/** What a blocked gate said, kept per stage so a rework attempt can be told what to fix. */
+export interface GateFeedback { at: number; by: string; proposal_id?: string; reason: string; feedback: string[]; attempt: number }
+
+/** An effect an approved gate asked for that did not run: the run failed and this says what is still owed. */
+export interface PendingEffect { effect: string; stage_id: string; decided_by: string }
+
+/** Where a housekeeping run came from: the run, gate and decision that triggered it. */
+export interface RunSource { run_id?: string; process_id?: string; stage_id?: string; proposal_id?: string; decision_id?: string }
+
+/**
+ * A run's own scratch space. The column is JSON and stays open — a company process carries its own inputs there
+ * — but every key a second module reads is named here, so a shape change is a type error rather than a crash at
+ * the far end. Read and write it through `runcontext.ts` in the runtime: `read`, `patch`, `questions`, `view`.
+ */
+export interface RunContext {
+  // -- what the run was started for ------------------------------------------------------------
+  /** One-line brief; the console titles the run with it. */
+  topic?: string
+  goal?: string
+  prompt?: string
+  project_id?: string
+  /** The run, gate and decision a housekeeping run was spawned from. */
+  source?: RunSource
+  /** The run this one was spawned from (question triage, a process or guideline change). */
+  source_run_id?: string | null
+  scope?: string
+  /** What a change process was asked for, with the rationale the console shows. */
+  request?: { rationale?: string; [key: string]: unknown }
+  target_project_id?: string | null
+  target_process_id?: string
+  template_id?: string | null
+  guideline_id?: string | null
+  /** Version the change is based on, so a stale proposal can be spotted. */
+  base_version?: string | number | null
+  /** `for_each: participants` fans a stage out over these actors. */
+  participants?: string[]
+
+  // -- what a company process carries to its gate ----------------------------------------------
+  proposed_topology?: unknown
+  proposed_template?: unknown
+  proposed_process?: unknown
+  proposed_guideline?: unknown
+  proposed_retirement?: unknown
+
+  // -- the engine's own bookkeeping -------------------------------------------------------------
+  /** Read through `questions()`: older runs stored these as `[stage/step] text` strings. */
+  open_questions?: unknown
+  /** The questions a triage run was created for. */
+  question_ids?: string[]
+  /** question id → why it needs the human, set by triage. */
+  needs_human?: Record<string, string>
+  /** stage id → the reworks that stage has been through. */
+  gate_feedback?: Record<string, GateFeedback[]>
+  /** stage id → the summary carried forward to the next stage. */
+  abstracts?: Record<string, string>
+  steers?: Steer[]
+  /** This run waits for an idle company instead of starting on creation. */
+  deferred?: boolean
+  /** requirement id → ticked, per requirement kind. */
+  checklist_done?: Record<string, boolean>
+  manual_done?: Record<string, boolean>
+  web_search_done?: Record<string, boolean>
+  /** An approved gate's effect that failed; the run is failed until it is dealt with. */
+  pending_effect?: PendingEffect
+  /** Why a run was interrupted, so the console can say so and a resume can undo it. */
+  interrupt_reason?: string
+  /** How often restart recovery has re-executed this run; capped so a crash loop cannot run forever. */
+  restart_recoveries?: number
+
+  [key: string]: unknown
+}
+
 export const ProcessRun = z.object({
   id: z.string(),
   process_id: z.string(),
@@ -16,7 +111,7 @@ export const ProcessRun = z.object({
   initiator: z.string().optional(),
   /** Persona instance ids or actor refs that contributed to this run. */
   participants: z.array(z.string()).default([]),
-  /** Free-form run inputs (topic, steers, checklist ticks). */
+  /** The run's own scratch space; see `RunContext` for the keys anything else reads. */
   run_context: z.record(z.string(), z.unknown()).default({}),
   /** Budget cap for this run in USD (falls back to the global default). */
   budget_cap_usd: z.number().optional(),
@@ -25,7 +120,8 @@ export const ProcessRun = z.object({
   created_at: z.number(),
   updated_at: z.number(),
 })
-export type ProcessRun = z.infer<typeof ProcessRun>
+/** The stored shape, with the run context read through its named keys rather than as a bag of unknowns. */
+export type ProcessRun = Omit<z.infer<typeof ProcessRun>, 'run_context'> & { run_context: RunContext }
 
 export const StageRunState = z.enum(['running', 'done', 'failed', 'cancelled'])
 export type StageRunState = z.infer<typeof StageRunState>

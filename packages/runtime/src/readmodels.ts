@@ -1,0 +1,175 @@
+/**
+ * Read models — the derivations the console used to do for itself.
+ *
+ * "What is the state of this run, which of these questions is waiting for me, which artefact is the current
+ * version" are answers the company owns, not the browser. They were computed in the components from raw rows, so
+ * each view answered slightly differently (eight rules had two implementations, one per side of the HTTP seam)
+ * and none of it could be tested without a DOM.
+ *
+ * Everything here is pure over rows: no store, no HTTP, no React. `api.ts` hands the results across the seam and
+ * the components render what arrives.
+ */
+import { artefactTitleKey, type Artefact, type ProcessRun, type Proposal, type StageRun, type StepRun } from '@companai/domain'
+import * as runctx from './runcontext.ts'
+import type { OpenQuestion } from './runcontext.ts'
+
+// -- runs ---------------------------------------------------------------------------------------
+
+/** Run states in which the company is still working on it — nothing for the human to do, and nothing finished. */
+const ACTIVE_STATES: readonly string[] = ['running', 'executing', 'waiting_gate', 'waiting_project_start']
+
+/**
+ * The run a housekeeping run works for: reflections carry `source.run_id`, question triage and process or
+ * guideline changes `source_run_id`. Such a run is folded into its parent's lane and inbox group instead of
+ * getting its own.
+ */
+export function parentRunId(run: ProcessRun): string | undefined {
+  const ctx = runctx.read(run)
+  const id = typeof ctx.source_run_id === 'string' ? ctx.source_run_id : typeof ctx.source?.run_id === 'string' ? ctx.source.run_id : undefined
+  return id && id !== run.id ? id : undefined
+}
+
+/** What every list of runs wants to know about a run, decided once. */
+export interface RunFlags {
+  /** The company is working on it right now. */
+  active: boolean
+  /** It will not move again: completed, or aborted at a gate. A failed run is neither active nor finished. */
+  finished: boolean
+  /** It is housekeeping for another run (reflection, question triage, a process change) rather than work of its own. */
+  housekeeping: boolean
+  parent_run_id?: string
+  /** The run's one-line brief, already trimmed for a heading. */
+  topic?: string
+}
+
+export function runFlags(run: ProcessRun): RunFlags {
+  const parent = parentRunId(run)
+  const topic = runctx.read(run).topic
+  return {
+    active: ACTIVE_STATES.includes(run.state),
+    finished: run.state === 'completed' || run.state === 'aborted',
+    housekeeping: parent !== undefined,
+    ...(parent ? { parent_run_id: parent } : {}),
+    ...(typeof topic === 'string' && topic ? { topic } : {}),
+  }
+}
+
+/** A run row with its flags, as the console reads it. */
+export type RunRow = ProcessRun & RunFlags
+
+export function runRow(run: ProcessRun): RunRow { return { ...run, ...runFlags(run) } }
+
+// -- questions ----------------------------------------------------------------------------------
+
+/**
+ * Where each question stands. `open` is the only bucket that is the human's turn; `triage` is still with
+ * management and the scientific lead, `forwarded` with the colleague who took it on, `done` answered.
+ *
+ * A question written before triage existed (`legacy_…`, no `escalated_at`) counts as escalated: nobody is going
+ * to triage it now, so it belongs to the human.
+ */
+export interface QuestionBuckets {
+  open: OpenQuestion[]
+  forwarded: OpenQuestion[]
+  triage: OpenQuestion[]
+  done: OpenQuestion[]
+}
+
+function escalated(q: OpenQuestion): boolean { return Boolean(q.escalated_at) || q.id.startsWith('legacy_') }
+
+/** Whether this question is waiting for the human — the predicate the inbox and the run view share. */
+export function waitsForHuman(q: OpenQuestion): boolean {
+  return !q.answer && escalated(q) && (!q.forwarded_to || Boolean(q.forward_declined))
+}
+
+export function questionBuckets(questions: readonly OpenQuestion[]): QuestionBuckets {
+  return {
+    open: questions.filter(waitsForHuman),
+    forwarded: questions.filter(q => !q.answer && escalated(q) && q.forwarded_to && !q.forward_declined),
+    triage: questions.filter(q => !q.answer && !escalated(q)),
+    // An empty answer is not an answer: the question stays the human's rather than counting as settled.
+    done: questions.filter(q => Boolean(q.answer)),
+  }
+}
+
+// -- artefacts ----------------------------------------------------------------------------------
+
+/** One deliverable and every version of it, newest last — the shape a version list renders from. */
+export interface ArtefactVersions<A extends { id: string; title: string; created_at: number }> {
+  title_key: string
+  /** The current version. */
+  current: A
+  /** Superseded versions, newest first. */
+  superseded: A[]
+}
+
+/**
+ * Group artefacts into deliverables. A rework republishes a deliverable under the same title (agents like to
+ * append "(rework 3)" or "— updated", which {@link artefactTitleKey} strips), so grouping by that key is what
+ * separates "three versions of the problem canvas" from "three different artefacts".
+ */
+export function artefactVersions<A extends { id: string; title: string; created_at: number }>(artefacts: readonly A[]): ArtefactVersions<A>[] {
+  const groups = new Map<string, A[]>()
+  for (const a of [...artefacts].sort((x, y) => x.created_at - y.created_at)) {
+    const key = artefactTitleKey(a.title)
+    groups.set(key, [...(groups.get(key) ?? []), a])
+  }
+  return [...groups.entries()]
+    .map(([title_key, versions]) => ({ title_key, current: versions[versions.length - 1]!, superseded: versions.slice(0, -1).reverse() }))
+    .sort((x, y) => y.current.created_at - x.current.created_at)
+}
+
+/** The latest version of each deliverable. */
+export function latestPerTitle<A extends { id: string; title: string; created_at: number }>(artefacts: readonly A[]): A[] {
+  return artefactVersions(artefacts).map(g => g.current)
+}
+
+// -- one stage of a run -------------------------------------------------------------------------
+
+/** What the run view shows for whichever stage the human clicked, decided for every stage up front. */
+export interface StageView {
+  artefact_ids: string[]
+  /** The stage's deliverables, newest first: the current version of each and the ones it superseded. */
+  versions: { title_key: string; current: string; superseded: string[] }[]
+  step_run_ids: string[]
+  /** The latest proposal of this stage, whose gate the view opens. */
+  proposal_id?: string
+  /** Plain words for where this stage stands. */
+  summary: string
+}
+
+export function stageViews(input: {
+  run: ProcessRun
+  stageIds: readonly string[]
+  artefacts: readonly Artefact[]
+  stageRuns: readonly StageRun[]
+  stepRuns: readonly StepRun[]
+  proposals: readonly Proposal[]
+}): Record<string, StageView> {
+  const out: Record<string, StageView> = {}
+  for (const stageId of input.stageIds) {
+    // A meeting's artefacts belong to the meeting, not to the stage it was linked to.
+    const artefacts = input.artefacts.filter(a => a.stage_id === stageId && !a.meeting_id)
+    const runsOfStage = new Set(input.stageRuns.filter(sr => sr.stage_id === stageId).map(sr => sr.id))
+    const proposal = [...input.proposals].reverse().find(p => p.stage_id === stageId)
+    out[stageId] = {
+      artefact_ids: artefacts.map(a => a.id),
+      versions: artefactVersions(artefacts).map(g => ({ title_key: g.title_key, current: g.current.id, superseded: g.superseded.map(a => a.id) })),
+      step_run_ids: input.stepRuns.filter(sr => runsOfStage.has(sr.stage_run_id)).map(sr => sr.id),
+      ...(proposal ? { proposal_id: proposal.id } : {}),
+      summary: stageSummary(input.run, stageId, artefacts.length),
+    }
+  }
+  return out
+}
+
+/** Where a stage stands, in the words the console shows. */
+export function stageSummary(run: ProcessRun, stageId: string, artefactCount: number): string {
+  if (run.current_stage_id !== stageId) return run.completed_stages.includes(stageId) ? 'Completed.' : 'Not started yet.'
+  switch (run.state) {
+    case 'waiting_gate': return 'Waiting for the gate decision.'
+    case 'executing': return 'Specialist agents are working on this stage.'
+    case 'running': return artefactCount ? 'Artefacts are ready; propose the gate when satisfied.' : 'Ready to execute.'
+    default: return run.last_error ?? run.state
+  }
+}

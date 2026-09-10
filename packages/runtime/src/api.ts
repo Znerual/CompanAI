@@ -15,7 +15,9 @@ import { artefactTitleKey, compareSemver, gateHeadline, voteCrashed, voteFinding
 import { Companai } from './core.ts'
 import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
 import type { DecisionChain } from './decisions.ts'
-import { ProcessError, normalizeQuestions, type ProcessEngine } from './engine.ts'
+import { ProcessError, type ProcessEngine } from './engine.ts'
+import * as read from './readmodels.ts'
+import * as runctx from './runcontext.ts'
 import type { MeetingEngine } from './meetings.ts'
 
 type Params = Record<string, unknown>
@@ -154,7 +156,7 @@ export class CompanaiApi {
     o('models.requests', p => core.store.modelRequests.list({ ...(opt(p.instance_id) ? { instance_id: opt(p.instance_id)! } : {}), ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 100 }))
     o('personas.promote', p => core.specialists.promote(s(p.knowledge_id, 'knowledge_id'), opt(p.actor) ?? core.config.roles.defaultAddressee))
     o('meetings.list', p => meetings.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }))
-    o('meetings.get', p => ({ meeting: meetings.meeting(s(p.id, 'id')), turns: meetings.turns(s(p.id, 'id')), deltas: meetings.deltas(s(p.id, 'id')), artefacts: core.store.artefacts.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at ASC' }).map(({ content, ...a }) => ({ ...a, chars: content.length })), jobs: core.store.jobs.list({}, { orderBy: 'created_at DESC', limit: 100 }).filter(j => j.ref.meeting_id === s(p.id, 'id')) }))
+    o('meetings.get', p => ({ meeting: meetings.meeting(s(p.id, 'id')), turns: meetings.turns(s(p.id, 'id')), deltas: meetings.deltas(s(p.id, 'id')), artefacts: core.store.artefacts.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at ASC' }).map(({ content, ...a }) => ({ ...a, chars: content.length })), jobs: core.store.jobs.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at DESC' }) }))
     o('meetings.meet_now', p => meetings.meetNow({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}) }))
     o('meetings.schedule', p => meetings.schedule({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}), ...(num(p.scheduled_at) !== undefined ? { scheduled_at: num(p.scheduled_at)! } : {}), ...(p.settings ? { settings: p.settings as never } : {}), ...(p.prepare === false ? { prepare: false } : {}) }))
     o('meetings.prepare', p => { const { job } = meetings.prepare(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
@@ -337,10 +339,10 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   }
   for (const r of engine.listRuns()) {
     // A failed reflection or question triage is housekeeping of another run: audited, visible in that run, not a task for the human.
-    if (parentRunId(r) && (r.state === 'failed' || r.state === 'interrupted')) continue
+    if (read.parentRunId(r) && (r.state === 'failed' || r.state === 'interrupted')) continue
     if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.state === 'interrupted' ? `interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}` : r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
     else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id)) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
-    const oq = normalizeQuestions(r.run_context.open_questions).filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_')) && (!q.forwarded_to || q.forward_declined)).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
+    const oq = runctx.questions(r).filter(read.waitsForHuman).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
     if (oq.length && r.state !== 'completed') items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
   }
   for (const m of meetings.list()) {
@@ -358,22 +360,13 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     const run = runId ? core.store.runs.get(runId) : undefined
     if (!run) continue
     if (!it.project_id && run.project_id) it.project_id = run.project_id
-    const parent = parentRunId(run)
+    const parent = read.parentRunId(run)
     if (parent && core.store.runs.has(parent)) { it.parent_run_id = parent; it.detail = `housekeeping of ${core.store.runs.get(parent)!.process_id} · ${it.detail}` }
   }
   return items.sort((a, b) => a.priority - b.priority || (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.created_at - a.created_at)
 }
 
 /** Calendar data: one lane per run (coloured by project in the UI), gate points, meeting points. */
-/**
- * The run a housekeeping run works for: reflections carry `run_context.source.run_id`, question triage and process/guideline
- * changes `run_context.source_run_id`. Such runs are folded into their parent's lane and inbox group instead of getting their own.
- */
-export function parentRunId(r: ProcessRun): string | undefined {
-  const ctx = r.run_context as { source_run_id?: unknown; source?: { run_id?: unknown } }
-  const id = typeof ctx.source_run_id === 'string' ? ctx.source_run_id : typeof ctx.source?.run_id === 'string' ? ctx.source.run_id : undefined
-  return id && id !== r.id ? id : undefined
-}
 
 export function timeline(core: Companai, from?: number, to?: number) {
   const lo = from ?? Date.now() - 14 * 86400_000
@@ -388,7 +381,7 @@ export function timeline(core: Companai, from?: number, to?: number) {
   const housekeeping = new Map<string, { run_id: string; process_id: string; state: string; at: number; end: number | null }[]>()
   const primary: ProcessRun[] = []
   for (const r of runs) {
-    const parent = parentRunId(r)
+    const parent = read.parentRunId(r)
     if (parent && byId.has(parent)) { const list = housekeeping.get(parent) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at, end: ended(r) }); housekeeping.set(parent, list) }
     else primary.push(r)
   }
@@ -398,8 +391,12 @@ export function timeline(core: Companai, from?: number, to?: number) {
     gates: proposals.filter(p => p.run_id === r.id).map(p => ({ proposal_id: p.id, stage_id: p.stage_id, gate_type: p.gate_type, at: p.created_at, deadline_at: p.deadline_at, status: p.status, decided_at: p.status === 'pending' ? null : p.updated_at })),
     housekeeping: housekeeping.get(r.id) ?? [],
   }))
+  // Which lane a meeting sits on is decided here, not in the calendar: its linked run's lane, else any lane of its
+  // project, else it floats on its own row.
+  const laneOf = (m: { linked_run_id?: string | undefined; project_id?: string | undefined }) =>
+    lanes.find(l => l.run_id === m.linked_run_id)?.run_id ?? (m.project_id ? lanes.find(l => l.project_id === m.project_id)?.run_id : undefined) ?? null
   const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' }).filter(m => (m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi)
-    .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null }))
+    .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null, lane_run_id: laneOf(m) }))
   return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }
 }
 
@@ -500,5 +497,13 @@ function viewProposal(core: Companai, p: Proposal) {
   const siblings = core.store.proposals.list({ run_id: p.run_id }, { orderBy: 'created_at ASC', limit: 500 }).filter(x => x.stage_id === p.stage_id)
   const index = siblings.findIndex(x => x.id === p.id)
   const latest = siblings[siblings.length - 1]
-  return { ...p, headline: gateHeadline(p), sequence: { index: index + 1, total: siblings.length, latest_id: latest?.id ?? p.id, is_latest: latest?.id === p.id }, ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
+  // A proposal made before the latest-per-deliverable rule carries every version of an artefact. Which of them is
+  // current, and which the reader may skip, is decided here — the gate view renders the answer.
+  const payloadArtefacts = (p.payload.artefacts as { id: string; title: string; created_at?: number }[] | undefined) ?? []
+  const groups = read.artefactVersions(payloadArtefacts.map((a, i) => ({ ...a, created_at: a.created_at ?? i })))
+  const gateArtefacts = {
+    current: groups.map(g => g.current.id),
+    superseded: [...new Set([...((p.payload.superseded_artefact_ids as string[] | undefined) ?? []), ...groups.flatMap(g => g.superseded.map(a => a.id))])],
+  }
+  return { ...p, headline: gateHeadline(p), gate_artefacts: gateArtefacts, sequence: { index: index + 1, total: siblings.length, latest_id: latest?.id ?? p.id, is_latest: latest?.id === p.id }, ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
 }

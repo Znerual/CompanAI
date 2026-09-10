@@ -18,6 +18,7 @@ import type { KnowledgeItem } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
+import * as runctx from './runcontext.ts'
 
 
 export class MemoryEngine {
@@ -136,7 +137,7 @@ export class MemoryEngine {
           if (target && proc.id !== target) return `not accepted: the YAML defines ${proc.id}, this run changes ${target}`
           const current = self.engine.process(proc.id)
           if (compareSemver(proc.version, current.version) <= 0) return `not accepted: version ${proc.version} must be higher than the current ${current.version}`
-          self.store.runs.update(run.id, r => ({ ...r, run_context: { ...r.run_context, proposed_process: { yaml: args.yaml, summary: args.summary, process_id: proc.id, version: proc.version, by: actor } } }))
+          runctx.patch(self.store, run.id, { proposed_process: { yaml: args.yaml, summary: args.summary, process_id: proc.id, version: proc.version, by: actor } })
           self.core.record('process/version-proposed', actor, { run_id: run.id, process_id: proc.id, version: proc.version, summary: args.summary }, { kind: 'run', id: run.id })
           return `version ${proc.version} of ${proc.id} recorded; it is stored when the gate approves`
         },
@@ -189,7 +190,7 @@ export class MemoryEngine {
 
   /** Called on the timer: start at most one review, only while the company is idle. */
   async scheduleIfIdle(): Promise<ProcessRun | undefined> {
-    const busy = this.store.jobs.list({ status: 'running' }).some(j => j.kind === 'stage-execution') || this.store.meetings.list({ status: 'live' }).length > 0
+    const busy = this.store.jobs.list({ status: 'running', kind: 'stage-execution' }).length > 0 || this.store.meetings.list({ status: 'live' }).length > 0
     if (busy) return undefined
     // Deferred reflections first, oldest first, one per idle tick.
     const deferred = this.engine.deferredRuns().sort((a, b) => a.created_at - b.created_at)[0]

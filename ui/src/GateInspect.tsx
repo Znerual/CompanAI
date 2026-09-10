@@ -173,4 +173,3 @@ export function VoteDetail({ v }: { v: Any }) {
 }
 
 /** Versions of a deliverable share a title (modulo "(rework 3)" or "— updated" suffixes). */
-export function titleKey(title: string): string { return title.trim().toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]\s*$/, '').replace(/\s*[—–-]\s*(updated|revised|final|v\d+|rework\s*\d*)\s*$/i, '').replace(/\s+/g, ' ').trim() }

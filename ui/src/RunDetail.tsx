@@ -3,7 +3,7 @@ import { call, fmtDate, fmtUsd, short } from './api.ts'
 import { State, go, useAction, useAsync, type EventSink } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
-import { Diff, titleKey } from './GateInspect.tsx'
+import { Diff } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
 
 type Any = Record<string, any>
@@ -21,8 +21,8 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
   useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null) }, [id, gateStage, focusStage])
   useEffect(() => {
     if (!focusQuestions || !d.data) return
-    const open = normQ((d.data.run.run_context.open_questions as unknown[] | undefined) ?? []).filter(q => !q.answer && (q.escalated_at || q.id.startsWith('legacy_')))
-    const st = (open[open.length - 1] ?? normQ((d.data.run.run_context.open_questions as unknown[] | undefined) ?? [])[0])?.stage_id
+    const { open, forwarded, triage, done } = d.data.questions as Buckets
+    const st = (open[open.length - 1] ?? [...open, ...forwarded, ...triage, ...done][0])?.stage_id
     if (st && d.data.process.stages.some((x: Any) => x.id === st)) setSel({ kind: 'stage', id: st })
   }, [focusQuestions, d.data?.run.id])
   useEffect(() => onEvent(e => {
@@ -34,22 +34,24 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
   }), [id, onEvent])
   if (d.error) return <div className="error">{d.error}</div>
   if (!d.data) return <div className="muted">Loading…</div>
-  const { run, process, stage, management_card, requirements, stage_runs, step_runs, artefacts, proposals, budget, jobs } = d.data
+  const { run, process, stage, management_card, requirements, step_runs, artefacts, proposals, budget, jobs, by_stage, questions } = d.data
   const selection: Selection = sel ?? (run.state === 'waiting_gate' && run.current_stage_id ? { kind: 'gate', id: run.current_stage_id } : { kind: 'stage', id: run.current_stage_id ?? process.stages[process.stages.length - 1].id })
   const selStage: Any = process.stages.find((s: Any) => s.id === selection.id)
   // The gate shows one proposal: the one asked for in the URL, else the latest of the selected stage.
-  const selProposal = (proposalId ? proposals.find((p: Any) => p.id === proposalId && p.stage_id === selection.id) : undefined) ?? [...proposals].reverse().find((p: Any) => p.stage_id === selection.id)
+  const view: Any = by_stage[selection.id] ?? { artefact_ids: [], versions: [], step_run_ids: [], summary: '' }
+  const selProposal = (proposalId ? proposals.find((p: Any) => p.id === proposalId && p.stage_id === selection.id) : undefined) ?? proposals.find((p: Any) => p.id === view.proposal_id)
   const activeJob = jobs.find((j: Any) => j.status === 'running' || j.status === 'queued')
   const pct = Math.min(100, (budget.spent_usd / (budget.cap_usd || 1)) * 100)
   const refresh = () => d.reload()
-  const stageArtefacts = artefacts.filter((a: Any) => a.stage_id === selection.id && !a.meeting_id)
-  const stageStepRuns = step_runs.filter((s: Any) => stage_runs.some((sr: Any) => sr.id === s.stage_run_id && sr.stage_id === selection.id))
   const isCurrent = selection.id === run.current_stage_id
-  const summary = isCurrent ? (run.state === 'waiting_gate' ? 'Waiting for the gate decision.' : run.state === 'executing' ? 'Specialist agents are working on this stage.' : run.state === 'running' ? (stageArtefacts.length ? 'Artefacts are ready; propose the gate when satisfied.' : 'Ready to execute.') : run.last_error ?? run.state) : run.completed_stages.includes(selection.id) ? 'Completed.' : 'Not started yet.'
+  const byId = new Map<string, Any>(artefacts.map((a: Any) => [a.id, a]))
+  const stageArtefacts = view.artefact_ids.map((id: string) => byId.get(id)).filter(Boolean) as Any[]
+  const stageStepRuns = step_runs.filter((s: Any) => view.step_run_ids.includes(s.id))
+  const summary = view.summary
   return (
     <div>
       <div className="header" style={{ marginBottom: 6 }}>
-        <div><div className="title">{process.display_name}</div><div className="meta">{run.run_context.topic ? `“${String(run.run_context.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings.data ?? []} /></div></div>
+        <div><div className="title">{process.display_name}</div><div className="meta">{run.topic ? `“${String(run.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings.data ?? []} /></div></div>
         <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></div>
       </div>
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
@@ -75,11 +77,11 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
         {(((run.run_context.gate_feedback as Any) ?? {})[selection.id] as Any[] | undefined)?.length ? <details className="disclosure"><summary>Gate feedback being worked in <span className="faint">{(run.run_context.gate_feedback as Any)[selection.id].length} rework{(run.run_context.gate_feedback as Any)[selection.id].length > 1 ? 's' : ''} · latest first</span></summary><div className="small"><Decisions decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id && ['blocked', 'rejected'].includes(x.outcome))} proposals={proposals} /></div></details> : null}
         <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
-        <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts artefacts={stageArtefacts} /></div></details>
+        <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts versions={view.versions} byId={byId} /></div></details>
         <details className="disclosure" open={Boolean(focusStep)}><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} artefacts={stageArtefacts} decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id)} {...(focusStep ? { focusStep } : {})} /></div></details>
         {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} runId={id} onTick={refresh} /></div></details> : null}
         {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
-        {(run.run_context.open_questions as unknown[] | undefined)?.length ? <Questions run={run} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
+        {(questions.open.length || questions.forwarded.length || questions.triage.length || questions.done.length) ? <Questions run={run} buckets={questions} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
         {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
         <details className="disclosure"><summary>Decisions on this run ({d.data.decisions.length})</summary><div className="small"><Decisions decisions={d.data.decisions} proposals={proposals} /></div></details>
       </>}
@@ -107,13 +109,12 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
 }
 
 
-export function Artefacts({ artefacts }: { artefacts: Any[] }) {
+/** Deliverables of one stage: the grouping into versions is the company's (`by_stage[...].versions`), not ours. */
+export function Artefacts({ versions: groups, byId }: { versions: { title_key: string; current: string; superseded: string[] }[]; byId: Map<string, Any> }) {
   const [open, setOpen] = useState<string>('')
   const [diff, setDiff] = useState<{ a: string; b: string } | null>(null)
-  if (!artefacts.length) return <div className="muted small">None yet — executing the stage makes the agents publish here.</div>
-  const groups = new Map<string, Any[]>()
-  for (const a of [...artefacts].sort((x, y) => x.created_at - y.created_at)) { const k = titleKey(a.title); groups.set(k, [...(groups.get(k) ?? []), a]) }
-  const entries = [...groups.values()].sort((x, y) => y[y.length - 1].created_at - x[x.length - 1].created_at)
+  if (!groups.length) return <div className="muted small">None yet — executing the stage makes the agents publish here.</div>
+  const entries = groups.map(g => [...[...g.superseded].reverse(), g.current].map(id => byId.get(id)).filter(Boolean) as Any[]).filter(v => v.length)
   return <div>{entries.map(versions => { const a = versions[versions.length - 1]; const older = versions.slice(0, -1).reverse(); return <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}>
     <summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by.split(':')[0]}{older.length ? ` · ${versions.length} versions` : ''}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>session</a></> : null}</span></span></summary>
     <div>
@@ -144,19 +145,18 @@ function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onT
 }
 
 type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }
-function normQ(raw: unknown[]): OpenQ[] { return raw.map((x, i) => typeof x === 'string' ? (() => { const m = /^\[([^/\]]+)\/([^\]]+)\]\s*(.*)$/s.exec(x); return { id: `legacy_${i}`, text: m?.[3] ?? x, stage_id: m?.[1] ?? '?', step_id: m?.[2] ?? '?', actor: 'unknown', asked_at: 0 } })() : x as OpenQ) }
+/** The four buckets the run view renders; which question is in which is decided in the runtime. */
+type Buckets = { open: OpenQ[]; forwarded: OpenQ[]; triage: OpenQ[]; done: OpenQ[] }
 
 /** Questions agents asked the human during their steps: who asked, where; answer inline (binding for later steps, messaged to the asker), forward to a persona who answers on your behalf, or take it to a meeting. */
-function Questions({ run, reload, focus }: { run: Any; reload: () => void; focus: boolean }) {
+function Questions({ run, buckets, reload, focus }: { run: Any; buckets: Buckets; reload: () => void; focus: boolean }) {
   const act = useAction()
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [fwd, setFwd] = useState<Record<string, { to: string; note: string }>>({})
   const ref = useRef<HTMLDetailsElement>(null)
   const people = useAsync(async () => run.project_id ? [...await call<Any[]>('personas.list', { project_id: run.project_id }), ...await call<Any[]>('personas.list', { project_id: 'company' })] : [], [run.project_id])
   useEffect(() => { if (focus && ref.current) { ref.current.open = true; ref.current.scrollIntoView({ behavior: 'smooth', block: 'start' }) } }, [focus, run.id])
-  const qs = normQ(run.run_context.open_questions as unknown[])
-  const isOpen = (q: OpenQ) => !q.answer && (q.escalated_at || q.id.startsWith('legacy_'))
-  const open = qs.filter(q => isOpen(q) && (!q.forwarded_to || q.forward_declined)), forwarded = qs.filter(q => isOpen(q) && q.forwarded_to && !q.forward_declined), triage = qs.filter(q => !q.answer && !q.escalated_at && !q.id.startsWith('legacy_')), done = qs.filter(q => q.answer)
+  const { open, forwarded, triage, done } = buckets
   const who = (a: string) => a === 'unknown' ? 'an agent' : a.includes(':') ? <a href={`#/persona/${a}`}>{a.split(':')[0]}</a> : a
   const candidates = (q: OpenQ) => (people.data ?? []).filter(p => p.id !== q.actor)
   const row = (q: OpenQ) => {
