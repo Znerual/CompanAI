@@ -11,6 +11,8 @@ import {
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
+import { Backends } from './backends.ts'
+import { Endpoints } from './endpoints.ts'
 import { createEmbeddings, type Embeddings } from './embeddings.ts'
 import { EventHub, type CompanaiEvent } from './events.ts'
 import { DirectLlm } from './llm.ts'
@@ -75,14 +77,22 @@ export class Companai extends Service {
   readonly catalogue: Catalogue
   readonly documents: Documents
   pricing: PricingTable
-  readonly models: ResolvedModels
-  private unhealthy = new Map<string, number>()
+  models: ResolvedModels
+  /** The harness side of an Endpoint: its provider profile and its credential. */
+  readonly backends: Backends
+  /** Endpoint policy, health and the Candidate chain a failing turn walks. */
+  readonly endpoints: Endpoints
 
   /** The host logger, for the modules that hang off this service (re-embedding, recovery). */
   get logger(): Context['logger'] { return this.ctx.logger }
 
-  constructor(ctx: Context, readonly config: Config) {
+  private currentConfig: Config
+  /** The live configuration: the resolved `companai` settings section while one is attached, else the patch row. */
+  get config(): Config { return this.currentConfig }
+
+  constructor(ctx: Context, config: Config) {
     super(ctx, 'companai')
+    this.currentConfig = config
     this.models = resolveModels(config.models)
     const rootDir = resolve(process.env.COMPANAI_ROOT ?? process.cwd())
     const abs = (p: string) => (isAbsolute(p) ? p : resolve(rootDir, p))
@@ -97,6 +107,8 @@ export class Companai extends Service {
     mkdirSync(this.paths.projectsDir, { recursive: true })
     mkdirSync(this.paths.artefactsDir, { recursive: true })
     mkdirSync(this.paths.workspaceDir, { recursive: true })
+    this.backends = new Backends()
+    this.endpoints = new Endpoints(this, this.backends)
     this.store = new CompanaiStore({ path: this.paths.dbPath })
     this.pricing = existsSync(this.paths.pricingPath) ? parsePricingYaml(readFileSync(this.paths.pricingPath, 'utf8')) : DEFAULT_PRICING
     this.hub = new EventHub(ctx)
@@ -117,9 +129,27 @@ export class Companai extends Service {
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider })
-    for (const [provider, until] of Object.entries(this.store.kvGet<Record<string, number>>('provider_unhealthy') ?? {})) if (until > Date.now()) this.unhealthy.set(provider, until)
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
     ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))
+  }
+
+  /**
+   * Adopt a changed `companai` settings section. Live fields (Tiers and Candidates, Endpoint policy, health,
+   * budget, autonomy, timeouts, gates and roles) bind at the next turn; the fields resolved once at construction
+   * — the paths, the store, the embeddings provider — keep what they booted with and are labelled `restart` in
+   * the console.
+   */
+  applyConfig(next: Config): void {
+    const before = JSON.stringify(this.models.tiers)
+    const models = resolveModels(next.models) // may throw; nothing is adopted until it does not
+    this.currentConfig = next
+    this.models = models
+    if (JSON.stringify(this.models.tiers) !== before) {
+      this.specialists.tiers = this.models.tiers
+      this.specialists.syncTiers()
+    }
+    this.runner.configure({ maxTokens: next.agents.maxTokens, stepTimeoutMs: next.agents.stepTimeoutMs, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider })
+    this.ctx.logger.info('companai: settings applied — tiers %s', this.models.tiers.map(t => `${t.name}=${t.candidates.map(c => `${c.provider}/${c.model}`).join('|')}`).join(', '))
   }
 
   // -- audit + events -----------------------------------------------------------------
@@ -134,32 +164,45 @@ export class Companai extends Service {
   }
 
   // -- model routing ------------------------------------------------------------------
+  /** The route a plain (`primary`) or cheap (`utility`) call runs on: the first usable Candidate of that tier. */
   route(kind: 'primary' | 'utility' = 'primary'): ModelRoute {
-    const m = this.models
-    const preferred = kind === 'utility' ? (m.utility ?? m.primary) : m.primary
-    if (this.isHealthy(preferred.provider)) return preferred
-    if (m.fallback && this.isHealthy(m.fallback.provider)) return m.fallback
-    return preferred
+    const tier = kind === 'utility' ? this.models.utilityTier : this.models.defaultTier
+    const explicit = kind === 'utility' ? this.models.utility : this.models.primary
+    if (explicit && this.endpoints.usable(explicit.provider)) return explicit
+    return this.endpoints.pick(tier)
   }
-  isHealthy(provider: string): boolean { return (this.unhealthy.get(provider) ?? 0) < Date.now() }
-  markUnhealthy(provider: string, reason: string, ms = 5 * 60_000): void {
-    this.unhealthy.set(provider, Date.now() + ms)
-    this.store.kvSet('provider_unhealthy', Object.fromEntries(this.unhealthy))
-    this.ctx.logger.warn('companai: provider %s marked unhealthy for %ds (%s)', provider, Math.round(ms / 1000), reason)
-    this.record('model/unhealthy', 'system', { provider, reason, until: Date.now() + ms })
-  }
-  providerHealth(): Record<string, { healthy: boolean; until?: number }> {
-    const out: Record<string, { healthy: boolean; until?: number }> = {}
-    for (const r of [this.models.primary, this.models.fallback, this.models.utility, ...this.models.tiers]) {
-      if (r) { const until = this.unhealthy.get(r.provider); out[r.provider] = { healthy: this.isHealthy(r.provider), ...(until !== undefined ? { until } : {}) } }
+  isHealthy(endpoint: string): boolean { return this.endpoints.usable(endpoint) }
+  /** Health of every Endpoint, keyed by route, for the console's budget and ops views. */
+  providerHealth(): Record<string, { healthy: boolean; down: boolean; since: number; failures: number; last_error?: string; enabled: boolean; free: boolean }> {
+    const out: Record<string, { healthy: boolean; down: boolean; since: number; failures: number; last_error?: string; enabled: boolean; free: boolean }> = {}
+    for (const e of this.endpoints.list()) {
+      out[e.route] = { healthy: !e.down, down: e.down, since: e.since, failures: e.failures, ...(e.lastError ? { last_error: e.lastError } : {}), enabled: e.policy.enabled, free: e.policy.free }
     }
     return out
   }
 
   /**
-   * Run a one-shot specialist agent with metering and automatic provider fallback: when the preferred
-   * route fails before producing anything (credentials, connectivity), the provider is marked unhealthy
-   * and the run is retried once on the fallback route.
+   * Whether a paid Candidate may take this turn: a free Endpoint always may; a paid one only while the run's
+   * remaining cap (and the global cap) still covers a worst-case estimate for the prompt at hand. Crossing from a
+   * free Endpoint to a paid one is allowed, but never silently past a cap (`docs/adr/0002-turn-level-candidate-failover.md`).
+   */
+  affordable(route: ModelRoute, attribution: Attribution, promptChars: number): { ok: true } | { ok: false; reason: string } {
+    if (this.endpoints.isFree(route.provider)) return { ok: true }
+    const worst = preflightEstimateUsd(this.pricing, route.provider, route.model, 1, promptChars)
+    const global = this.config.budget.globalCapUsd
+    if (global !== undefined && this.store.ledger.total() + worst > global) return { ok: false, reason: `global cap $${global.toFixed(2)} would be exceeded by an estimated $${worst.toFixed(2)}` }
+    // A turn outside a run (a meeting round, a jury question, a memory review) has no cap of its own. Bounding it
+    // by the default run cap keeps a long meeting during a local outage from billing without limit.
+    const remaining = attribution.run_id ? this.runCap(attribution.run_id) - this.runSpend(attribution.run_id) : this.config.budget.defaultRunCapUsd
+    const where = attribution.run_id ? `run ${attribution.run_id}` : 'a turn outside a run (bounded by budget.defaultRunCapUsd)'
+    if (worst > remaining) return { ok: false, reason: `${where} has $${remaining.toFixed(2)} left, an estimated $${worst.toFixed(2)} needed` }
+    return { ok: true }
+  }
+
+  /**
+   * Run a one-shot specialist agent with metering and Candidate failover: a turn that fails before producing
+   * anything (credentials, connectivity) counts against its Endpoint and restarts on the Tier's next Candidate.
+   * A turn walks at most two Candidates, and a paid Candidate is taken only while the budget covers it.
    */
   async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
@@ -174,19 +217,48 @@ export class Companai extends Service {
       if (result.error) this.record('agent/turn-failed', attribution.actor ?? 'agent', { label: spec.label, error: result.error, retries: result.retries, route, turn_end: result.turnEnd }, ref, result.sessionId)
       return result
     }
-    let result = await attempt(spec.route)
-    const fb = this.models.fallback
-    if (isInfrastructureFailure(result) && fb && (fb.provider !== spec.route.provider || fb.model !== spec.route.model)) {
-      this.markUnhealthy(spec.route.provider, result.error ?? 'unknown failure')
-      this.record('agent/fallback', 'system', { from: spec.route, to: fb, error: result.error, label: spec.label }, attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined)
-      result = await attempt(fb)
+    const chain = this.endpoints.chain(spec.route, { ...(spec.tier ? { tier: spec.tier } : {}) })
+    // The *first* Candidate is budget-checked like every other one. Skipping this is how a run with nothing left
+    // would still spend: with the local Endpoint down, the first Candidate a chain offers is already the paid one,
+    // and the stage preflight priced the persona's free local route.
+    let from: ModelRoute | undefined
+    let declined = ''
+    for (const c of chain) {
+      const afford = this.affordable(c, attribution, prompt.length)
+      if (afford.ok) { from = c; break }
+      declined = afford.reason
+      this.record('endpoint/declined', 'system', { route: c, label: spec.label, reason: afford.reason }, ref)
     }
+    if (!from) throw new BudgetExceededError(`no affordable endpoint for ${spec.label}: ${declined}`, { label: spec.label, chain, reason: declined, ...strip(attribution) })
+    let result = await attempt(from)
+    let counted = false
+    for (const next of chain.slice(chain.indexOf(from) + 1)) {
+      if (!isInfrastructureFailure(result)) break
+      // Only a failure that says something about the Endpoint is worth another Candidate: a rejected prompt would
+      // be rejected there too, and the turn would be paid for twice.
+      if (this.endpoints.markFailure(from.provider, result.error) === 'ignored') break
+      counted = true
+      const afford = this.affordable(next, attribution, prompt.length)
+      if (!afford.ok) {
+        this.record('endpoint/failover-declined', 'system', { from, to: next, label: spec.label, reason: afford.reason, error: result.error ?? null }, ref)
+        break
+      }
+      this.record('endpoint/failover', 'system', { from, to: next, label: spec.label, error: result.error ?? null, free_to_paid: this.endpoints.isFree(from.provider) && !this.endpoints.isFree(next.provider) }, ref)
+      result = await attempt(next)
+      from = next
+      counted = false
+    }
+    // One failed turn is one failure: without the flag the loop's count and this one would both land on the same
+    // route, and a single hiccup would reach the two-strike threshold on its own.
+    if (isInfrastructureFailure(result)) { if (!counted) this.endpoints.markFailure(from.provider, result.error) }
+    else if (!result.error) this.endpoints.markSuccess(from.provider)
     return result
   }
 
   /**
-   * Create a persistent specialist agent (meetings) on a healthy route. `sendWithFallback` retries a turn that failed
-   * before producing anything on the fallback route by recreating the agent there (persistent agents cannot switch model).
+   * Create a persistent specialist agent (meetings) on a usable Candidate. A turn that failed before producing
+   * anything restarts on the Tier's next Candidate by recreating the agent there — a session's route is bound for
+   * its life, so switching model means a new session.
    */
   async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
     const ref = attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined
@@ -194,23 +266,32 @@ export class Companai extends Service {
       ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), onUsage: r => this.meter(r, attribution),
       onIncident: i => { this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail); this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref) },
     })
-    let route = spec.route && this.isHealthy(spec.route.provider) ? spec.route : this.route()
+    // A route from a role file or a human-chosen model may belong to no tier at all; when its own Endpoint cannot
+    // take the turn, the default tier answers rather than the meeting failing every round.
+    const wanted = spec.route ? this.endpoints.chain(spec.route, { ...(spec.tier ? { tier: spec.tier } : {}) })[0]! : this.route()
+    let route = this.endpoints.usable(wanted.provider) ? wanted : this.route()
     let agent = await make(route)
     const core = this
     const wrapped: PersonaAgent = {
       get sessionId() { return agent.sessionId }, get agent() { return agent.agent }, get route() { return agent.route },
       async send(prompt, hooks) {
         let result = await agent.send(prompt, hooks)
-        const fb = core.models.fallback
-        if (isInfrastructureFailure(result) && fb && (fb.provider !== route.provider || fb.model !== route.model) && core.isHealthy(fb.provider)) {
-          core.markUnhealthy(route.provider, result.error ?? 'unknown failure')
-          core.record('agent/fallback', 'system', { from: route, to: fb, error: result.error, label: spec.label, persistent: true }, ref)
-          const old = agent
-          route = fb
-          agent = await make(route)
-          await old.dispose().catch(() => undefined)
-          result = await agent.send(prompt, hooks)
-        }
+        if (isInfrastructureFailure(result) && core.endpoints.markFailure(route.provider, result.error) !== 'ignored') {
+          const next = core.endpoints.chain(route, { ...(spec.tier ? { tier: spec.tier } : {}) }).find(c => c.provider !== route.provider || c.model !== route.model)
+          const afford: { ok: true } | { ok: false; reason: string } = next ? core.affordable(next, attribution, prompt.length) : { ok: false, reason: 'no other candidate in this tier is usable' }
+          if (next && afford.ok) {
+            core.record('endpoint/failover', 'system', { from: route, to: next, label: spec.label, error: result.error ?? null, persistent: true, free_to_paid: core.endpoints.isFree(route.provider) && !core.endpoints.isFree(next.provider) }, ref)
+            const old = agent
+            route = next
+            agent = await make(route)
+            await old.dispose().catch(() => undefined)
+            result = await agent.send(prompt, hooks)
+            if (isInfrastructureFailure(result)) core.endpoints.markFailure(route.provider, result.error)
+            else if (!result.error) core.endpoints.markSuccess(route.provider)
+          } else if (next && !afford.ok) {
+            core.record('endpoint/failover-declined', 'system', { from: route, to: next, label: spec.label, reason: afford.reason, error: result.error ?? null, persistent: true }, ref)
+          }
+        } else if (!result.error) core.endpoints.markSuccess(route.provider)
         if (result.error) core.record('agent/turn-failed', attribution.actor ?? 'agent', { label: spec.label, error: result.error, retries: result.retries, route, turn_end: result.turnEnd }, ref, result.sessionId)
         return result
       },
@@ -244,7 +325,7 @@ export class Companai extends Service {
   /** Start of the current calendar month (local time), the window of a Leitprojekt's monthly cap. */
   static monthStart(now = Date.now()): number { const d = new Date(now); return new Date(d.getFullYear(), d.getMonth(), 1).getTime() }
   /** Input+output list price per 1k tokens for a route (0 when unpriced). */
-  isFree(provider: string): boolean { return this.config.freeProviders.includes(provider) }
+  isFree(endpoint: string): boolean { return this.endpoints.isFree(endpoint) }
   tokenPrice(route: ModelRoute): number { if (this.isFree(route.provider)) return 0; const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
   /** Output cap per turn: local models cost nothing, so they get the large cap; paid routes keep the budgeted one. */
   maxTokensFor(route: ModelRoute): number { return this.isFree(route.provider) ? this.config.agents.maxTokensFree : this.config.agents.maxTokens }

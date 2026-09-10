@@ -286,6 +286,15 @@ export class Specialists {
     return { actor: role.role, role }
   }
 
+  /**
+   * The Tier this actor is staffed on, when it has one. One route can appear in several Tiers (a hosted model is a
+   * large Tier's head and a small Tier's degrade path), so a turn carries the name rather than letting a failover
+   * guess it from the route.
+   */
+  tierNameFor(actor: { role: RoleSpec; instance?: PersonaInstance }): string | undefined {
+    return actor.instance?.tier ?? this.defaultTierFor(actor.role.role)?.name
+  }
+
   routeFor(actor: { role: RoleSpec; instance?: PersonaInstance }, fallback: ModelRoute): ModelRoute {
     const provider = actor.instance?.provider ?? actor.role.provider
     const model = actor.instance?.model ?? actor.role.model

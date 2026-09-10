@@ -16,11 +16,16 @@ import { MeetingEngine } from './meetings.ts'
 import { registerCompanaiTools } from './tools.ts'
 import { CompanaiApi } from './api.ts'
 import { recoverAfterRestart } from './recovery.ts'
+import { installCompanaiSettings } from './settings.ts'
 import { reembedIfModelChanged } from './reembed.ts'
 
 export { Config } from './config.ts'
 export type { Config as CompanaiConfig, ModelRoute } from './config.ts'
 export { Companai, BudgetExceededError } from './core.ts'
+export { Endpoints, classifyFailure } from './endpoints.ts'
+export type { EndpointHealth } from './endpoints.ts'
+export { Backends } from './backends.ts'
+export { installCompanaiSettings, validateConfig, COMPANAI_NS } from './settings.ts'
 export { reembedAll, reembedIfModelChanged } from './reembed.ts'
 export { ProcessEngine, ProcessError } from './engine.ts'
 export { DecisionChain } from './decisions.ts'
@@ -84,8 +89,30 @@ export function apply(ctx: Context, config: Config): void {
 
   registerCompanaiTools(ctx, core, engine, decisions, meetings)
 
-  // SLA scanner + stale-job sweeper.
+  // The console's write surface: the `companai` settings section layers over this patch row, and a committed change
+  // reaches the next turn. `installSection` hands back no value, so the new config is read through the source thunk.
+  ctx.inject(['settings'], settingsCtx => {
+    core.backends.attachSettings(settingsCtx)
+    settingsCtx.effect(() => () => core.backends.detachSettings(), 'companai: detach settings')
+    installCompanaiSettings(settingsCtx, config, next => core.applyConfig(next))
+  })
+  // The credential values behind an Endpoint's `apiKeyEnv`: described and written, never read back to the console.
+  ctx.inject(['credentials'], credentialsCtx => {
+    core.backends.attachCredentials(credentialsCtx)
+    credentialsCtx.effect(() => () => core.backends.detachCredentials(), 'companai: detach credentials')
+  })
+
+  // SLA scanner + stale-job sweeper, and the probe that brings a Down Endpoint back.
   ctx.inject(['timer'], timerCtx => {
+    // `health.probeIntervalMs` is editable from the console, so the tick is fixed and the interval is re-read each
+    // time: setting it to 0 stops probing, and setting it back starts it again without a restart.
+    let lastProbe = 0
+    timerCtx.interval(() => {
+      const every = core.config.health.probeIntervalMs
+      if (!every || Date.now() - lastProbe < every) return
+      lastProbe = Date.now()
+      core.endpoints.probeDown().catch(e => ctx.logger.warn('companai endpoint probe failed: %o', e))
+    }, 5_000)
     timerCtx.interval(() => { decisions.tick().catch(e => ctx.logger.warn('companai sla tick failed: %o', e)) }, Math.max(10, config.slaTickSeconds) * 1000)
     // Memory reviews run only when the company is idle (no stage executing, no live meeting).
     timerCtx.interval(() => { core.memory.scheduleIfIdle().catch(e => ctx.logger.warn('companai memory review tick failed: %o', e)) }, Math.max(30, config.slaTickSeconds) * 1000)

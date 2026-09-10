@@ -29,6 +29,8 @@ export interface AgentSpec {
   /** Complete system persona; shadows the deployment persona for this agent only. */
   persona: string
   route: ModelRoute
+  /** The Tier this turn was staffed on, when the caller knows it: it names the Candidate list a failover walks. */
+  tier?: string
   /** Global harness tools the agent may use (unknown names are dropped, never a boot error). */
   allowTools?: string[]
   /** Extra tools registered on the agent's own scope (survive the restriction). */
@@ -87,7 +89,14 @@ export class AgentRunner {
 
   /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
   private readonly pools = new Map<string, Semaphore>()
-  constructor(private readonly ctx: Context, private readonly defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number }) {}
+  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number }) {}
+
+  /**
+   * Adopt changed defaults (a console edit of `agents.*`). A turn already in flight keeps the timeout it started
+   * with, and a pool that already exists keeps its width: a semaphore cannot be resized under the turns holding it,
+   * so a changed concurrency reaches the pools created after it (a provider not yet used, or the next boot).
+   */
+  configure(next: Partial<Omit<typeof this.defaults, 'cwd'>>): void { this.defaults = { ...this.defaults, ...next } }
 
   private pool(route: ModelRoute, label: string): Semaphore {
     const worker = label.startsWith('worker/')

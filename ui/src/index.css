@@ -414,3 +414,12 @@ table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1p
 .llmrow.open { background: var(--paper-2); }
 .transcript .turn-line.system pre, .transcript .turn-line.usage pre { color: var(--ink-3); }
 .transcript .turn-line.usage .turn-role, .transcript .turn-line.usage pre { font-size: 11px; }
+
+/* Settings: a label column, a bounded field, then what it falls back to. Fields are short — a base URL, a model id,
+   a timeout — so a full-width input would put the label and the reset button on lines of their own. */
+.setfield { display: grid; grid-template-columns: 250px minmax(0, 380px) auto; gap: 10px; align-items: center; padding: 3px 0; font-size: 12.5px; }
+.setfield > label { color: var(--ink-2); }
+.setfield.check { grid-template-columns: max-content auto; }
+.setfield.check > label { color: var(--ink); display: flex; gap: 6px; align-items: center; }
+.setcand { display: grid; grid-template-columns: 20px minmax(0, 220px) minmax(0, 300px) auto auto auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 12.5px; }
+.setmodel { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 200px) 110px 110px auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 12.5px; }

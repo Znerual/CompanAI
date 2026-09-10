@@ -204,7 +204,7 @@ export class DecisionChain {
       ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(isForm ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
-      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'
@@ -230,7 +230,7 @@ export class DecisionChain {
     const actor = this.core.specialists.resolveActor(toActor, run.project_id)
     const persona = this.core.specialists.prompt(actor, [{ title: 'Gate under discussion', text: `${p.payload.management_card}\n\n${String(p.payload.artefact_pack).slice(0, 6000)}` }],
       `- Answer in at most 2 sentences (≤ ${ASK_MAX_CHARS} characters): ONE point, precise, citing the artefact it rests on. If other facets matter, name them in three words each so the asker can follow up.`)
-    const result = await this.core.runAgent({ label: `ask/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route('utility')), allowTools: [] }, question, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs })
+    const result = await this.core.runAgent({ label: `ask/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route('utility')), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [] }, question, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs })
     const answer = (result.text || (result.error ? `(no answer: ${result.error})` : '(no answer)')).slice(0, ASK_MAX_CHARS)
     let jobId: string | undefined
     if (opts.spawnWorker) {

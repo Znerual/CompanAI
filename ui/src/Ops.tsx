@@ -10,6 +10,7 @@ import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, Workspa
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
 import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
+import { Settings } from './Settings.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -24,6 +25,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
+  if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} />
   if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.proposal ? { proposalId: route.query.proposal } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>

@@ -13,6 +13,9 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
 import { artefactTitleKey, compareSemver, gateHeadline, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
 import { Companai } from './core.ts'
+import { embeddingMode } from './config.ts'
+import { LLM_NS } from './backends.ts'
+import { BOOT_ONLY_FIELDS, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
 import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
 import type { DecisionChain } from './decisions.ts'
 import { ProcessError, type ProcessEngine } from './engine.ts'
@@ -150,6 +153,84 @@ export class CompanaiApi {
     o('memory.due', () => core.memory.due())
     o('processes.request_change', p => core.memory.proposeProcessChange({ process_id: s(p.process_id, 'process_id'), requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
     o('models.tiers', () => ({ tiers: core.models.tiers, primary: core.models.primary, fallback: core.models.fallback ?? null, utility: core.models.utility ?? null, pending: core.staffing.pending() }))
+    // -- settings ------------------------------------------------------------------------
+    // The console's write surface. Endpoint fields live in the harness `llm-pi-ai` section and credential values in
+    // `ctx.credentials`; CompanAI stores only policy (docs/adr/0001-settings-ownership-split.md). Every write is a
+    // human act and is audited — never with a credential value in the payload.
+    o('settings.describe', async () => {
+      const rows = core.backends.describe().map(d => ({ ns: d.ns, schema: d.schema, value: d.value, base: d.base ?? null, user: d.user ?? null, applies: d.applies, revision: d.revision }))
+      const profiles = core.backends.profiles()
+      const endpoints = await Promise.all(core.endpoints.list().map(async e => ({
+        route: e.route,
+        policy: e.policy,
+        health: { down: e.down, since: e.since, failures: e.failures, last_error: e.lastError ?? null },
+        profile: profiles[e.route] ?? null,
+        credential: profiles[e.route]?.apiKeyEnv ? await core.backends.credentialState(profiles[e.route]!.apiKeyEnv!) : null,
+      })))
+      return {
+        namespaces: rows,
+        endpoints,
+        tiers: core.models.tiers,
+        default_tier: core.models.defaultTier.name,
+        utility_tier: core.models.utilityTier.name,
+        boot_only: BOOT_ONLY_FIELDS,
+        restart_fields: RESTART_FIELDS,
+        embedding_mode: embeddingMode(core.config.embeddings),
+        available: core.backends.available,
+      }
+    })
+    o('settings.mutate', async p => {
+      const ns = s(p.ns, 'ns')
+      const ops = Array.isArray(p.ops) ? p.ops as { op: 'set' | 'unset'; path: string[]; value?: unknown }[] : []
+      if (!ops.length) throw new ProcessError('ops required', 'BAD_REQUEST')
+      for (const op of ops) {
+        if (!Array.isArray(op.path) || !op.path.length || op.path.some(part => typeof part !== 'string')) throw new ProcessError('each op needs a non-empty path of strings', 'BAD_REQUEST')
+        if (op.op !== 'set' && op.op !== 'unset') throw new ProcessError(`unknown op ${String(op.op)}`, 'BAD_REQUEST')
+        if (ns === COMPANAI_NS && (BOOT_ONLY_FIELDS as readonly string[]).includes(op.path[0]!)) throw new ProcessError(`${op.path[0]} is resolved at boot and cannot be changed from the console`, 'NOT_ALLOWED')
+      }
+      await core.backends.mutate(ns, ops.map(op => (op.op === 'set' ? { op: 'set', path: op.path, value: op.value } : { op: 'unset', path: op.path })), num(p.revision))
+      core.record('settings/changed', opt(p.actor) ?? 'human', { ns, paths: ops.map(op => `${op.op} ${op.path.join('.')}`) })
+      return { ok: true }
+    })
+    o('endpoints.list', () => ({ endpoints: core.endpoints.list(), profiles: core.backends.profiles() }))
+    o('endpoints.save', async p => {
+      const route = s(p.route, 'route')
+      if (!/^[a-z][a-z0-9-]*$/.test(route)) throw new ProcessError('an endpoint route is a lowercase slug (letters, digits, hyphens); it is the endpoint\'s identity and is never renamed', 'BAD_REQUEST')
+      const profile = p.profile && typeof p.profile === 'object' ? p.profile as Record<string, unknown> : undefined
+      if (!profile) throw new ProcessError('profile required', 'BAD_REQUEST')
+      await core.backends.writeProfile(route, profile, num(p.revision))
+      core.record('settings/changed', opt(p.actor) ?? 'human', { ns: LLM_NS, paths: [`set providers.${route}`], fields: Object.keys(profile) })
+      return { ok: true }
+    })
+    o('endpoints.delete', async p => {
+      const route = s(p.route, 'route')
+      for (const tier of core.models.tiers) if (tier.candidates.some(c => c.provider === route)) throw new ProcessError(`endpoint ${route} is still a candidate of tier ${tier.name}`, 'NOT_ALLOWED')
+      await core.backends.writeProfile(route, undefined, num(p.revision))
+      core.record('settings/changed', opt(p.actor) ?? 'human', { ns: LLM_NS, paths: [`unset providers.${route}`] })
+      return { ok: true }
+    })
+    o('endpoints.test', async p => {
+      const route = s(p.route, 'route')
+      const result = await core.backends.probe(route, num(p.timeout_ms) ?? core.config.health.probeTimeoutMs)
+      if (result.ok) core.endpoints.markSuccess(route)
+      return result
+    })
+    o('credentials.describe', async p => {
+      const refs = Array.isArray(p.refs) ? (p.refs as string[]) : [s(p.ref, 'ref')]
+      return { credentials: await Promise.all(refs.map(ref => core.backends.credentialState(ref))) }
+    })
+    o('credentials.set', async p => {
+      const ref = s(p.ref, 'ref')
+      await core.backends.setCredential(ref, s(p.value, 'value'))
+      core.record('credentials/changed', opt(p.actor) ?? 'human', { ref, action: 'set' })
+      return core.backends.credentialState(ref)
+    })
+    o('credentials.unset', async p => {
+      const ref = s(p.ref, 'ref')
+      await core.backends.unsetCredential(ref)
+      core.record('credentials/changed', opt(p.actor) ?? 'human', { ref, action: 'unset' })
+      return core.backends.credentialState(ref)
+    })
     o('models.set_tier', p => core.staffing.set(s(p.id, 'id'), s(p.tier, 'tier'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('models.request', p => core.staffing.request(s(p.id, 'id'), s(p.direction, 'direction') as 'up' | 'down', opt(p.reason) ?? '', opt(p.actor) ?? 'human', opt(p.run_id)))
     o('models.decide', p => core.staffing.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.decided_by) ?? 'human', opt(p.reason) ?? ''))

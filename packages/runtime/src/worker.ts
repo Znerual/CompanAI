@@ -70,6 +70,7 @@ export async function runWorker(core: Companai, brief: WorkerBrief): Promise<Wor
       label: brief.label,
       persona: brief.persona,
       route: core.specialists.routeFor(brief.actor, core.route()),
+      ...(core.specialists.tierNameFor(brief.actor) ? { tier: core.specialists.tierNameFor(brief.actor)! } : {}),
       allowTools: brief.allowTools ?? brief.actor.role.tools,
       scopedTools: brief.tools,
       outputSchema: WORKER_SCHEMA,

@@ -49,7 +49,7 @@ pnpm dsh                     # = pnpm dsh in ../deepseek-harness with companai.d
 
 Headroom (context compression proxy in front of every provider) is set up by `make setup` (`make headroom`), not by `pnpm install`:
 
-- Every `llm-pi-ai` provider (`lmstudio`, `mistral` in `companai.dev.patch.yml`) points at the local proxy (`COMPANAI_HEADROOM_PROXY_URL`, default `http://127.0.0.1:8787/v1`) and carries the real upstream in `x-headroom-base-url` / `x-headroom-original-path` headers. The proxy forwards the client's `Authorization` to that upstream — provider identity, model catalogue, pricing/metering and `freeProviders` are unchanged.
+- Every `llm-pi-ai` provider (`lmstudio`, `mistral` in `companai.dev.patch.yml`) points at the local proxy (`COMPANAI_HEADROOM_PROXY_URL`, default `http://127.0.0.1:8787/v1`) and carries the real upstream in `x-headroom-base-url` / `x-headroom-original-path` headers. The proxy forwards the client's `Authorization` to that upstream — provider identity, model catalogue, pricing/metering and the per-Endpoint `free` flag are unchanged.
 - **What gets compressed: tool results only.** The deployment runs savings profile `general` with `HEADROOM_COMPRESS_USER_MESSAGES=0` / `HEADROOM_COMPRESS_SYSTEM_MESSAGES=0`, mode `cache`: persona prompts (system), step briefs, juror evidence and meeting turns (user messages) reach the model byte-exact; only `tool` messages (bash output, file reads, search hits) are crushed. Telemetry is forced off (`HEADROOM_TELEMETRY=off`, `--no-telemetry`). `scripts/setup-headroom.mjs` re-applies the deployment when its recorded env drifts from this posture and reads the live `/health` config to confirm what is actually in force.
 - `scripts/setup-headroom.mjs` installs `headroom-ai` via `uv tool` if missing, creates the persistent proxy (systemd user service), sets `HEADROOM_ALLOWED_BASE_URLS` so the private LM Studio LAN host plus Mistral pass the proxy's SSRF guard, stops stray deployment profiles (e.g. `headroom init`'s `init-user`, which holds the port with telemetry on) and injects the `headroom` MCP into `~/.config/opencode/opencode.json` when OpenCode is installed. `make headroom-check` / `pnpm headroom:check` verify only.
 - **Proxy down at launch:** `scripts/dsh.sh` tries `headroom install start`, waits up to 10 s, and if the proxy is still unreachable launches with `COMPANAI_HEADROOM_ENABLED=0` (direct upstreams, no compression) and prints `!! HEADROOM STILL DOWN`. `make status` repeats that warning and shows the proxy's current state. Personas never point at a dead proxy.
@@ -61,11 +61,19 @@ The harness web app listens on http://127.0.0.1:3080 (the launch URL with `?toke
 The CompanAI console is at **/companai/** (same cookie auth). The runtime is loaded from source (`tsx`), so edit
 and restart — no build step. `pnpm dsh --dump-config` prints the composed plugin tree.
 
-Model routes: LM Studio primary (`qwen3.8-27b@q4_k_s`), LM Studio fallback, Mistral La Plateforme for the large tier (Mistral Medium, `mistral-medium-latest`; `COMPANAI_LARGE_PROVIDER/MODEL`), LM Studio embeddings (see `companai.dev.patch.yml`; override with `COMPANAI_*` env, e.g. `COMPANAI_PRIMARY_MODEL=gpt-oss-20b`).
-When the primary route fails before producing anything (auth, connectivity) the run is retried on the fallback and the
-provider is marked unhealthy for 5 minutes — visible in the audit log (`agent/fallback`). The fallback currently names the
-same local route as the primary, so that retry is inert: an LM Studio outage fails the run instead of degrading to another
-provider. Point `COMPANAI_FALLBACK_PROVIDER/MODEL` at a hosted route to get the degrade path back.
+Model routing lives in **Settings** in the console (`/companai/#/settings`): Endpoints (a base URL, a credential and the
+models served there), Tiers (small · medium · large, each an ordered list of Candidates), and the rest of the plugin's
+configuration. A saved field wins over the `COMPANAI_*` env expression that supplied it, including across restarts, and
+Reset returns it; the paths are shown but not writable. Keys are written to the harness credential store, never stored by
+CompanAI — an exported environment variable shadows a key typed there, and the window says so.
+
+Defaults from `companai.dev.patch.yml`: small and medium run on LM Studio (`qwen3.8-27b@q4_k_s`) and degrade to Mistral
+Medium; large runs on Mistral (`COMPANAI_LARGE_PROVIDER/MODEL`); embeddings run in this process.
+A turn that fails before producing anything (auth, connectivity, an evicted model) counts against its Endpoint — two
+qualifying failures mark it Down, a missing credential marks it at once — and restarts on the Tier's next Candidate,
+at most twice per turn, recorded as `endpoint/failover`. A paid Candidate is taken only while the run's remaining cap
+covers it; otherwise the switch is declined (`endpoint/failover-declined`) rather than spent silently. A Down Endpoint
+is probed with `GET {baseURL}/models` every 30 s and comes back on the first success.
 
 ```bash
 make test                    # typecheck + 20 tests: domain, store, engine/decisions/meetings with scripted agents
@@ -101,7 +109,7 @@ steer/interrupt/resume) · **Gates** (card + artefact pack, jury, one-point ques
 - **Insertion via processes only** — findings exist only as artefacts published by agents through `companai_publish_artefact`, each carrying process/stage/step/run ids, participants snapshots and the harness session id of the producing agent (replay the exact prompt in the harness UI).
 - **Management cards are law** — every stage explains itself; the card, artefact pack and requirement checks are the gate payload.
 - **Gates block** — `none` auto-advances; `peer_review`/`budget_check` may auto-approve only when low risk + high confidence; `management`/`chairman` always wait. Author ≠ reviewer and decider authorization are enforced. SLA expiry escalates or auto-decides per gate policy.
-- **Local models are free** — `freeProviders` (LM Studio by default) are not metered and get an effectively unlimited output cap; paid routes keep the budgeted cap.
+- **Local models are free** — an Endpoint marked `free` (LM Studio by default) is not metered and gets an effectively unlimited output cap; metered Endpoints keep the budgeted cap. The legacy `freeProviders` list is still read as `free: true`.
 - **Budget bites twice** — pessimistic pre-flight before each stage batch (`blocked_budget` is a first-class state, steerable) and per-message metering from provider-reported usage into a ledger attributed to run/stage/step/meeting.
 - **Hash-chained audit** — one global chain for every event plus a chained decision log; `audit.verify` / `decisions.verify` expose integrity.
 - **Autonomy by default** — runs execute and gate themselves (juries decide); the human steers by messages and meetings, decides only what a jury cannot, and intervenes as the exception. Questions to the human pass a triage by management and the scientific lead first.

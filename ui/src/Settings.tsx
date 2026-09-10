@@ -1,0 +1,349 @@
+import { useEffect, useState } from 'react'
+import { call } from './api.ts'
+import { useAction, useAsync } from './App.tsx'
+
+type Any = Record<string, any>
+
+interface NamespaceView { ns: string; schema: unknown; value: Any; base: Any | null; user: Any | null; applies: 'live' | 'restart'; revision: number }
+interface EndpointRow {
+  route: string
+  policy: { enabled: boolean; free: boolean; displayName?: string }
+  health: { down: boolean; since: number; failures: number; last_error: string | null }
+  profile: { displayName?: string; api?: string; baseURL?: string; apiKeyEnv?: string; models: { id: string; name?: string; contextWindow?: number; maxTokens?: number }[]; streamIdleTimeoutMs?: number } | null
+  credential: { ref: string; configured: boolean; writable: boolean; source?: string } | null
+}
+interface SettingsView {
+  namespaces: NamespaceView[]
+  endpoints: EndpointRow[]
+  tiers: { name: string; rank: number; description?: string; candidates: { provider: string; model: string }[] }[]
+  default_tier: string
+  utility_tier: string
+  boot_only: string[]
+  restart_fields: string[]
+  embedding_mode: string
+  available: boolean
+}
+
+const COMPANAI = 'companai'
+const LLM = 'llm-pi-ai'
+
+const SECTIONS = [
+  { id: 'endpoints', label: 'Endpoints', hint: 'where models are called' },
+  { id: 'tiers', label: 'Tiers', hint: 'model sizes and their fallbacks' },
+  { id: 'embeddings', label: 'Embeddings', hint: 'retrieval, in this process' },
+  { id: 'company', label: 'Budget and autonomy', hint: 'caps, autonomy, the secretary' },
+  { id: 'health', label: 'Health', hint: 'when an endpoint counts as down' },
+  { id: 'agents', label: 'Agents and meetings', hint: 'timeouts, concurrency, rounds' },
+  { id: 'other', label: 'Everything else', hint: 'memory, gates, roles, jury' },
+  { id: 'paths', label: 'Paths', hint: 'resolved at boot, read-only' },
+]
+
+/** Settings: endpoints, tiers, and the rest of this plugin's configuration. Sections left, fields right. */
+export function Settings({ tick }: { tick: number }) {
+  const q = useAsync(() => call<SettingsView>('settings.describe'), [tick])
+  const [section, setSection] = useState('endpoints')
+  const v = q.data
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!v) return <div className="muted">Loading…</div>
+  const companai = v.namespaces.find(n => n.ns === COMPANAI)
+  const llm = v.namespaces.find(n => n.ns === LLM)
+  return <div>
+    <div className="header"><div><div className="title">Settings</div><div className="meta">
+      Endpoint fields live in the harness <code>{LLM}</code> section, credential values in the harness credential store; this console writes both and stores neither.
+      {v.available ? null : ' The harness settings service is not mounted in this profile, so everything here is read-only.'}
+    </div></div></div>
+    <div className="split">
+      <div className="list">
+        {SECTIONS.map(s => <div key={s.id} className={`item ${section === s.id ? 'active' : ''}`} onClick={() => setSection(s.id)}>
+          <div className="t">{s.label}</div><div className="d small muted">{s.hint}</div>
+        </div>)}
+      </div>
+      <div>
+        {section === 'endpoints' ? <EndpointsSection view={v} llm={llm} companai={companai} reload={q.reload} /> : null}
+        {section === 'tiers' ? <TiersSection view={v} companai={companai} reload={q.reload} /> : null}
+        {section === 'embeddings' ? <EmbeddingsSection view={v} companai={companai} reload={q.reload} /> : null}
+        {section === 'company' ? <FieldsSection ns={companai} keys={['budget', 'autonomy', 'secretaryReviews', 'collaboration', 'slaTickSeconds']} view={v} reload={q.reload} /> : null}
+        {section === 'health' ? <FieldsSection ns={companai} keys={['health']} view={v} reload={q.reload} note="A qualifying failure is a refused connection, a gateway error, an evicted model or a missing credential — never a slow answer: a local 27B model thinks for minutes before its first token." /> : null}
+        {section === 'agents' ? <FieldsSection ns={companai} keys={['agents', 'meeting']} view={v} reload={q.reload} note="A turn reads these when it starts; a turn already in flight keeps what it began with. The per-endpoint concurrency limit is the exception: a pool already in use keeps its width until the next boot." /> : null}
+        {section === 'other' ? <FieldsSection ns={companai} keys={['memory', 'gates', 'defaultJury', 'roles', 'resumeOnRestart', 'freeProviders']} view={v} reload={q.reload} note="freeProviders is the old shape of an endpoint's free flag; set it per endpoint instead." /> : null}
+        {section === 'paths' ? <PathsSection ns={companai} view={v} /> : null}
+      </div>
+    </div>
+  </div>
+}
+
+// -- endpoints ------------------------------------------------------------------------------
+
+function EndpointsSection({ view, llm, companai, reload }: { view: SettingsView; llm?: NamespaceView; companai?: NamespaceView; reload: () => void }) {
+  const [selected, setSelected] = useState<string | null>(view.endpoints[0]?.route ?? null)
+  const [adding, setAdding] = useState(false)
+  const act = useAction()
+  const row = view.endpoints.find(e => e.route === selected)
+  const setPolicy = (route: string, patch: Any) => act.run(() => call('settings.mutate', {
+    ns: COMPANAI, revision: companai?.revision,
+    ops: [{ op: 'set', path: ['endpoints', route], value: { ...(view.endpoints.find(e => e.route === route)?.policy ?? {}), ...patch } }],
+  }), reload)
+  return <div>
+    <div className="row between"><h2>Endpoints</h2><button onClick={() => { setAdding(a => !a); setSelected(null) }} disabled={!view.available}>Add an endpoint</button></div>
+    <p className="small muted">An endpoint is one base URL, one credential and the models served there. Two LM Studio machines are two endpoints. The route name is the endpoint's identity — it is what a tier's candidates reference — so it is chosen once and never renamed; the display name is free to change.</p>
+    {act.error ? <div className="error">{act.error}</div> : null}
+    <div className="rows">
+      {view.endpoints.map(e => <div key={e.route} className="rowitem" onClick={() => { setSelected(e.route); setAdding(false) }}>
+        <div>
+          <div className="t"><span className={`dot ${e.health.down ? '' : 'on'}`} title={e.health.down ? `down since ${new Date(e.health.since).toLocaleString()}: ${e.health.last_error ?? 'unknown'}` : 'up'} />
+            {e.policy.displayName || e.profile?.displayName || e.route} <span className="faint">{e.route}</span></div>
+          <div className="d">{e.profile?.baseURL ?? 'no provider profile'} · {e.profile?.models.length ?? 0} model{e.profile?.models.length === 1 ? '' : 's'}
+            {e.policy.free ? ' · free' : ' · metered'}{e.policy.enabled ? '' : ' · disabled'}
+            {e.credential ? ` · ${e.credential.ref}: ${e.credential.configured ? `set (${e.credential.source ?? 'unknown source'})` : 'not set'}${e.credential.writable ? '' : ', read-only here'}` : ''}
+            {e.health.failures ? ` · ${e.health.failures} failure${e.health.failures === 1 ? '' : 's'} since the last success` : ''}</div>
+        </div>
+        <div className="row small">
+          <button className="quiet" disabled={act.busy || !view.available} onClick={ev => { ev.stopPropagation(); setPolicy(e.route, { enabled: !e.policy.enabled }) }}>{e.policy.enabled ? 'Disable' : 'Enable'}</button>
+          <button className="quiet" disabled={act.busy} onClick={ev => { ev.stopPropagation(); act.run(() => call('endpoints.test', { route: e.route }).then(r => { const res = r as Any; if (!res.ok) throw new Error(res.error ?? `status ${res.status}`) }), reload) }}>Test</button>
+        </div>
+      </div>)}
+    </div>
+    {adding ? <EndpointEditor key="new" view={view} llm={llm} row={null} reload={() => { setAdding(false); reload() }} /> : null}
+    {row && !adding ? <EndpointEditor key={row.route} view={view} llm={llm} row={row} reload={reload} /> : null}
+  </div>
+}
+
+function EndpointEditor({ view, llm, row, reload }: { view: SettingsView; llm?: NamespaceView; row: EndpointRow | null; reload: () => void }) {
+  const p = row?.profile
+  const [route, setRoute] = useState(row?.route ?? '')
+  const [form, setForm] = useState({
+    displayName: p?.displayName ?? '', api: p?.api ?? 'openai-completions', baseURL: p?.baseURL ?? '', apiKeyEnv: p?.apiKeyEnv ?? '',
+    streamIdleTimeoutMs: String(p?.streamIdleTimeoutMs ?? ''), models: (p?.models ?? []).map(m => ({ ...m })),
+  })
+  const [free, setFree] = useState(row?.policy.free ?? false)
+  const [key, setKey] = useState('')
+  const [discovered, setDiscovered] = useState<string[] | null>(null)
+  const act = useAction()
+  const companai = view.namespaces.find(n => n.ns === COMPANAI)
+  const save = () => act.run(async () => {
+    await call('endpoints.save', {
+      route, revision: llm?.revision,
+      profile: {
+        ...(form.displayName ? { displayName: form.displayName } : {}), api: form.api, baseURL: form.baseURL,
+        ...(form.apiKeyEnv ? { apiKeyEnv: form.apiKeyEnv } : {}),
+        ...(form.streamIdleTimeoutMs ? { streamIdleTimeoutMs: Number(form.streamIdleTimeoutMs) } : {}),
+        models: form.models.filter(m => m.id),
+      },
+    })
+    if (free !== (row?.policy.free ?? false)) {
+      await call('settings.mutate', { ns: COMPANAI, revision: companai?.revision, ops: [{ op: 'set', path: ['endpoints', route], value: { ...(row?.policy ?? { enabled: true }), free } }] })
+    }
+    if (key) await call('credentials.set', { ref: form.apiKeyEnv, value: key })
+  }, () => { setKey(''); reload() })
+  const discover = () => act.run(async () => {
+    const r = await call<Any>('endpoints.test', { route })
+    if (!r.ok) throw new Error(r.error ?? `status ${r.status}`)
+    setDiscovered((r.models as { id: string }[]).map(m => m.id))
+  })
+  return <div className="form" style={{ marginTop: 14 }}>
+    <h3>{row ? row.route : 'New endpoint'}</h3>
+    {row ? null : <label>Route name (lowercase, never renamed)<input value={route} onChange={e => setRoute(e.target.value)} placeholder="lmstudio-laptop" /></label>}
+    <label>Display name<input value={form.displayName} onChange={e => setForm({ ...form, displayName: e.target.value })} placeholder="LM Studio (LAN)" /></label>
+    <label>Base URL<input value={form.baseURL} onChange={e => setForm({ ...form, baseURL: e.target.value })} placeholder="http://10.0.0.2:11242/v1" /></label>
+    <label>API dialect<input value={form.api} onChange={e => setForm({ ...form, api: e.target.value })} /></label>
+    <label>Credential reference (environment-variable name)<input value={form.apiKeyEnv} onChange={e => setForm({ ...form, apiKeyEnv: e.target.value })} placeholder="MISTRAL_API_KEY" /></label>
+    {form.apiKeyEnv ? <label>API key{row?.credential?.configured ? ` (currently set from ${row.credential.source ?? 'an unknown source'})` : ' (not set)'}
+      <input type="password" value={key} onChange={e => setKey(e.target.value)} placeholder={row?.credential?.configured ? 'leave empty to keep the stored key' : 'paste the key'} />
+    </label> : null}
+    {row?.credential && !row.credential.writable ? <p className="small error">An exported environment variable supplies {row.credential.ref}; a key typed here would never be the one a request reads. Unset it in the shell first.</p> : null}
+    <label>Stream idle timeout in ms (empty = the harness default)<input value={form.streamIdleTimeoutMs} onChange={e => setForm({ ...form, streamIdleTimeoutMs: e.target.value })} placeholder="180000" /></label>
+    <label className="row"><input type="checkbox" checked={free} onChange={e => setFree(e.target.checked)} /> Tokens cost nothing here (local hardware): no metering, full context width</label>
+    <div className="section">
+      <div className="row between"><b className="small">Models</b><div className="row"><button className="quiet" disabled={act.busy || !route} onClick={discover}>Ask the endpoint for its models</button><button className="quiet" onClick={() => setForm({ ...form, models: [...form.models, { id: '' }] })}>Add a model</button></div></div>
+      {discovered ? <p className="small muted">The endpoint serves: {discovered.map(id => <a key={id} onClick={() => setForm({ ...form, models: [...form.models, { id }] })} style={{ marginRight: 8 }}>{id}</a>)} — click one to add it. Context window and output cap are not reported by the endpoint; fill them in, a wrong context window truncates silently.</p> : null}
+      {form.models.map((m, i) => <div key={i} className="setmodel">
+        <input value={m.id} placeholder="model id" onChange={e => setForm({ ...form, models: form.models.map((x, j) => (i === j ? { ...x, id: e.target.value } : x)) })} />
+        <input value={m.name ?? ''} placeholder="label" onChange={e => setForm({ ...form, models: form.models.map((x, j) => (i === j ? { ...x, name: e.target.value } : x)) })} />
+        <input value={m.contextWindow ?? ''} placeholder="context" onChange={e => setForm({ ...form, models: form.models.map((x, j) => (i === j ? { ...x, contextWindow: Number(e.target.value) || undefined } : x)) })} />
+        <input value={m.maxTokens ?? ''} placeholder="max out" onChange={e => setForm({ ...form, models: form.models.map((x, j) => (i === j ? { ...x, maxTokens: Number(e.target.value) || undefined } : x)) })} />
+        <button className="quiet" onClick={() => setForm({ ...form, models: form.models.filter((_, j) => j !== i) })}>Remove</button>
+      </div>)}
+    </div>
+    {act.error ? <div className="error">{act.error}</div> : null}
+    <div className="row">
+      <button className="primary" disabled={act.busy || !route || !form.baseURL || !view.available} onClick={save}>Save endpoint</button>
+      {row ? <button className="quiet" disabled={act.busy || !view.available} onClick={() => act.run(() => call('endpoints.delete', { route: row.route, revision: llm?.revision }), reload)}>Delete</button> : null}
+      {row?.credential?.configured && row.credential.writable ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('credentials.unset', { ref: row.credential!.ref }), reload)}>Clear the stored key</button> : null}
+    </div>
+  </div>
+}
+
+// -- tiers ----------------------------------------------------------------------------------
+
+function TiersSection({ view, companai, reload }: { view: SettingsView; companai?: NamespaceView; reload: () => void }) {
+  const act = useAction()
+  const models = (companai?.value.models ?? {}) as Any
+  const [draft, setDraft] = useState<Record<string, { rank: number; description: string; candidates: { endpoint: string; model: string }[] }>>(
+    Object.fromEntries(view.tiers.map(t => [t.name, { rank: t.rank, description: t.description ?? '', candidates: t.candidates.map(c => ({ endpoint: c.provider, model: c.model })) }])),
+  )
+  const endpointsFor = (route: string) => view.endpoints.find(e => e.route === route)
+  const saveTier = (name: string) => act.run(() => call('settings.mutate', {
+    ns: COMPANAI, revision: companai?.revision,
+    ops: [{ op: 'set', path: ['models', 'tiers', name], value: { ...draft[name], candidates: draft[name]!.candidates.filter(c => c.endpoint && c.model) } }],
+  }), reload)
+  const move = (name: string, i: number, by: number) => setDraft(d => {
+    const list = [...d[name]!.candidates]
+    const j = i + by
+    if (j < 0 || j >= list.length) return d
+    ;[list[i], list[j]] = [list[j]!, list[i]!]
+    return { ...d, [name]: { ...d[name]!, candidates: list } }
+  })
+  return <div>
+    <div className="row between"><h2>Tiers</h2><button disabled={!view.available} onClick={() => { const name = prompt('Tier name (small, medium, large, …)')?.trim(); if (name) setDraft(d => ({ ...d, [name]: { rank: Object.keys(d).length + 1, description: '', candidates: [] } })) }}>Add a tier</button></div>
+    <p className="small muted">A tier is a model size personas are staffed on, ordered by rank, small to large. Its candidates are tried in order: the first whose endpoint is enabled and not down takes the turn, and a turn walks at most two. A candidate carries its own model name, because two endpoints serve different models.</p>
+    <p className="small muted">Plain calls run on <b>{view.default_tier}</b>, the cheap facilitator calls on <b>{view.utility_tier}</b>.</p>
+    {act.error ? <div className="error">{act.error}</div> : null}
+    {Object.entries(draft).sort((a, b) => a[1].rank - b[1].rank).map(([name, t]) => <div key={name} className="section">
+      <div className="row between"><b>{name}</b><div className="row small">
+        <label>rank <input style={{ width: 54 }} value={t.rank} onChange={e => setDraft(d => ({ ...d, [name]: { ...t, rank: Number(e.target.value) || t.rank } }))} /></label>
+        <button className="quiet" onClick={() => setDraft(d => ({ ...d, [name]: { ...t, candidates: [...t.candidates, { endpoint: view.endpoints[0]?.route ?? '', model: '' }] } }))}>Add a candidate</button>
+        <button disabled={act.busy || !view.available} onClick={() => saveTier(name)}>Save tier</button>
+      </div></div>
+      <input placeholder="what this tier is for" value={t.description} onChange={e => setDraft(d => ({ ...d, [name]: { ...t, description: e.target.value } }))} />
+      {t.candidates.length ? null : <p className="small error">No candidate: this tier cannot run a turn, and a save will be refused.</p>}
+      {t.candidates.map((c, i) => <div key={i} className="setcand">
+        <span className="faint">{i + 1}</span>
+        <select value={c.endpoint} onChange={e => setDraft(d => ({ ...d, [name]: { ...t, candidates: t.candidates.map((x, j) => (i === j ? { ...x, endpoint: e.target.value, model: '' } : x)) } }))}>
+          {view.endpoints.map(e => <option key={e.route} value={e.route}>{e.route}{e.policy.enabled ? '' : ' (disabled)'}{e.policy.free ? '' : ' — metered'}</option>)}
+        </select>
+        <select value={c.model} onChange={e => setDraft(d => ({ ...d, [name]: { ...t, candidates: t.candidates.map((x, j) => (i === j ? { ...x, model: e.target.value } : x)) } }))}>
+          <option value="">choose a model…</option>
+          {(endpointsFor(c.endpoint)?.profile?.models ?? []).map(m => <option key={m.id} value={m.id}>{m.name ? `${m.name} (${m.id})` : m.id}</option>)}
+          {c.model && !(endpointsFor(c.endpoint)?.profile?.models ?? []).some(m => m.id === c.model) ? <option value={c.model}>{c.model} (not in the endpoint's list)</option> : null}
+        </select>
+        <button className="quiet" onClick={() => move(name, i, -1)} title="Earlier">↑</button>
+        <button className="quiet" onClick={() => move(name, i, 1)} title="Later">↓</button>
+        <button className="quiet" onClick={() => setDraft(d => ({ ...d, [name]: { ...t, candidates: t.candidates.filter((_, j) => j !== i) } }))}>Remove</button>
+      </div>)}
+    </div>)}
+    <div className="section">
+      <b className="small">Which tier answers the plain calls</b>
+      <div className="row">
+        <Leaf ns={companai} path={['models', 'defaultTier']} value={models.defaultTier ?? ''} label="defaultTier" reload={reload} disabled={!view.available} />
+        <Leaf ns={companai} path={['models', 'utilityTier']} value={models.utilityTier ?? ''} label="utilityTier" reload={reload} disabled={!view.available} />
+      </div>
+    </div>
+  </div>
+}
+
+// -- embeddings -----------------------------------------------------------------------------
+
+function EmbeddingsSection({ view, companai, reload }: { view: SettingsView; companai?: NamespaceView; reload: () => void }) {
+  const e = (companai?.value.embeddings ?? {}) as Any
+  const mode = view.embedding_mode
+  return <div>
+    <h2>Embeddings</h2>
+    <p className="small muted">Embeddings are computed here, not on an endpoint: <code>local</code> runs the model in this process, <code>lexical</code> needs no model, <code>openai-compatible</code> calls a server of its own. Measured on this machine, the local route costs ~7 s once and ~0.01 s per text, while the LM Studio route evicted the chat model on every call.</p>
+    <p className="small error">Changing the model re-embeds the whole corpus in a background job. Until it finishes, search sees only the rows already converted.</p>
+    <p className="small muted">Running now: <b>{mode}</b>. This section takes effect on the next boot.</p>
+    <Leaf ns={companai} path={['embeddings', 'mode']} value={e.mode || ''} label="mode (local · openai-compatible · lexical)" reload={reload} disabled={!view.available} />
+    <Leaf ns={companai} path={['embeddings', 'model']} value={e.model || ''} label="model" reload={reload} disabled={!view.available} />
+    <Leaf ns={companai} path={['embeddings', 'cacheDir']} value={e.cacheDir || ''} label="cacheDir (where the in-process model is cached)" reload={reload} disabled={!view.available} />
+    {mode === 'openai-compatible' || e.baseURL ? <>
+      <Leaf ns={companai} path={['embeddings', 'baseURL']} value={e.baseURL || ''} label="baseURL (only for the openai-compatible mode)" reload={reload} disabled={!view.available} />
+      <Leaf ns={companai} path={['embeddings', 'apiKeyEnv']} value={e.apiKeyEnv || ''} label="apiKeyEnv" reload={reload} disabled={!view.available} />
+    </> : null}
+  </div>
+}
+
+// -- generic, schema-shaped fields ----------------------------------------------------------
+
+function FieldsSection({ ns, keys, view, reload, note }: { ns?: NamespaceView; keys: string[]; view: SettingsView; reload: () => void; note?: string }) {
+  if (!ns) return <div className="empty">This section is written through the harness settings service, which is not mounted in this profile.</div>
+  return <div>
+    <h2>{keys.length === 1 ? keys[0] : 'Configuration'}</h2>
+    {note ? <p className="small muted">{note}</p> : null}
+    <p className="small muted">A field the console has written wins over the value the patch row supplies, including across restarts; Reset returns it to that value. {ns.applies === 'restart' ? 'This namespace takes effect on the next boot.' : 'A change reaches the next turn.'}</p>
+    {keys.map(k => <div key={k} className="section"><Node ns={ns} path={[k]} value={ns.value[k]} reload={reload} disabled={!view.available} /></div>)}
+  </div>
+}
+
+function Node({ ns, path, value, reload, disabled }: { ns: NamespaceView; path: string[]; value: unknown; reload: () => void; disabled: boolean }) {
+  const label = path[path.length - 1]!
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const entries = Object.entries(value as Any)
+    // A nested map (a per-gate jury) and an empty one alike get the JSON editor: the plain form has no shape to
+    // render for either, and an empty dict is exactly where a first override is typed.
+    const complex = entries.some(([, v]) => v !== null && typeof v === 'object' && !Array.isArray(v))
+    if (complex || !entries.length) return <Raw ns={ns} path={path} value={value} reload={reload} disabled={disabled} />
+    return <div>
+      <b className="small">{path.join('.')}</b>
+      {entries.map(([k, v]) => <Node key={k} ns={ns} path={[...path, k]} value={v} reload={reload} disabled={disabled} />)}
+    </div>
+  }
+  return <Leaf ns={ns} path={path} value={value as string | number | boolean | string[]} label={label} reload={reload} disabled={disabled} />
+}
+
+/** One editable value, with what it would fall back to and a reset that unsets it. */
+function Leaf({ ns, path, value, label, reload, disabled }: { ns?: NamespaceView; path: string[]; value: string | number | boolean | string[]; label: string; reload: () => void; disabled: boolean }) {
+  const shown = Array.isArray(value) ? value.join(', ') : String(value)
+  const [draft, setDraft] = useState(shown)
+  // A reset unsets the override and the field falls back to the patch row's value; without this the input would
+  // still show what was removed and the next blur would save it again.
+  useEffect(() => { setDraft(shown) }, [shown])
+  const act = useAction()
+  const overridden = Boolean(ns && at(ns.user, path) !== undefined)
+  const baseValue = ns ? at(ns.base, path) : undefined
+  const save = (next: unknown) => act.run(() => call('settings.mutate', { ns: ns?.ns ?? COMPANAI, revision: ns?.revision, ops: [{ op: 'set', path, value: next }] }), reload)
+  const reset = () => act.run(() => call('settings.mutate', { ns: ns?.ns ?? COMPANAI, revision: ns?.revision, ops: [{ op: 'unset', path }] }), reload)
+  if (typeof value === 'boolean') return <div className="setfield check">
+    <label><input type="checkbox" checked={value} disabled={disabled || act.busy} onChange={e => save(e.target.checked)} /> {label}</label>
+    {overridden ? <button className="quiet" disabled={act.busy} onClick={reset}>Reset{baseValue === undefined ? '' : ` to ${String(baseValue)}`}</button> : null}
+    {act.error ? <span className="error">{act.error}</span> : null}
+  </div>
+  const commit = () => {
+    if (Array.isArray(value)) return save(draft.split(',').map(s => s.trim()).filter(Boolean))
+    if (typeof value === 'number') { const n = Number(draft); if (Number.isFinite(n)) return save(n); return undefined }
+    return save(draft)
+  }
+  return <div className="setfield">
+    <label>{label}{Array.isArray(value) ? ' (comma-separated)' : ''}</label>
+    <input value={draft} disabled={disabled || act.busy} onChange={e => setDraft(e.target.value)} onBlur={() => { if (draft !== shown) void commit() }} />
+    {overridden ? <button className="quiet" disabled={act.busy} onClick={reset}>Reset{baseValue === undefined || typeof baseValue === 'object' ? '' : ` to ${String(baseValue)}`}</button> : <span className="faint">from the patch row</span>}
+    {act.error ? <span className="error">{act.error}</span> : null}
+  </div>
+}
+
+/** The escape hatch for a shape the plain form cannot express (a per-gate jury map). */
+function Raw({ ns, path, value, reload, disabled }: { ns: NamespaceView; path: string[]; value: unknown; reload: () => void; disabled: boolean }) {
+  const serialized = JSON.stringify(value, null, 2)
+  const [text, setText] = useState(serialized)
+  useEffect(() => { setText(serialized) }, [serialized])
+  const act = useAction()
+  return <div>
+    <div className="row between"><b className="small">{path.join('.')}</b>
+      <button disabled={disabled || act.busy} onClick={() => act.run(async () => {
+        let parsed: unknown
+        try { parsed = JSON.parse(text) } catch (e) { throw new Error(`not valid JSON: ${e instanceof Error ? e.message : String(e)}`) }
+        await call('settings.mutate', { ns: ns.ns, revision: ns.revision, ops: [{ op: 'set', path, value: parsed }] })
+      }, reload)}>Save</button></div>
+    <textarea className="mono" rows={Math.min(18, text.split('\n').length + 1)} value={text} onChange={e => setText(e.target.value)} disabled={disabled} />
+    {act.error ? <div className="error">{act.error}</div> : null}
+  </div>
+}
+
+function PathsSection({ ns, view }: { ns?: NamespaceView; view: SettingsView }) {
+  const value = (ns?.value ?? {}) as Any
+  return <div>
+    <h2>Paths</h2>
+    <p className="small muted">Resolved once when the plugin starts: the database, the artefact files and the definition folders hang off them. They are shown here because they are what you want when something is missing, and they are not writable from the console — a changed data directory would orphan the whole store.</p>
+    <div className="facts"><dl>
+      {view.boot_only.map(k => <div key={k} style={{ display: 'contents' }}><dt>{k}</dt><dd className="mono">{String(value[k] ?? '(default)')}</dd></div>)}
+    </dl></div>
+    <p className="small muted">Saved but only applied on the next boot: {view.restart_fields.join(', ')}.</p>
+  </div>
+}
+
+function at(obj: unknown, path: string[]): unknown {
+  let cur: unknown = obj
+  for (const part of path) {
+    if (!cur || typeof cur !== 'object') return undefined
+    cur = (cur as Any)[part]
+  }
+  return cur
+}

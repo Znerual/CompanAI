@@ -563,7 +563,7 @@ export class ProcessEngine {
     const route = this.core.specialists.routeFor(actor, this.core.route())
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
       { timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}), onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
     )

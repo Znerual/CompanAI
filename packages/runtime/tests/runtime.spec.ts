@@ -455,9 +455,19 @@ describe('meetings (scripted agents)', () => {
     expect(providersWith({ COMPANAI_HEADROOM_ENABLED: '0', COMPANAI_MISTRAL_BASE_URL: 'https://mistral.example/v1' }).mistral!.baseURL).toBe('https://mistral.example/v1')
     expect(providersWith({ LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.headers?.['x-headroom-base-url']).toBe('http://lm.local:1234')
     expect(viaProxy.mistral!.apiKeyEnv).toBe('MISTRAL_API_KEY')
-    const tiers = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: { name: string; provider: string; model: string }[]; primary: ModelRoute; fallback?: ModelRoute } } }).config.models
-    expect(tiers({}).tiers.find(t => t.name === 'large')).toMatchObject({ provider: 'mistral', model: 'mistral-medium-latest' })
-    expect(tiers({ COMPANAI_LARGE_PROVIDER: 'mistral', COMPANAI_LARGE_MODEL: 'zai-glm-5-2' }).tiers.find(t => t.name === 'large')).toMatchObject({ provider: 'mistral', model: 'zai-glm-5-2' })
+    // Tiers are a dict keyed by name; each lists its Candidates in the order a turn tries them.
+    type TierRow = { rank: number; candidates: { endpoint: string; model: string }[] }
+    const models = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: Record<string, TierRow>; defaultTier: string; utilityTier: string } } }).config.models
+    expect(models({}).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'mistral', model: 'mistral-medium-latest' })
+    expect(models({ COMPANAI_LARGE_PROVIDER: 'mistral', COMPANAI_LARGE_MODEL: 'zai-glm-5-2' }).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'mistral', model: 'zai-glm-5-2' })
+    // Every local tier degrades to a hosted Candidate: a single LM Studio outage must not fail a whole run.
+    for (const name of ['small', 'medium']) {
+      const candidates = models({}).tiers[name]!.candidates
+      expect(candidates[0], `${name} runs locally first`).toMatchObject({ endpoint: 'lmstudio' })
+      expect(candidates[1], `${name} has a degrade path`).toMatchObject({ endpoint: 'mistral' })
+    }
+    expect(models({}).defaultTier).toBe('medium')
+    expect(models({}).utilityTier).toBe('small')
     const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))
     // Every model that costs money must be priced: costUsd falls back to `pricing.default` silently, so a catalogue
     // entry without a row books a made-up cost for as long as nobody notices. Free providers are metered at 0 and
@@ -472,9 +482,9 @@ describe('meetings (scripted agents)', () => {
     }
     expect(pricing.models['mistral/mistral-medium-latest']).toMatchObject({ input_per_1k: 0.0015, output_per_1k: 0.0075 })
     expect(costUsd(pricing, 'mistral', 'mistral-medium-latest', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.009, 6)
-    // Both tiers of every persona run on the local route, and the fallback names it too — so `runAgent`'s
-    // cross-provider retry is inert by construction (it requires a differing route). Stated, not accidental.
-    expect(tiers({}).fallback).toEqual(tiers({}).primary)
+    // The degrade path is stated, not accidental: the local tiers list a hosted Candidate second (asserted above),
+    // so an LM Studio outage moves the next turn instead of failing the run. It costs money, so `runAgent` takes it
+    // only while the budget covers it (packages/runtime/tests/failover.spec.ts).
     expect(readFileSync(join(repo, '.env.example'), 'utf8')).toMatch(/^MISTRAL_API_KEY=/m)
     // gate types: config overrides the domain defaults field by field
     expect(core.gateTypes.peer_review).toEqual({ jury: ['scientific'], deciders: ['management', 'chairman'], risk: 'high' })

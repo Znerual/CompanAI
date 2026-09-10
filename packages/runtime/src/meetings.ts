@@ -178,7 +178,7 @@ export class MeetingEngine {
         ].join('\n')
         // A persistent agent, not a one-shot: research can overrun, and then the wrap-up turn below is the only way
         // the findings become a brief.
-        const agent = await this.core.createPersistentAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools.filter(t => BRIEF_FILE_TOOLS.includes(t)), scopedTools: this.briefTools(), outputSchema: BRIEF_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
+        const agent = await this.core.createPersistentAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => BRIEF_FILE_TOOLS.includes(t)), scopedTools: this.briefTools(), outputSchema: BRIEF_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
         const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
         let r = await agent.send(briefPrompt, { timeoutMs: budget.ms, ...trace })
         let s = r.structured as { brief_md?: string; questions?: string[] } | undefined
@@ -396,7 +396,7 @@ export class MeetingEngine {
       const agent = await this.core.createPersistentAgent({
         // The room gets the web, nothing else from the harness: asked for the link to a call text, a participant with
         // only local tools could answer with a workspace file and no URL. Files, writing and the shell stay a worker's.
-        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), allowTools: actor.role.tools.filter(t => MEETING_WEB_TOOLS.includes(t)), scopedTools: this.participantTools(m, actor.actor),
+        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => MEETING_WEB_TOOLS.includes(t)), scopedTools: this.participantTools(m, actor.actor),
       }, { meeting_id: m.id, actor: actor.actor })
       return agent
     }

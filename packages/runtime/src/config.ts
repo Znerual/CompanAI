@@ -2,7 +2,18 @@
 import z from '@deepseek-ai/schemastery'
 
 export interface ModelRoute { provider: string; model: string }
-export interface ModelTier extends ModelRoute { name: string; description?: string }
+/** One place a Tier may run: an Endpoint (by route key) and the model that Endpoint serves. */
+export interface Candidate { endpoint: string; model: string }
+/**
+ * A resolved Tier: its Candidates in the order they are tried, plus the head route (`candidates[0]`)
+ * for the call sites that need a single route (staffing prices, a persona's stored provider/model).
+ */
+export interface ModelTier extends ModelRoute { name: string; rank: number; description?: string; candidates: ModelRoute[] }
+/** What CompanAI knows about an Endpoint beyond the harness's own provider profile. */
+export interface EndpointPolicy { enabled: boolean; free: boolean; displayName?: string }
+/** One Tier as it is written in the config: the dict form keys it by name, the legacy array form carries `name`. */
+export interface TierConfig { name?: string; rank?: number; description?: string; candidates?: Candidate[]; provider?: string; model?: string }
+export type EmbeddingMode = 'local' | 'openai-compatible' | 'lexical'
 
 export interface Config {
   /** Root for the SQLite db, artefact files and logs. */
@@ -16,15 +27,42 @@ export interface Config {
   /** Built React UI (served at /companai/). */
   uiDist: string
   models: {
+    /** Legacy single routes. Migrated into `tiers` on read; kept so an existing patch row still boots. */
     primary: ModelRoute
     fallback: ModelRoute
     /** Cheap route for facilitator / summaries / classification. */
     utility: ModelRoute
-    /** Ordered small → large. Personas are staffed on a tier; promotion/demotion moves along this list. */
-    tiers: ModelTier[]
+    /** Tier the plain calls run on; empty picks the tier holding the legacy primary route, else the smallest. */
+    defaultTier: string
+    /** Tier the utility calls run on; empty falls back to the default tier. */
+    utilityTier: string
+    /**
+     * Tiers by name, ordered by `rank` (small → large). Personas are staffed on a Tier; promotion and demotion
+     * move along the ranks. Each Tier lists its Candidates in the order they are tried.
+     * The legacy array form (`[{ name, provider, model }]`) is still accepted and migrated on read.
+     */
+    tiers: Record<string, TierConfig> | TierConfig[]
   }
-  /** `local` runs the model in this process (no GPU contention); `openai-compatible` calls a server; `lexical` is the no-model fallback. */
-  embeddings: { provider: 'local' | 'openai-compatible' | 'lexical'; baseURL?: string; apiKeyEnv?: string; model?: string; cacheDir?: string }
+  /** Per-Endpoint policy, keyed by the harness provider route. Absent key = enabled, not free. */
+  endpoints: Record<string, { enabled: boolean; free: boolean; displayName: string }>
+  /** When an Endpoint counts as Down, and what brings it back. */
+  health: {
+    /** Qualifying failures in a row before an Endpoint is Down (a missing credential marks it at once). */
+    failureThreshold: number
+    /** Successful probes in a row before a Down Endpoint is used again. */
+    successThreshold: number
+    /** How often a Down Endpoint's model list is probed. 0 disables probing. */
+    probeIntervalMs: number
+    probeTimeoutMs: number
+    /** Safety net when probes cannot run: after this long Down, one request is allowed through. */
+    downCooldownMs: number
+  }
+  /**
+   * Where embeddings are computed. `local` runs the model in this process (no GPU contention);
+   * `openai-compatible` calls a server; `lexical` is the no-model fallback. Deliberately not an Endpoint:
+   * embeddings and inference are configured apart. `provider` is the old name for `mode`, migrated on read.
+   */
+  embeddings: { mode: EmbeddingMode | ''; provider: EmbeddingMode | ''; baseURL?: string; apiKeyEnv?: string; model?: string; cacheDir?: string }
   budget: { defaultRunCapUsd: number; globalCapUsd?: number }
   meeting: { maxSpeakersPerTurn: number; replySentences: number; allowCrosstalk: boolean }
   memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
@@ -49,7 +87,7 @@ export interface Config {
   roles: { humanDecidesAs: string; defaultAddressee: string; staffer: string }
   /** After a restart, re-fire pending jury decisions and re-execute autonomous runs the restart interrupted. `COMPANAI_RESUME_ON_RESTART=0` overrides (dev restarts). */
   resumeOnRestart: boolean
-  /** Providers whose tokens cost nothing (local models): no budget metering, output cap `agents.maxTokensFree`. */
+  /** Legacy list of free provider names; migrated into `endpoints.<route>.free` on read. */
   freeProviders: string[]
   /** Seconds between SLA scans. */
   slaTickSeconds: number
@@ -61,6 +99,16 @@ export interface Config {
 
 // Schemastery materializes absent nested objects as {}, so routes are all-optional strings; empty = absent (normalized in core).
 const route = z.object({ provider: z.string().default(''), model: z.string().default('') })
+const candidate = z.object({ endpoint: z.string().required(), model: z.string().required() })
+const tier = z.object({
+  name: z.string().default(''),
+  rank: z.number().default(0),
+  description: z.string().default(''),
+  candidates: z.array(candidate).default([]),
+  /** Legacy single-route form of a tier; read as a one-Candidate list. */
+  provider: z.string().default(''),
+  model: z.string().default(''),
+})
 
 export const Config: z<Config> = z.object({
   dataDir: z.string().required(),
@@ -74,16 +122,30 @@ export const Config: z<Config> = z.object({
     primary: route,
     fallback: route,
     utility: route,
-    tiers: z.array(z.object({ name: z.string().required(), provider: z.string().required(), model: z.string().required(), description: z.string() })).default([]),
+    defaultTier: z.string().default(''),
+    utilityTier: z.string().default(''),
+    // A dict keyed by tier name is what the settings window writes (a dict key is path-addressable, an array index
+    // is not); the array form is the shape the patch rows used before and is migrated by `resolveModels`.
+    tiers: z.union([z.dict(tier), z.array(tier)]).default({} as never),
+  }).default({} as never),
+  endpoints: z.dict(z.object({ enabled: z.boolean().default(true), free: z.boolean().default(false), displayName: z.string().default('') })).default({} as never),
+  health: z.object({
+    failureThreshold: z.number().default(2),
+    successThreshold: z.number().default(1),
+    probeIntervalMs: z.number().default(30_000),
+    probeTimeoutMs: z.number().default(5_000),
+    downCooldownMs: z.number().default(300_000),
   }).default({} as never),
   embeddings: z.object({
-    provider: z.union(['local', 'openai-compatible', 'lexical']).default('lexical'),
+    mode: z.union(['local', 'openai-compatible', 'lexical', '']).default(''),
+    /** Old name for `mode`; still read when `mode` is empty. */
+    provider: z.union(['local', 'openai-compatible', 'lexical', '']).default(''),
     baseURL: z.string(),
     apiKeyEnv: z.string(),
     model: z.string(),
     /** Where the in-process model is cached on disk (default: the transformers cache). */
     cacheDir: z.string(),
-  }).default({ provider: 'lexical' } as never),
+  }).default({} as never),
   budget: z.object({ defaultRunCapUsd: z.number().default(10), globalCapUsd: z.number() }).default({ defaultRunCapUsd: 10 } as never),
   meeting: z.object({ maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true) }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
@@ -101,12 +163,91 @@ export const Config: z<Config> = z.object({
   projectsDir: z.string().default(''),
 })
 
-export interface ResolvedModels { primary: ModelRoute; fallback?: ModelRoute; utility?: ModelRoute; tiers: ModelTier[] }
+export interface ResolvedModels {
+  /** Head route of the default tier; the route the plain calls use. */
+  primary: ModelRoute
+  /** Second Candidate of the default tier, when there is one — what a failed primary falls over to. */
+  fallback?: ModelRoute
+  /** Head route of the utility tier. */
+  utility?: ModelRoute
+  /** Ordered small → large by rank. */
+  tiers: ModelTier[]
+  defaultTier: ModelTier
+  utilityTier: ModelTier
+}
 
-/** Drop empty routes; the primary route is mandatory. */
+/** Tier entries as written, normalized to `{ key, cfg }` pairs from either the dict or the legacy array form. */
+function tierEntries(tiers: Config['models']['tiers']): { key: string; cfg: TierConfig; order: number }[] {
+  if (Array.isArray(tiers)) return tiers.map((cfg, i) => ({ key: cfg.name ?? `tier-${i + 1}`, cfg, order: i + 1 }))
+  return Object.entries(tiers ?? {}).map(([key, cfg], i) => ({ key, cfg, order: i + 1 }))
+}
+
+const sameRoute = (a: ModelRoute, b: ModelRoute): boolean => a.provider === b.provider && a.model === b.model
+
+/**
+ * Resolve the routing table from either config shape.
+ *
+ * A Tier's Candidates are `{ endpoint, model }` pairs; a Tier written the old way (`provider` + `model`,
+ * no `candidates`) reads as a one-Candidate list, and a config with no Tiers at all is built from the legacy
+ * `models.primary` / `models.fallback` routes. The legacy `fallback` route, when it names something the default
+ * tier does not already list, is appended to that tier's Candidates — which is where a fallback now lives.
+ */
 export function resolveModels(models: Config['models']): ResolvedModels {
   const has = (r: ModelRoute | undefined): r is ModelRoute => Boolean(r && r.provider && r.model)
-  if (!has(models.primary)) throw new Error('companai config: models.primary.provider and models.primary.model are required')
-  const tiers = models.tiers.length ? models.tiers : [{ name: 'default', provider: models.primary.provider, model: models.primary.model }]
-  return { primary: models.primary, ...(has(models.fallback) ? { fallback: models.fallback } : {}), ...(has(models.utility) ? { utility: models.utility } : {}), tiers }
+  const tiers: ModelTier[] = tierEntries(models.tiers).map(({ key, cfg, order }) => {
+    const candidates: ModelRoute[] = (cfg.candidates ?? []).filter(c => c.endpoint && c.model).map(c => ({ provider: c.endpoint, model: c.model }))
+    if (!candidates.length && cfg.provider && cfg.model) candidates.push({ provider: cfg.provider, model: cfg.model })
+    const name = cfg.name || key
+    return { name, rank: cfg.rank || order, ...(cfg.description ? { description: cfg.description } : {}), candidates, provider: candidates[0]?.provider ?? '', model: candidates[0]?.model ?? '' }
+  }).filter(t => t.candidates.length > 0).sort((a, b) => a.rank - b.rank)
+
+  if (!tiers.length) {
+    if (!has(models.primary)) throw new Error('companai config: no model tiers — set models.tiers, or models.primary.provider and models.primary.model')
+    const candidates = [models.primary, ...(has(models.fallback) && !sameRoute(models.fallback, models.primary) ? [models.fallback] : [])]
+    tiers.push({ name: 'default', rank: 1, candidates, provider: candidates[0]!.provider, model: candidates[0]!.model })
+  }
+
+  const byName = (name: string): ModelTier | undefined => (name ? tiers.find(t => t.name === name) : undefined)
+  const holding = (route: ModelRoute | undefined): ModelTier | undefined => (has(route) ? tiers.find(t => t.candidates.some(c => sameRoute(c, route))) : undefined)
+  const defaultTier = byName(models.defaultTier) ?? holding(models.primary) ?? tiers[0]!
+  const utilityTier = byName(models.utilityTier) ?? holding(models.utility) ?? defaultTier
+
+  // The legacy fallback route is a Candidate of the default tier, appended when the tiers do not name it already.
+  if (has(models.fallback) && !defaultTier.candidates.some(c => sameRoute(c, models.fallback))) defaultTier.candidates.push(models.fallback)
+
+  const fallback = defaultTier.candidates[1]
+  const utility = has(models.utility) ? models.utility : utilityTier.candidates[0]
+  return {
+    primary: defaultTier.candidates[0]!,
+    ...(fallback ? { fallback } : {}),
+    ...(utility ? { utility } : {}),
+    tiers, defaultTier, utilityTier,
+  }
+}
+
+/**
+ * Per-Endpoint policy for one route: the `endpoints` map, with the legacy `freeProviders` list read as
+ * `free: true`. An Endpoint nobody wrote a row for is enabled and metered.
+ */
+export function endpointPolicy(config: Pick<Config, 'endpoints' | 'freeProviders'>, route: string): EndpointPolicy {
+  const row = config.endpoints?.[route]
+  // The two sources are OR-ed, not overridden: the schema materializes `free: false` on every row, so `??` would
+  // make any row at all silence the legacy list and start metering local tokens — which blocks runs on a budget
+  // cap for hardware that costs nothing. To stop treating a route as free, take it out of `freeProviders`.
+  const free = (row?.free ?? false) || config.freeProviders.includes(route)
+  return { enabled: row?.enabled ?? true, free, ...(row?.displayName ? { displayName: row.displayName } : {}) }
+}
+
+/** Every Endpoint route CompanAI knows about: the ones a Tier names, plus the ones a policy row names. */
+export function endpointRoutes(config: Pick<Config, 'endpoints' | 'freeProviders'>, models: ResolvedModels): string[] {
+  const routes = new Set<string>()
+  for (const tier of models.tiers) for (const c of tier.candidates) routes.add(c.provider)
+  for (const route of Object.keys(config.endpoints ?? {})) routes.add(route)
+  for (const route of config.freeProviders) routes.add(route)
+  return [...routes].sort()
+}
+
+/** `mode`, with the old `provider` field read when `mode` is empty. */
+export function embeddingMode(embeddings: Config['embeddings']): EmbeddingMode {
+  return embeddings.mode || embeddings.provider || 'lexical'
 }

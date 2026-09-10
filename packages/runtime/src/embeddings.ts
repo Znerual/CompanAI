@@ -1,7 +1,7 @@
 /** Embeddings — OpenAI-compatible `/embeddings` when configured, lexical hashing otherwise (always available). */
 import type { Context } from '@deepseek-ai/cordis'
 import { lexicalEmbedding, LEXICAL_DIM, normalize } from '@companai/domain'
-import type { Config } from './config.ts'
+import { embeddingMode, type Config } from './config.ts'
 
 export interface Embeddings {
   dim: number
@@ -136,7 +136,8 @@ export class OpenAiCompatibleEmbeddings implements Embeddings {
 }
 
 export function createEmbeddings(ctx: Context, cfg: Config['embeddings']): Embeddings {
-  if (cfg.provider === 'local') return new CachedEmbeddings(new LocalEmbeddings(ctx, cfg))
-  if (cfg.provider === 'openai-compatible' && cfg.baseURL) return new CachedEmbeddings(new OpenAiCompatibleEmbeddings(ctx, cfg))
+  const mode = embeddingMode(cfg)
+  if (mode === 'local') return new CachedEmbeddings(new LocalEmbeddings(ctx, cfg))
+  if (mode === 'openai-compatible' && cfg.baseURL) return new CachedEmbeddings(new OpenAiCompatibleEmbeddings(ctx, cfg))
   return new LexicalEmbeddings()
 }

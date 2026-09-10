@@ -108,31 +108,46 @@
         pricingPath: !!js process.env.COMPANAI_ROOT + '/pricing.yaml'
         uiDist: !!js process.env.COMPANAI_ROOT + '/ui/dist'
         models:
-          primary:
-            provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
-            model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
-          # Same route as the primary: with OpenRouter gone there is no second provider, so `runAgent`'s cross-provider
-          # retry never fires (it requires a differing route) and an LM Studio outage fails the run. Point
-          # COMPANAI_FALLBACK_PROVIDER/MODEL at a hosted route to restore the degrade path.
-          fallback:
-            provider: !!js process.env.COMPANAI_FALLBACK_PROVIDER || 'lmstudio'
-            model: !!js process.env.COMPANAI_FALLBACK_MODEL || 'qwen3.8-27b@q4_k_s'
-          utility:
-            provider: !!js process.env.COMPANAI_UTILITY_PROVIDER || process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
-            model: !!js process.env.COMPANAI_UTILITY_MODEL || process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
-          # Ordered small → large. Personas are staffed on a tier by the budget controller; workers may demote themselves,
-          # promotions are decided by the next hierarchy level.
+          # Tiers are a dict keyed by name, ordered by `rank`, and each tier lists its Candidates in the order a
+          # turn tries them (see CONTEXT.md and docs/adr/0002-turn-level-candidate-failover.md). The legacy
+          # `primary`/`fallback`/`utility` routes are still read (and migrated) when a tier list is absent.
+          defaultTier: !!js process.env.COMPANAI_DEFAULT_TIER || 'medium'
+          utilityTier: !!js process.env.COMPANAI_UTILITY_TIER || 'small'
           tiers:
-            # One local chat model for both tiers. LM Studio serves one at a time: alternating models cost ~7 s per
-            # switch and, under a meeting's parallel turns, evicted a model mid-request ("Model is unloaded"), which
-            # sent every small-tier persona down the fallback route. Point COMPANAI_SMALL_MODEL at a second model
-            # once the server can hold two.
-            - { name: small, provider: lmstudio, model: !!js process.env.COMPANAI_SMALL_MODEL || 'qwen3.8-27b@q4_k_s', description: local model for coordination, review and routine drafting }
-            - { name: medium, provider: lmstudio, model: qwen3.8-27b@q4_k_s, description: local workhorse for analysis, code and long documents }
-            - name: large
-              provider: !!js process.env.COMPANAI_LARGE_PROVIDER || 'mistral'
-              model: !!js process.env.COMPANAI_LARGE_MODEL || 'mistral-medium-latest'
+            # One local chat model for both local tiers. LM Studio serves one at a time: alternating models cost ~7 s
+            # per switch and, under a meeting's parallel turns, evicted a model mid-request ("Model is unloaded").
+            # Point COMPANAI_SMALL_MODEL at a second model once the server can hold two.
+            small:
+              rank: 1
+              description: local model for coordination, review and routine drafting
+              candidates:
+                - endpoint: lmstudio
+                  model: !!js process.env.COMPANAI_SMALL_MODEL || 'qwen3.8-27b@q4_k_s'
+                # A local outage used to fail the whole run: the second Candidate is the degrade path, and it costs
+                # real money, so it is taken only while the run's remaining cap covers it.
+                - endpoint: mistral
+                  model: !!js process.env.COMPANAI_SMALL_FALLBACK_MODEL || 'mistral-medium-latest'
+            medium:
+              rank: 2
+              description: local workhorse for analysis, code and long documents
+              candidates:
+                - endpoint: lmstudio
+                  model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+                - endpoint: mistral
+                  model: !!js process.env.COMPANAI_FALLBACK_MODEL_HOSTED || 'mistral-medium-latest'
+            large:
+              rank: 3
               description: hosted frontier-class model for hard reasoning (Mistral Medium on Mistral, EU); costs real money
+              candidates:
+                - endpoint: !!js process.env.COMPANAI_LARGE_PROVIDER || 'mistral'
+                  model: !!js process.env.COMPANAI_LARGE_MODEL || 'mistral-medium-latest'
+                - endpoint: mistral
+                  model: mistral-large-latest
+        # Per-Endpoint policy: `free` replaces the old company-wide `freeProviders` list, so a second local box is
+        # one row rather than a list nobody remembers to extend.
+        endpoints:
+          lmstudio: { free: true, displayName: LM Studio (LAN) }
+          mistral: { free: false, displayName: Mistral (La Plateforme) }
         embeddings:
           # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
           # In this process (@huggingface/transformers on onnxruntime): ~7 s to load once, then ~0.01 s per text on
