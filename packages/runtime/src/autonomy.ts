@@ -22,11 +22,14 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import type { ProcessRun, Project, Proposal, Stage } from '@companai/domain'
+import { hasCompanyRole, type CompanyRole, type ProcessRun, type Project, type Proposal, type Stage } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import type { DecisionChain } from './decisions.ts'
 import * as runctx from './runcontext.ts'
+
+/** Company work that says nothing about whether the project itself is making progress. */
+const HOUSEKEEPING: CompanyRole[] = ['reflection', 'memory_review']
 
 /** What one tick did, for the log, the console and the tests. */
 export interface AutonomyAction {
@@ -86,9 +89,30 @@ export class Autonomy {
       && this.store.meetings.list({ status: 'live' }).length === 0
   }
 
-  /** Runs of a project that are still going somewhere (so the project is not idle and needs no new work). */
+  /**
+   * Runs of a project that are still going somewhere, so the project needs no new work yet. Housekeeping does not
+   * count: a reflection or a memory review after every gate would otherwise make a project look permanently busy,
+   * and a deferred run is by definition waiting for an idle moment rather than using one.
+   */
   private liveRuns(projectId: string): ProcessRun[] {
-    return this.store.runs.list({ project_id: projectId }).filter(r => ['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state))
+    return this.store.runs.list({ project_id: projectId }).filter(r => {
+      if (!['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)) return false
+      if (r.run_context.deferred) return false
+      const proc = this.store.processes.get(r.process_id, r.process_version)
+      return !proc || !HOUSEKEEPING.some(role => hasCompanyRole(proc, role))
+    })
+  }
+
+  private nudged: ReturnType<typeof setTimeout> | undefined
+
+  /**
+   * Something freed the company's hands (a run finished). Look at it shortly — coalesced, so ten runs finishing
+   * together are one look, and never inside the caller's own transaction.
+   */
+  nudge(delayMs = 1000): void {
+    if (!this.core.config.autonomy || this.nudged) return
+    this.nudged = setTimeout(() => { this.nudged = undefined; void this.tick() }, delayMs)
+    this.nudged.unref?.()
   }
 
   async tick(now = Date.now()): Promise<AutonomyAction[]> {
@@ -141,14 +165,17 @@ export class Autonomy {
   private async chairmanDecides(p: Proposal): Promise<AutonomyAction> {
     const run = this.store.runs.require(p.run_id)
     const gate = p.payload.gate as Stage['gate']
-    const candidates = [...this.core.specialists.rolesWith('final_authority'), this.core.config.roles.humanDecidesAs, 'management']
-    const decider = candidates
+    const candidates = [...new Set([...this.core.specialists.rolesWith('final_authority'), this.core.config.roles.humanDecidesAs, 'management'])]
       .map(role => this.core.specialists.resolveActor(role, run.project_id))
-      .find(a => a.actor !== p.proposer && !p.jury?.votes.some(v => v.instance_id === a.actor))
+      .filter(a => a.actor !== p.proposer)
+    // Someone who did not sit on the jury is the better decider. But a juror deciding is still better than a gate that
+    // never closes: it now has the whole picture — every vote, the card, the artefacts — which it did not have when it voted.
+    const decider = candidates.find(a => !p.jury?.votes.some(v => v.instance_id === a.actor)) ?? candidates[0]
     if (!decider) {
       this.core.record('autonomy/gate-undecidable', 'policy:autonomy', { proposal_id: p.id, run_id: p.run_id, reason: 'every authority already voted or proposed this gate' }, { kind: 'proposal', id: p.id })
       return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: 'no authority left that did not propose or vote on it' }
     }
+    const voted = Boolean(p.jury?.votes.some(v => v.instance_id === decider.actor))
     const votes = (p.jury?.votes ?? []).map(v => `- ${v.role}: ${v.vote} — ${v.rationale.slice(0, 300)}${v.missing?.length ? ` (missing: ${v.missing.join('; ')})` : ''}`).join('\n')
     const persona = this.core.specialists.prompt(decider, [
       { title: 'The gate', text: String(p.payload.management_card ?? '') },
@@ -157,6 +184,7 @@ export class Autonomy {
     ], '- Decide. Do not ask questions: there is nobody to answer them.')
     const prompt = [
       `This gate (${p.process_id} / ${p.stage_id}, ${gate.type}) has been open for ${Math.round((Date.now() - p.created_at) / 60_000)} minutes and the jury could not settle it${votes ? '' : ' (no jury voted)'}. There is no human to ask: you decide, as the company's final authority.`,
+      ...(voted ? ['You voted on this gate yourself. You are deciding it now with everything in front of you — every other vote, the card and the artefacts — so weigh those, not only what you said before.'] : []),
       'Approve if the stage did its job well enough to build on. Block if it must be reworked — then your reason is the instruction the personas work from, so make it concrete. Reject only when this process cannot lead anywhere.',
       'Finish with companai_submit.',
     ].join('\n\n')

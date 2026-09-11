@@ -16,6 +16,9 @@ async function until(pred: () => boolean, what: string, ms = 8000): Promise<void
   }
 }
 
+/** A juror that votes without deciding anything: the gate stays open for the company to settle. */
+const abstains = { structured: { vote: 'abstain', rationale: 'I cannot judge this from here', finding: '', evidence: '', fix: '' } }
+
 /** A persona that publishes something and submits, so a stage finishes and reaches its gate. */
 const works: Script = async (call, tools) => {
   if (tools.has('companai_publish_artefact')) {
@@ -204,6 +207,7 @@ describe('the whole loop, with nobody watching', () => {
     const prompts: string[] = []
     let blocked = false
     const { services } = autonomous(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return abstains
       // The chairman blocks the first gate it sees and approves what comes back.
       if (call.spec.label.startsWith('chairman/')) {
         if (!blocked) { blocked = true; return { structured: { outcome: 'blocked', reason: 'no negative control: name the split you did NOT train on' } } }
@@ -231,6 +235,45 @@ describe('the whole loop, with nobody watching', () => {
     await until(() => engine.run(run.id).completed_stages.includes('ideation'), 'the stage to be behind it')
     expect(engine.run(run.id).current_stage_id, 'the run went on by itself').not.toBe('ideation')
     // Nobody human decided anything along the way.
+    expect(core.store.decisions.list({}).every(d => !d.decided_by.startsWith('human'))).toBe(true)
+  })
+})
+
+describe('one run finished is the next one started', () => {
+  it('keeps working through the goal without a tick timer or a human', async () => {
+    const started: string[] = []
+    const { services } = autonomous(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return abstains
+      if (call.spec.label.startsWith('chairman/')) return { structured: { outcome: 'approved', reason: 'good enough to build on' } }
+      if (call.spec.label.startsWith('autonomy/')) {
+        started.push(call.spec.label)
+        return started.length > 1
+          ? { structured: { action: 'goal_reached', reason: 'the baseline is beaten and written up' } }
+          : { structured: { action: 'start', process_id: 'research-to-product', brief: 'measure it', budget_cap_usd: 5, reason: 'nothing is measured yet' } }
+      }
+      return works(call, tools)
+    })
+    const { autonomy, engine, core } = services
+    withGoal(services, 'auto-p', 'Beat the baseline and write it up.')
+
+    // The first tick starts a run; it drives itself through its gates (the chairman decides them) and finishes.
+    await autonomy.tick()
+    const run = engine.listRuns({ project_id: 'auto-p' }).find(r => r.process_id === 'research-to-product')!
+    // Every stage ends at a gate the jury leaves open; the company decides each one and the run walks itself through.
+    for (let i = 0; i < 12 && engine.run(run.id).state !== 'completed'; i++) {
+      await until(() => ['waiting_gate', 'completed', 'failed'].includes(engine.run(run.id).state), `a gate (state ${engine.run(run.id).state})`)
+      if (engine.run(run.id).state !== 'waiting_gate') break
+      const proposal = core.store.proposals.list({ run_id: run.id, status: 'pending' })[0]!
+      await autonomy.tick()
+      await until(() => core.store.proposals.require(proposal.id).status !== 'pending', 'the company to decide that gate')
+    }
+    expect(engine.run(run.id).state, engine.run(run.id).last_error ?? '').toBe('completed')
+
+    // Finishing is what makes the company look again (the run-finished nudge, or the next tick) — and this time
+    // management says the goal is met, which is the only way the loop ends by itself.
+    for (let i = 0; i < 10 && !core.store.audit.list({ type: 'autonomy/goal-reached' }).length; i++) { await autonomy.tick(); await new Promise(r => setTimeout(r, 20)) }
+    expect(core.store.audit.list({ type: 'autonomy/goal-reached' })).toHaveLength(1)
+    expect(started.length, 'management was asked again after the run finished').toBeGreaterThan(1)
     expect(core.store.decisions.list({}).every(d => !d.decided_by.startsWith('human'))).toBe(true)
   })
 })

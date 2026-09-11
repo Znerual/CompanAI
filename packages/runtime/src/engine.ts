@@ -214,6 +214,9 @@ export class ProcessEngine {
   process(id: string, version?: string): Process { return this.store.processes.require(id, version) }
   listProcesses(): Process[] { return this.store.processes.list() }
 
+  /** Set by the service graph: the autonomy supervisor looks at the company as soon as a run is done. */
+  onRunFinished?: (run: ProcessRun) => void
+
   // -- gate effects (registered by createCompanai) -------------------------------------------
   private readonly effects = new Map<string, (run: ProcessRun, decidedBy: string) => void>()
   registerEffect(name: string, fn: (run: ProcessRun, decidedBy: string) => void): void { this.effects.set(name, fn) }
@@ -1118,6 +1121,8 @@ export class ProcessEngine {
       run_context: { ...run.run_context, abstracts: { ...((run.run_context.abstracts as Record<string, string> | undefined) ?? {}), [stage.id]: abstract } },
     })
     this.core.record(next ? 'process/advanced' : 'process/completed', decidedBy, { run_id: run.id, from_stage: stage.id, to_stage: next ?? null, reason, abstract, artefact_ids: artefacts.map(a => a.id) }, { kind: 'run', id: run.id })
+    // A finished run means free hands: whoever drives the company decides what comes next now, not at the next tick.
+    if (!next) try { this.onRunFinished?.(updated) } catch (error) { this.ctx.logger.warn('companai: run-finished hook failed: %o', error) }
     return updated
   }
 
