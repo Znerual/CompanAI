@@ -1,3 +1,4 @@
+import type { Priority } from './run.ts'
 /** Meetings — agenda → preparation → live facilitated conversation → transcript → guideline deltas. */
 import { z } from 'zod'
 
@@ -198,4 +199,12 @@ export function extractMarkedDeltas(text: string): { kind: DeltaKind; content: s
 
 export function renderTranscript(turns: MeetingTurn[]): string {
   return turns.map(t => `**${t.speaker}**${t.addressed_to ? ` → ${t.addressed_to}` : ''}: ${t.text}`).join('\n\n')
+}
+
+/**
+ * A meeting's Priority: a dated meeting prepares inside a window that ends on a real date, and a live meeting has
+ * people waiting on it, so both are foreground. A meeting with no date prepares once, whenever there is room.
+ */
+export function meetingPriority(m: Pick<Meeting, 'status' | 'scheduled_at'>): Priority {
+  return m.status === 'live' || m.scheduled_at ? 'foreground' : 'background'
 }

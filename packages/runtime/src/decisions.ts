@@ -250,6 +250,7 @@ export class DecisionChain {
           label: `worker/${kind}/${p.id}`, actor, persona: workerPersona, task, tools, published, jobId: job.id,
           attribution: { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor },
           traceRef: { kind: 'run', id: p.run_id },
+          priority: this.core.priorityOf(run),
           partialSummary: text => text.slice(0, 500),
         })
       })

@@ -1,5 +1,6 @@
 /** Plugin configuration (schemastery — validated by the Loader from the patch row). */
 import z from '@deepseek-ai/schemastery'
+import { DEFAULT_BACKGROUND_FLOOR_MS } from './mutex.ts'
 
 export interface ModelRoute { provider: string; model: string }
 /** One place a Tier may run: an Endpoint (by route key) and the model that Endpoint serves. */
@@ -87,6 +88,10 @@ export interface Config {
     maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
     /** A spawned worker's wall clock. Longer than a step: it browses, downloads and reads before it can answer. */
     workerTimeoutMs: number
+    /** The background floor: a background turn waiting longer than this is admitted ahead of the foreground queue, so the company's own work never starves. */
+    backgroundFloorMs: number
+    /** How many messages a persona may answer in one gap between step groups. The rest wait for the next gap; the step prompt shows them in its inbox anyway. */
+    replyDrainPerGap: number
   }
   /** Gate types: default jury, who may decide, risk. Keys are the DSL gate types; values override the domain defaults. */
   gates: Record<string, { jury: string[]; deciders: string[]; risk: string }>
@@ -178,7 +183,7 @@ export const Config: z<Config> = z.object({
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(300_000) }).default({} as never),
   autonomy: z.boolean().default(true),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000) }).default({} as never),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3) }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
   gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),
   defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']),

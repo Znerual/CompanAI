@@ -1,6 +1,15 @@
 /** Process runs — the live execution of a Process, stage by stage. */
 import { z } from 'zod'
 
+/**
+ * Which work yields to which. Project runs are `foreground`; work the company runs on itself (`kind: company`,
+ * `auto_execute`) is `background`: it takes the back of the Endpoint queue, up to the floor that admits it anyway.
+ * It never reorders the persona lock — one persona doing one thing at a time is the stronger rule. Derived from the
+ * process; a run may carry an override when the human wants a company process now.
+ */
+export const Priority = z.enum(['foreground', 'background'])
+export type Priority = z.infer<typeof Priority>
+
 export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
 
@@ -63,6 +72,8 @@ export interface RunContext {
   base_version?: string | number | null
   /** `for_each: participants` fans a stage out over these actors. */
   participants?: string[]
+  /** Human override of the Priority this run's process implies (a company process that must run now); `undefined` clears it. */
+  priority?: Priority | undefined
 
   // -- what a company process carries to its gate ----------------------------------------------
   proposed_topology?: unknown
@@ -162,10 +173,24 @@ export const StepRun = z.object({
   tools_used: z.record(z.string(), z.number()).default({}),
   summary: z.string().optional(),
   error: z.string().optional(),
+  /** Turn wait: how long this step queued behind other work of the same persona before it could start. Absent on steps written before it was measured. */
+  waited_ms: z.number().optional(),
+  /** Endpoint queue: how long the Endpoint made this step's turn wait once the persona was free. */
+  queued_ms: z.number().optional(),
   started_at: z.number(),
   ended_at: z.number().optional(),
 })
 export type StepRun = z.infer<typeof StepRun>
+
+/**
+ * What Priority a run's work carries: what the process implies, unless the run was given an override. Company
+ * processes (and anything the company executes without a human click) are background; project work is foreground.
+ */
+export function runPriority(proc: { kind?: 'project' | 'company'; auto_execute?: boolean } | undefined, run: Pick<ProcessRun, 'run_context'>): Priority {
+  const override = run.run_context.priority
+  if (override === 'foreground' || override === 'background') return override
+  return proc?.kind === 'company' || proc?.auto_execute ? 'background' : 'foreground'
+}
 
 /** States from which a run may execute its current stage. */
 export function canExecute(run: ProcessRun): boolean {

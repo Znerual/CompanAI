@@ -68,7 +68,7 @@ export function Settings({ tick }: { tick: number }) {
         {section === 'embeddings' ? <EmbeddingsSection view={v} companai={companai} reload={q.reload} /> : null}
         {section === 'company' ? <FieldsSection ns={companai} keys={['budget', 'autonomy', 'secretaryReviews', 'collaboration', 'slaTickSeconds']} view={v} reload={q.reload} /> : null}
         {section === 'health' ? <FieldsSection ns={companai} keys={['health']} view={v} reload={q.reload} note="A qualifying failure is a refused connection, a gateway error, an evicted model or a missing credential — never a slow answer: a local 27B model thinks for minutes before its first token." /> : null}
-        {section === 'agents' ? <FieldsSection ns={companai} keys={['agents', 'meeting']} view={v} reload={q.reload} note="A turn reads these when it starts; a turn already in flight keeps what it began with. The per-endpoint concurrency limit is the exception: a pool already in use keeps its width until the next boot." /> : null}
+        {section === 'agents' ? <FieldsSection ns={companai} keys={['agents', 'meeting']} view={v} reload={q.reload} note="A turn reads these when it starts; a turn already in flight keeps what it began with. The per-Endpoint concurrency limit and the background floor are the exception: a pool already in use keeps both until the next boot." /> : null}
         {section === 'other' ? <FieldsSection ns={companai} keys={['memory', 'gates', 'defaultJury', 'roles', 'resumeOnRestart', 'freeProviders']} view={v} reload={q.reload} note="freeProviders is the old shape of an endpoint's free flag; set it per endpoint instead." /> : null}
         {section === 'paths' ? <PathsSection ns={companai} view={v} /> : null}
       </div>

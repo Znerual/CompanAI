@@ -7,7 +7,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
   ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
-  type Artefact, type ArtefactKind, type ParticipantSnapshot, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
+  runPriority, type Artefact, type ArtefactKind, type ParticipantSnapshot, type Priority, type ProcessRun, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
@@ -128,7 +128,7 @@ export class Companai extends Service {
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
-    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider })
+    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
     ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))
   }
@@ -148,7 +148,7 @@ export class Companai extends Service {
       this.specialists.tiers = this.models.tiers
       this.specialists.syncTiers()
     }
-    this.runner.configure({ maxTokens: next.agents.maxTokens, stepTimeoutMs: next.agents.stepTimeoutMs, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider })
+    this.runner.configure({ maxTokens: next.agents.maxTokens, stepTimeoutMs: next.agents.stepTimeoutMs, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider, backgroundFloorMs: next.agents.backgroundFloorMs })
     this.ctx.logger.info('companai: settings applied — tiers %s', this.models.tiers.map(t => `${t.name}=${t.candidates.map(c => `${c.provider}/${c.model}`).join('|')}`).join(', '))
   }
 
@@ -415,6 +415,12 @@ export class Companai extends Service {
     }
     return t
   }
+  /** The Priority of a run's work: what its process implies, unless the run carries an override. */
+  priorityOf(run: Pick<ProcessRun, 'process_id' | 'process_version' | 'run_context'> | undefined): Priority {
+    if (!run) return 'foreground'
+    return runPriority(this.store.processes.get(run.process_id, run.process_version) ?? this.store.processes.get(run.process_id), run)
+  }
+
   /**
    * Turn hooks that record a worker's progress under its job id and stream it to the console (`job/trace` ephemeral
    * events). `label` separates several agents working under one job (the Pre-reads of a meeting).

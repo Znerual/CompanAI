@@ -9,13 +9,14 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import { Semaphore } from './mutex.ts'
+import { DEFAULT_BACKGROUND_FLOOR_MS, Semaphore } from './mutex.ts'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import { PERSONA_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext, type ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ModelRoute } from './config.ts'
+import type { Priority } from '@companai/domain'
 
 export const SUBMIT_TOOL = 'companai_submit'
 const SUBMIT_INSTRUCTION = `When your work is complete you MUST report the result by calling the \`${SUBMIT_TOOL}\` tool with arguments matching its parameter schema exactly. A plain text answer does not count as a result.`
@@ -44,6 +45,8 @@ export interface AgentSpec {
   parentSession?: string
   /** Meter usage (called once per assistant message). */
   onUsage?: (report: UsageReport) => void
+  /** Which work this turn is: `background` yields the Endpoint queue to project work, up to the floor. Default `foreground`. */
+  priority?: Priority
 }
 
 export interface TurnHooks {
@@ -68,6 +71,8 @@ export interface TurnResult {
   route: ModelRoute
   startSeq: number
   endSeq: number
+  /** Endpoint queue: how long this turn waited for a slot on its Endpoint. */
+  queuedMs?: number
 }
 
 /** A live specialist agent you can talk to repeatedly (meetings), disposed explicitly. */
@@ -89,7 +94,7 @@ export class AgentRunner {
 
   /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
   private readonly pools = new Map<string, Semaphore>()
-  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number }) {}
+  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number }) {}
 
   /**
    * Adopt changed defaults (a console edit of `agents.*`). A turn already in flight keeps the timeout it started
@@ -102,12 +107,12 @@ export class AgentRunner {
     const worker = label.startsWith('worker/')
     const key = worker ? `${route.provider}#worker` : route.provider
     let s = this.pools.get(key)
-    if (!s) { s = new Semaphore(Math.max(1, worker ? this.defaults.workerConcurrentPerProvider ?? 2 : this.defaults.maxConcurrentPerProvider ?? 4)); this.pools.set(key, s) }
+    if (!s) { s = new Semaphore(Math.max(1, worker ? this.defaults.workerConcurrentPerProvider ?? 2 : this.defaults.maxConcurrentPerProvider ?? 4), this.defaults.backgroundFloorMs ?? DEFAULT_BACKGROUND_FLOOR_MS); this.pools.set(key, s) }
     return s
   }
-  /** Queue depth per provider pool, for the status endpoint. */
-  poolStats(): Record<string, { limit: number; in_use: number; waiting: number }> {
-    return Object.fromEntries([...this.pools].map(([k, s]) => [k, { limit: s.limit, in_use: s.inUse, waiting: s.waiting }]))
+  /** Queue depth per Endpoint pool, for the status endpoint. */
+  poolStats(): Record<string, { limit: number; in_use: number; waiting: number; waiting_background: number }> {
+    return Object.fromEntries([...this.pools].map(([k, s]) => [k, { limit: s.limit, in_use: s.inUse, waiting: s.waiting, waiting_background: s.waitingBackground }]))
   }
 
   liveCount(): number { return this.live.size }
@@ -168,12 +173,16 @@ export class AgentRunner {
         const startSeq = agent.session.seq as number
         const ac = new AbortController()
         const timeoutMs = turnHooks.timeoutMs ?? runner.defaults.stepTimeoutMs
-        const timer = setTimeout(() => { ac.abort('timeout'); agent.cancel({ kind: 'hook', reason: `companai timeout after ${timeoutMs}ms` }) }, timeoutMs)
         const onAbort = () => agent.cancel({ kind: 'hook', reason: 'companai aborted' })
         turnHooks.signal?.addEventListener('abort', onAbort, { once: true })
         let hung = false
-        // One slot per provider for the whole turn: many personas at once must not turn into a request storm on a local model.
-        const release = await runner.pool(spec.route, spec.label).acquire()
+        // One slot per Endpoint for the whole turn: many personas at once must not turn into a request storm on a local model.
+        const queuedAt = Date.now()
+        const release = await runner.pool(spec.route, spec.label).acquire(spec.priority ?? 'foreground')
+        const queuedMs = Date.now() - queuedAt
+        // The clock starts when the Endpoint admits the turn, not when it joins the queue: a background turn held
+        // back by the floor would otherwise spend its whole timeout waiting and be cancelled the moment it got in.
+        const timer = setTimeout(() => { ac.abort('timeout'); agent.cancel({ kind: 'hook', reason: `companai timeout after ${timeoutMs}ms` }) }, timeoutMs)
         try {
           agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
           // Hard bound: cancel at the timeout, then give the loop a grace period to drain; never wait forever on a stuck provider.
@@ -188,6 +197,7 @@ export class AgentRunner {
         const endSeq = agent.session.seq as number
         const events = agent.session.snapshotEvents(startSeq as never)
         const result = summarize(events, sessionId, spec.route, startSeq, endSeq)
+        result.queuedMs = queuedMs
         if (hung) result.error = `agent hung: no idle after ${timeoutMs + 30_000}ms (cancelled)`
         else if (ac.signal.aborted && !result.error) result.error = `timeout after ${timeoutMs}ms`
         const captured = capture?.captured()

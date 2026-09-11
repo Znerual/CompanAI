@@ -23,8 +23,8 @@ One `Endpoint` plus one model name, listed in a Tier. A Tier holds Candidates in
 _Avoid_: Fallback, alternative, route
 
 **Precedence**:
-The order in which a Tier's Candidates are tried. First healthy Candidate wins.
-_Avoid_: Priority, ranking, weight
+The order in which a Tier's Candidates are tried. First healthy Candidate wins. Nothing to do with `Priority`, which says which work waits for which.
+_Avoid_: Ranking, weight
 
 **Enabled**:
 Whether an Endpoint may serve inference at all. A disabled Endpoint is skipped in every Tier without being removed from any.
@@ -99,3 +99,33 @@ _Avoid_: Guest, observer, advisor
 **Preparation budget**:
 What bounds a `Preparation window`: the window itself, a `Spend` ceiling per meeting, and a ceiling on turns. A `Free Endpoint` produces no Spend, so on a local company the turn ceiling is the bound that bites. An exhausted budget stops the next round and keeps everything already prepared; it never fails a meeting.
 _Avoid_: Cap, quota, limit
+
+## Scheduling
+
+**Busy**:
+A persona inside a step. One persona does one thing at a time, so a colleague who writes to a Busy persona is told so and carries on instead of waiting; the message is answered when the step ends. A persona merely answering a message is working, not Busy.
+_Avoid_: Locked, occupied, blocked
+
+**Turn wait**:
+How long a turn queued behind other work of the same persona before it could start. It is the price of one persona doing one thing at a time, and it is the number that says whether a persona is a bottleneck.
+_Avoid_: Lock time, delay, latency
+
+**Endpoint queue**:
+How long a turn waited for its `Endpoint` to admit it, once its persona was free. Two machines are two queues, because they are two Endpoints.
+_Avoid_: Backlog, pool wait, throttle
+
+**Priority**:
+Which work yields to which: `foreground` is what a project asked for, `background` is what the company runs on itself (reflection, memory review, a change process) and a meeting with no date. A background turn takes the back of the `Endpoint queue` and is admitted only when no foreground turn is waiting, until the `Background floor`. A worker carries the Priority of whatever spawned it.
+_Avoid_: Importance, urgency, class
+
+**Background floor**:
+How long a background turn may be held back before it is admitted ahead of foreground work anyway. Without it the company would never learn on a busy day: reflection and memory review would yield forever.
+_Avoid_: Timeout, starvation guard, ageing
+
+**Drain cap**:
+How many messages a persona inside a stage may answer in one `Gap`. What it holds back is parked: scheduled again at the next Gap, or when the stage ends. Nothing is dropped, and the messages are in the step's inbox meanwhile.
+_Avoid_: Throttle, rate limit, quota
+
+**Gap**:
+The pause between two groups of steps, where a persona in a stage answers its colleagues. A persona answers a bounded number of messages per Gap; the rest wait for the next one and are in its step's inbox either way.
+_Avoid_: Slot, window, break

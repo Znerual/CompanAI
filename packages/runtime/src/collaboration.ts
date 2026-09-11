@@ -263,8 +263,9 @@ export class Collaboration {
         tools: this.workerTools(input, published), published, allowTools, jobId: job.id,
         attribution: { run_id: input.run.id, stage_id: input.stage_id, stage_run_id: input.stage_run_id, step_run_id: input.step_run_id, actor: input.actor },
         traceRef: { kind: 'run', id: input.run.id },
+        priority: core.priorityOf(input.run),
       })
-      core.record(r.error ? 'worker/failed' : 'worker/done', input.actor, { job_id: job.id, run_id: input.run.id, step_run_id: input.step_run_id, title: input.title, summary: r.summary, artefact_ids: r.artefact_ids, cost_usd: core.store.ledger.sum({ agent_session_id: r.session_id }).cost_usd, error: r.error }, { kind: 'run', id: input.run.id }, r.session_id)
+      core.record(r.error ? 'worker/failed' : 'worker/done', input.actor, { job_id: job.id, run_id: input.run.id, step_run_id: input.step_run_id, title: input.title, summary: r.summary, artefact_ids: r.artefact_ids, cost_usd: core.store.ledger.sum({ agent_session_id: r.session_id }).cost_usd, queued_ms: r.queued_ms, error: r.error }, { kind: 'run', id: input.run.id }, r.session_id)
       // A step worker that failed fails its job: its owner awaits it and must see the failure, not an empty summary.
       if (r.error) throw new Error(r.error)
       return { summary: r.summary, artefact_ids: r.artefact_ids, session_id: r.session_id }

@@ -12,6 +12,7 @@ import { ago } from './Inbox.tsx'
 import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
 import { Settings } from './Settings.tsx'
 import { Usage } from './Usage.tsx'
+import { Scheduling } from './Scheduling.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -26,6 +27,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'usage') return <Usage tick={tick} />
+  if (top === 'scheduling') return <Scheduling tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />

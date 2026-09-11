@@ -34,13 +34,13 @@ export function go(path: string, query: Record<string, string | undefined> = {})
 
 const TABS = [
   { id: 'home', label: 'Home' }, { id: 'projects', label: 'Projects' }, { id: 'processes', label: 'Processes' }, { id: 'people', label: 'People' },
-  { id: 'meetings', label: 'Meetings' }, { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'guidelines', label: 'Guidelines' }, { id: 'templates', label: 'Templates' }, { id: 'usage', label: 'Usage' }, { id: 'audit', label: 'Audit' }, { id: 'settings', label: 'Settings' },
+  { id: 'meetings', label: 'Meetings' }, { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'guidelines', label: 'Guidelines' }, { id: 'templates', label: 'Templates' }, { id: 'usage', label: 'Usage' }, { id: 'scheduling', label: 'Scheduling' }, { id: 'audit', label: 'Audit' }, { id: 'settings', label: 'Settings' },
 ]
 /** Routes that open the full-window view (tab roots and the pages that belong to exactly one tab). */
 const TAB_OF: Record<string, string> = {
   projects: 'projects', processes: 'processes', process: 'processes', people: 'people', persona: 'people', role: 'people',
   meetings: 'meetings', meeting: 'meetings', communication: 'communication', guidelines: 'guidelines', guideline: 'guidelines',
-  templates: 'templates', template: 'templates', usage: 'usage', audit: 'audit', library: 'library', settings: 'settings',
+  templates: 'templates', template: 'templates', usage: 'usage', scheduling: 'scheduling', audit: 'audit', library: 'library', settings: 'settings',
 }
 const FULL_ROOTS = new Set(Object.keys(TAB_OF))
 

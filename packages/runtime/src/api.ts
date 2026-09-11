@@ -11,7 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, gateHeadline, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
+import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
 import { LLM_NS } from './backends.ts'
@@ -69,6 +69,12 @@ export class CompanaiApi {
     // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
     // back as `confirm`, as with a project: the rows go for good, and only the audit, the decisions and the ledger stay.
     o('runs.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the run id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeRun(id, 'human', opt(p.reason) ?? '') })
+    o('runs.set_priority', p => {
+      const raw = opt(p.priority)
+      const v = raw === undefined ? undefined : Priority.safeParse(raw)
+      if (v && !v.success) throw new ProcessError(`priority must be foreground or background, not "${raw}"`, 'BAD_REQUEST')
+      return engine.setPriority(s(p.id, 'id'), v?.data, opt(p.actor) ?? 'human')
+    })
     o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? 'human'))
     o('proposals.pending', () => decisions.pending().map(p => viewProposal(core, p)))
     o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))
@@ -307,6 +313,31 @@ export class CompanaiApi {
       const stageOf = (st: { stage_run_id: string }) => core.store.stageRuns.get(st.stage_run_id)?.stage_id ?? null
       return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps: steps.map(st => ({ ...st, stage_id: stageOf(st), process_id: core.store.runs.get(st.run_id)?.process_id ?? null, artefacts: st.artefact_ids.map(aid => ({ id: aid, title: core.store.artefacts.get(aid)?.title ?? aid, kind: core.store.artefacts.get(aid)?.kind ?? null })) })), votes, turns, spent_usd: core.store.ledger.sumActor(id) }
     })
+    // -- scheduling (the Ops scheduling panel): who is Busy, what the Endpoints make turns wait, what the cap parked ----
+    o('schedule.load', () => {
+      const steps = core.store.stepRuns.list({}, { orderBy: 'created_at DESC', limit: 400 })
+      const measured = steps.filter(st => st.waited_ms !== undefined || st.queued_ms !== undefined)
+      // A step measured for one number and not the other counts only where it has a number: an unmeasured step is
+      // absent, never a zero that flattens the average.
+      const per = new Map<string, { actor: string; steps: number; waited_steps: number; queued_steps: number; waited_ms: number; queued_ms: number; worst_wait_ms: number; last_at: number }>()
+      for (const st of measured) {
+        const row = per.get(st.actor) ?? { actor: st.actor, steps: 0, waited_steps: 0, queued_steps: 0, waited_ms: 0, queued_ms: 0, worst_wait_ms: 0, last_at: 0 }
+        row.steps++
+        if (st.waited_ms !== undefined) { row.waited_steps++; row.waited_ms += st.waited_ms; row.worst_wait_ms = Math.max(row.worst_wait_ms, st.waited_ms) }
+        if (st.queued_ms !== undefined) { row.queued_steps++; row.queued_ms += st.queued_ms }
+        row.last_at = Math.max(row.last_at, st.ended_at ?? st.started_at)
+        per.set(st.actor, row)
+      }
+      return {
+        endpoints: core.runner.poolStats(),
+        busy: [...core.scheduler.activity].map(([actor, a]) => ({ actor, ...a })),
+        personas: [...per.values()].sort((a, b) => b.worst_wait_ms - a.worst_wait_ms),
+        parked: core.scheduler.parkedCounts(),
+        floor_ms: core.config.agents.backgroundFloorMs,
+        drain_per_gap: core.config.agents.replyDrainPerGap,
+        measured_steps: measured.length,
+      }
+    })
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
     // -- usage (the Usage pane): tokens and spend over time, grouped by project, Endpoint or model ----------------------
     o('usage.series', p => {
@@ -442,7 +473,7 @@ export class CompanaiApi {
 }
 
 type Json = Record<string, unknown>
-const READ_OPS = /^(state|store\.doctor|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+const READ_OPS = /^(state|store\.doctor|schedule\.load|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

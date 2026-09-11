@@ -11,7 +11,7 @@
  * (a run's stage, or a meeting) and reads anything by id.
  */
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { ArtefactKind } from '@companai/domain'
+import type { ArtefactKind, Priority } from '@companai/domain'
 import type { TurnHooks } from './agents.ts'
 import type { Attribution, Companai } from './core.ts'
 import type { Specialists } from './specialists.ts'
@@ -38,6 +38,8 @@ export interface WorkerResult extends Record<string, unknown> {
   artefact_ids: string[]
   session_id: string
   error: string | null
+  /** Endpoint queue: a worker takes no persona lock, so this is the only wait it can have. */
+  queued_ms: number | null
 }
 
 export interface WorkerBrief {
@@ -57,6 +59,8 @@ export interface WorkerBrief {
   allowTools?: string[]
   /** How much of a cut-off worker's own words to keep when it never submitted. */
   partialSummary?: (text: string) => string
+  /** Inherited from whatever spawned this worker: a background turn must not win back the slot it yielded. */
+  priority?: Priority
 }
 
 /**
@@ -74,6 +78,7 @@ export async function runWorker(core: Companai, brief: WorkerBrief): Promise<Wor
       allowTools: brief.allowTools ?? brief.actor.role.tools,
       scopedTools: brief.tools,
       outputSchema: WORKER_SCHEMA,
+      ...(brief.priority ? { priority: brief.priority } : {}),
     },
     [brief.task, '', budgetLine(budgetMs)].join('\n'),
     brief.attribution,
@@ -86,7 +91,7 @@ export async function runWorker(core: Companai, brief: WorkerBrief): Promise<Wor
   // No structured summary means the worker was cut off before it could submit: keep its own words rather than
   // reporting nothing, but let the caller decide how much and how to mark it.
   const summary = structured?.summary ?? (brief.partialSummary ?? ((t: string) => t.slice(0, 1500)))(result.text ?? '')
-  return { summary, artefact_ids: ids, session_id: result.sessionId, error: result.error ?? null }
+  return { summary, artefact_ids: ids, session_id: result.sessionId, error: result.error ?? null, queued_ms: result.queuedMs ?? null }
 }
 
 /** Where a worker's published artefact belongs. */

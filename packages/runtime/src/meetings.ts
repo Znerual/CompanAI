@@ -15,6 +15,7 @@ import {
   TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, preReadArtefactId, renderManagementCard, renderTranscript, serializeProcessYaml, shortName,
   type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingPrep, type MeetingPurpose, type MeetingTurn,
 } from '@companai/domain'
+import { meetingPriority } from '@companai/domain'
 import type { Message } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { PersonaAgent } from './agents.ts'
@@ -266,7 +267,7 @@ export class MeetingEngine {
           ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
         ])
         const prompt = this.roundPrompt(m, { round, totalRounds, budgetMs, nextAt, mayDelegate, refresh: opts.refresh ?? false, hasPreRead: Boolean(own), reachable: this.reachableInPrep(m, part.actor) })
-        const agent = await this.core.createPersistentAgent({ label: `pre-read/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => PRE_READ_FILE_TOOLS.includes(t)), scopedTools: this.preReadTools(m, actor.actor, mayDelegate), outputSchema: PRE_READ_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
+        const agent = await this.core.createPersistentAgent({ label: `pre-read/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => PRE_READ_FILE_TOOLS.includes(t)), scopedTools: this.preReadTools(m, actor.actor, mayDelegate), outputSchema: PRE_READ_SCHEMA, priority: meetingPriority(m) }, { meeting_id: m.id, actor: actor.actor })
         const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
         let r = await agent.send(prompt, { timeoutMs: budgetMs, ...trace })
         turnsTaken++
@@ -285,7 +286,7 @@ export class MeetingEngine {
         const unchanged = Boolean(s?.no_change) && Boolean(existing)
         noChange[part.actor] = unchanged ? (noChange[part.actor] ?? 0) + 1 : 0
         if (unchanged) {
-          this.core.record('meeting/pre-read-unchanged', actor.actor, { meeting_id: m.id, round, artefact_id: existing, consecutive: noChange[part.actor] }, { kind: 'meeting', id: m.id }, r.sessionId)
+          this.core.record('meeting/pre-read-unchanged', actor.actor, { meeting_id: m.id, round, artefact_id: existing, consecutive: noChange[part.actor], queued_ms: r.queuedMs ?? null }, { kind: 'meeting', id: m.id }, r.sessionId)
           return { part, preReadMd: this.store.artefacts.get(existing!)?.content ?? '', questions: [] as string[], artefactId: existing!, sessionId: r.sessionId }
         }
         // `||`, not `??`: an aborted turn hands back an empty string, and an empty Pre-read is worse than a stated failure.
@@ -311,7 +312,7 @@ export class MeetingEngine {
               const body = preReadMd.length <= max ? preReadMd : `${preReadMd.slice(0, max).trimEnd()}… (read the rest with companai_read_artefact on \`${art.id}\`)`
               ag.inject(`[pre-read ${isOwn ? 'you wrote' : `from ${part.display_name}`}, artefact ${art.id}] ${body}`)
             }
-            this.core.record('meeting/pre-read-ready', actor.actor, { meeting_id: m.id, artefact_id: art.id, title: art.title, revision: art.revision }, { kind: 'meeting', id: m.id }, r.sessionId)
+            this.core.record('meeting/pre-read-ready', actor.actor, { meeting_id: m.id, artefact_id: art.id, title: art.title, revision: art.revision, queued_ms: r.queuedMs ?? null }, { kind: 'meeting', id: m.id }, r.sessionId)
           }
         }
         return { part, preReadMd, questions: s?.questions ?? [], artefactId: art.id, sessionId: r.sessionId }
@@ -611,7 +612,7 @@ export class MeetingEngine {
       const agent = await this.core.createPersistentAgent({
         // The room gets the web, nothing else from the harness: asked for the link to a call text, a participant with
         // only local tools could answer with a workspace file and no URL. Files, writing and the shell stay a worker's.
-        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => MEETING_WEB_TOOLS.includes(t)), scopedTools: this.participantTools(m, actor.actor),
+        label: `meeting/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => MEETING_WEB_TOOLS.includes(t)), scopedTools: this.participantTools(m, actor.actor), priority: meetingPriority(m),
       }, { meeting_id: m.id, actor: actor.actor })
       return agent
     }
@@ -806,6 +807,7 @@ export class MeetingEngine {
               ...(budgetMs !== undefined ? { budgetMs } : {}),
               attribution: { meeting_id: m.id, actor: a.actor },
               traceRef: { kind: 'meeting', id: m.id },
+              priority: meetingPriority(m),
               // A cut-off worker keeps its own words, ended on a word boundary and marked partial, rather than
               // stopping mid-word at character 400.
               partialSummary: text => partial(text, 400),
@@ -815,7 +817,7 @@ export class MeetingEngine {
               const turn = self.addTurn(fresh, 'worker', a.actor, `Worker finished: ${r.summary}${r.artefact_ids.length ? ` Artefacts: ${r.artefact_ids.join(', ')}` : ''}${r.error ? ` (error: ${r.error})` : ''}`, self.currentRound(m.id), r.artefact_ids, r.session_id)
               for (const [id, ag] of self.live.get(m.id) ?? []) if (id !== a.actor) ag.inject(`[worker result from ${a.actor}] ${turn.text}`)
             }
-            return { summary: r.summary, artefact_ids: r.artefact_ids, session_id: r.session_id }
+            return { summary: r.summary, artefact_ids: r.artefact_ids, session_id: r.session_id, queued_ms: r.queued_ms }
     })
   }
 
@@ -949,7 +951,7 @@ export class MeetingEngine {
     if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
     text = clampSentences(text, m.settings.reply_sentences + 1)
     const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, private: isPrivate, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
-    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), error: result.error ?? null, ...(timedOut ? { wrapped_up_after: timedOut } : {}) }, { kind: 'meeting', id: m.id }, result.sessionId)
+    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), queued_ms: result.queuedMs ?? null, error: result.error ?? null, ...(timedOut ? { wrapped_up_after: timedOut } : {}) }, { kind: 'meeting', id: m.id }, result.sessionId)
     return turn
   }
 

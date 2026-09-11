@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -503,18 +503,23 @@ export class ProcessEngine {
       const produced: string[] = []
       let cost = 0
       let failed: string[] = []
-      for (const group of groups) {
-        const results = await mapLimit(group, this.core.config.agents.maxParallel, step => {
-          // One persona does one thing at a time: steps of the same persona (and its message replies) serialise on its lock.
-          const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
-          return this.core.scheduler.actorLock.run(actor.actor, () => this.runStep(run, proc, stage, stageRun, step, actor, produced, abort.signal))
-        })
-        for (const r of results) {
-          produced.push(...r.artefact_ids); cost += r.cost_usd
-          if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
+      // The stage takes its personas: while it runs, each of them answers at most a few messages per gap between
+      // groups, so a busy inbox cannot eat the stage. Leaving gives them back and releases whatever was parked.
+      const leaveStage = this.core.scheduler.enterStage(steps.map(st => this.core.specialists.resolveActor(st.agent_role ?? stage.owner, run.project_id).actor))
+      try {
+        for (const group of groups) {
+          const results = await mapLimit(group, this.core.config.agents.maxParallel, step => {
+            // One persona does one thing at a time: steps of the same persona (and its message replies) serialise on its lock.
+            const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
+            return this.core.scheduler.actorLock.run(actor.actor, waitedMs => this.runStep(run, proc, stage, stageRun, step, actor, produced, abort.signal, waitedMs))
+          })
+          for (const r of results) {
+            produced.push(...r.artefact_ids); cost += r.cost_usd
+            if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
+          }
+          if (abort.signal.aborted) break
         }
-        if (abort.signal.aborted) break
-      }
+      } finally { leaveStage() }
       const finished = await this.withRun(runId, async run => {
         // A human interrupt (or abort) that arrived while the steps ran wins over the stage outcome.
         const halted = run.state === 'interrupted' || run.state === 'aborted' || abort.signal.aborted
@@ -546,12 +551,12 @@ export class ProcessEngine {
    * decisions is `steppolicy`'s; this method does the I/O around them. The actor arrives resolved, because the
    * caller needed it to take the persona's lock.
    */
-  private async runStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, actor: ReturnType<Companai['specialists']['resolveActor']>, priorInStage: string[], signal?: AbortSignal): Promise<StepRun> {
+  private async runStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, actor: ReturnType<Companai['specialists']['resolveActor']>, priorInStage: string[], signal?: AbortSignal, waitedMs = 0): Promise<StepRun> {
     if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
     run = this.store.runs.get(run.id) ?? run
-    this.core.scheduler.activity.set(actor.actor, { kind: 'step', label: `step ${step.id} of ${run.process_id} (run ${run.id})`, since: Date.now() })
+    this.core.scheduler.beginStep(actor.actor, `step ${step.id} of ${run.process_id} (run ${run.id})`)
     try {
       // Continuations: the agent said it was finished (or stopped without publishing), a tool set can see whether the work
       // is done (deterministic check). While the check reports progress the step is run again — same step, same persona,
@@ -564,12 +569,12 @@ export class ProcessEngine {
       // A provider hiccup (LM Studio 500 on a malformed tool call, a dropped stream, an idle timeout) before any progress
       // is retried with a fresh agent a bounded number of times; the human is asked only when the error persists.
       const attempts = async (prior: string[], continuation?: { n: number; reason: string }): Promise<StepRun> => {
-        let out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
+        let out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation, continuation ? 0 : waitedMs)
         for (let attempt = 1; policy.retryAttempt(asAttempt(out), attempt, signal?.aborted); attempt++) {
           this.core.record('process/step-retried', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, failed_step_run_id: out.id, attempt, of: policy.STEP_TRANSIENT_RETRIES, error: out.error }, { kind: 'run', id: run.id })
           await this.sleep(policy.retryDelayMs(attempt))
           run = this.store.runs.get(run.id) ?? run
-          out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation)
+          out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation, 0)
         }
         return out
       }
@@ -590,12 +595,12 @@ export class ProcessEngine {
         done = await attempts([...priorInStage, ...done.artefact_ids], { n, reason: after })
       }
       return done
-    } finally { this.core.scheduler.activity.delete(actor.actor) }
+    } finally { this.core.scheduler.endStep(actor.actor) }
   }
 
   /** One attempt: this persona, this prompt, one agent turn, whatever it published. */
-  private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }): Promise<StepRun> {
-    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now() }
+  private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }, waitedMs = 0): Promise<StepRun> {
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, waited_ms: waitedMs, started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
@@ -621,7 +626,7 @@ export class ProcessEngine {
     const route = this.core.specialists.routeFor(actor, this.core.route())
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
       { timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}), onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
     )
@@ -637,7 +642,7 @@ export class ProcessEngine {
     }
     const done: StepRun = {
       ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length, tools_used: result.toolCalls.reduce<Record<string, number>>((acc, c) => { acc[c.name] = (acc[c.name] ?? 0) + 1; return acc }, {}),
-      agent_session_id: result.sessionId, ended_at: Date.now(), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
+      agent_session_id: result.sessionId, ended_at: Date.now(), ...(result.queuedMs !== undefined ? { queued_ms: result.queuedMs } : {}), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
     }
     this.store.stepRuns.put(done)
     if (actor.instance && !run.participants.includes(actor.actor)) this.store.runs.update(run.id, r => ({ ...r, participants: [...r.participants, actor.actor] }))
@@ -1156,6 +1161,17 @@ export class ProcessEngine {
   setBudgetCap(runId: string, capUsd: number, actor = 'human'): ProcessRun {
     const updated = this.save({ ...this.run(runId), budget_cap_usd: capUsd })
     this.core.record('budget/cap-set', actor, { run_id: runId, cap_usd: capUsd }, { kind: 'run', id: runId })
+    return updated
+  }
+
+  /**
+   * Override the Priority this run's process implies, or drop the override (`undefined`) and go back to it. The
+   * one case that needs this: a company process the human wants now, ahead of the project work it would yield to.
+   */
+  setPriority(runId: string, priority: Priority | undefined, actor = 'human'): ProcessRun {
+    this.run(runId)
+    const updated = runctx.patch(this.store, runId, { priority })
+    this.core.record('schedule/priority-set', actor, { run_id: runId, priority: priority ?? null, effective: this.core.priorityOf(updated) }, { kind: 'run', id: runId })
     return updated
   }
 

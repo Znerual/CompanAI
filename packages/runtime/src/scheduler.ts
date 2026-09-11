@@ -8,6 +8,9 @@
  *   context. The persona may **reply**, **decline** (with a reason the requester sees) or **defer** (answer in its
  *   next step, where the message is in its inbox anyway). Every outcome is a message or an audit event.
  * - Unanswered requests are re-scheduled after a restart.
+ * - A persona inside a stage answers at most `agents.replyDrainPerGap` messages in one gap between step groups;
+ *   the rest are parked and scheduled again at the next gap, or when the stage is over. They are in the step's
+ *   inbox either way, so nothing is lost by waiting.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -34,8 +37,75 @@ export class Scheduler {
   /** What a locked persona is doing right now (set inside the lock), so colleagues can be told "busy in step X" instead of waiting. */
   readonly activity = new Map<string, { kind: 'step' | 'reply'; label: string; since: number }>()
   private readonly scheduled = new Set<string>()
+  /** actor → how many stages it is currently inside (a persona can own steps in more than one run). */
+  private readonly inStage = new Map<string, number>()
+  /** actor → messages answered in the current gap. Reset when a step of that persona ends. */
+  private readonly drained = new Map<string, number>()
+  /** actor → message ids held back by the drain cap, in arrival order. */
+  private readonly parked = new Map<string, string[]>()
   constructor(readonly ctx: Context, private readonly core: Companai) {}
   private get store() { return this.core.store }
+
+  /**
+   * A stage takes its personas: while they are inside it, the drain cap applies to them. The returned function
+   * gives them back — it releases whatever the cap parked, because the stage no longer needs their attention.
+   */
+  enterStage(actors: string[]): () => void {
+    const taken = [...new Set(actors)]
+    for (const a of taken) this.inStage.set(a, (this.inStage.get(a) ?? 0) + 1)
+    let left = false
+    return () => {
+      if (left) return
+      left = true
+      for (const a of taken) {
+        const n = (this.inStage.get(a) ?? 1) - 1
+        if (n > 0) this.inStage.set(a, n)
+        else { this.inStage.delete(a); this.drained.delete(a); this.release(a) }
+      }
+    }
+  }
+
+  /** A persona started a step: it is Busy, and colleagues are told so rather than kept waiting. */
+  beginStep(actor: string, label: string): void {
+    this.activity.set(actor, { kind: 'step', label, since: Date.now() })
+  }
+
+  /** A persona started answering a colleague. Working, not `Busy`: colleagues are not turned away for a reply. */
+  beginReply(actor: string, label: string): void {
+    this.activity.set(actor, { kind: 'reply', label, since: Date.now() })
+  }
+
+  /** A persona finished answering. The gap is untouched: answering is what a gap is for. */
+  endReply(actor: string): void {
+    this.activity.delete(actor)
+  }
+
+  /**
+   * A step ended: a new gap begins, so the drain cap resets and whatever it parked is scheduled again. A persona
+   * with steps in two stages at once gets its gap back from either — it has just finished a step either way.
+   */
+  endStep(actor: string): void {
+    this.activity.delete(actor)
+    this.drained.delete(actor)
+    this.release(actor)
+  }
+
+  /** Schedule the messages the cap held back for this persona. */
+  private release(actor: string): void {
+    const ids = this.parked.get(actor)
+    if (!ids?.length) return
+    this.parked.delete(actor)
+    for (const id of ids) {
+      const m = this.store.messages.get(id)
+      if (m) this.onMessage(m)
+    }
+  }
+
+  /** Has this persona already spent its gap answering? Only personas inside a stage have a gap to spend. */
+  private capped(actor: string): boolean {
+    if (!this.inStage.has(actor)) return false
+    return (this.drained.get(actor) ?? 0) >= this.core.config.agents.replyDrainPerGap
+  }
 
   /** Does this message need the addressee to act? */
   needsReply(m: Message): boolean {
@@ -50,6 +120,17 @@ export class Scheduler {
     this.scheduled.add(m.id)
     const { job } = this.core.startJob('message-reply', `${shortName(m.to!)} answers ${shortName(m.from)}`, 'scheduler', { project_id: m.project_id, message_id: m.id, actor: m.to, from: m.from, run_id: m.run_id ?? null }, async () => {
       try {
+        if (this.capped(m.to!)) {
+          this.scheduled.delete(m.id)
+          const queue = this.parked.get(m.to!) ?? []
+          if (!queue.includes(m.id)) queue.push(m.id)
+          this.parked.set(m.to!, queue)
+          this.core.record('schedule/reply-parked', 'scheduler', { message_id: m.id, project_id: m.project_id, actor: m.to, from: m.from, answered_in_gap: this.drained.get(m.to!) ?? 0 }, { kind: 'project', id: m.project_id })
+          return { action: 'parked', reason: 'the addressee has answered its share of messages in this gap between steps' }
+        }
+        // The gap is spent when the reply starts, not when it ends: three messages that arrive together must not
+        // all pass a cap of two because none of them has finished yet.
+        if (this.inStage.has(m.to!)) this.drained.set(m.to!, (this.drained.get(m.to!) ?? 0) + 1)
         const out = await this.reply(m)
         if (out.action === 'failed') this.scheduled.delete(m.id)
         return out
@@ -69,10 +150,15 @@ export class Scheduler {
   private async reply(m: Message): Promise<Record<string, unknown>> {
     const core = this.core
     const actor = core.specialists.resolveActor(m.to!, m.project_id)
-    return this.actorLock.run(actor.actor, async () => {
-      this.activity.set(actor.actor, { kind: 'reply', label: `answering ${shortName(m.from)}`, since: Date.now() })
-      try { return await this.replyLocked(m, actor) } finally { this.activity.delete(actor.actor) }
+    return this.actorLock.run(actor.actor, async waitedMs => {
+      this.beginReply(actor.actor, `answering ${shortName(m.from)}`)
+      try { return await this.replyLocked(m, actor, waitedMs) } finally { this.endReply(actor.actor) }
     })
+  }
+
+  /** What the drain cap is holding back right now: actor → messages parked. */
+  parkedCounts(): Record<string, number> {
+    return Object.fromEntries([...this.parked].filter(([, ids]) => ids.length).map(([actor, ids]) => [actor, ids.length]))
   }
 
   /** A persona is in a step (not merely answering): requests to it wait for the step to end. */
@@ -81,7 +167,7 @@ export class Scheduler {
     return a?.kind === 'step' ? { label: a.label, since: a.since } : undefined
   }
 
-  private async replyLocked(m: Message, actor: ReturnType<Companai['specialists']['resolveActor']>): Promise<Record<string, unknown>> {
+  private async replyLocked(m: Message, actor: ReturnType<Companai['specialists']['resolveActor']>, waitedMs: number): Promise<Record<string, unknown>> {
     const core = this.core
     const collab = core.collaboration
     {
@@ -129,7 +215,7 @@ export class Scheduler {
       ]
       // A persistent agent, so a reply that spent its whole budget on reading (a grilling round asks for several design
       // decisions; a local 27B model thinks for minutes) gets one short wrap-up turn with tools closed instead of silence.
-      const agent = await core.createPersistentAgent({ label: `reply/${fresh.project_id}/${actor.actor}/${fresh.id}`, persona, route: core.specialists.routeFor(actor, core.route()), allowTools: [], scopedTools: tools, outputSchema: REPLY_SCHEMA as never }, { actor: actor.actor, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
+      const agent = await core.createPersistentAgent({ label: `reply/${fresh.project_id}/${actor.actor}/${fresh.id}`, persona, route: core.specialists.routeFor(actor, core.route()), allowTools: [], scopedTools: tools, outputSchema: REPLY_SCHEMA as never, priority: core.priorityOf(run) }, { actor: actor.actor, ...(fresh.run_id ? { run_id: fresh.run_id } : {}) })
       let r: TurnResult
       let wrappedUpAfter: string | undefined
       try {
@@ -151,8 +237,8 @@ export class Scheduler {
       const replyText = answered ? this.store.messages.list({ in_reply_to: fresh.id, from_actor: actor.actor }).map(x => x.text).join('\n\n') : action === 'reply' ? r.text.trim().slice(0, 2000) : undefined
       try { collab.engine?.onForwardOutcome(fresh.id, action as never, replyText, actor.actor, s.reason) } catch (error) { this.ctx.logger.warn('companai forward outcome failed: %o', error) }
       collab.markRead(actor.actor, [fresh], 'tool', { message_id: fresh.id, via_reply_job: true })
-      core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, ...(wrappedUpAfter ? { wrapped_up_after: wrappedUpAfter } : {}), reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
-      return { action, reason: s.reason ?? null, session_id: r.sessionId }
+      core.record(action === 'failed' ? 'schedule/reply-failed' : action === 'reply' ? 'message/answered' : action === 'decline' ? 'message/declined' : 'message/deferred', actor.actor, { message_id: fresh.id, project_id: fresh.project_id, from: fresh.from, waited_ms: waitedMs, queued_ms: r.queuedMs ?? null, ...(wrappedUpAfter ? { wrapped_up_after: wrappedUpAfter } : {}), reason: s.reason ?? null, error: r.error ?? null, cost_usd: core.store.ledger.sum({ agent_session_id: r.sessionId }).cost_usd }, { kind: 'project', id: fresh.project_id }, r.sessionId)
+      return { action, reason: s.reason ?? null, session_id: r.sessionId, waited_ms: waitedMs, queued_ms: r.queuedMs ?? null }
     }
   }
 
