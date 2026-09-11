@@ -72,6 +72,33 @@ describe('preparation rounds', () => {
     expect(core.store.artefacts.require(after.deck_artefact_id!).content).toContain('**Prep round:** 2/3')
   })
 
+  it('never publishes the narration of a persona that researched but submitted nothing', async () => {
+    // A tool-using model talks between its calls ("Now let me read the repo"). That is a plan, not a Pre-read.
+    const { services } = prepServices(async () => ({ text: 'Good start. Now let me dig into the drone-detector repo itself.' }))
+    const { meetings, core } = services
+    const { meeting, job } = meetings.schedule({ agenda_md: 'Detection — what do we already have?', participants: ['engineering'], project_id: 'qwen-eval' })
+    await waitJob(services, job!.id)
+    const art = core.store.artefacts.list({ meeting_id: meeting.id }).find(a => a.title.startsWith('Pre-read'))!
+    expect(art.content).not.toContain('drone-detector repo')
+    expect(art.content).toContain('no pre-read this round')
+    expect(core.store.audit.list({ type: 'meeting/pre-read-failed' })).toHaveLength(1)
+  })
+
+  it('keeps the Pre-read of an earlier round when a later one submits nothing', async () => {
+    let n = 0
+    const { services } = prepServices(async call => (call.spec.label.startsWith('pre-read/') && ++n > 1
+      ? { text: 'Let me check the findings registry first.' }
+      : { structured: { pre_read_md: '## Position\nthe evaluation contract must be locked first' } }), { meeting: { prepRounds: 3 } })
+    const { meetings, core } = services
+    const { meeting, job } = meetings.schedule({ agenda_md: 'Detection — what do we already have?', participants: ['engineering'], project_id: 'qwen-eval', scheduled_at: Date.now() + WEEK })
+    await waitJob(services, job!.id)
+    for (let i = 0; i < 2; i++) await waitJob(services, meetings.prepare(meeting.id, 'human').job.id)
+    const id = preReadArtefactId(meetings.meeting(meeting.id).participants[0]!)!
+    const art = core.store.artefacts.require(id)
+    expect(art.content).toContain('evaluation contract must be locked')
+    expect(art.content).not.toContain('findings registry')
+  })
+
   it('a persona that says no_change twice rests in the rounds that follow', async () => {
     const calls: ScriptedCall[] = []
     const { services } = prepServices(async call => {
@@ -211,5 +238,25 @@ describe('preparation rounds', () => {
     expect(core.store.audit.list({ type: 'meeting/pre-read-ready' }).length).toBe(1)
     // Nothing further is armed once the room is open.
     expect(meetings.meeting(meeting.id).prep?.next_at).toBeUndefined()
+  })
+})
+
+describe('who the room is waiting for', () => {
+  it('names the participant that is thinking, and lets go of it when the turn is over', async () => {
+    const seen: { actor: string; state: string }[][] = []
+    let services!: CompanaiServices
+    const made = prepServices(async call => {
+      // Captured from inside the turn: this is exactly the moment the room looks silent to the human.
+      if (call.spec.label.startsWith('meeting/')) seen.push(services.meetings.workingOn(call.attribution.meeting_id!).map(w => ({ actor: w.actor, state: w.state })))
+      return { text: 'The evaluation contract comes first.' }
+    })
+    services = made.services
+    const { meetings } = services
+    const { meeting, job } = meetings.schedule({ agenda_md: 'Detection — where do we stand?', participants: ['engineering'], project_id: 'qwen-eval' })
+    await waitJob(services, job!.id)
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What do you need to start?').done
+    expect(seen.some(rows => rows.some(r => r.actor.startsWith('engineering:') && r.state === 'thinking'))).toBe(true)
+    expect(meetings.workingOn(meeting.id)).toEqual([])
   })
 })

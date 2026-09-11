@@ -128,6 +128,8 @@ export const fmtUsd = (v: number | undefined | null) => `$${(v ?? 0).toFixed(4)}
 export const fmtTime = (ts: number) => new Date(ts).toLocaleTimeString()
 export const fmtDate = (ts: number) => new Date(ts).toLocaleString()
 export const short = (s: string | undefined, n = 8) => (s ? s.slice(0, n) : '—')
+/** How long something has been going on, for a line that is re-rendered every second. */
+export const elapsed = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.round(ms / 1000))} s` : `${Math.floor(ms / 60_000)} min ${Math.round((ms % 60_000) / 1000)} s`)
 /** A `Turn wait` or an `Endpoint queue`, as the console writes them. Absent means never measured, not zero. */
 export const fmtWait = (ms: number | undefined | null) =>
   ms === undefined || ms === null ? '—' : ms < 1000 ? `${Math.round(ms)} ms` : ms < 60_000 ? `${Math.round(ms / 100) / 10} s` : `${Math.round(ms / 60_000)} min`

@@ -32,7 +32,6 @@ import { publishArtefactTool, readArtefactTool, runWorker } from './worker.ts'
  * The wrap-up turn's own budget. One turn on a local 27B measured 34–88 s (median ~55 s), so 60 s cut the wrap-up off
  * mid-sentence and a pre-read that had researched for four minutes came back as `(no pre-read: aborted … 60000ms)`.
  */
-const WRAPUP_TIMEOUT_MS = 150_000
 /**
  * Context budgets for a meeting, in characters. A participant used to get `deck.slice(0, 5000)` — which spent its
  * budget on a second copy of the agenda and the linked context and then cut off inside the first colleague's
@@ -105,6 +104,13 @@ const Summary = z.object({
 export class MeetingEngine {
   private readonly locks = new KeyedMutex()
   private readonly live = new Map<string, Map<string, PersonaAgent>>()
+  /**
+   * Who owes this meeting an answer right now, and since when. A turn on a local model is minutes of silence, so the
+   * room says "thinking, 40 s" instead of looking stale — and says it after a console reload too, which an ephemeral
+   * event alone could not.
+   */
+  private readonly working = new Map<string, { meeting_id: string; actor: string; state: 'thinking' | 'writing'; since: number }>()
+
   private readonly roundRobin = new Map<string, number>()
 
   constructor(private readonly ctx: Context, private readonly core: Companai, private readonly engine: ProcessEngine) {
@@ -269,18 +275,20 @@ export class MeetingEngine {
         const prompt = this.roundPrompt(m, { round, totalRounds, budgetMs, nextAt, mayDelegate, refresh: opts.refresh ?? false, hasPreRead: Boolean(own), reachable: this.reachableInPrep(m, part.actor) })
         const agent = await this.core.createPersistentAgent({ label: `pre-read/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => PRE_READ_FILE_TOOLS.includes(t)), scopedTools: this.preReadTools(m, actor.actor, mayDelegate), outputSchema: PRE_READ_SCHEMA, priority: meetingPriority(m) }, { meeting_id: m.id, actor: actor.actor })
         const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
+        this.mark(m.id, part.actor, 'thinking')
         let r = await agent.send(prompt, { timeoutMs: budgetMs, ...trace })
         turnsTaken++
         let s = r.structured as { pre_read_md?: string; questions?: string[]; no_change?: boolean } | undefined
         if (!s?.pre_read_md?.trim() && !s?.no_change) {
           const wrap = await agent.send('Your research time is up and your tools are closed. Write the Pre-read NOW from what you already found and call companai_submit. Anything you could not verify goes into `questions` — never submit a placeholder.', {
-            timeoutMs: WRAPUP_TIMEOUT_MS, toolsClosed: 'Research tools are closed: this round\'s budget is spent. companai_submit still works — submit the Pre-read from what you already found.', ...trace,
+            timeoutMs: this.core.config.meeting.prepWrapupTimeoutMs, toolsClosed: 'Research tools are closed: this round\'s budget is spent. companai_submit still works — submit the Pre-read from what you already found.', ...trace,
           })
           turnsTaken++
           s = (wrap.structured as { pre_read_md?: string; questions?: string[]; no_change?: boolean } | undefined) ?? s
           r = { ...wrap, sessionId: r.sessionId, ...(wrap.text || r.text ? { text: wrap.text || r.text } : {}) }
         }
         await agent.dispose().catch(() => undefined)
+        this.unmark(m.id, part.actor)
         this.core.noteJobSession(job.id, part.display_name, r.sessionId)
         const existing = preReadArtefactId(part)
         const unchanged = Boolean(s?.no_change) && Boolean(existing)
@@ -289,8 +297,17 @@ export class MeetingEngine {
           this.core.record('meeting/pre-read-unchanged', actor.actor, { meeting_id: m.id, round, artefact_id: existing, consecutive: noChange[part.actor], queued_ms: r.queuedMs ?? null }, { kind: 'meeting', id: m.id }, r.sessionId)
           return { part, preReadMd: this.store.artefacts.get(existing!)?.content ?? '', questions: [] as string[], artefactId: existing!, sessionId: r.sessionId }
         }
-        // `||`, not `??`: an aborted turn hands back an empty string, and an empty Pre-read is worse than a stated failure.
-        const preReadMd = s?.pre_read_md?.trim() || r.text?.trim() || `(no pre-read: ${r.error ?? 'the persona submitted nothing'})`
+        // A Pre-read is what the persona submitted, never what it said on the way there. A tool-using model narrates
+        // between its calls ("Now let me read the repo"), so falling back to the turn's text published the plan where
+        // the findings belong — and overwrote a good Pre-read from an earlier round with it.
+        const submitted = s?.pre_read_md?.trim()
+        if (!submitted) {
+          const why = r.error ?? 'the persona researched but never submitted a Pre-read'
+          this.core.record('meeting/pre-read-failed', actor.actor, { meeting_id: m.id, round, artefact_id: existing ?? null, reason: why, narration_chars: r.text?.trim().length ?? 0, kept_revision: Boolean(existing) }, { kind: 'meeting', id: m.id }, r.sessionId)
+          // Keep the revision it already had: a round that produced nothing is not a revision, and the deck stays complete.
+          if (existing) return { part, preReadMd: stripPreReadHeading(this.store.artefacts.get(existing)?.content ?? ''), questions: [] as string[], artefactId: existing, sessionId: r.sessionId }
+        }
+        const preReadMd = submitted || `(no pre-read this round: ${r.error ?? 'the persona researched but never submitted one'})`
         const art = this.core.publishArtefact({
           process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown',
           title: `Pre-read — ${part.display_name}`,
@@ -359,6 +376,7 @@ export class MeetingEngine {
         prep: { ...omitNextAt(nextPrep), ...(nextArmAt !== undefined && !over ? { next_at: nextArmAt } : {}), ...(stop ? { stopped: stop } : {}) },
         cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd,
       })
+      for (const p of m.participants) this.unmark(m.id, p.actor)
       this.core.record('meeting/prep-round-done', 'system', { meeting_id: m.id, round, rounds: totalRounds, refresh: opts.refresh ?? false, turns: nextPrep.turns, spend_usd: spendUsd, converged, stopped: stop ?? null, next_at: nextArmAt ?? null, deck_artefact_id: deckArt.id, pre_reads: all.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId ?? null })) }, { kind: 'meeting', id: m.id })
       if (!over && nextArmAt !== undefined) this.armPrep(meetingId, nextArmAt)
       else if (over) this.disarmPrep(meetingId)
@@ -780,6 +798,20 @@ export class MeetingEngine {
    * A background worker for a meeting participant: does one task, publishes an artefact into the meeting and reports as a
    * worker turn. Separate from the tool so a restart can spawn interrupted workers again with the same task.
    */
+  /** Mark a participant as working on this meeting; `writing` replaces `thinking` without restarting the clock. */
+  private mark(meetingId: string, actor: string, state: 'thinking' | 'writing'): void {
+    const key = `${meetingId}|${actor}`
+    const since = this.working.get(key)?.since ?? Date.now()
+    this.working.set(key, { meeting_id: meetingId, actor, state, since })
+  }
+
+  private unmark(meetingId: string, actor: string): void { this.working.delete(`${meetingId}|${actor}`) }
+
+  /** What the room shows while it waits: one row per participant that is thinking or writing. */
+  workingOn(meetingId: string): { actor: string; state: 'thinking' | 'writing'; since: number }[] {
+    return [...this.working.values()].filter(w => w.meeting_id === meetingId).map(({ actor, state, since }) => ({ actor, state, since })).sort((a, b) => a.since - b.since)
+  }
+
   spawnWorker(meetingId: string, actor: string, task: string, requestedBy: string, extraRef: Record<string, unknown> = {}): { job: Job; done: Promise<Job> } {
     const core = this.core
     const engine = this.engine
@@ -868,6 +900,7 @@ export class MeetingEngine {
     const speakers = await this.pickSpeakers(m, userTurn, round)
     // Someone mid-step still speaks (a meeting is a short interruption), but after the colleagues who are free.
     speakers.sort((a, b) => Number(Boolean(this.core.scheduler.busyInStep(a.actor))) - Number(Boolean(this.core.scheduler.busyInStep(b.actor))))
+    for (const p of speakers) this.mark(m.id, p.actor, 'thinking')
     this.core.emitEphemeral('meeting/round', 'facilitator', { meeting_id: m.id, round, speakers: speakers.map(s => s.actor), busy: speakers.filter(s => this.core.scheduler.busyInStep(s.actor)).map(s => s.actor) }, { kind: 'meeting', id: m.id })
     // Speakers answer in parallel. Sequential turns cost the sum of their latencies (~55 s each on a local 27B), and
     // a round of two took two minutes before anyone could reply. The trade: nobody sees a colleague's answer from the
@@ -916,6 +949,7 @@ export class MeetingEngine {
     }
     const cost = this.store.ledger.sum({ meeting_id: m.id }).cost_usd
     this.save({ ...this.meeting(meetingId), cost_usd: cost })
+    for (const p of m.participants) this.unmark(m.id, p.actor)
     this.core.emitEphemeral('meeting/round-done', 'facilitator', { meeting_id: m.id, round, turns: produced.map(t => t.id), cost_usd: cost }, { kind: 'meeting', id: m.id })
     return produced
   }
@@ -923,36 +957,40 @@ export class MeetingEngine {
   private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent', isPrivate = false, mayPass = false): Promise<MeetingTurn | undefined> {
     const agent = agents.get(part.actor)!
     const turnId = newId('turn')
+    this.mark(m.id, part.actor, 'thinking')
     this.core.emitEphemeral('meeting/turn-start', part.actor, { meeting_id: m.id, turn_id: turnId, round, speaker: part.actor, display_name: part.display_name, private: isPrivate }, { kind: 'meeting', id: m.id })
     let streamed = ''
-    const onText = (delta: string) => { streamed += delta; this.core.emitEphemeral('meeting/turn-delta', part.actor, { meeting_id: m.id, turn_id: turnId, delta }, { kind: 'meeting', id: m.id }) }
-    let result = await agent.send(prompt, { timeoutMs: this.core.config.agents.replyTimeoutMs, onText })
-    let text = (result.text || streamed).trim()
-    let timedOut: string | undefined
-    if (!text && result.error && /timeout/i.test(result.error)) {
-      // The reply budget went into research (tool calls) and no sentence came out. Do not throw the findings away:
-      // one more short turn with every tool closed, so the persona answers from what it has.
-      timedOut = result.error
-      this.core.emitEphemeral('meeting/turn-wrapup', part.actor, { meeting_id: m.id, turn_id: turnId, reason: result.error }, { kind: 'meeting', id: m.id })
-      const wrap = await agent.send(`Time for this turn is up and your tools are closed. Answer now as ${part.display_name} in at most ${m.settings.reply_sentences} sentence(s) from what you already found; if it is not enough, say so in one sentence and name what a worker should look up.`, {
-        timeoutMs: WRAPUP_TIMEOUT_MS, onText,
-        toolsClosed: 'Tools are closed for this turn: the meeting reply budget is spent. Answer in text now from what you already found.',
-      })
-      text = (wrap.text || streamed).trim()
-      const { error: _dropped, ...wrapRest } = wrap
-      result = { ...wrapRest, toolCalls: [...result.toolCalls, ...wrap.toolCalls], usage: { input_tokens: result.usage.input_tokens + wrap.usage.input_tokens, output_tokens: result.usage.output_tokens + wrap.usage.output_tokens, cache_read_tokens: result.usage.cache_read_tokens + wrap.usage.cache_read_tokens, cache_write_tokens: result.usage.cache_write_tokens + wrap.usage.cache_write_tokens }, ...(wrap.error ? { error: wrap.error } : text ? {} : result.error ? { error: result.error } : {}) }
-    }
-    if (mayPass && floor.declined(text)) {
-      // The floor was offered and declined. A "PASS" in the transcript is noise; the audit keeps that it was offered.
-      this.core.emitEphemeral('meeting/turn-passed', part.actor, { meeting_id: m.id, turn_id: turnId, round }, { kind: 'meeting', id: m.id })
-      this.core.record('meeting/floor-declined', part.actor, { meeting_id: m.id, round, tool_calls: result.toolCalls.map(t => t.name) }, { kind: 'meeting', id: m.id }, result.sessionId)
-      return undefined
-    }
-    if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
-    text = clampSentences(text, m.settings.reply_sentences + 1)
-    const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, private: isPrivate, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
-    this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), queued_ms: result.queuedMs ?? null, error: result.error ?? null, ...(timedOut ? { wrapped_up_after: timedOut } : {}) }, { kind: 'meeting', id: m.id }, result.sessionId)
-    return turn
+    const onText = (delta: string) => { if (!streamed) this.mark(m.id, part.actor, 'writing'); streamed += delta; this.core.emitEphemeral('meeting/turn-delta', part.actor, { meeting_id: m.id, turn_id: turnId, delta }, { kind: 'meeting', id: m.id }) }
+    try {
+      let result = await agent.send(prompt, { timeoutMs: this.core.config.agents.replyTimeoutMs, onText })
+      let text = (result.text || streamed).trim()
+      let timedOut: string | undefined
+      if (!text && result.error && /timeout/i.test(result.error)) {
+        // The reply budget went into research (tool calls) and no sentence came out. Do not throw the findings away:
+        // one more short turn with every tool closed, so the persona answers from what it has.
+        timedOut = result.error
+        this.core.emitEphemeral('meeting/turn-wrapup', part.actor, { meeting_id: m.id, turn_id: turnId, reason: result.error }, { kind: 'meeting', id: m.id })
+        const wrap = await agent.send(`Time for this turn is up and your tools are closed. Answer now as ${part.display_name} in at most ${m.settings.reply_sentences} sentence(s) from what you already found; if it is not enough, say so in one sentence and name what a worker should look up.`, {
+          timeoutMs: this.core.config.meeting.prepWrapupTimeoutMs, onText,
+          toolsClosed: 'Tools are closed for this turn: the meeting reply budget is spent. Answer in text now from what you already found.',
+        })
+        text = (wrap.text || streamed).trim()
+        const { error: _dropped, ...wrapRest } = wrap
+        result = { ...wrapRest, toolCalls: [...result.toolCalls, ...wrap.toolCalls], usage: { input_tokens: result.usage.input_tokens + wrap.usage.input_tokens, output_tokens: result.usage.output_tokens + wrap.usage.output_tokens, cache_read_tokens: result.usage.cache_read_tokens + wrap.usage.cache_read_tokens, cache_write_tokens: result.usage.cache_write_tokens + wrap.usage.cache_write_tokens }, ...(wrap.error ? { error: wrap.error } : text ? {} : result.error ? { error: result.error } : {}) }
+      }
+      if (mayPass && floor.declined(text)) {
+        // The floor was offered and declined. A "PASS" in the transcript is noise; the audit keeps that it was offered.
+        this.core.emitEphemeral('meeting/turn-passed', part.actor, { meeting_id: m.id, turn_id: turnId, round }, { kind: 'meeting', id: m.id })
+        this.core.record('meeting/floor-declined', part.actor, { meeting_id: m.id, round, tool_calls: result.toolCalls.map(t => t.name) }, { kind: 'meeting', id: m.id }, result.sessionId)
+        return undefined
+      }
+      if (!text) text = result.error ? `(${part.display_name} could not answer: ${result.error})` : `(${part.display_name} had nothing to add)`
+      text = clampSentences(text, m.settings.reply_sentences + 1)
+      const turn = this.store.turns.put({ id: turnId, meeting_id: m.id, seq: (this.store.turns.list({ meeting_id: m.id }, { orderBy: 'seq DESC', limit: 1 })[0]?.seq ?? 0) + 1, kind, speaker: part.actor, private: isPrivate, addressed_to: kind === 'crosstalk' ? addressedFrom : 'user', text, agent_session_id: result.sessionId, artefact_ids: [], round, created_at: Date.now() })
+      this.core.record('meeting/turn', part.actor, { meeting_id: m.id, turn_id: turn.id, seq: turn.seq, kind, round, text, private: isPrivate, tool_calls: result.toolCalls.map(t => t.name), queued_ms: result.queuedMs ?? null, error: result.error ?? null, ...(timedOut ? { wrapped_up_after: timedOut } : {}) }, { kind: 'meeting', id: m.id }, result.sessionId)
+      return turn
+      // However the turn ends — a turn, a declined floor, a thrown error — this speaker is no longer owed by the room.
+    } finally { this.unmark(m.id, part.actor) }
   }
 
   /**

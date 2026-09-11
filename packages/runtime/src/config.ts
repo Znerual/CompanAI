@@ -74,6 +74,8 @@ export interface Config {
     prepRounds: number; prepRoundDivisor: number; prepRoundMinSpacingMs: number; prepRoundMaxSpacingMs: number
     prepSpendUsd: number; prepMaxTurns: number; prepConvergedRounds: number
     prepWorkersFromRound: number; prepNoWorkerLastRounds: number; prepRefreshGraceMs: number
+    /** The wrap-up turn after a round's research budget is spent: tools closed, write the Pre-read from what you found. */
+    prepWrapupTimeoutMs: number
   }
   memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
@@ -178,6 +180,8 @@ export const Config: z<Config> = z.object({
     prepNoWorkerLastRounds: z.number().default(2),
     /** A meeting nobody started refreshes its pre-reads once per grace. */
     prepRefreshGraceMs: z.number().default(86_400_000),
+    /** The wrap-up turn's own wall clock. A local 27B writing a Pre-read from a full context needs more than the two and a half minutes this used to get. */
+    prepWrapupTimeoutMs: z.number().default(300_000),
   }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(300_000) }).default({} as never),

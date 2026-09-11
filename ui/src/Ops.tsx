@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { call, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
+import { call, elapsed, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
 import { State, go, projectColor, useAction, useAsync, type EventSink, type Route } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
@@ -332,13 +332,28 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
   const d = useAsync(() => call<Any>('meetings.get', { id }), [id, mtick])
   const [live, setLive] = useState<Record<string, LiveTurn>>({})
   const [busy, setBusy] = useState(false)
-  const [thinking, setThinking] = useState<string[]>([])
+  // Who is working on an answer right now, and since when: a live round is minutes of silence on a local model, and
+  // the room must say "Jonas is thinking, 40 s" rather than look stale.
+  const [working, setWorking] = useState<Record<string, { state: 'thinking' | 'writing'; since: number }>>({})
+  const [clock, setClock] = useState(Date.now())
   // Direct-message mode: the actor selected in the people bar; null = the shared meeting channel.
   const [dm, setDm] = useState<string | null>(null)
   const people = useAsync(() => call<Any>('meetings.people', { id }), [id, mtick])
+  // Seed from the server: the events that say who is working are ephemeral, so a console opened mid-round would
+  // otherwise show a silent room until the next one.
+  useEffect(() => {
+    const rows = (d.data as { working?: { actor: string; state: 'thinking' | 'writing'; since: number }[] } | undefined)?.working
+    if (rows) setWorking(Object.fromEntries(rows.map(w => [w.actor, { state: w.state, since: w.since }])))
+  }, [d.data])
   const act = useAction()
   const bottom = useRef<HTMLDivElement>(null)
-  useEffect(() => { setLive({}); setThinking([]); setDm(null) }, [id])
+  useEffect(() => { setLive({}); setWorking({}); setDm(null) }, [id])
+  // One tick a second, and only while somebody is working: the elapsed times move, nothing else re-renders.
+  useEffect(() => {
+    if (!Object.keys(working).length) return
+    const t = setInterval(() => setClock(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [working])
   useEffect(() => {
     // Token deltas are coalesced per animation frame: one state update per frame instead of one per token.
     const pending = new Map<string, string>()
@@ -349,11 +364,18 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
     const off = onEvent(e => {
       const mine = e.ref_id === id || e.payload.meeting_id === id
       if (!mine) return
-      if (e.type === 'meeting/turn-start') setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true, private: Boolean(e.payload.private) } }))
-      else if (e.type === 'meeting/turn-delta') { pending.set(String(e.payload.turn_id), (pending.get(String(e.payload.turn_id)) ?? '') + String(e.payload.delta)); if (frame === undefined) frame = requestAnimationFrame(flush) }
-      else if (e.type === 'meeting/turn') setLive(l => { const { [String(e.payload.turn_id)]: _gone, ...rest } = l; return rest })
-      else if (e.type === 'meeting/round') setThinking((e.payload.speakers as string[]) ?? [])
-      else if (e.type === 'meeting/round-done') setThinking([])
+      if (e.type === 'meeting/turn-start') {
+        setLive(l => ({ ...l, [String(e.payload.turn_id)]: { id: String(e.payload.turn_id), speaker: String(e.payload.speaker), display_name: String(e.payload.display_name), text: '', streaming: true, private: Boolean(e.payload.private) } }))
+        setWorking(w => ({ ...w, [String(e.payload.speaker)]: { state: 'writing', since: w[String(e.payload.speaker)]?.since ?? Date.now() } }))
+      } else if (e.type === 'meeting/turn-delta') { pending.set(String(e.payload.turn_id), (pending.get(String(e.payload.turn_id)) ?? '') + String(e.payload.delta)); if (frame === undefined) frame = requestAnimationFrame(flush) }
+      else if (e.type === 'meeting/turn') { setLive(l => { const { [String(e.payload.turn_id)]: _gone, ...rest } = l; return rest }); setWorking(w => { const { [e.actor]: _done, ...rest } = w; return rest }) }
+      // A round says who it asked; preparation says who is writing a Pre-read. Both are minutes of work per person.
+      else if (e.type === 'meeting/round' || e.type === 'meeting/prep-round-started') {
+        const speakers = ((e.payload.speakers ?? e.payload.speaking) as string[] | undefined) ?? []
+        setWorking(w => Object.fromEntries(speakers.map(a => [a, w[a] ?? { state: 'thinking' as const, since: Date.now() }])))
+      }
+      else if (e.type === 'meeting/round-done' || e.type === 'meeting/prep-round-done' || e.type === 'meeting/ready') setWorking({})
+      else if (e.type === 'meeting/pre-read-ready' || e.type === 'meeting/pre-read-unchanged' || e.type === 'meeting/pre-read-failed') setWorking(w => { const { [e.actor]: _done, ...rest } = w; return rest })
       if (!e.ephemeral) reload()
     })
     return () => { off(); if (frame !== undefined) cancelAnimationFrame(frame); if (reloadTimer) clearTimeout(reloadTimer) }
@@ -371,6 +393,9 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
     ...(data?.meeting.participants ?? []).map((p: Any) => ({ kind: 'person' as const, insert: `@${participantHandle(p)} `, label: p.display_name, detail: `@${participantHandle(p)} · ${p.role}` })),
     ...[...artefactTitles].map(([aid, title]) => ({ kind: 'artefact' as const, insert: `${aid} `, label: title, detail: aid })),
   ], [data?.meeting.participants, artefactTitles])
+  // The people who owe the room an answer, longest first: the one that has been at it for four minutes is the one
+  // the human wonders about. A speaker whose text is already streaming is shown by its own turn, not here.
+  const waiting = useMemo(() => Object.entries(working).filter(([, w]) => w.state === 'thinking').sort((a, b) => a[1].since - b[1].since), [working])
   const dmCounts = useMemo(() => { const c = new Map<string, number>(); for (const t of data?.turns ?? []) if (t.private) { for (const a of [t.addressed_to, t.speaker]) if (a) c.set(a, (c.get(a) ?? 0) + 1) } return c }, [data?.turns])
   if (d.error) return <div className="error">{d.error}</div>
   if (!data) return <div className="muted">Loading…</div>
@@ -407,7 +432,7 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
       {dm && !shown.length ? <div className="turn system"><div className="who" /><div className="text">No messages yet. Whatever you write here goes only to {dmPartner?.display_name}.</div></div> : null}
       {shown.map(t => <Turn key={t.id} t={t} who={t.kind === 'user' ? (t.speaker === 'human' ? 'You' : t.speaker) : name(t.speaker)} titles={artefactTitles} />)}
       {shownLive.map(t => <div key={t.id} className="turn agent"><div className="who">{t.display_name ?? name(t.speaker)}</div><div className="text streaming plain">{t.text}</div></div>)}
-      {!dm && thinking.length && !Object.keys(live).length ? <div className="turn system"><div className="who" /><div className="text">{thinking.map(name).join(', ')} preparing an answer</div></div> : null}
+      {!dm && waiting.length ? <div className="turn system"><div className="who" /><div className="text"><span className="pulse" />{waiting.map(([actor, wk]) => `${name(actor)} ${wk.state === 'writing' ? 'is writing' : 'is thinking'}, ${elapsed(clock - wk.since)}`).join(' · ')}</div></div> : null}
       <div ref={bottom} />
     </div>
     {m.status === 'live' ? <MentionInput onSubmit={send} disabled={busy} candidates={mentionCandidates} placeholder={dmPartner ? `Message ${dmPartner.display_name} privately` : undefined} /> : <div className="muted small" style={{ marginTop: 8 }}>{m.status === 'done' ? 'This meeting is closed. Reopen it to continue the conversation.' : m.status === 'cancelled' ? 'Cancelled. Reopen it to continue the conversation.' : 'Start the meeting to begin the conversation.'}</div>}
@@ -417,7 +442,7 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
   <aside className="people" aria-label="People">
     <h4>In this meeting</h4>
     <button className={`person ${dm === null ? 'sel' : ''}`} onClick={() => setDm(null)}><span className="pname">Everyone</span><span className="prole">shared channel</span></button>
-    {m.participants.map((p: Any) => <button key={p.actor} className={`person ${dm === p.actor ? 'sel' : ''}`} onClick={() => setDm(p.actor)} title={m.status === 'live' ? `Message ${p.display_name} privately` : p.display_name}><span className="pname">{p.display_name}</span><span className="prole">{p.role}{dmCount(p.actor) ? ` · ${dmCount(p.actor)} private` : ''}</span><span className="plinks">{p.brief_artefact_id ? <a className="plink" href={`#/artefact/${p.brief_artefact_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()} title="Read this participant's pre-read brief (new tab)">brief</a> : null}<a className="plink" href={`#/persona/${p.actor}`} onClick={e => e.stopPropagation()} title="Open this person">profile</a>{canRemove ? <a className="plink" role="button" onClick={e => { e.stopPropagation(); remove(p.actor) }} title="Remove this person from the meeting; their earlier turns stay in the transcript">remove</a> : null}</span></button>)}
+    {m.participants.map((p: Any) => <button key={p.actor} className={`person ${dm === p.actor ? 'sel' : ''}`} onClick={() => setDm(p.actor)} title={m.status === 'live' ? `Message ${p.display_name} privately` : p.display_name}><span className="pname">{p.display_name}</span><span className="prole">{working[p.actor] ? `${working[p.actor]!.state === 'writing' ? 'writing' : 'thinking'} · ${elapsed(clock - working[p.actor]!.since)}` : p.role}{dmCount(p.actor) ? ` · ${dmCount(p.actor)} private` : ''}</span><span className="plinks">{p.brief_artefact_id ? <a className="plink" href={`#/artefact/${p.brief_artefact_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()} title="Read this participant's pre-read brief (new tab)">brief</a> : null}<a className="plink" href={`#/persona/${p.actor}`} onClick={e => e.stopPropagation()} title="Open this person">profile</a>{canRemove ? <a className="plink" role="button" onClick={e => { e.stopPropagation(); remove(p.actor) }} title="Remove this person from the meeting; their earlier turns stay in the transcript">remove</a> : null}</span></button>)}
     {m.former_participants?.length ? <><h4>Left the meeting</h4>{m.former_participants.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite back</button> : null}</div>)}</> : null}
     {people.data?.project?.length ? <><h4>In the project, not here</h4>{people.data.project.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role_name}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite</button> : null}</div>)}</> : null}
     {people.data?.company?.length ? <><h4>Elsewhere in the company</h4>{people.data.company.map((p: Any) => <div key={p.actor} className="person static"><span className="pname">{p.display_name}</span><span className="prole">{p.role}{m.project_id ? ' · joins the project' : ''}</span>{canInvite ? <button className="quiet plink" disabled={act.busy} onClick={() => invite(p.actor)}>Invite</button> : null}</div>)}</> : null}
