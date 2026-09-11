@@ -1095,7 +1095,12 @@ export class MeetingEngine {
           for (const a of value.actions) mk('action', a.owner ? `${a.text} (owner: ${a.owner})` : a.text, a.owner ? [a.owner] : [])
           for (const i of value.ideas) mk('idea', i)
         } catch (error) {
-          this.ctx.logger.warn('companai meeting summary failed, marker deltas only: %s', String(error))
+          // The minute-taker is the only thing that turns a transcript into decisions, actions and deltas. When it
+          // fails, the meeting looks finished and produced nothing — so the minutes say so and the audit keeps why.
+          const why = String(error).slice(0, 400)
+          this.ctx.logger.warn('companai meeting summary failed, marker deltas only: %s', why)
+          summaryMd = `# ${m.title} — summary\n\n> **These minutes are the transcript only.** The minute-taker could not produce decisions, actions or outcomes: ${why}\n> Nothing was handed on from this meeting. Reopen it and close it again to try once more.\n\n${turns.length} turns, ${m.participants.length} participants.\n\n## Transcript\n\n${transcript}`
+          this.core.record('meeting/minutes-degraded', actor, { meeting_id: m.id, error: why, route: this.core.route('utility') }, { kind: 'meeting', id: m.id })
         }
       }
       for (const d of deltas) this.store.deltas.put(d)

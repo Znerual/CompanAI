@@ -205,3 +205,20 @@ describe('a turn with its tools closed can still report', () => {
     expect(seen[1]!.toolsClosed).toMatch(/companai_submit still works/)
   })
 })
+
+describe('minutes the minute-taker could not write', () => {
+  it('says so in the minutes and in the audit instead of handing back a bare transcript', async () => {
+    const { services } = makeServices(async () => ({ text: 'We should lock the evaluation contract first.' }), {
+      json: () => { throw new Error('utility endpoint refused the connection') },
+    })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — where do we stand?', participants: ['engineering'], project_id: 'qwen-eval', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What do you need to start?').done
+    const { summary_artefact_id } = await meetings.close(meeting.id)
+    const minutes = core.store.artefacts.require(summary_artefact_id!)
+    expect(minutes.content).toContain('transcript only')
+    expect(minutes.content).toContain('refused the connection')
+    expect(core.store.audit.list({ type: 'meeting/minutes-degraded' })).toHaveLength(1)
+  })
+})

@@ -11,7 +11,10 @@ export type EventSink = (handler: (e: CompanaiEvent) => void) => () => void
 function parseHash(): Route {
   const raw = location.hash.replace(/^#\/?/, '')
   const [p, q] = raw.split('?')
-  return { path: (p ?? '').split('/').filter(Boolean), query: Object.fromEntries(new URLSearchParams(q ?? '').entries()) }
+  // Decode the segments: a project named "Drone Detection" reaches the hash as `Drone%20Detection`, and an id read
+  // straight out of the URL made the server mint a second project under the encoded name.
+  const seg = (x: string) => { try { return decodeURIComponent(x) } catch { return x } }
+  return { path: (p ?? '').split('/').filter(Boolean).map(seg), query: Object.fromEntries(new URLSearchParams(q ?? '').entries()) }
 }
 /** Where Back leads when the tab has no history: the list the page belongs to. */
 function parentRoute(r: Route): string {
@@ -29,7 +32,8 @@ function parentRoute(r: Route): string {
 }
 export function go(path: string, query: Record<string, string | undefined> = {}): void {
   const qs = Object.entries(query).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v!)}`).join('&')
-  location.hash = `#/${path}${qs ? `?${qs}` : ''}`
+  // Segments are encoded on the way in and decoded on the way out, so an id with a space survives the round trip.
+  location.hash = `#/${path.split('/').map(encodeURIComponent).join('/')}${qs ? `?${qs}` : ''}`
 }
 
 const TABS = [

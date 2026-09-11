@@ -204,7 +204,13 @@ export class Specialists {
     return next
   }
   ensureProject(id: string): Project {
-    return this.store.projects.get(id) ?? this.store.projects.put({ id, display_name: id, kind: 'delivery', default_booking: false, process_ids: [], template_review: {}, created_by: 'system', created_at: Date.now() })
+    const known = this.store.projects.get(id)
+    if (known) return known
+    // A project minted from an id nobody typed is how a typo (or a URL-encoded name) becomes a second project with
+    // its own folder. It still happens — staffing needs a project row — but never silently.
+    const fresh = this.store.projects.put({ id, display_name: id, kind: 'delivery', default_booking: false, process_ids: [], template_review: {}, created_by: 'system', created_at: Date.now() })
+    this.audit?.('project/auto-created', 'system', { project_id: id }, { kind: 'project', id })
+    return fresh
   }
 
   createInstance(input: { role: string; project_id: string; character_id: string; display_name?: string; seniority?: number; character_md?: string; provider?: string; model?: string; tier?: string; tier_source?: PersonaInstance['tier_source']; created_by?: string }): PersonaInstance {
