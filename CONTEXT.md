@@ -46,8 +46,23 @@ _Avoid_: Retry, fallback, degrade
 A cheap call to a Down Endpoint's model list, made to find out whether it has come back. Probes go only to Endpoints believed Down.
 _Avoid_: Health check, ping, heartbeat
 
+## Metering
+
+**Usage**:
+The tokens a provider reported for one model response — input, output, cache read, cache write — booked to the project that asked for the work, the `Endpoint` that served it and the model that answered. A response with no project behind it is Unattributed, never hidden.
+_Avoid_: Consumption, traffic, load
+
+**Spend**:
+The list-price cost of `Usage`. A `Free Endpoint` produces Usage and no Spend, so Spend answers what the month costs and Usage answers what the company actually asked models to do.
+_Avoid_: Cost, budget, burn
+
+**Bucket**:
+One slice of the time axis Usage is summed over — an hour, a day or a week — aligned to the reader's own calendar, not to UTC.
+_Avoid_: Interval, window, period
+
 ## Retrieval
 
 **Embedding mode**:
 Where embeddings are computed: in this process, on an OpenAI-compatible server, or not at all (lexical scoring). Embeddings are not served by an Endpoint, and the two are configured separately on purpose.
 _Avoid_: Embedding provider, embedding backend
+

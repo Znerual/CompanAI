@@ -13,6 +13,54 @@ import {
 import { JsonRepo } from './repo.ts'
 import { CatalogueEntry, Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord, WriteRequest, type CatalogueKind } from './types.ts'
 
+const DAY = 86_400_000
+const BUCKET_MS = { hour: 3_600_000, day: DAY, week: 7 * DAY } as const
+
+export type LedgerBucket = keyof typeof BUCKET_MS
+/** What a usage row is grouped by: the project it was booked to, the Endpoint that served it, or the model. */
+export type LedgerGrouping = 'project' | 'endpoint' | 'model'
+export interface LedgerTotals { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; cost_usd: number; entries: number }
+export interface LedgerSeriesEntry {
+  /** The grouping value: a project id (`null` when the entry was booked to no project), an Endpoint route, or a model. */
+  key: string | null
+  totals: LedgerTotals
+  /** One entry per bucket, in `buckets` order; empty buckets are zeroes, never gaps. */
+  points: LedgerTotals[]
+}
+export interface LedgerSeriesQuery {
+  group_by: LedgerGrouping
+  /** Inclusive lower bound (ms); defaults to the oldest entry. */
+  since?: number
+  /** Exclusive upper bound (ms); defaults to now. */
+  until?: number
+  bucket?: LedgerBucket | 'auto'
+  /** Minutes to add to UTC to reach the reader's local time (`-new Date().getTimezoneOffset()`). */
+  offset_minutes?: number
+  /** `null` selects the entries booked to no project. */
+  project_id?: string | null
+  provider?: string
+  model?: string
+}
+export interface LedgerSeries {
+  bucket: LedgerBucket
+  bucket_ms: number
+  from: number
+  to: number
+  group_by: LedgerGrouping
+  buckets: number[]
+  series: LedgerSeriesEntry[]
+  total: LedgerTotals
+}
+
+/** Hour under three days, day under four months, week beyond: calendar widths a reader recognises. */
+function autoBucket(span: number): LedgerBucket { return span <= 3 * DAY ? 'hour' : span <= 120 * DAY ? 'day' : 'week' }
+function zeroTotals(): LedgerTotals { return { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0, entries: 0 } }
+function addTotals(a: LedgerTotals, b: LedgerTotals): void {
+  a.input_tokens += b.input_tokens; a.output_tokens += b.output_tokens
+  a.cache_read_tokens += b.cache_read_tokens; a.cache_write_tokens += b.cache_write_tokens
+  a.cost_usd += b.cost_usd; a.entries += b.entries
+}
+
 export interface StoreOptions { path: string }
 
 export class CompanaiStore {
@@ -361,6 +409,60 @@ export class CompanaiStore {
     /** Spend per project (actual entries), for the projects overview; `null` project = unbooked. */
     byProject: (since?: number): { project_id: string | null; cost_usd: number; entries: number }[] =>
       this.db.prepare(`SELECT project_id, COALESCE(SUM(cost_usd), 0) AS cost_usd, COUNT(*) AS entries FROM ledger WHERE kind = 'actual'${since !== undefined ? ' AND ts >= ?' : ''} GROUP BY project_id`).all(...(since !== undefined ? [since] : [])) as { project_id: string | null; cost_usd: number; entries: number }[],
+    /**
+     * Usage over time, bucketed and grouped: the read model behind the Usage pane. Only `actual` entries count —
+     * `reserve`/`release` are budget holds, not consumption, and carry no provider-reported tokens.
+     *
+     * Buckets are calendar-aligned in the caller's timezone (`offset_minutes`, as `Date.getTimezoneOffset()` reports
+     * it, inverted): a day bucket starts at the reader's midnight, a week bucket on the reader's Monday. Every bucket
+     * in the range is present, including the empty ones, so a chart can draw gaps as gaps.
+     */
+    series: (q: LedgerSeriesQuery): LedgerSeries => {
+      const bounds = this.db.prepare("SELECT MIN(ts) AS lo, MAX(ts) AS hi FROM ledger WHERE kind = 'actual'").get() as { lo: number | null; hi: number | null }
+      const to = q.until ?? Date.now() + 1
+      const from = q.since ?? bounds.lo ?? to - DAY
+      const bucket = q.bucket && q.bucket !== 'auto' ? q.bucket : autoBucket(to - from)
+      const width = BUCKET_MS[bucket]
+      // Shift so that integer division lands on a local calendar boundary: the reader's offset, plus the three days
+      // that separate the epoch (a Thursday) from the Monday a week bucket should start on.
+      const shift = (q.offset_minutes ?? 0) * 60_000 + (bucket === 'week' ? 3 * DAY : 0)
+      const align = (ts: number) => Math.floor((ts + shift) / width) * width - shift
+
+      const key = q.group_by === 'project' ? 'project_id' : q.group_by === 'endpoint' ? 'provider' : 'model'
+      const clauses = ["kind = 'actual'", 'ts >= ?', 'ts < ?']
+      const params: (string | number)[] = [from, to]
+      if (q.project_id === null) clauses.push('project_id IS NULL')
+      else if (q.project_id !== undefined) { clauses.push('project_id = ?'); params.push(q.project_id) }
+      if (q.provider !== undefined) { clauses.push('provider = ?'); params.push(q.provider) }
+      if (q.model !== undefined) { clauses.push('model = ?'); params.push(q.model) }
+
+      const rows = this.db.prepare(`SELECT ${key} AS k, (CAST((ts + ?) / ? AS INTEGER) * ?) - ? AS bucket,
+        COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens,
+        COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens,
+        COALESCE(SUM(json_extract(data, '$.cache_read_tokens')), 0) AS cache_read_tokens,
+        COALESCE(SUM(json_extract(data, '$.cache_write_tokens')), 0) AS cache_write_tokens,
+        COALESCE(SUM(cost_usd), 0) AS cost_usd, COUNT(*) AS entries
+        FROM ledger WHERE ${clauses.join(' AND ')} GROUP BY k, bucket`)
+        .all(shift, width, width, shift, ...params) as unknown as ({ k: string | null; bucket: number } & LedgerTotals)[]
+
+      const buckets: number[] = []
+      const last = align(Math.max(from, to - 1))
+      for (let b = align(from); b <= last; b += width) buckets.push(b)
+      const at = new Map(buckets.map((b, i) => [b, i]))
+
+      const byKey = new Map<string | null, LedgerSeriesEntry>()
+      const total = zeroTotals()
+      for (const r of rows) {
+        let s = byKey.get(r.k)
+        if (!s) { s = { key: r.k, totals: zeroTotals(), points: buckets.map(() => zeroTotals()) }; byKey.set(r.k, s) }
+        const i = at.get(r.bucket)
+        if (i !== undefined) addTotals(s.points[i]!, r)
+        addTotals(s.totals, r)
+        addTotals(total, r)
+      }
+      const series = [...byKey.values()].sort((a, b) => (b.totals.input_tokens + b.totals.output_tokens) - (a.totals.input_tokens + a.totals.output_tokens))
+      return { bucket, bucket_ms: width, from: buckets[0] ?? from, to, group_by: q.group_by, buckets, series, total }
+    },
     list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id' | 'project_id'>> = {}, limit = 1000): LedgerEntry[] => {
       const clauses: string[] = []
       const params: string[] = []

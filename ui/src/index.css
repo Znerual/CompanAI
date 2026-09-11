@@ -97,6 +97,19 @@ th { color: var(--ink-2); font-weight: 500; }
 .graph .edge.done { stroke: var(--ok); }
 .graph .lane { fill: var(--ink-3); font-size: 11px; }
 
+/* Usage: stacked bars, the ranking table under them, one floating tooltip. */
+.graph.usage svg { min-width: 0; }
+.graph.usage rect { cursor: crosshair; }
+.tip { position: fixed; z-index: 20; background: var(--ink); color: #fff; font-size: 12px; padding: 4px 8px; border-radius: 3px; pointer-events: none; white-space: nowrap; }
+.ranking { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+.ranking th { text-align: left; font-weight: 500; color: var(--ink-2); border-bottom: 1px solid var(--rule); padding: 5px 8px; }
+.ranking td { padding: 6px 8px; border-bottom: 1px solid var(--rule-2); }
+.ranking tbody tr { cursor: pointer; }
+.ranking tbody tr:hover { background: var(--paper-2); }
+.ranking tr.sub { cursor: default; }
+.ranking tr.sub:hover { background: transparent; }
+.ranking .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
 .markdown { line-height: 1.55; }
 .markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown h1, .markdown h2, .markdown h3 { max-width: 78ch; } /* prose stays readable; tables, code and diagrams use the full width */
 .markdown h1 { font-size: 17px; margin: 0 0 10px; } .markdown h2 { font-size: 15px; margin: 16px 0 6px; } .markdown h3 { font-size: 13.5px; color: var(--ink); margin: 14px 0 4px; }

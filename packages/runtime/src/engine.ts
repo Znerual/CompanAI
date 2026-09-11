@@ -233,6 +233,64 @@ export class ProcessEngine {
     if (unknown.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknown.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
     return names
   }
+  // -- run and meeting removal -------------------------------------------------------------------------------------
+  /**
+   * Delete one run and everything that only exists because of it: its stage and step runs, its proposals, its
+   * artefacts (rows and files), its jobs, and the housekeeping runs booked on it (a reflection, a question triage).
+   * Kept, as with a project: the audit chain, the decision chain and the cost ledger. A debugging run leaves the
+   * calendar; what it cost stays counted.
+   *
+   * Refuses while the run executes — interrupt it first. Only the human may do this.
+   */
+  removeRun(id: string, actor = 'human', reason = ''): { run_id: string; removed: Record<string, number> } {
+    if (actor !== 'human' && !actor.startsWith('human:')) throw new ProcessError(`only the human may remove a run (asked by ${actor})`, 'NOT_AUTHORIZED')
+    const run = this.store.runs.require(id)
+    if (run.state === 'executing') throw new ProcessError(`run ${id} is executing; interrupt it first`, 'BAD_STATE')
+    // A housekeeping run of this one is not work of its own, so it goes with its parent.
+    const children = this.store.runs.list().filter(r => r.id !== id && read.parentRunId(r) === id)
+    const executing = children.find(r => r.state === 'executing')
+    if (executing) throw new ProcessError(`housekeeping run ${executing.id} of ${id} is executing; interrupt it first`, 'BAD_STATE')
+    const removed: Record<string, number> = {}
+    const count = (k: string, n = 1) => { removed[k] = (removed[k] ?? 0) + n }
+    const files: string[] = []
+    this.store.transaction(() => {
+      for (const r of [run, ...children]) {
+        for (const sr of this.store.stageRuns.list({ run_id: r.id })) { this.store.stageRuns.delete(sr.id); count('stage_runs') }
+        for (const st of this.store.stepRuns.list({ run_id: r.id })) { this.store.stepRuns.delete(st.id); count('step_runs') }
+        for (const p of this.store.proposals.list({ run_id: r.id })) { this.store.proposals.delete(p.id); count('proposals') }
+        for (const a of this.store.artefacts.list({ run_id: r.id })) { if (a.file_path) files.push(a.file_path); this.store.artefacts.delete(a.id); count('artefacts') }
+        for (const j of this.store.jobs.list({ run_id: r.id })) { this.store.jobs.delete(j.id); count('jobs') }
+        this.store.runs.delete(r.id); count('runs')
+      }
+      this.core.record('run/removed', actor, { run_id: id, process_id: run.process_id, state: run.state, project_id: run.project_id ?? null, reason, housekeeping_runs: children.map(r => r.id), removed, kept: ['audit', 'decisions', 'ledger'] }, { kind: 'run', id })
+    })
+    for (const f of files) { try { rmSync(f, { force: true }) } catch { /* best effort */ } }
+    return { run_id: id, removed }
+  }
+
+  /**
+   * Delete one meeting with its turns, its guideline deltas, its artefacts (rows and files) and its jobs. Refuses
+   * while the meeting is live, preparing or closing — cancel or close it first. Only the human may do this.
+   */
+  removeMeeting(id: string, actor = 'human', reason = ''): { meeting_id: string; removed: Record<string, number> } {
+    if (actor !== 'human' && !actor.startsWith('human:')) throw new ProcessError(`only the human may remove a meeting (asked by ${actor})`, 'NOT_AUTHORIZED')
+    const meeting = this.store.meetings.require(id)
+    if (['live', 'preparing', 'closing'].includes(meeting.status)) throw new ProcessError(`meeting ${id} is ${meeting.status}; cancel or close it first`, 'BAD_STATE')
+    const removed: Record<string, number> = {}
+    const count = (k: string, n = 1) => { removed[k] = (removed[k] ?? 0) + n }
+    const files: string[] = []
+    this.store.transaction(() => {
+      for (const t of this.store.turns.list({ meeting_id: id })) { this.store.turns.delete(t.id); count('turns') }
+      for (const d of this.store.deltas.list({ meeting_id: id })) { this.store.deltas.delete(d.id); count('deltas') }
+      for (const a of this.store.artefacts.list({ meeting_id: id })) { if (a.file_path) files.push(a.file_path); this.store.artefacts.delete(a.id); count('artefacts') }
+      for (const j of this.store.jobs.list({ meeting_id: id })) { this.store.jobs.delete(j.id); count('jobs') }
+      this.store.meetings.delete(id); count('meetings')
+      this.core.record('meeting/removed', actor, { meeting_id: id, title: meeting.title, status: meeting.status, project_id: meeting.project_id ?? null, reason, removed, kept: ['audit', 'decisions', 'ledger'] }, { kind: 'meeting', id })
+    })
+    for (const f of files) { try { rmSync(f, { force: true }) } catch { /* best effort */ } }
+    return { meeting_id: id, removed }
+  }
+
   // -- project removal ----------------------------------------------------------------------------------------------
   /**
    * Delete a project and everything that only exists because of it: runs (stage/step runs, proposals), artefacts (rows and

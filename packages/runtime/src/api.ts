@@ -66,6 +66,9 @@ export class CompanaiApi {
     o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? 'human'))
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('runs.tick_requirement', p => engine.tickRequirement(s(p.id, 'id'), s(p.requirement_id, 'requirement_id'), (opt(p.kind) ?? 'checklist') as never, opt(p.actor) ?? 'human', p.done !== false))
+    // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
+    // back as `confirm`, as with a project: the rows go for good, and only the audit, the decisions and the ledger stay.
+    o('runs.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the run id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeRun(id, 'human', opt(p.reason) ?? '') })
     o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? 'human'))
     o('proposals.pending', () => decisions.pending().map(p => viewProposal(core, p)))
     o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))
@@ -209,9 +212,22 @@ export class CompanaiApi {
       core.record('settings/changed', opt(p.actor) ?? 'human', { ns: LLM_NS, paths: [`unset providers.${route}`] })
       return { ok: true }
     })
+    // Either an endpoint that already has a profile (`route`), or the fields typed into the console before the
+    // first save (`base_url`, with `api_key_env` or a key typed in the form) — the console's "ask the endpoint for
+    // its models" button runs before there is a `providers.<route>` row to read. A key in the payload is used for
+    // the one call and is neither stored nor audited.
     o('endpoints.test', async p => {
+      const timeoutMs = num(p.timeout_ms) ?? core.config.health.probeTimeoutMs
+      const baseURL = opt(p.base_url)
+      if (baseURL) {
+        const profile = { baseURL, models: [], ...(opt(p.api_key_env) ? { apiKeyEnv: opt(p.api_key_env)! } : {}) }
+        const result = await core.backends.probeProfile(profile, timeoutMs, opt(p.api_key))
+        const route = opt(p.route)
+        if (result.ok && route && core.backends.profile(route)) core.endpoints.markSuccess(route)
+        return result
+      }
       const route = s(p.route, 'route')
-      const result = await core.backends.probe(route, num(p.timeout_ms) ?? core.config.health.probeTimeoutMs)
+      const result = await core.backends.probe(route, timeoutMs)
       if (result.ok) core.endpoints.markSuccess(route)
       return result
     })
@@ -249,6 +265,7 @@ export class CompanaiApi {
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
     o('meetings.turns', p => meetings.turns(s(p.id, 'id'), num(p.since_seq) ?? 0))
     o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? 'human'))
+    o('meetings.delete', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the meeting id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeMeeting(id, 'human', opt(p.reason) ?? '') })
     o('meetings.reopen', p => meetings.reopen(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.cancel', p => meetings.cancel(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('deltas.reject', p => meetings.rejectDelta(s(p.id, 'id'), opt(p.actor) ?? 'human'))
@@ -290,6 +307,32 @@ export class CompanaiApi {
       return { persona: core.store.personas.require(id), model_requests: core.store.modelRequests.list({ instance_id: id }, { orderBy: 'created_at DESC', limit: 20 }), tiers: core.models.tiers, artefacts: artefacts.map(a => ({ id: a.id, title: a.title, kind: a.kind, run_id: a.run_id, stage_id: a.stage_id, created_at: a.created_at })), steps: steps.map(st => ({ ...st, stage_id: stageOf(st), process_id: core.store.runs.get(st.run_id)?.process_id ?? null, artefacts: st.artefact_ids.map(aid => ({ id: aid, title: core.store.artefacts.get(aid)?.title ?? aid, kind: core.store.artefacts.get(aid)?.kind ?? null })) })), votes, turns, spent_usd: core.store.ledger.sumActor(id) }
     })
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
+    // -- usage (the Usage pane): tokens and spend over time, grouped by project, Endpoint or model ----------------------
+    o('usage.series', p => {
+      const group = (opt(p.group_by) ?? 'project') as 'project' | 'endpoint' | 'model'
+      if (group !== 'project' && group !== 'endpoint' && group !== 'model') throw new ProcessError(`group_by must be project, endpoint or model, not "${group}"`, 'BAD_REQUEST')
+      const bucket = opt(p.bucket) ?? 'auto'
+      if (!['auto', 'hour', 'day', 'week'].includes(bucket)) throw new ProcessError(`bucket must be auto, hour, day or week, not "${bucket}"`, 'BAD_REQUEST')
+      const result = core.store.ledger.series({
+        group_by: group, bucket: bucket as 'auto',
+        ...(num(p.since) !== undefined ? { since: num(p.since)! } : {}),
+        ...(num(p.until) !== undefined ? { until: num(p.until)! } : {}),
+        ...(num(p.offset_minutes) !== undefined ? { offset_minutes: num(p.offset_minutes)! } : {}),
+        ...(p.project_id === null ? { project_id: null } : opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}),
+        ...(opt(p.provider) ? { provider: opt(p.provider)! } : {}),
+        ...(opt(p.model) ? { model: opt(p.model)! } : {}),
+      })
+      // The ledger outlives the projects and the Endpoints it booked to, on purpose. A key that no longer resolves keeps
+      // its id and is marked removed, so the history stays readable instead of collapsing into one anonymous heap.
+      const endpoints = new Set(core.endpoints.list().map(e => e.route))
+      const label = (key: string | null): { label: string; removed: boolean; free: boolean } => {
+        if (key === null) return { label: 'Unattributed', removed: false, free: false }
+        if (group === 'project') { const proj = core.store.projects.get(key); return { label: proj?.display_name ?? key, removed: !proj, free: false } }
+        if (group === 'endpoint') { const policy = core.endpoints.policy(key); return { label: policy.displayName ?? key, removed: !endpoints.has(key), free: policy.free } }
+        return { label: key, removed: false, free: false }
+      }
+      return { ...result, series: result.series.map(s2 => ({ ...s2, ...label(s2.key) })) }
+    })
     o('budget.ledger', p => core.store.ledger.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}) }, num(p.limit) ?? 500))
   }
 

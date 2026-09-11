@@ -85,6 +85,25 @@ describe('settings ops', () => {
     await expect(call(a, 'settings.mutate', { ns: 'companai', ops: [{ op: 'delete', path: ['autonomy'] }] })).rejects.toThrow(/unknown op delete/)
   })
 
+  it('tests a base URL that has no saved profile yet, with a key that is only used for the call', async () => {
+    const { api: a } = api()
+    const seen: { url: string; auth?: string }[] = []
+    const original = globalThis.fetch
+    globalThis.fetch = (async (url: URL | string, init?: RequestInit) => {
+      seen.push({ url: String(url), auth: (init?.headers as Record<string, string> | undefined)?.authorization })
+      return new Response(JSON.stringify({ data: [{ id: 'qwen3-32b' }] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    try {
+      const r = await call(a, 'endpoints.test', { base_url: 'http://10.0.0.2:3001/api/', api_key: 'secret' }) as { ok: boolean; models: { id: string }[] }
+      expect(r.ok).toBe(true)
+      expect(r.models.map(m => m.id)).toEqual(['qwen3-32b'])
+      expect(seen[0]!.url).toBe('http://10.0.0.2:3001/api/models')
+      expect(seen[0]!.auth).toBe('Bearer secret')
+    } finally { globalThis.fetch = original }
+    // The saved-profile path still says so when there is no row.
+    await expect(call(a, 'endpoints.test', { route: 'nope' })).resolves.toMatchObject({ ok: false, error: 'endpoint nope has no provider profile' })
+  })
+
   it('refuses an endpoint route that is not a slug, and one a tier still names', async () => {
     const { api: a } = api()
     await expect(call(a, 'endpoints.save', { route: 'LM Studio', profile: { baseURL: 'http://x/v1' } })).rejects.toThrow(/lowercase slug/)

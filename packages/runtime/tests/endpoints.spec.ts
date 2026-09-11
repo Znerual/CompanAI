@@ -20,13 +20,14 @@ function setup(overrides: Record<string, unknown> = {}, probe: (route: string) =
     logger: { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} } as unknown as EndpointHost['logger'],
   }
   const probes: string[] = []
+  const profiles: Record<string, { models: never[] }> = {}
   const backends: BackendDirectory = {
-    profiles: () => ({}),
+    profiles: () => profiles,
     profile: () => undefined,
     probe: async route => { probes.push(route); return probe(route) },
   }
   const endpoints = new Endpoints(host, backends, () => now)
-  return { endpoints, events, probes, config, advance: (ms: number) => { now += ms }, at: () => now }
+  return { endpoints, events, probes, config, profiles, advance: (ms: number) => { now += ms }, at: () => now }
 }
 
 describe('classifyFailure', () => {
@@ -235,5 +236,15 @@ describe('policy', () => {
     const rows = endpoints.list()
     expect(rows.map(r => r.route)).toEqual(['lmstudio', 'lmstudio-laptop', 'mistral'])
     expect(rows.find(r => r.route === 'mistral')).toMatchObject({ down: false, failures: 1, lastError: 'ECONNREFUSED', policy: { enabled: true, free: false } })
+  })
+})
+
+describe('the endpoint list', () => {
+  it('lists an endpoint that has only a provider profile, so a freshly saved one is visible', () => {
+    const { endpoints, profiles } = setup()
+    expect(endpoints.routes()).not.toContain('ait-internal')
+    profiles['ait-internal'] = { models: [] }
+    expect(endpoints.routes()).toContain('ait-internal')
+    expect(endpoints.list().find(e => e.route === 'ait-internal')?.policy.enabled).toBe(true)
   })
 })

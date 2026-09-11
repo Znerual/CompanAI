@@ -64,7 +64,16 @@ export class Endpoints {
   policy(route: string): EndpointPolicy { return endpointPolicy(this.policyConfig, route) }
   enabled(route: string): boolean { return this.policy(route).enabled }
   isFree(route: string): boolean { return this.policy(route).free }
-  routes(): string[] { return endpointRoutes(this.policyConfig, this.host.models) }
+  /**
+   * Every Endpoint the console should see: the ones a tier names, the ones policy mentions, and the ones the
+   * harness has a provider profile for. The last source matters because a freshly saved endpoint has a profile
+   * and nothing else yet — without it the row the human just saved would not be listed at all.
+   */
+  routes(): string[] {
+    const routes = new Set(endpointRoutes(this.policyConfig, this.host.models))
+    for (const route of Object.keys(this.backends.profiles())) routes.add(route)
+    return [...routes].sort()
+  }
 
   // -- health ---------------------------------------------------------------------------
   private entry(route: string): EndpointHealth {

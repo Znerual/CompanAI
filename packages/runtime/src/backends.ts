@@ -61,6 +61,53 @@ function readProfile(raw: unknown): EndpointProfile {
   }
 }
 
+/**
+ * A model row as a `/models` call reports it. `id` is the only field every server agrees on; the context window and
+ * the output cap hide in a different place per server, so every known place is read and the first plausible number
+ * wins. Nothing is invented: a server that reports neither leaves both empty, and the console says to fill them in.
+ *
+ *  - OpenRouter, vLLM, LiteLLM: `context_length` / `max_model_len`, output cap under `top_provider`
+ *  - LM Studio: `max_context_length` (and `loaded_context_length` for the width it is actually loaded at)
+ *  - Open WebUI over Ollama: `ollama.model_info['<arch>.context_length']`, `info.params.num_ctx`
+ *  - Open WebUI over an OpenAI upstream: the upstream row nested under `info.meta` or passed through as-is
+ */
+export function readProbedModel(raw: unknown): EndpointModel {
+  const r = asRecord(raw)
+  const id = str(r.id) ?? str(r.name) ?? ''
+  const info = asRecord(r.info)
+  const params = asRecord(info.params)
+  const meta = asRecord(info.meta)
+  const ollama = asRecord(r.ollama)
+  const modelInfo = asRecord(ollama.model_info)
+  // `llama.context_length`, `gemma3.context_length`, … — the architecture prefixes the key, so match the suffix.
+  const archContext = Object.entries(modelInfo).find(([k]) => k.endsWith('.context_length'))?.[1]
+  const context = firstNum([
+    r.context_window, r.context_length, r.max_context_length, r.loaded_context_length, r.max_model_len,
+    params.num_ctx, params.max_context_length, meta.context_length, meta.context_window, archContext,
+    asRecord(r.top_provider).context_length,
+  ])
+  const maxOut = firstNum([
+    r.max_tokens, r.max_output_tokens, r.max_completion_tokens, params.num_predict, params.max_tokens,
+    meta.max_tokens, asRecord(r.top_provider).max_completion_tokens,
+  ])
+  const label = str(r.name) ?? str(meta.description)
+  return {
+    id,
+    ...(label && label !== id ? { name: label } : {}),
+    ...(context !== undefined ? { contextWindow: context } : {}),
+    ...(maxOut !== undefined ? { maxTokens: maxOut } : {}),
+  }
+}
+
+/** The first of several candidate fields that is a positive whole number. A zero or a `-1` means "unset" here. */
+function firstNum(candidates: readonly unknown[]): number | undefined {
+  for (const c of candidates) {
+    const n = num(c) ?? (typeof c === 'string' && /^\d+$/.test(c) ? Number(c) : undefined)
+    if (n !== undefined && n > 0 && Number.isInteger(n)) return n
+  }
+  return undefined
+}
+
 export class Backends implements BackendDirectory {
   /**
    * Cordis refuses a service read the fiber did not inject, so the two services arrive from the plugin's
@@ -144,18 +191,27 @@ export class Backends implements BackendDirectory {
    * the console offers: a successful call proves the base URL and the credential together.
    */
   async probe(route: string, timeoutMs: number): Promise<ProbeResult> {
-    const started = Date.now()
     const profile = this.profile(route)
     if (!profile) return { ok: false, error: `endpoint ${route} has no provider profile`, ms: 0 }
-    if (!profile.baseURL) return { ok: false, error: `endpoint ${route} has no baseURL`, ms: 0 }
+    return this.probeProfile(profile, timeoutMs)
+  }
+
+  /**
+   * The same call against a profile that is not saved yet: the console asks a typed base URL for its models
+   * before there is a `providers.<route>` row to read, and an api key typed in the form is used as the bearer
+   * when the credential reference is not stored yet. `key` is never logged and never written.
+   */
+  async probeProfile(profile: EndpointProfile, timeoutMs: number, key?: string): Promise<ProbeResult> {
+    const started = Date.now()
+    if (!profile.baseURL) return { ok: false, error: 'no baseURL', ms: 0 }
     const url = `${profile.baseURL.replace(/\/+$/, '')}/models`
     try {
-      const key = await this.bearer(profile)
-      const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) } })
+      const token = key || await this.bearer(profile)
+      const res = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } })
       const ms = Date.now() - started
       if (!res.ok) return { ok: false, status: res.status, error: `${res.status} ${res.statusText}`, ms }
       const body = await res.json().catch(() => ({})) as { data?: unknown }
-      const models = Array.isArray(body.data) ? body.data.map(d => ({ id: str(asRecord(d).id) ?? '' })).filter(m => m.id) : []
+      const models = Array.isArray(body.data) ? body.data.map(d => readProbedModel(d)).filter(m => m.id) : []
       return { ok: true, status: res.status, models, ms }
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error), ms: Date.now() - started }

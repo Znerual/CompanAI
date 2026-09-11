@@ -11,6 +11,7 @@ import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
 import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
 import { Settings } from './Settings.tsx'
+import { Usage } from './Usage.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -24,6 +25,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'processes') return <ProcessLibrary tick={tick} />
   if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
+  if (top === 'usage') return <Usage tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
@@ -394,6 +396,7 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
       {m.status === 'live' ? <button className="danger" disabled={act.busy} onClick={() => act.run(() => call('meetings.close', { id }), d.reload)}>Close and write minutes</button> : null}
       {!['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('meetings.cancel', { id }), d.reload)}>Cancel meeting</button> : null}
       {['done', 'cancelled'].includes(m.status) ? <button disabled={act.busy} onClick={() => act.run(() => call('meetings.reopen', { id }), d.reload)}>Reopen meeting</button> : null}
+      {['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} title="Deletes the meeting, its turns and its artefacts; it leaves the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the meeting "${m.title}" for good? Its turns and artefacts go with it. What it cost stays counted.`)) act.run(() => call('meetings.delete', { id, confirm: id }), () => { location.hash = '#/meetings' }) }}>Remove meeting</button> : null}
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
     {listedJobs.length ? <details className="disclosure workers"><summary>{activeJobs.length ? <span className="pulse" /> : null}{activeJobs.length === 1 ? 'One background worker running' : activeJobs.length ? `${activeJobs.length} background workers running` : 'No background worker running'}{recentJobs.length ? ` · ${recentJobs.length} finished recently` : ''}</summary><div>{listedJobs.map(j => <WorkerRow key={j.id} job={j} who={name(j.requested_by)} onEvent={onEvent} />)}</div></details> : null}

@@ -25,6 +25,10 @@ interface SettingsView {
 }
 
 const COMPANAI = 'companai'
+/** An endpoint route is its identity in the settings tree, so the console holds it to the same shape the API does. */
+const ROUTE_SLUG = /^[a-z][a-z0-9-]*$/
+const slugify = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/^[^a-z]+/, '') || 'endpoint'
+
 const LLM = 'llm-pi-ai'
 
 const SECTIONS = [
@@ -103,12 +107,12 @@ function EndpointsSection({ view, llm, companai, reload }: { view: SettingsView;
         </div>
       </div>)}
     </div>
-    {adding ? <EndpointEditor key="new" view={view} llm={llm} row={null} reload={() => { setAdding(false); reload() }} /> : null}
-    {row && !adding ? <EndpointEditor key={row.route} view={view} llm={llm} row={row} reload={reload} /> : null}
+    {adding ? <EndpointEditor key="new" view={view} llm={llm} row={null} reload={() => { setAdding(false); reload() }} onSaved={setSelected} /> : null}
+    {row && !adding ? <EndpointEditor key={row.route} view={view} llm={llm} row={row} reload={reload} onSaved={setSelected} /> : null}
   </div>
 }
 
-function EndpointEditor({ view, llm, row, reload }: { view: SettingsView; llm?: NamespaceView; row: EndpointRow | null; reload: () => void }) {
+function EndpointEditor({ view, llm, row, reload, onSaved }: { view: SettingsView; llm?: NamespaceView; row: EndpointRow | null; reload: () => void; onSaved: (route: string) => void }) {
   const p = row?.profile
   const [route, setRoute] = useState(row?.route ?? '')
   const [form, setForm] = useState({
@@ -117,7 +121,8 @@ function EndpointEditor({ view, llm, row, reload }: { view: SettingsView; llm?: 
   })
   const [free, setFree] = useState(row?.policy.free ?? false)
   const [key, setKey] = useState('')
-  const [discovered, setDiscovered] = useState<string[] | null>(null)
+  type Discovered = { id: string; name?: string; contextWindow?: number; maxTokens?: number }
+  const [discovered, setDiscovered] = useState<Discovered[] | null>(null)
   const act = useAction()
   const companai = view.namespaces.find(n => n.ns === COMPANAI)
   const save = () => act.run(async () => {
@@ -134,15 +139,29 @@ function EndpointEditor({ view, llm, row, reload }: { view: SettingsView; llm?: 
       await call('settings.mutate', { ns: COMPANAI, revision: companai?.revision, ops: [{ op: 'set', path: ['endpoints', route], value: { ...(row?.policy ?? { enabled: true }), free } }] })
     }
     if (key) await call('credentials.set', { ref: form.apiKeyEnv, value: key })
-  }, () => { setKey(''); reload() })
+  }, () => { setKey(''); onSaved(route); reload() })
+  // The typed fields, not the saved row: this runs before the first save, when `providers.<route>` does not exist
+  // yet. A key typed above is sent for this one call so a fresh endpoint can be probed before the key is stored.
   const discover = () => act.run(async () => {
-    const r = await call<Any>('endpoints.test', { route })
+    const r = await call<Any>('endpoints.test', {
+      ...(route ? { route } : {}), base_url: form.baseURL,
+      ...(form.apiKeyEnv ? { api_key_env: form.apiKeyEnv } : {}), ...(key ? { api_key: key } : {}),
+    })
     if (!r.ok) throw new Error(r.error ?? `status ${r.status}`)
-    setDiscovered((r.models as { id: string }[]).map(m => m.id))
+    const served = r.models as Discovered[]
+    setDiscovered(served)
+    // Backfill the rows already in the form: a model saved before the endpoint reported its width keeps its id and
+    // gains the numbers. A number already typed here wins — a deliberately narrowed context window is not overwritten.
+    setForm(f => ({ ...f, models: f.models.map(m => {
+      const hit = served.find(x => x.id === m.id)
+      if (!hit) return m
+      return { ...m, ...(m.name ? {} : hit.name ? { name: hit.name } : {}), ...(m.contextWindow ? {} : hit.contextWindow ? { contextWindow: hit.contextWindow } : {}), ...(m.maxTokens ? {} : hit.maxTokens ? { maxTokens: hit.maxTokens } : {}) }
+    }) }))
   })
   return <div className="form" style={{ marginTop: 14 }}>
     <h3>{row ? row.route : 'New endpoint'}</h3>
-    {row ? null : <label>Route name (lowercase, never renamed)<input value={route} onChange={e => setRoute(e.target.value)} placeholder="lmstudio-laptop" /></label>}
+    {row ? null : <label>Route name (lowercase slug: letters, digits, hyphens; never renamed)<input value={route} onChange={e => setRoute(e.target.value)} placeholder="lmstudio-laptop" /></label>}
+    {row || !route || ROUTE_SLUG.test(route) ? null : <p className="small error">A route name is a lowercase slug — letters, digits and hyphens, starting with a letter. Put the human name in the display name below: <code>{slugify(route)}</code> would do.</p>}
     <label>Display name<input value={form.displayName} onChange={e => setForm({ ...form, displayName: e.target.value })} placeholder="LM Studio (LAN)" /></label>
     <label>Base URL<input value={form.baseURL} onChange={e => setForm({ ...form, baseURL: e.target.value })} placeholder="http://10.0.0.2:11242/v1" /></label>
     <label>API dialect<input value={form.api} onChange={e => setForm({ ...form, api: e.target.value })} /></label>
@@ -154,8 +173,11 @@ function EndpointEditor({ view, llm, row, reload }: { view: SettingsView; llm?: 
     <label>Stream idle timeout in ms (empty = the harness default)<input value={form.streamIdleTimeoutMs} onChange={e => setForm({ ...form, streamIdleTimeoutMs: e.target.value })} placeholder="180000" /></label>
     <label className="row"><input type="checkbox" checked={free} onChange={e => setFree(e.target.checked)} /> Tokens cost nothing here (local hardware): no metering, full context width</label>
     <div className="section">
-      <div className="row between"><b className="small">Models</b><div className="row"><button className="quiet" disabled={act.busy || !route} onClick={discover}>Ask the endpoint for its models</button><button className="quiet" onClick={() => setForm({ ...form, models: [...form.models, { id: '' }] })}>Add a model</button></div></div>
-      {discovered ? <p className="small muted">The endpoint serves: {discovered.map(id => <a key={id} onClick={() => setForm({ ...form, models: [...form.models, { id }] })} style={{ marginRight: 8 }}>{id}</a>)} — click one to add it. Context window and output cap are not reported by the endpoint; fill them in, a wrong context window truncates silently.</p> : null}
+      <div className="row between"><b className="small">Models</b><div className="row"><button className="quiet" disabled={act.busy || !form.baseURL} onClick={discover}>Ask the endpoint for its models</button><button className="quiet" onClick={() => setForm({ ...form, models: [...form.models, { id: '' }] })}>Add a model</button></div></div>
+      {discovered ? <p className="small muted">The endpoint serves: {discovered.map(m => <a key={m.id} onClick={() => setForm({ ...form, models: [...form.models, { ...m }] })} style={{ marginRight: 8 }} title={m.contextWindow ? `context ${m.contextWindow}${m.maxTokens ? `, max out ${m.maxTokens}` : ''}` : 'no context window reported'}>{m.id}{m.contextWindow ? ` (${m.contextWindow})` : ''}</a>)} — click one to add it, with whatever context window and output cap it reported.
+        <button className="quiet" style={{ marginLeft: 8 }} onClick={() => setForm({ ...form, models: [...form.models, ...discovered.filter(m => !form.models.some(x => x.id === m.id)).map(m => ({ ...m }))] })}>Add all</button>
+        {discovered.some(m => !m.contextWindow) ? <><br />These reported no context window: {discovered.filter(m => !m.contextWindow).map(m => m.id).join(', ')}. Fill it in — a wrong context window truncates silently.</> : null}
+        {form.models.some(m => m.id && !discovered.some(x => x.id === m.id)) ? <><br />The endpoint does not serve these, and a turn on them fails: {form.models.filter(m => m.id && !discovered.some(x => x.id === m.id)).map(m => m.id).join(', ')}.</> : null}</p> : null}
       {form.models.map((m, i) => <div key={i} className="setmodel">
         <input value={m.id} placeholder="model id" onChange={e => setForm({ ...form, models: form.models.map((x, j) => (i === j ? { ...x, id: e.target.value } : x)) })} />
         <input value={m.name ?? ''} placeholder="label" onChange={e => setForm({ ...form, models: form.models.map((x, j) => (i === j ? { ...x, name: e.target.value } : x)) })} />
@@ -166,7 +188,7 @@ function EndpointEditor({ view, llm, row, reload }: { view: SettingsView; llm?: 
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
     <div className="row">
-      <button className="primary" disabled={act.busy || !route || !form.baseURL || !view.available} onClick={save}>Save endpoint</button>
+      <button className="primary" disabled={act.busy || !ROUTE_SLUG.test(route) || !form.baseURL || !view.available} onClick={save}>Save endpoint</button>
       {row ? <button className="quiet" disabled={act.busy || !view.available} onClick={() => act.run(() => call('endpoints.delete', { route: row.route, revision: llm?.revision }), reload)}>Delete</button> : null}
       {row?.credential?.configured && row.credential.writable ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('credentials.unset', { ref: row.credential!.ref }), reload)}>Clear the stored key</button> : null}
     </div>
