@@ -64,7 +64,16 @@ export interface Config {
    */
   embeddings: { mode: EmbeddingMode | ''; provider: EmbeddingMode | ''; baseURL?: string; apiKeyEnv?: string; model?: string; cacheDir?: string }
   budget: { defaultRunCapUsd: number; globalCapUsd?: number }
-  meeting: { maxSpeakersPerTurn: number; replySentences: number; allowCrosstalk: boolean }
+  /**
+   * Facilitator settings, and the preparation window: `prep*` decides how a meeting scheduled for next week spends the
+   * days before it (see `prep.ts`). `prepRounds` 0 derives the round count from the window.
+   */
+  meeting: {
+    maxSpeakersPerTurn: number; replySentences: number; allowCrosstalk: boolean
+    prepRounds: number; prepRoundDivisor: number; prepRoundMinSpacingMs: number; prepRoundMaxSpacingMs: number
+    prepSpendUsd: number; prepMaxTurns: number; prepConvergedRounds: number
+    prepWorkersFromRound: number; prepNoWorkerLastRounds: number; prepRefreshGraceMs: number
+  }
   memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
   /** Runs execute and gates are proposed without a human click; the human steers, decides when a jury cannot, interrupts. */
@@ -147,7 +156,24 @@ export const Config: z<Config> = z.object({
     cacheDir: z.string(),
   }).default({} as never),
   budget: z.object({ defaultRunCapUsd: z.number().default(10), globalCapUsd: z.number() }).default({ defaultRunCapUsd: 10 } as never),
-  meeting: z.object({ maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true) }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
+  meeting: z.object({
+    maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true),
+    /** Rounds of preparation; 0 = as many as the window carries. */
+    prepRounds: z.number().default(0),
+    /** The window is cut into `window / divisor`, clamped between the two spacings. */
+    prepRoundDivisor: z.number().default(12),
+    prepRoundMinSpacingMs: z.number().default(900_000),
+    prepRoundMaxSpacingMs: z.number().default(43_200_000),
+    /** Preparation stops when a meeting's Spend passes this. A Free Endpoint never reaches it — that is what the turn ceiling is for. */
+    prepSpendUsd: z.number().default(2),
+    prepMaxTurns: z.number().default(400),
+    /** `no_change` this many rounds in a row and a persona is left out of the following ones. */
+    prepConvergedRounds: z.number().default(2),
+    prepWorkersFromRound: z.number().default(2),
+    prepNoWorkerLastRounds: z.number().default(2),
+    /** A meeting nobody started refreshes its pre-reads once per grace. */
+    prepRefreshGraceMs: z.number().default(86_400_000),
+  }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(300_000) }).default({} as never),
   autonomy: z.boolean().default(true),

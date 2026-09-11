@@ -11,7 +11,7 @@ const BRIEFS: Record<string, string> = {
 }
 const script: Script = async call => {
   const role = call.spec.label.split('/')[2]?.split(':')[0] ?? ''
-  if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: BRIEFS[role] ?? 'placeholder', questions: [] } }
+  if (call.spec.label.startsWith('pre-read/')) return { structured: { pre_read_md: BRIEFS[role] ?? 'placeholder', questions: [] } }
   if (call.spec.label.startsWith('meeting/')) return { text: 'Noted.' }
   return { text: 'ok' }
 }
@@ -69,7 +69,7 @@ describe('what a meeting participant is actually told', () => {
   it('shortens an oversized pre-read instead of dropping it, and says where the rest is', async () => {
     const { meeting, promptOf } = await liveMeeting()
     const sci = promptOf('scientific')
-    const brief = meeting.participants.find(p => p.actor.startsWith('scientific'))!.brief_artefact_id!
+    const brief = meeting.participants.find(p => p.actor.startsWith('scientific'))!.pre_read_artefact_id!
     expect(sci).toContain('The evidence gap is the falsifier')          // its own, kept
     expect(sci).toContain('read the rest with companai_read_artefact')  // …but shortened
     expect(sci).toContain(brief)
@@ -139,7 +139,7 @@ describe('what a meeting participant is actually told', () => {
   it('recalls again for what the room turns to, and never repeats a memory it already gave', async () => {
     const prompts: string[] = []
     const { services } = makeServices(async call => {
-      if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: 'placeholder', questions: [] } }
+      if (call.spec.label.startsWith('pre-read/')) return { structured: { pre_read_md: 'placeholder', questions: [] } }
       if (call.spec.label.startsWith('meeting/')) { prompts.push(call.prompt); return { text: 'Noted.' } }
       return { text: 'ok' }
     }, {
@@ -185,12 +185,12 @@ describe('a turn with its tools closed can still report', () => {
   it('keeps companai_submit callable so a wrapped-up pre-read hands back a brief, not narration', async () => {
     const seen: { toolsClosed?: string; submitted?: boolean }[] = []
     const { services } = makeServices(async (call, tools) => {
-      if (!call.spec.label.startsWith('brief/')) return { text: 'ok' }
+      if (!call.spec.label.startsWith('pre-read/')) return { text: 'ok' }
       // First turn: spend the budget on lookups and answer nothing. Second turn: tools are closed, so submit.
       const closed = Boolean(call.toolsClosed)
       seen.push({ ...(call.toolsClosed ? { toolsClosed: call.toolsClosed } : {}), submitted: closed })
       if (!closed) { await callTool(tools, 'companai_catalogue_search', { query: 'anything' }); return { text: '' } }
-      return { structured: { brief_md: '## Position\nWritten after the budget ran out.', questions: ['Is the deadline confirmed?'] } }
+      return { structured: { pre_read_md: '## Position\nWritten after the budget ran out.', questions: ['Is the deadline confirmed?'] } }
     }, {
       json: (system: string) => system.includes('facilitate') ? { speakers: [] } : { summary_md: 'x', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] },
       text: () => 'q',
@@ -198,7 +198,7 @@ describe('a turn with its tools closed can still report', () => {
     const { meetings, core } = services
     const { meeting } = meetings.schedule({ title: 'Wrapped', agenda_md: 'A', participants: ['scientific'], prepare: false })
     await meetings.prepare(meeting.id).done
-    const brief = core.store.artefacts.list({ meeting_id: meeting.id }, { limit: 20 }).find(a => a.title.startsWith('Briefing'))!
+    const brief = core.store.artefacts.list({ meeting_id: meeting.id }, { limit: 20 }).find(a => a.title.startsWith('Pre-read'))!
     expect(brief.content).toContain('Written after the budget ran out')
     expect(brief.content).toContain('Is the deadline confirmed?')
     expect(seen.map(x => x.submitted)).toEqual([false, true])

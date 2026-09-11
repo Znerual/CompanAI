@@ -14,9 +14,46 @@ export const MeetingParticipant = z.object({
   role: z.string(),
   /** Harness session id of the participant's live meeting agent. */
   agent_session_id: z.string().optional(),
+  /** The participant's Pre-read: one artefact, revised in place round after round. */
+  pre_read_artefact_id: z.string().optional(),
+  /** The old name of `pre_read_artefact_id`; still read for meetings prepared before rounds existed. */
   brief_artefact_id: z.string().optional(),
 })
 export type MeetingParticipant = z.infer<typeof MeetingParticipant>
+
+/**
+ * What a preparation has done and spent. Lives on the meeting, not in memory, so a restart on day three resumes at
+ * round seven instead of preparing from zero.
+ */
+export const MeetingPrep = z.object({
+  /** Rounds already run. */
+  round: z.number().int().default(0),
+  /** Rounds the window carries, as planned when preparation started. */
+  rounds: z.number().int().default(1),
+  /** Wall-clock time of the next round; absent when preparation is over. */
+  next_at: z.number().optional(),
+  /** Spend booked to this meeting when the last round ended, and turns taken across all rounds. */
+  spend_usd: z.number().default(0),
+  turns: z.number().int().default(0),
+  /** Consecutive `no_change` rounds per actor; an actor that reaches the configured number is left out. */
+  no_change: z.record(z.string(), z.number()).default({}),
+  converged: z.array(z.string()).default([]),
+  /** Why preparation stopped: the last round, the Spend ceiling, the turn ceiling, or everybody converged. */
+  stopped: z.enum(['rounds', 'spend', 'turns', 'converged']).optional(),
+  /** When the last round ended: what a participant's messages are "new" since. */
+  last_round_at: z.number().optional(),
+  /** The meeting's Spend when it went live, so live turns are not booked against the preparation budget. */
+  live_baseline_usd: z.number().optional(),
+  /** Refresh rounds run after the meeting time passed unused. */
+  refreshes: z.number().int().default(0),
+  last_refresh_at: z.number().optional(),
+})
+export type MeetingPrep = z.infer<typeof MeetingPrep>
+
+/** A participant's Pre-read, whichever field name it was stored under (`brief_artefact_id` predates prep rounds). */
+export function preReadArtefactId(p: { pre_read_artefact_id?: string | undefined; brief_artefact_id?: string | undefined }): string | undefined {
+  return p.pre_read_artefact_id ?? p.brief_artefact_id
+}
 
 export const MeetingPurpose = z.enum(['status', 'gate', 'process_change', 'new_project', 'guideline_change', 'template_change', 'general'])
 export type MeetingPurpose = z.infer<typeof MeetingPurpose>
@@ -31,6 +68,12 @@ export const Meeting = z.object({
   participants: z.array(MeetingParticipant).default([]),
   /** Participants removed from the meeting; kept so their earlier turns still show a name and can be re-invited. */
   former_participants: z.array(MeetingParticipant).default([]),
+  /**
+   * Contributors: roles on call during the preparation window. They write no Pre-read and never take the floor; they
+   * answer the messages participants send them while preparing.
+   */
+  contributors: z.array(MeetingParticipant).default([]),
+  prep: MeetingPrep.optional(),
   created_by: z.string().default('human'),
   scheduled_at: z.number().optional(),
   linked_run_id: z.string().optional(),
@@ -47,6 +90,8 @@ export const Meeting = z.object({
     max_speakers_per_turn: z.number().int().min(1).max(4).default(2),
     reply_sentences: z.number().int().min(1).max(5).default(2),
     allow_crosstalk: z.boolean().default(true),
+    /** Overrides `meeting.prepRounds` for this meeting; 0 or absent = the configured behaviour. */
+    prep_rounds: z.number().int().min(0).max(200).optional(),
   }).default(() => ({ max_speakers_per_turn: 2, reply_sentences: 2, allow_crosstalk: true })),
   cost_usd: z.number().default(0),
   created_at: z.number(),

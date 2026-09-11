@@ -30,7 +30,7 @@ function evalPatch(text: string, env: Record<string, string>): { id: string; con
 /** Step agents publish one markdown artefact and submit; jury votes approve; company-process tools are driven from the brief. */
 const cooperative: Script = async (call, tools) => {
   if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: `looks fine (${call.spec.label})`, confidence: 0.8, missing: [] } }
-  if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: ['Is the kill criterion falsifiable?'] } }
+  if (call.spec.label.startsWith('pre-read/')) return { structured: { pre_read_md: `Brief from ${call.spec.label}`, questions: ['Is the kill criterion falsifiable?'] } }
   if (call.spec.label.startsWith('ask/')) return { text: 'One point: the threshold is falsifiable because it names a number. Other facets: budget, timeline.' }
   if (tools.has('companai_staff_team') && call.prompt.includes('Project start')) await callTool(tools, 'companai_staff_team', { roles: ['scientific', 'engineering', 'business', 'budget'], rationale: 'roles of the first process' })
   if (tools.has('companai_init_workspace')) await callTool(tools, 'companai_init_workspace', {})
@@ -272,10 +272,10 @@ describe('meetings (scripted agents)', () => {
     expect(turnSends[1]!.toolsClosed).toMatch(/closed/)
     expect(turnSends[1]!.prompt).toMatch(/Time for this turn is up/)
     // …and a pre-read that spent its budget on lookups gets the same second chance
-    const briefSends = sends.filter(x => x.label.startsWith('brief/'))
-    expect(briefSends.length).toBe(2)
-    expect(briefSends[1]!.toolsClosed).toMatch(/closed/)
-    expect(briefSends[1]!.prompt).toMatch(/research time is up/)
+    const preReadSends = sends.filter(x => x.label.startsWith('pre-read/'))
+    expect(preReadSends.length).toBe(2)
+    expect(preReadSends[1]!.toolsClosed).toMatch(/closed/)
+    expect(preReadSends[1]!.prompt).toMatch(/research time is up/)
     const rec = core.store.audit.list({ type: 'meeting/turn' }).find(e => (e.payload as { turn_id: string }).turn_id === reply.id) as { payload: { wrapped_up_after?: string; tool_calls: string[] } } | undefined
     expect(rec?.payload.wrapped_up_after).toMatch(/timeout/)
     expect(rec?.payload.tool_calls).toEqual(['companai_catalogue_search', 'companai_catalogue_search'])
@@ -511,6 +511,31 @@ describe('meetings (scripted agents)', () => {
     expect(core.store.audit.verify().ok).toBe(true)
     expect(() => engine.removeProject('old-test')).toThrow()
   })
+
+  it('removes one run with its housekeeping, and one meeting, keeping the audit chain intact', async () => {
+    const { services } = makeServices({ replies: [] })
+    const { core, engine } = services
+    core.specialists.createProject({ id: 'debug-run', display_name: 'Debug run' })
+    const run = engine.createRun({ process_id: 'reflection', initiator: 'human', project_id: 'debug-run', deferred: true, run_context: { topic: 'x', participants: ['scientific:debug-run:default'] } })
+    // A reflection booked on that run is housekeeping: it has no lane of its own and must go with its parent.
+    const child = engine.createRun({ process_id: 'reflection', initiator: 'human', project_id: 'debug-run', deferred: true, run_context: { topic: 'y', source_run_id: run.id, participants: ['scientific:debug-run:default'] } })
+    expect(() => engine.removeRun(run.id, 'chairman')).toThrow(/only the human/)
+    const out = engine.removeRun(run.id, 'human', 'debugging leftover')
+    expect(out.removed.runs).toBe(2)
+    expect(core.store.runs.has(run.id)).toBe(false)
+    expect(core.store.runs.has(child.id)).toBe(false)
+    expect(core.store.audit.list({ type: 'run/removed' }).at(-1)?.payload.run_id).toBe(run.id)
+
+    const m = services.meetings.schedule({ agenda_md: 'debug', participants: ['management'], project_id: 'debug-run' }).meeting
+    expect(() => engine.removeMeeting(m.id, 'human')).toThrow(/cancel or close it first/)
+    await services.meetings.cancel(m.id)
+    const gone = engine.removeMeeting(m.id, 'human', 'debugging leftover')
+    expect(gone.removed.meetings).toBe(1)
+    expect(core.store.meetings.has(m.id)).toBe(false)
+    // The project itself is untouched, and the chain still verifies after both removals.
+    expect(core.store.projects.has('debug-run')).toBe(true)
+    expect(core.store.audit.verify().ok).toBe(true)
+  })
 })
 
 async function waitJob(services: ReturnType<typeof makeServices>['services'], id: string) {
@@ -537,8 +562,8 @@ describe('meet now', () => {
     expect(meetings.meeting(meeting.id).status).toBe('live')
     // briefs are the participants' own preparation: listed as artefacts and linked per participant, never a chat turn
     expect(meetings.turns(meeting.id).filter(t => t.kind === 'worker').length).toBe(0)
-    expect(core.store.audit.list({ type: 'meeting/brief-ready' }).filter(e => e.payload.meeting_id === meeting.id).length).toBe(2)
-    expect(meetings.meeting(meeting.id).participants.every(p => p.brief_artefact_id)).toBe(true)
+    expect(core.store.audit.list({ type: 'meeting/pre-read-ready' }).filter(e => e.payload.meeting_id === meeting.id).length).toBe(2)
+    expect(meetings.meeting(meeting.id).participants.every(p => p.pre_read_artefact_id)).toBe(true)
     // a brief landing in a live room reaches its author as its own and the others as a colleague's, each with the artefact id
     expect(injected.some(t => t.startsWith('[pre-read you wrote'))).toBe(true)
     expect(injected.some(t => /^\[pre-read from /.test(t))).toBe(true)

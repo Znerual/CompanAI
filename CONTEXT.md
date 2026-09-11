@@ -66,3 +66,36 @@ _Avoid_: Interval, window, period
 Where embeddings are computed: in this process, on an OpenAI-compatible server, or not at all (lexical scoring). Embeddings are not served by an Endpoint, and the two are configured separately on purpose.
 _Avoid_: Embedding provider, embedding backend
 
+## Meetings
+
+**Pre-read**:
+What one `Participant` prepares for a meeting: its position, the evidence behind it, the risks it sees and its ask. One artefact per participant per meeting, revised in place rather than republished, so the deck, the colleagues and the messages keep citing the same id from the first day of preparation to the meeting itself.
+_Avoid_: Brief, briefing, position paper
+
+**Revision**:
+One in-place rewrite of a `Pre-read`. The whole text is replaced, never patched, and what the previous version said is in the events. A Pre-read's revision number says how often preparation actually changed its mind.
+_Avoid_: Version, update, draft
+
+**Preparation window**:
+The time between scheduling a meeting and its start, minus the margin the last revisions and the deck need. A meeting with no date has no window: it prepares once, now.
+_Avoid_: Lead time, runway
+
+**Prep round**:
+One pass through the `Preparation window`: every participant that has not `Converged` takes one short turn — it reads what colleagues revised and what arrived in its messages, revises its `Pre-read`, and may hand real work to a worker. Rounds are spread across the window, and a restart resumes at the next one.
+_Avoid_: Iteration, cycle, pass
+
+**Converged**:
+A participant that has said, often enough in a row, that a round added nothing to its `Pre-read`. It rests in the following rounds until a colleague writes to it. When everybody has converged, preparation is finished before the window is, and the human's inbox says the meeting is ready.
+_Avoid_: Done, finished, idle
+
+**Participant**:
+Someone who prepares a `Pre-read` and attends the meeting. Participants take the floor, answer the facilitator and hear each other.
+_Avoid_: Attendee, member
+
+**Contributor**:
+A role on call for a meeting it does not attend. A contributor writes no `Pre-read` and is never given the floor; it answers the messages participants send it while they prepare. Attendance is the only difference between a Contributor and a `Participant`.
+_Avoid_: Guest, observer, advisor
+
+**Preparation budget**:
+What bounds a `Preparation window`: the window itself, a `Spend` ceiling per meeting, and a ceiling on turns. A `Free Endpoint` produces no Spend, so on a local company the turn ceiling is the bound that bites. An exhausted budget stops the next round and keeps everything already prepared; it never fails a meeting.
+_Avoid_: Cap, quota, limit

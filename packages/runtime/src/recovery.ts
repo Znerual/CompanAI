@@ -32,6 +32,8 @@ export interface RecoveryReport {
   runs_continued: number
   meetings_kept_live: string[]
   meetings_reprepared: string[]
+  /** Meetings whose next prep round was armed again. */
+  meetings_prep_resumed: string[]
   meetings_reclosed: string[]
   workers_respawned: string[]
   requests_rescheduled: number
@@ -39,7 +41,7 @@ export interface RecoveryReport {
 
 export function recoverAfterRestart(services: CompanaiServices, opts: { recover: boolean }): RecoveryReport {
   const { core, engine, meetings } = services
-  const report: RecoveryReport = { recover: opts.recover, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
+  const report: RecoveryReport = { recover: opts.recover, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
   const now = Date.now()
 
   // 1. In-flight jobs are over; remember them so their work can be re-entered.
@@ -86,6 +88,9 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
       continue
     }
     if (m.status === 'preparing') {
+      // Prep rounds are checkpointed on the meeting: a restart on day three resumes at round seven (below, through
+      // `resumePrep`) instead of preparing from zero. Only a meeting from before rounds existed is prepared again.
+      if (m.prep) continue
       core.store.meetings.put({ ...m, status: 'scheduled', updated_at: now })
       core.record('meeting/reset', 'system', { meeting_id: m.id, from: 'preparing', to: 'scheduled', reason: 'restart' }, { kind: 'meeting', id: m.id })
       if (opts.recover) { try { meetings.prepare(m.id, 'system'); report.meetings_reprepared.push(m.id) } catch { /* not preparable any more */ } }
@@ -96,6 +101,10 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
     core.record('meeting/reset', 'system', { meeting_id: m.id, from: 'closing', to: 'live', reason: 'restart: minutes are written again' }, { kind: 'meeting', id: m.id })
     if (opts.recover) { report.meetings_reclosed.push(m.id); setTimeout(() => { meetings.close(m.id, 'system').catch(() => undefined) }, 0) }
   }
+
+  // 3b. Meetings mid-preparation: the armed round is re-armed from the stored `prep.next_at` (a round due in the past
+  // fires at once), so the window keeps working across restarts.
+  if (opts.recover) report.meetings_prep_resumed = meetings.resumePrep()
 
   // 4. Meeting workers whose meeting is still live get their task again.
   if (opts.recover) for (const job of interrupted) {

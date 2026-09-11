@@ -348,12 +348,18 @@ export class Companai extends Service {
   }
 
   // -- artefacts ------------------------------------------------------------------------
+  /**
+   * Publish an artefact — or revise one in place when `revise` names an artefact that exists. A Pre-read is revised
+   * every prep round: the id stays the one the deck, the colleagues and the messages already cite, and the history is
+   * in the `artefact/revised` events rather than in a dozen near-identical artefacts.
+   */
   publishArtefact(input: {
     process_id: string; stage_id: string; kind: ArtefactKind; title: string; content: string; created_by: string
     process_version?: string; step_id?: string; run_id?: string; meeting_id?: string; project_id?: string; agent_session_id?: string
-    participants?: ParticipantSnapshot[]; lineage?: string[]; cost_usd?: number; tags?: string[]
+    participants?: ParticipantSnapshot[]; lineage?: string[]; cost_usd?: number; tags?: string[]; revise?: string
   }): Artefact {
-    const id = newId('art')
+    const previous = input.revise ? this.store.artefacts.get(input.revise) : undefined
+    const id = previous?.id ?? newId('art')
     const dir = join(this.paths.artefactsDir, safe(input.process_id), safe(input.stage_id))
     mkdirSync(dir, { recursive: true })
     const filePath = join(dir, `${id}.${ARTEFACT_EXT[input.kind]}`)
@@ -361,7 +367,8 @@ export class Companai extends Service {
     const art: Artefact = {
       id, process_id: input.process_id, stage_id: input.stage_id, kind: input.kind, title: input.title, content: input.content,
       content_hash: artefactContentHash(input.content), created_by: input.created_by, participants: input.participants ?? [], lineage: input.lineage ?? [],
-      tags: input.tags ?? [], file_path: filePath, created_at: Date.now(),
+      tags: input.tags ?? [], file_path: filePath, revision: previous ? previous.revision + 1 : 0,
+      created_at: previous?.created_at ?? Date.now(), ...(previous ? { updated_at: Date.now() } : {}),
       ...(input.process_version ? { process_version: input.process_version } : {}), ...(input.step_id ? { step_id: input.step_id } : {}),
       ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.meeting_id ? { meeting_id: input.meeting_id } : {}), ...(input.project_id ? { project_id: input.project_id } : {}),
       ...(input.agent_session_id ? { agent_session_id: input.agent_session_id } : {}), ...(input.cost_usd !== undefined ? { cost_usd: input.cost_usd } : {}),
@@ -369,7 +376,7 @@ export class Companai extends Service {
     this.store.artefacts.put(art)
     // Mirror into the project folder (Results/artefacts) so the long-term storage carries every outcome.
     try { const mirrored = this.workspace.mirrorArtefact(art); if (mirrored) art.tags = art.tags } catch (error) { this.ctx.logger.debug('companai artefact mirror failed: %s', String(error)) }
-    this.record('artefact/published', input.created_by, { artefact_id: id, kind: art.kind, title: art.title, hash: art.content_hash, process_id: art.process_id, stage_id: art.stage_id, run_id: art.run_id, meeting_id: art.meeting_id, chars: art.content.length }, { kind: 'artefact', id }, input.agent_session_id)
+    this.record(previous ? 'artefact/revised' : 'artefact/published', input.created_by, { artefact_id: id, kind: art.kind, title: art.title, hash: art.content_hash, process_id: art.process_id, stage_id: art.stage_id, run_id: art.run_id, meeting_id: art.meeting_id, chars: art.content.length, ...(previous ? { revision: art.revision, previous_hash: previous.content_hash, previous_chars: previous.content.length } : {}) }, { kind: 'artefact', id }, input.agent_session_id)
     return art
   }
 
@@ -410,7 +417,7 @@ export class Companai extends Service {
   }
   /**
    * Turn hooks that record a worker's progress under its job id and stream it to the console (`job/trace` ephemeral
-   * events). `label` separates several agents working under one job (the briefs of a meeting).
+   * events). `label` separates several agents working under one job (the Pre-reads of a meeting).
    */
   traceHooks(jobId: string, ref: { kind: string; id: string } | undefined, label = 'worker'): TurnHooks {
     const t = this.trace(jobId)

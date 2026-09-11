@@ -7,7 +7,7 @@ import type { AgentSpec } from '../src/agents.ts'
 /** Steps and meeting workers publish one markdown artefact and submit; jurors approve; briefs are one-liners. Steps also spawn one worker each so the worker tool wiring is exercised. Replies decline (the reply tool wiring, not its outcome, is under test). */
 const script: Script = async (call, tools) => {
   if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: `fine (${call.spec.label})`, confidence: 0.9, missing: [] } }
-  if (call.spec.label.startsWith('brief/')) return { structured: { brief_md: `Brief from ${call.spec.label}`, questions: [] } }
+  if (call.spec.label.startsWith('pre-read/')) return { structured: { pre_read_md: `Brief from ${call.spec.label}`, questions: [] } }
   if (call.spec.label.startsWith('reply/')) return { structured: { action: 'decline', reason: 'needs a proper task, not a short exchange' } }
   if (tools.has('companai_spawn_worker') && (call.spec.label.endsWith('/build-step') || call.spec.label.endsWith('/decide-step'))) {
     const started = String(await callTool(tools, 'companai_spawn_worker', { title: `subtask for ${call.spec.label}`, brief: 'Narrow sub-task with a verifiable output.', expected: 'A short summary.' }))
@@ -182,7 +182,7 @@ describe('personas use their own tools and skills', () => {
     expect(meetings.meeting(meeting.id).status).toBe('ready')
     // A pre-read writer looks things up (read-only files plus the company's own catalogue), and changes nothing:
     // without any tool at all the personas used to submit `placeholder` instead of a brief.
-    for (const b of created.filter(s => s.label.startsWith('brief/'))) {
+    for (const b of created.filter(s => s.label.startsWith('pre-read/'))) {
       expect([...b.allowTools ?? []].sort()).toEqual(['bash', 'glob', 'grep', 'read', 'read_image', 'web_fetch', 'web_search'])
       // it researches, it does not change anything: no write, no edit, no skills, no worker to delegate to
       for (const t of ['write', 'edit', 'skill']) expect(b.allowTools, `a pre-read must not hold ${t}`).not.toContain(t)

@@ -1,5 +1,8 @@
 /**
- * MeetingEngine — agenda → per-participant briefs + deck → live facilitated conversation → summary + guideline deltas.
+ * MeetingEngine — agenda → per-participant Pre-reads + deck → live facilitated conversation → summary + guideline deltas.
+ *
+ * Preparation runs in rounds across the window before the meeting (`prep.ts`): a meeting next week keeps working through
+ * the week instead of preparing once and idling.
  *
  * Live phase is conversational on purpose: the user speaks, the facilitator picks 1-2 participants, each answers in
  * ≤ N sentences (streamed), at most one cross-talk exchange, then the floor returns to the user with one question.
@@ -9,9 +12,10 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import {
-  TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, renderManagementCard, renderTranscript, serializeProcessYaml,
-  type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingPurpose, type MeetingTurn,
+  TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, preReadArtefactId, renderManagementCard, renderTranscript, serializeProcessYaml, shortName,
+  type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingPrep, type MeetingPurpose, type MeetingTurn,
 } from '@companai/domain'
+import type { Message } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { PersonaAgent } from './agents.ts'
 import type { Companai } from './core.ts'
@@ -19,22 +23,23 @@ import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 import * as floor from './floor.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
+import { PREP_START_MARGIN_MS, ROUND_BUDGET_CEILING_MS, convergedActors, nextRefreshAt, planPrep, roundBudgetMs, stopReason, workersAllowed, type PrepConfig } from './prep.ts'
 import { publishArtefactTool, readArtefactTool, runWorker } from './worker.ts'
 
 /** After a timed-out reply: one short turn with tools closed so the persona answers from what it found. */
 /**
  * The wrap-up turn's own budget. One turn on a local 27B measured 34–88 s (median ~55 s), so 60 s cut the wrap-up off
- * mid-sentence and a pre-read that had researched for four minutes came back as `(no brief: aborted … 60000ms)`.
+ * mid-sentence and a pre-read that had researched for four minutes came back as `(no pre-read: aborted … 60000ms)`.
  */
 const WRAPUP_TIMEOUT_MS = 150_000
 /**
  * Context budgets for a meeting, in characters. A participant used to get `deck.slice(0, 5000)` — which spent its
  * budget on a second copy of the agenda and the linked context and then cut off inside the first colleague's
- * pre-read, so six of seven briefs (its own included) never reached anybody. Each part now has its own budget, the
+ * pre-read, so six of seven Pre-reads (its own included) never reached anybody. Each part now has its own budget, the
  * artefact id travels with every shortened text, and participants hold `companai_read_artefact` to fetch the rest.
  */
-const OWN_BRIEF_CHARS = 4_000
-const PEER_BRIEF_CHARS = 1_200
+const OWN_PRE_READ_CHARS = 4_000
+const PEER_PRE_READ_CHARS = 1_200
 const LINKED_CONTEXT_CHARS = 12_000
 /** A joining or rejoining agent gets whole turns within this budget, oldest dropped first — never clipped turns. */
 const TRANSCRIPT_CHARS = 12_000
@@ -44,23 +49,27 @@ const TURN_RECALL_CHARS = 1_200
 /**
  * A pre-read may look things up: the company's own catalogue, index and artefacts, the file system read-only, and the
  * web. Without any tools the persona planned to explore the workspace, found it had nothing but `companai_submit`,
- * and submitted `{"brief_md":"placeholder"}` — six of seven briefs in one live meeting.
+ * and submitted `{"pre_read_md":"placeholder"}` — six of seven Pre-reads in one live meeting.
  *
  * The web is the expensive one: `web_search` is an LLM-backed Sonar call at ~7 s each (measured), against ~0 s for
  * every local tool. That is what the research budget below bounds — a couple of searches fit, an investigation does
- * not, and the wrap-up turn turns whatever was found into a brief either way.
+ * not, and the wrap-up turn turns whatever was found into a Pre-read either way.
  */
-const BRIEF_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash', 'web_search', 'web_fetch']
-/**
- * A pre-read's research budget, and the wall the wrap-up turn exists for. At four minutes every persona of a live test
- * was cut off — all three briefs came out of the wrap-up, so the cut-off was the rule and not the exception. Ten
- * minutes is the immediate-meeting budget; a meeting scheduled for later gives its participants the time until it
- * actually starts (minus a margin for the wrap-up and the deck), capped so a meeting three days out does not hold a
- * persona for three days.
- */
-const BRIEF_BUDGET_MS = 600_000
-const BRIEF_MAX_BUDGET_MS = 3_600_000
-const BRIEF_START_MARGIN_MS = 180_000
+const PRE_READ_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash', 'web_search', 'web_fetch']
+/** A prep state without its armed time. */
+function omitNextAt(prep: MeetingPrep): MeetingPrep {
+  const { next_at: _dropped, ...rest } = prep
+  return rest
+}
+
+/** The artefact repeats the author in its heading; the deck and the prompts name them anyway. `Briefing` is the old title. */
+function stripPreReadHeading(content: string): string {
+  return content.replace(/^#\s+(?:Pre-read|Briefing) —[^\n]*\n+/, '').trim()
+}
+
+/** How many messages a preparing persona is shown, and how deep the scan for them goes. */
+const PREP_INBOX_MESSAGES = 10
+const PREP_MESSAGE_SCAN = 100
 
 /** Meeting-time web access: one lookup in the room, not an investigation — that is still a worker's job. */
 const MEETING_WEB_TOOLS = ['web_search', 'web_fetch']
@@ -72,21 +81,12 @@ const MEETING_WEB_TOOLS = ['web_search', 'web_fetch']
  */
 /** Rounds of silence after which a participant is given the floor (and may decline it with PASS). */
 
-/**
- * How long a participant has to research its pre-read, and by when. A scheduled meeting hands out the time until it
- * starts: the persona is told the clock time, so the deadline is a fact it can plan against instead of a surprise.
- */
-export function briefBudget(m: Pick<Meeting, 'scheduled_at'>, now = Date.now()): { ms: number; startsAt?: number } {
-  const until = m.scheduled_at ? m.scheduled_at - now - BRIEF_START_MARGIN_MS : 0
-  if (until <= BRIEF_BUDGET_MS) return { ms: BRIEF_BUDGET_MS, ...(m.scheduled_at && m.scheduled_at > now ? { startsAt: m.scheduled_at } : {}) }
-  return { ms: Math.min(until, BRIEF_MAX_BUDGET_MS), startsAt: m.scheduled_at! }
-}
-
-const BRIEF_SCHEMA: ObjectJsonSchema = {
-  type: 'object', additionalProperties: false, required: ['brief_md'],
+const PRE_READ_SCHEMA: ObjectJsonSchema = {
+  type: 'object', additionalProperties: false, required: [],
   properties: {
-    brief_md: { type: 'string', description: 'Your pre-read for the meeting, ≤ 250 words markdown: position, evidence (artefact hashes), risks, ask.' },
+    pre_read_md: { type: 'string', description: 'Your whole Pre-read for the meeting, ≤ 250 words markdown: position, evidence (artefact hashes), risks, ask. It replaces the previous text.' },
     questions: { type: 'array', items: { type: 'string' }, description: 'Up to 3 questions you want answered in the meeting.' },
+    no_change: { type: 'boolean', description: 'True when this round added nothing to the Pre-read you already wrote. You are then left out of the following rounds until a colleague writes to you.' },
   },
 } as unknown as ObjectJsonSchema
 
@@ -107,7 +107,10 @@ export class MeetingEngine {
   private readonly roundRobin = new Map<string, number>()
 
   constructor(private readonly ctx: Context, private readonly core: Companai, private readonly engine: ProcessEngine) {
-    ctx.effect(() => async () => { for (const id of [...this.live.keys()]) await this.disposeAgents(id) }, 'companai: meetings teardown')
+    ctx.effect(() => async () => {
+      for (const id of [...this.prepTimers.keys()]) this.disarmPrep(id)
+      for (const id of [...this.live.keys()]) await this.disposeAgents(id)
+    }, 'companai: meetings teardown')
   }
 
   private get store() { return this.core.store }
@@ -119,7 +122,7 @@ export class MeetingEngine {
   deltas(meetingId: string): GuidelineDelta[] { return this.store.deltas.list({ meeting_id: meetingId }) }
   private save(m: Meeting): Meeting { return this.store.meetings.put({ ...m, updated_at: Date.now() }) }
 
-  schedule(input: { title?: string; agenda_md: string; participants: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; linked_process_id?: string; linked_guideline_id?: string; linked_template_id?: string; project_id?: string; purpose?: MeetingPurpose; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
+  schedule(input: { title?: string; agenda_md: string; participants: string[]; contributors?: string[]; created_by?: string; linked_run_id?: string; linked_proposal_id?: string; linked_process_id?: string; linked_guideline_id?: string; linked_template_id?: string; project_id?: string; purpose?: MeetingPurpose; scheduled_at?: number; settings?: Partial<Meeting['settings']>; prepare?: boolean }): { meeting: Meeting; job?: Job } {
     if (!input.participants.length) throw new ProcessError('a meeting needs at least one participant', 'BAD_REQUEST')
     const run = input.linked_run_id ? this.engine.run(input.linked_run_id) : undefined
     const projectId = input.project_id ?? run?.project_id
@@ -127,11 +130,17 @@ export class MeetingEngine {
       const a = this.core.specialists.resolveActor(ref, projectId)
       return { actor: a.actor, display_name: a.instance?.display_name ?? a.role.display_name, role: a.role.role }
     })
+    // Contributors write no Pre-read and never take the floor: they answer the messages participants send them while
+    // preparing. One mechanism, one difference — attendance.
+    const contributors: MeetingParticipant[] = (input.contributors ?? []).flatMap(p => p.split(',')).map(s => s.trim()).filter(Boolean).map(ref => {
+      const a = this.core.specialists.resolveActor(ref, projectId)
+      return { actor: a.actor, display_name: a.instance?.display_name ?? a.role.display_name, role: a.role.role }
+    }).filter(c => !participants.some(p => p.actor === c.actor))
     const now = Date.now()
     const cfg = this.core.config.meeting
     const meeting: Meeting = {
       id: newId('mtg'), title: input.title ?? input.agenda_md.split('\n')[0]!.replace(/^#+\s*/, '').slice(0, 80), agenda_md: input.agenda_md, purpose: input.purpose ?? (input.linked_proposal_id ? 'gate' : run ? 'status' : 'general'), template: detectTemplate(input.agenda_md), status: 'scheduled',
-      participants, former_participants: [], created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
+      participants, former_participants: [], contributors, created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
       cost_usd: 0, created_at: now, updated_at: now,
       ...(input.scheduled_at ? { scheduled_at: input.scheduled_at } : {}), ...(run ? { linked_run_id: run.id, linked_process_id: run.process_id, ...(run.current_stage_id ? { linked_stage_id: run.current_stage_id } : {}) } : {}),
       ...(input.linked_proposal_id ? { linked_proposal_id: input.linked_proposal_id } : {}), ...(projectId ? { project_id: projectId } : {}),
@@ -139,12 +148,12 @@ export class MeetingEngine {
       ...(input.linked_guideline_id ? { linked_guideline_id: input.linked_guideline_id } : {}), ...(input.linked_template_id ? { linked_template_id: input.linked_template_id } : {}),
     }
     this.store.meetings.put(meeting)
-    this.core.record('meeting/scheduled', meeting.created_by, { meeting_id: meeting.id, title: meeting.title, purpose: meeting.purpose, template: meeting.template, participants: participants.map(p => p.actor), linked_run_id: meeting.linked_run_id ?? null }, { kind: 'meeting', id: meeting.id })
+    this.core.record('meeting/scheduled', meeting.created_by, { meeting_id: meeting.id, title: meeting.title, purpose: meeting.purpose, template: meeting.template, participants: participants.map(p => p.actor), contributors: contributors.map(p => p.actor), linked_run_id: meeting.linked_run_id ?? null }, { kind: 'meeting', id: meeting.id })
     const job = input.prepare === false ? undefined : this.prepare(meeting.id, meeting.created_by).job
     return { meeting, ...(job ? { job } : {}) }
   }
 
-  /** Start talking immediately; participants prepare briefs in the background and post them as they land. */
+  /** Start talking immediately; participants prepare their Pre-reads in the background and post them as they land. */
   async meetNow(input: Parameters<MeetingEngine['schedule']>[0]): Promise<{ meeting: Meeting; job: Job }> {
     const { meeting } = this.schedule({ ...input, prepare: false })
     const live = await this.start(meeting.id, input.created_by ?? 'human')
@@ -152,77 +161,279 @@ export class MeetingEngine {
     return { meeting: this.meeting(live.id), job }
   }
 
-  /** Every participant prepares a brief (one-shot agent); the deck is assembled from agenda + template + briefs. */
+  /** The preparation knobs, in the shape `prep.ts` reads them. */
+  private get prepCfg(): PrepConfig { return this.core.config.meeting }
+
+  /** Timers of armed prep rounds, so an early start or a teardown can disarm them. */
+  private readonly prepTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  /**
+   * Plan the preparation window and run its first round. Every further round is armed as it comes due, so a meeting
+   * scheduled for next week keeps working through the week instead of preparing once and idling.
+   */
   prepare(meetingId: string, requestedBy = 'human'): { job: Job; done: Promise<Job> } {
     const m = this.meeting(meetingId)
-    if (!['scheduled', 'ready', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
-    const wasLive = m.status === 'live'
-    if (!wasLive) this.save({ ...m, status: 'preparing' })
-    return this.core.startJob('meeting-prepare', `Prepare ${m.title}`, requestedBy, { meeting_id: meetingId }, async job => {
+    if (!['scheduled', 'preparing', 'ready', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+    // Preparing again must never reset a window that is already running: the round counter and both ceilings are the
+    // checkpoint a restart (and the human's "prepare" button) resumes from.
+    const plan = planPrep({ now: Date.now(), scheduledAt: m.scheduled_at, cfg: this.prepCfg, ...(m.settings.prep_rounds ? { override: m.settings.prep_rounds } : {}) })
+    const prep: MeetingPrep = m.prep && m.prep.round > 0 && !m.prep.stopped ? m.prep : { round: 0, rounds: plan.rounds, spend_usd: 0, turns: 0, no_change: {}, converged: [], refreshes: 0, next_at: Date.now() }
+    this.save({ ...m, ...(m.status === 'live' ? {} : { status: 'preparing' }), prep })
+    this.core.record('meeting/prep-planned', requestedBy, { meeting_id: m.id, rounds: plan.rounds, spacing_ms: Math.round(plan.spacingMs), ends_at: plan.endsAt, scheduled_at: m.scheduled_at ?? null }, { kind: 'meeting', id: m.id })
+    return this.runRound(meetingId, requestedBy)
+  }
+
+  /** Arm the next round (or the next refresh). Replaces whatever was armed for this meeting. */
+  private armPrep(meetingId: string, at: number): void {
+    this.disarmPrep(meetingId)
+    // `setTimeout` silently fires at once above 2^31 ms, so a round more than 24 days out is re-armed in hops.
+    const wanted = Math.max(0, at - Date.now())
+    const delay = Math.min(wanted, 2_147_483_000)
+    const timer = setTimeout(() => {
+      this.prepTimers.delete(meetingId)
+      if (delay < wanted) { this.armPrep(meetingId, at); return }
+      const m = this.store.meetings.get(meetingId)
+      if (!m || !m.prep) return
+      if (!['preparing', 'ready', 'scheduled'].includes(m.status)) return
+      const refresh = m.status !== 'preparing'
+      this.runRound(meetingId, 'system', { refresh }).done.catch(() => undefined)
+    }, delay)
+    timer.unref?.()
+    this.prepTimers.set(meetingId, timer)
+  }
+
+  /** Stop the armed round: the meeting started early, was cancelled, or preparation is over. */
+  disarmPrep(meetingId: string): void {
+    const t = this.prepTimers.get(meetingId)
+    if (t) { clearTimeout(t); this.prepTimers.delete(meetingId) }
+  }
+
+  /** After a restart: re-arm every meeting whose next round is still outstanding (a round due in the past fires at once). */
+  resumePrep(): string[] {
+    const armed: string[] = []
+    for (const m of this.store.meetings.list({ status: ['preparing', 'ready'] })) {
+      if (!m.prep?.next_at) continue
+      this.armPrep(m.id, m.prep.next_at)
+      armed.push(m.id)
+    }
+    return armed
+  }
+
+  /**
+   * One prep round, run now: the armed timer calls this when a round comes due, and the console can force the next one.
+   * Every participant that has not converged revises its Pre-read in a short turn, having read what
+   * colleagues revised and what arrived in its messages. From `prepWorkersFromRound` on it may hand real work to a
+   * worker; the last `prepNoWorkerLastRounds` rounds fold that work back into the Pre-read instead.
+   */
+  runRound(meetingId: string, requestedBy = 'system', opts: { refresh?: boolean } = {}): { job: Job; done: Promise<Job> } {
+    const planned = this.meeting(meetingId).prep
+    const roundNo = (planned?.round ?? 0) + 1
+    // Its own lock, not the meeting's: a round may take an hour and must never keep the human from starting the
+    // meeting, but two rounds (the armed timer and a forced one) must not run against the same counter.
+    return this.core.startJob('meeting-prepare', `Prepare ${this.meeting(meetingId).title} (round ${opts.refresh ? 'refresh' : `${roundNo}/${planned?.rounds ?? 1}`})`, requestedBy, { meeting_id: meetingId, round: roundNo, refresh: opts.refresh ?? false }, job => this.locks.run(`prep:${meetingId}`, async () => {
+      const m = this.meeting(meetingId)
+      const prep: MeetingPrep = m.prep ?? { round: 0, rounds: 1, spend_usd: 0, turns: 0, no_change: {}, converged: [], refreshes: 0 }
+      const now = Date.now()
+      const round = prep.round + 1
+      const totalRounds = Math.max(prep.rounds, round)
+      // Rounds still to run, spread over the window that is actually left: a long turn or a restart self-corrects here.
+      const plan = planPrep({ now, scheduledAt: m.scheduled_at, cfg: this.prepCfg, override: Math.max(1, prep.rounds - prep.round) })
+      const budgetMs = roundBudgetMs(plan, now)
+      const nextAt = opts.refresh ? undefined : plan.at[1]
+      const mayDelegate = !opts.refresh && workersAllowed(round, { ...plan, rounds: totalRounds }, this.prepCfg)
       const context = this.linkedContext(m)
-      const budget = briefBudget(m)
-      const briefs = await mapLimit(m.participants, this.core.config.agents.maxParallel, async part => {
+      // A converged persona rests — unless a colleague wrote to it since its last round.
+      // What counts as "new" for this round: everything since the previous round ended. `updated_at` will not do — every
+      // unrelated write to the meeting (a cost update, an invite, a live turn) bumps it and would hide real messages.
+      const roundsSince = prep.last_round_at ?? 0
+      const speaking = m.participants.filter(p => !prep.converged.includes(p.actor) || this.wokenSince(m, p.actor, roundsSince))
+      this.core.record('meeting/prep-round-started', requestedBy, { meeting_id: m.id, round, rounds: totalRounds, refresh: opts.refresh ?? false, budget_ms: budgetMs, speaking: speaking.map(p => p.actor), resting: m.participants.filter(p => !speaking.includes(p)).map(p => p.actor), may_delegate: mayDelegate }, { kind: 'meeting', id: m.id })
+      let turnsTaken = 0
+      const noChange: Record<string, number> = { ...prep.no_change }
+      const preReads = await mapLimit(speaking, this.core.config.agents.maxParallel, async part => {
         const actor = this.core.specialists.resolveActor(part.actor, m.project_id)
         const recall = actor.instance ? this.core.specialists.renderRecall(await this.core.specialists.recall(actor.instance.id, m.agenda_md, this.core.config.memory.maxPerScope, memoryScope(m)), this.core.config.memory.promptChars) : ''
-        const persona = this.core.specialists.prompt(actor, [{ title: 'Meeting context', text: context.slice(0, LINKED_CONTEXT_CHARS) }, ...(recall ? [{ title: 'Your relevant memory', text: recall }] : [])])
-        const briefPrompt = [
-          'Prepare your pre-read for this meeting.', '', '# Agenda', m.agenda_md, '',
-          `Template: ${m.template}.`, '',
-          budget.startsAt
-            ? `The meeting starts at ${new Date(budget.startsAt).toLocaleString()}. You have until then — about ${Math.round(budget.ms / 60_000)} minutes of research — and colleagues are preparing in parallel, so submit before the meeting opens.`
-            : `You have about ${Math.round(budget.ms / 60_000)} minutes — a handful of lookups, not an investigation. Colleagues are preparing in parallel and the meeting waits for all of them.`,
-          'Watch the clock yourself and call companai_submit while you still have time. Being cut off is an exception, not the plan: it costs you the turn in which you would have shaped the brief.',
-          'You can look things up first: `companai_catalogue_search` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, read/glob/grep/bash for files (read-only — do not change anything), and `web_search` / `web_fetch` for anything outside the company.',
-          'A web search costs about seven seconds, so spend two or three at most on the facts that decide your position — deadlines, eligibility, whether a call is still open. Cite what you found; a fact you could not verify is a question, not a claim.',
-          'Then call companai_submit with the pre-read itself. Never submit a stub or a placeholder: if you could not verify something, write what you do know, say plainly what is unverified, and put the rest in `questions`.',
-        ].join('\n')
-        // A persistent agent, not a one-shot: research can overrun, and then the wrap-up turn below is the only way
-        // the findings become a brief.
-        const agent = await this.core.createPersistentAgent({ label: `brief/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => BRIEF_FILE_TOOLS.includes(t)), scopedTools: this.briefTools(), outputSchema: BRIEF_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
+        const own = this.preReadText(part, OWN_PRE_READ_CHARS)
+        const peers = m.participants.filter(p => p.actor !== part.actor)
+          .map(p => ({ p, text: this.preReadText(p, PEER_PRE_READ_CHARS) }))
+          .filter((x): x is { p: MeetingParticipant; text: string } => Boolean(x.text))
+        const inbox = this.prepInbox(m, part.actor, roundsSince)
+        const persona = this.core.specialists.prompt(actor, [
+          { title: 'Meeting context', text: context.slice(0, LINKED_CONTEXT_CHARS) },
+          ...(own ? [{ title: 'Your Pre-read so far', text: own }] : []),
+          ...(peers.length ? [{ title: 'Pre-reads of your colleagues', text: peers.map(x => `### ${x.p.display_name} (${x.p.role})\n${x.text}`).join('\n\n') }] : []),
+          ...(inbox ? [{ title: 'Your messages since the last round', text: inbox }] : []),
+          ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
+        ])
+        const prompt = this.roundPrompt(m, { round, totalRounds, budgetMs, nextAt, mayDelegate, refresh: opts.refresh ?? false, hasPreRead: Boolean(own), reachable: this.reachableInPrep(m, part.actor) })
+        const agent = await this.core.createPersistentAgent({ label: `pre-read/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => PRE_READ_FILE_TOOLS.includes(t)), scopedTools: this.preReadTools(m, actor.actor, mayDelegate), outputSchema: PRE_READ_SCHEMA }, { meeting_id: m.id, actor: actor.actor })
         const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
-        let r = await agent.send(briefPrompt, { timeoutMs: budget.ms, ...trace })
-        let s = r.structured as { brief_md?: string; questions?: string[] } | undefined
-        if (!s?.brief_md?.trim()) {
-          const wrap = await agent.send('Your research time is up and your tools are closed. Write the pre-read NOW from what you already found and call companai_submit. Anything you could not verify goes into `questions` — never submit a placeholder.', {
-            timeoutMs: WRAPUP_TIMEOUT_MS, toolsClosed: 'Research tools are closed: the pre-read budget is spent. companai_submit still works — submit the brief from what you already found.', ...trace,
+        let r = await agent.send(prompt, { timeoutMs: budgetMs, ...trace })
+        turnsTaken++
+        let s = r.structured as { pre_read_md?: string; questions?: string[]; no_change?: boolean } | undefined
+        if (!s?.pre_read_md?.trim() && !s?.no_change) {
+          const wrap = await agent.send('Your research time is up and your tools are closed. Write the Pre-read NOW from what you already found and call companai_submit. Anything you could not verify goes into `questions` — never submit a placeholder.', {
+            timeoutMs: WRAPUP_TIMEOUT_MS, toolsClosed: 'Research tools are closed: this round\'s budget is spent. companai_submit still works — submit the Pre-read from what you already found.', ...trace,
           })
-          s = (wrap.structured as { brief_md?: string; questions?: string[] } | undefined) ?? s
+          turnsTaken++
+          s = (wrap.structured as { pre_read_md?: string; questions?: string[]; no_change?: boolean } | undefined) ?? s
           r = { ...wrap, sessionId: r.sessionId, ...(wrap.text || r.text ? { text: wrap.text || r.text } : {}) }
         }
         await agent.dispose().catch(() => undefined)
         this.core.noteJobSession(job.id, part.display_name, r.sessionId)
-        // `||`, not `??`: an aborted turn hands back an empty string, and an empty brief is worse than a stated failure.
-        const briefMd = s?.brief_md?.trim() || r.text?.trim() || `(no brief: ${r.error ?? 'the persona submitted nothing'})`
-        const art = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Briefing — ${part.display_name}`, content: `# Briefing — ${part.display_name} (${actor.actor})\n\n${briefMd}${s?.questions?.length ? `\n\n## Questions\n${s.questions.map(q => `- ${q}`).join('\n')}` : ''}`, created_by: actor.actor, meeting_id: m.id, agent_session_id: r.sessionId, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
-        if (wasLive) {
+        const existing = preReadArtefactId(part)
+        const unchanged = Boolean(s?.no_change) && Boolean(existing)
+        noChange[part.actor] = unchanged ? (noChange[part.actor] ?? 0) + 1 : 0
+        if (unchanged) {
+          this.core.record('meeting/pre-read-unchanged', actor.actor, { meeting_id: m.id, round, artefact_id: existing, consecutive: noChange[part.actor] }, { kind: 'meeting', id: m.id }, r.sessionId)
+          return { part, preReadMd: this.store.artefacts.get(existing!)?.content ?? '', questions: [] as string[], artefactId: existing!, sessionId: r.sessionId }
+        }
+        // `||`, not `??`: an aborted turn hands back an empty string, and an empty Pre-read is worse than a stated failure.
+        const preReadMd = s?.pre_read_md?.trim() || r.text?.trim() || `(no pre-read: ${r.error ?? 'the persona submitted nothing'})`
+        const art = this.core.publishArtefact({
+          process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown',
+          title: `Pre-read — ${part.display_name}`,
+          content: `# Pre-read — ${part.display_name} (${actor.actor})\n\n${preReadMd}${s?.questions?.length ? `\n\n## Questions\n${s.questions.map(q => `- ${q}`).join('\n')}` : ''}`,
+          created_by: actor.actor, meeting_id: m.id, agent_session_id: r.sessionId,
+          ...(existing ? { revise: existing } : {}),
+          ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}),
+        })
+        {
+          // The room may have opened while this round was running — that is exactly what starting early does — so this
+          // asks the meeting as it is now, not as it was when the round started.
           const fresh = this.meeting(meetingId)
           if (fresh.status === 'live') {
-            // A brief is the persona's own preparation, not a message to the room: no turn in the chat. It is listed under the
+            // A Pre-read is the persona's own preparation, not a message to the room: no turn in the chat. It is listed under the
             // meeting's artefacts and linked from the people bar; the other participants get it injected into their session.
             for (const [id, ag] of this.live.get(m.id) ?? []) {
-              const own = id === actor.actor
-              const max = own ? OWN_BRIEF_CHARS : PEER_BRIEF_CHARS
-              const body = briefMd.length <= max ? briefMd : `${briefMd.slice(0, max).trimEnd()}… (read the rest with companai_read_artefact on \`${art.id}\`)`
-              ag.inject(`[pre-read ${own ? 'you wrote' : `from ${part.display_name}`}, artefact ${art.id}] ${body}`)
+              const isOwn = id === actor.actor
+              const max = isOwn ? OWN_PRE_READ_CHARS : PEER_PRE_READ_CHARS
+              const body = preReadMd.length <= max ? preReadMd : `${preReadMd.slice(0, max).trimEnd()}… (read the rest with companai_read_artefact on \`${art.id}\`)`
+              ag.inject(`[pre-read ${isOwn ? 'you wrote' : `from ${part.display_name}`}, artefact ${art.id}] ${body}`)
             }
-            this.core.record('meeting/brief-ready', actor.actor, { meeting_id: m.id, artefact_id: art.id, title: art.title }, { kind: 'meeting', id: m.id }, r.sessionId)
+            this.core.record('meeting/pre-read-ready', actor.actor, { meeting_id: m.id, artefact_id: art.id, title: art.title, revision: art.revision }, { kind: 'meeting', id: m.id }, r.sessionId)
           }
         }
-        return { part, briefMd, questions: s?.questions ?? [], artefactId: art.id, sessionId: r.sessionId }
+        return { part, preReadMd, questions: s?.questions ?? [], artefactId: art.id, sessionId: r.sessionId }
       })
+      // Participants that rested this round keep the Pre-read they already had, so the deck is always complete.
+      const resting = m.participants.filter(p => !speaking.includes(p)).flatMap(p => {
+        const id = preReadArtefactId(p)
+        const content = id ? this.store.artefacts.get(id)?.content : undefined
+        return id && content ? [{ part: p, preReadMd: stripPreReadHeading(content), questions: [] as string[], artefactId: id, sessionId: undefined as string | undefined }] : []
+      })
+      const all = [...preReads, ...resting]
       const sections = TEMPLATE_SECTIONS[m.template]
-      const deck = [`# ${m.title}`, '', `**Template:** ${m.template}  |  **Participants:** ${m.participants.map(p => p.display_name).join(', ')}`, '', '## Agenda', m.agenda_md.trim(), '',
+      const deck = [`# ${m.title}`, '', `**Template:** ${m.template}  |  **Participants:** ${m.participants.map(p => p.display_name).join(', ')}${m.contributors.length ? `  |  **Contributors:** ${m.contributors.map(p => p.display_name).join(', ')}` : ''}  |  **Prep round:** ${round}/${totalRounds}`, '', '## Agenda', m.agenda_md.trim(), '',
         ...(context ? ['## Linked context', context.slice(0, 4000), ''] : []),
-        '## Pre-reads', ...briefs.flatMap(b => [`### ${b.part.display_name} (\`${b.part.actor}\`)`, b.briefMd.trim(), ...(b.questions.length ? ['', '**Questions:**', ...b.questions.map(q => `- ${q}`)] : []), '']),
+        '## Pre-reads', ...all.flatMap(b => [`### ${b.part.display_name} (\`${b.part.actor}\`)`, b.preReadMd.trim(), ...(b.questions.length ? ['', '**Questions:**', ...b.questions.map(q => `- ${q}`)] : []), '']),
         '## Structure', ...sections.map((s, i) => `${i + 1}. **${s}**`), ''].join('\n')
-      const deckArt = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Deck — ${m.title}`, content: deck, created_by: 'facilitator', meeting_id: m.id, lineage: briefs.map(b => b.artefactId), ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+      const deckArt = this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Deck — ${m.title}`, content: deck, created_by: 'facilitator', meeting_id: m.id, lineage: all.map(b => b.artefactId), ...(m.deck_artefact_id ? { revise: m.deck_artefact_id } : {}), ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+
       const fresh = this.meeting(meetingId)
-      // Briefs finishing after the meeting ended (closed, cancelled while preparing) must not revive it.
-      const nextStatus = fresh.status === 'preparing' ? 'ready' : fresh.status
-      this.save({ ...fresh, status: nextStatus, deck_artefact_id: deckArt.id, participants: fresh.participants.map(p => ({ ...p, brief_artefact_id: briefs.find(b => b.part.actor === p.actor)?.artefactId as never })), cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd })
-      this.core.record('meeting/ready', 'system', { meeting_id: m.id, deck_artefact_id: deckArt.id, briefs: briefs.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId })) }, { kind: 'meeting', id: m.id })
-      return { deck_artefact_id: deckArt.id, brief_artefact_ids: briefs.map(b => b.artefactId) }
-    })
+      // The preparation's Spend: the meeting's, minus what it had already spent when it went live, so live turns after an
+      // early start are not booked against the preparation budget.
+      const spendUsd = Math.max(0, this.store.ledger.sum({ meeting_id: m.id }).cost_usd - (prep.live_baseline_usd ?? 0))
+      const converged = convergedActors(noChange, this.prepCfg)
+      const nextPrep: MeetingPrep = {
+        ...prep, round: opts.refresh ? prep.round : round, rounds: totalRounds, spend_usd: spendUsd, turns: prep.turns + turnsTaken, last_round_at: Date.now(),
+        no_change: noChange, converged,
+        ...(opts.refresh ? { refreshes: prep.refreshes + 1, last_refresh_at: Date.now() } : {}),
+      }
+      const stop = stopReason({ round: nextPrep.round, spendUsd, turns: nextPrep.turns }, { ...plan, rounds: totalRounds }, this.prepCfg, { allConverged: converged.length >= m.participants.length })
+      // A Pre-read that lands after the meeting ended (closed or cancelled while preparing) must not revive it.
+      const over = ['done', 'cancelled', 'closing'].includes(fresh.status)
+      const keepGoing = !stop && !over && !opts.refresh && fresh.status !== 'live' && nextAt !== undefined
+      const finished = !keepGoing && !over
+      // A preparation stopped by a ceiling does not refresh: the budget is spent and refreshes do not reset it.
+      const refreshAt = finished && fresh.status !== 'live' && stop !== 'spend' && stop !== 'turns' ? nextRefreshAt({ ...(m.scheduled_at ? { scheduledAt: m.scheduled_at } : {}), ...(nextPrep.last_refresh_at ? { lastRefreshAt: nextPrep.last_refresh_at } : {}), cfg: this.prepCfg }) : undefined
+      const nextArmAt = keepGoing ? nextAt : refreshAt
+      this.save({
+        ...fresh,
+        status: over || fresh.status === 'live' ? fresh.status : finished ? 'ready' : 'preparing',
+        deck_artefact_id: deckArt.id,
+        participants: fresh.participants.map(p => { const id = all.find(b => b.part.actor === p.actor)?.artefactId ?? preReadArtefactId(p); return { ...p, ...(id ? { pre_read_artefact_id: id } : {}) } }),
+        // `next_at` is dropped, not kept, when nothing is armed: a stale time in the past would look like an outstanding
+        // round to `resumePrep` after the next restart.
+        prep: { ...omitNextAt(nextPrep), ...(nextArmAt !== undefined && !over ? { next_at: nextArmAt } : {}), ...(stop ? { stopped: stop } : {}) },
+        cost_usd: this.store.ledger.sum({ meeting_id: m.id }).cost_usd,
+      })
+      this.core.record('meeting/prep-round-done', 'system', { meeting_id: m.id, round, rounds: totalRounds, refresh: opts.refresh ?? false, turns: nextPrep.turns, spend_usd: spendUsd, converged, stopped: stop ?? null, next_at: nextArmAt ?? null, deck_artefact_id: deckArt.id, pre_reads: all.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId ?? null })) }, { kind: 'meeting', id: m.id })
+      if (!over && nextArmAt !== undefined) this.armPrep(meetingId, nextArmAt)
+      else if (over) this.disarmPrep(meetingId)
+      if (finished && !over) {
+        // Fully prepared: this is what puts the meeting on the human's inbox as "start it".
+        this.core.record('meeting/ready', 'system', { meeting_id: m.id, deck_artefact_id: deckArt.id, rounds: nextPrep.round, stopped: stop ?? 'rounds', spend_usd: spendUsd, turns: nextPrep.turns, pre_reads: all.map(b => ({ actor: b.part.actor, artefact_id: b.artefactId, session_id: b.sessionId ?? null })) }, { kind: 'meeting', id: m.id })
+      }
+      return { round, rounds: totalRounds, deck_artefact_id: deckArt.id, pre_read_artefact_ids: all.map(b => b.artefactId), stopped: stop ?? null, next_at: nextArmAt ?? null }
+    }).catch(error => {
+      // A round that threw must not leave the meeting in `preparing` with a time in the past and nothing armed: the
+      // next round is armed anyway, and the failure is on the job.
+      const fresh = this.store.meetings.get(meetingId)
+      if (fresh?.prep && fresh.status === 'preparing' && !opts.refresh) {
+        const retryAt = Date.now() + Math.max(60_000, Math.round(planPrep({ now: Date.now(), scheduledAt: fresh.scheduled_at, cfg: this.prepCfg, override: Math.max(2, fresh.prep.rounds - fresh.prep.round + 1) }).spacingMs))
+        this.save({ ...fresh, prep: { ...fresh.prep, next_at: retryAt } })
+        this.armPrep(meetingId, retryAt)
+      }
+      throw error
+    }))
+  }
+
+  /** What this round asks of a persona; the first round writes the Pre-read, the later ones sharpen it. */
+  private roundPrompt(m: Meeting, o: { round: number; totalRounds: number; budgetMs: number; nextAt?: number | undefined; mayDelegate: boolean; refresh: boolean; hasPreRead: boolean; reachable: string[] }): string {
+    const minutes = Math.round(o.budgetMs / 60_000)
+    const lines = [
+      o.hasPreRead
+        ? `Round ${o.round} of ${o.totalRounds} of your preparation for this meeting. Your Pre-read already exists (above): improve it — do not start from scratch.`
+        : `Round ${o.round} of ${o.totalRounds} of your preparation for this meeting. Write your Pre-read.`,
+      '', '# Agenda', m.agenda_md, '', `Template: ${m.template}.`, '',
+      m.scheduled_at ? `The meeting starts at ${new Date(m.scheduled_at).toLocaleString()}.` : 'The meeting starts as soon as everybody is prepared.',
+      o.nextAt
+        ? `You have about ${minutes} minutes in this round, and there is another round at ${new Date(o.nextAt).toLocaleString()} — so work you cannot finish now you can finish then. Submit before this round's time is up.`
+        : `This is the last round: about ${minutes} minutes, and what you submit is what the meeting reads. Fold in what your workers produced and what colleagues told you.`,
+      'Watch the clock yourself and call companai_submit while you still have time. Being cut off is an exception, not the plan: it costs you the turn in which you would have shaped the Pre-read.',
+      'You can look things up: `companai_catalogue_search` and `companai_library_index` for what the company owns, `companai_read_artefact` for any artefact, read/glob/grep/bash for files (read-only — do not change anything), and `web_search` / `web_fetch` for anything outside the company.',
+      'A web search costs about seven seconds, so spend them on the facts that decide your position — deadlines, eligibility, whether a call is still open. Cite what you found; a fact you could not verify is a question, not a claim.',
+    ]
+    if (o.reachable.length) lines.push(
+      `You can write to your colleagues while you prepare: ${o.reachable.join(', ')}. Use companai_send_message with kind=request when you genuinely need something from one of them (a number, a position, a document) — they are scheduled to answer, decline or defer, and their answer is in your messages in a later round. companai_await_reply waits a bounded time when you need the answer now.`,
+    )
+    if (o.mayDelegate) lines.push(
+      'Real work — reading several documents, an analysis, a chart, a memo — does NOT belong in this turn: call companai_spawn_worker with a precise task. It publishes an artefact into this meeting and you fold it into your Pre-read in a later round.',
+    )
+    if (o.round > 1) lines.push(
+      'Then call companai_submit with the whole Pre-read, not only what changed — it replaces the previous text. If a round genuinely added nothing, submit `no_change: true` instead of resubmitting the same text; you are then left out of the next rounds until a colleague writes to you.',
+    )
+    else lines.push('Then call companai_submit with the Pre-read itself. Never submit a stub or a placeholder: if you could not verify something, write what you do know, say plainly what is unverified, and put the rest in `questions`.')
+    if (o.refresh) lines.push('This is a refresh: the meeting time passed and nobody opened it. Check whether anything you wrote went stale and correct it; if nothing did, submit `no_change: true`.')
+    return lines.join('\n')
+  }
+
+  /** Who a preparing persona may write to: the other participants and the meeting's contributors, nobody else. */
+  private reachableInPrep(m: Meeting, actor: string): string[] {
+    if (!m.project_id) return []
+    return [...m.participants, ...m.contributors].filter(p => p.actor !== actor).map(p => p.actor)
+  }
+
+  /** The messages that arrived for this participant since the previous round, as a digest for the prompt. */
+  private prepInbox(m: Meeting, actor: string, since: number): string {
+    if (!m.project_id) return ''
+    // `visible` cuts to the limit before this filter does, so it reads wide and the digest is cut afterwards.
+    const list = this.newMessages(m, actor, since).slice(-PREP_INBOX_MESSAGES)
+    if (!list.length) return ''
+    this.core.collaboration.markRead(actor, list, 'tool', { meeting_id: m.id })
+    return list.map(x => `- ${x.id} [${x.kind}] ${shortName(x.from)}${x.to ? ` → ${shortName(x.to)}` : ''}: ${x.text}`).join('\n')
+  }
+
+  /** Did a colleague write to a converged participant since its last round? Then it prepares again. */
+  private wokenSince(m: Meeting, actor: string, since: number): boolean {
+    return this.newMessages(m, actor, since).some(x => x.to === actor)
+  }
+
+  /** What reached this actor on the project since `since`. */
+  private newMessages(m: Meeting, actor: string, since: number): Message[] {
+    if (!m.project_id) return []
+    return this.core.collaboration.visible(m.project_id, actor, { limit: PREP_MESSAGE_SCAN }).filter(x => x.created_at > since)
   }
 
   /**
@@ -289,10 +500,14 @@ export class MeetingEngine {
   async start(meetingId: string, actor = 'human'): Promise<Meeting> {
     return this.locks.run(meetingId, async () => {
       const m = this.meeting(meetingId)
-      if (!['ready', 'scheduled', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+      // Starting early is allowed at any point of the preparation window: the round in flight keeps running and posts
+      // its revisions into the live meeting, but no further round is armed.
+      if (!['ready', 'scheduled', 'preparing', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
+      this.disarmPrep(meetingId)
       if (m.status === 'live' && this.live.has(meetingId)) return m
       await this.ensureAgents(m)
-      const live = this.save({ ...m, status: 'live', participants: m.participants.map(p => ({ ...p, agent_session_id: this.live.get(meetingId)!.get(p.actor)!.sessionId })) })
+      const baseline = this.store.ledger.sum({ meeting_id: meetingId }).cost_usd
+      const live = this.save({ ...m, status: 'live', ...(m.prep ? { prep: { ...m.prep, live_baseline_usd: baseline } } : {}), participants: m.participants.map(p => ({ ...p, agent_session_id: this.live.get(meetingId)!.get(p.actor)!.sessionId })) })
       this.addTurn(live, 'system', 'facilitator', `Meeting is live. Participants: ${live.participants.map(p => `${p.display_name} (@${handle(p)})`).join(', ')}. Address someone with @handle or let the facilitator pick.`, 0)
       this.core.record('meeting/live', actor, { meeting_id: meetingId, sessions: live.participants.map(p => ({ actor: p.actor, session_id: p.agent_session_id })) }, { kind: 'meeting', id: meetingId })
       return live
@@ -343,15 +558,15 @@ export class MeetingEngine {
   }
 
   /**
-   * A pre-read for the system prompt: the brief's own text (its `# Briefing — …` heading dropped, the deck already
+   * A Pre-read for the system prompt: its own text (the `# Pre-read — …` heading dropped, the deck already
    * names the author), shortened to `max` with the artefact id so the agent can read the rest with
-   * `companai_read_artefact`. Returns undefined when that participant has no brief.
+   * `companai_read_artefact`. Returns undefined when that participant has no Pre-read.
    */
-  private briefText(part: MeetingParticipant, max: number): string | undefined {
-    const id = part.brief_artefact_id
+  private preReadText(part: MeetingParticipant, max: number): string | undefined {
+    const id = preReadArtefactId(part)
     const content = id ? this.store.artefacts.get(id)?.content : undefined
     if (!content) return undefined
-    const body = content.replace(/^#\s+Briefing —[^\n]*\n+/, '').trim()
+    const body = stripPreReadHeading(content)
     if (!body) return undefined
     if (body.length <= max) return `${body}\n\n(full text: artefact \`${id}\`)`
     return `${body.slice(0, max).trimEnd()}…\n\n(shortened here — read the rest with companai_read_artefact on \`${id}\`)`
@@ -375,9 +590,9 @@ export class MeetingEngine {
       const recall = recalled ? this.core.specialists.renderRecall(recalled, this.core.config.memory.promptChars) : ''
       if (recalled) this.markShown(seen, recall, [...recalled.global, ...recalled.instance, ...recalled.project, ...recalled.shared])
       const roster = m.participants.filter(p => p.actor !== part.actor).map(p => `@${handle(p)} (${p.display_name}, ${p.role})`).join(', ')
-      const own = this.briefText(part, OWN_BRIEF_CHARS)
+      const own = this.preReadText(part, OWN_PRE_READ_CHARS)
       const peers = m.participants.filter(p => p.actor !== part.actor)
-        .map(p => ({ p, text: this.briefText(p, PEER_BRIEF_CHARS) }))
+        .map(p => ({ p, text: this.preReadText(p, PEER_PRE_READ_CHARS) }))
         .filter((x): x is { p: MeetingParticipant; text: string } => Boolean(x.text))
       const persona = this.core.specialists.prompt(actor, [
         { title: 'Meeting', text: `You are in a live meeting: **${m.title}**.\n\n${m.agenda_md}\n\nColleagues present: ${roster || 'none'}.${m.deck_artefact_id ? `\n\nThe full deck (agenda, every pre-read, the structure) is artefact \`${m.deck_artefact_id}\` — read it with companai_read_artefact when you need a colleague's reasoning in full.` : ''}` },
@@ -456,7 +671,7 @@ export class MeetingEngine {
   }
 
   /**
-   * Remove a participant. Their turns stay in the transcript (the meeting is auditable), their brief stays an artefact, and
+   * Remove a participant. Their turns stay in the transcript (the meeting is auditable), their Pre-read stays an artefact, and
    * they can be invited back later. Live meetings dispose the agent at once and tell the others who left.
    */
   async remove(meetingId: string, ref: string, actor = 'human'): Promise<Meeting> {
@@ -493,9 +708,50 @@ export class MeetingEngine {
     return { present: m.participants, project, company }
   }
 
-  /** What a pre-read writer may use: look up, never change. */
-  private briefTools(): ToolDefinition[] {
-    return [this.core.catalogue.searchTool(), this.core.catalogue.indexTool(), readArtefactTool(this.core)]
+  /**
+   * What a Pre-read writer may use: look things up, write to the colleagues it is preparing with, and — from
+   * `prepWorkersFromRound` on — hand real work to a worker. Never change anything itself.
+   */
+  private preReadTools(m: Meeting, actor: string, mayDelegate: boolean): ToolDefinition[] {
+    const self = this
+    return [
+      this.core.catalogue.searchTool(), this.core.catalogue.indexTool(), readArtefactTool(this.core),
+      ...this.prepMessageTools(m, actor),
+      ...(mayDelegate ? [defineTool({
+        name: 'companai_spawn_worker',
+        description: `Delegate real work (analysis, chart, memo, research) to a background worker that publishes an artefact into this meeting. The worker inherits YOUR tools in a fresh context (${this.core.specialists.toolsFor(actor).join(', ') || 'none'}). Returns immediately; fold its artefact into your Pre-read in a later round.`,
+        parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const { job } = self.spawnWorker(m.id, actor, args.task, actor, { prep_round: m.prep?.round ?? 0 })
+          return `worker started (job ${job.id}); its artefact lands in this meeting and you can read it in your next round`
+        },
+      })] : []),
+    ]
+  }
+
+  /** Messaging while preparing: the other participants and the contributors, nobody else. */
+  private prepMessageTools(m: Meeting, actor: string): ToolDefinition[] {
+    const core = this.core
+    const projectId = m.project_id
+    const allowed = new Set(this.reachableInPrep(m, actor))
+    if (!projectId || !allowed.size) return []
+    return [
+      defineTool({
+        name: 'companai_send_message',
+        description: `Write to a colleague you are preparing this meeting with (${[...allowed].join(', ')}). kind=request means you want an answer: they are scheduled to answer, decline or defer.`,
+        parameters: { to: { type: 'string', required: true }, kind: { type: 'string', enum: ['info', 'finding', 'request', 'answer'], required: true }, text: { type: 'string', required: true }, artefact_ids: { type: 'array', items: { type: 'string' } }, in_reply_to: { type: 'string' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!allowed.has(args.to)) return `you can only write to the people preparing this meeting: ${[...allowed].join(', ')}`
+          try {
+            const sent = core.collaboration.send({ project_id: projectId, from: actor, to: args.to, kind: args.kind as never, text: args.text, artefact_ids: args.artefact_ids ?? [], ...(args.in_reply_to ? { in_reply_to: args.in_reply_to } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+            return `sent ${sent.id}`
+          } catch (error) { return error instanceof Error ? error.message : String(error) }
+        },
+      }),
+      core.scheduler.awaitReplyTool(),
+    ]
   }
 
   private participantTools(m: Meeting, actor: string): ToolDefinition[] {
@@ -539,8 +795,15 @@ export class MeetingEngine {
               ? engine.actorTools({ kind: 'worker', id: 'meeting-worker', task, run, proc, stage, actor: a.actor, published })
               : self.standaloneWorkerTools(m, a.actor, published)
             const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
+            // A worker spawned during preparation has until the meeting opens: its artefact is only worth anything if a
+            // later round can still fold it into a Pre-read.
+            // It may take longer than an ordinary worker for that — a wide window is the point — but never longer than
+            // one agent session can sensibly be held open, and never past the window.
+            const untilStart = m.status !== 'live' && m.scheduled_at ? m.scheduled_at - PREP_START_MARGIN_MS - Date.now() : undefined
+            const budgetMs = untilStart === undefined ? undefined : Math.max(60_000, Math.min(untilStart, Math.max(core.config.agents.workerTimeoutMs, ROUND_BUDGET_CEILING_MS)))
             const r = await runWorker(core, {
               label: `worker/${m.id}/${a.actor}`, actor: a, persona, task, tools, published, jobId: job.id,
+              ...(budgetMs !== undefined ? { budgetMs } : {}),
               attribution: { meeting_id: m.id, actor: a.actor },
               traceRef: { kind: 'meeting', id: m.id },
               // A cut-off worker keeps its own words, ended on a word boundary and marked partial, rather than
@@ -769,6 +1032,7 @@ export class MeetingEngine {
       const m = this.meeting(meetingId)
       if (m.status === 'done') return { meeting: m, deltas: this.deltas(meetingId), ...(m.summary_artefact_id ? { summary_artefact_id: m.summary_artefact_id } : {}) }
       this.save({ ...m, status: 'closing' })
+      this.disarmPrep(meetingId)
       await this.disposeAgents(meetingId)
       const turns = this.publicTurns(meetingId)
       const transcript = renderTranscript(turns)
@@ -815,7 +1079,8 @@ export class MeetingEngine {
       if (!['done', 'cancelled'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}; only closed or cancelled meetings can be reopened`, 'BAD_STATE')
       await this.disposeAgents(meetingId)
       const agents = await this.ensureAgents(m, `This meeting was ${m.status === 'done' ? 'closed' : 'cancelled'} and has been reopened.`)
-      const live = this.save({ ...m, status: 'live', participants: m.participants.map(p => ({ ...p, agent_session_id: agents.get(p.actor)?.sessionId ?? p.agent_session_id })) })
+      const baseline = this.store.ledger.sum({ meeting_id: meetingId }).cost_usd
+      const live = this.save({ ...m, status: 'live', ...(m.prep ? { prep: { ...m.prep, live_baseline_usd: baseline } } : {}), participants: m.participants.map(p => ({ ...p, agent_session_id: agents.get(p.actor)?.sessionId ?? p.agent_session_id })) })
       this.addTurn(live, 'system', 'facilitator', `Meeting reopened${m.summary_artefact_id ? '; earlier minutes are kept as an artefact' : ''}. Participants: ${live.participants.map(p => `${p.display_name} (@${handle(p)})`).join(', ')}.`, this.currentRound(meetingId))
       this.core.record('meeting/reopened', actor, { meeting_id: meetingId, from: m.status, sessions: live.participants.map(p => ({ actor: p.actor, session_id: p.agent_session_id })) }, { kind: 'meeting', id: meetingId })
       return live
@@ -823,6 +1088,7 @@ export class MeetingEngine {
   }
 
   async cancel(meetingId: string, actor = 'human', reason = ''): Promise<Meeting> {
+    this.disarmPrep(meetingId)
     await this.disposeAgents(meetingId)
     const m = this.save({ ...this.meeting(meetingId), status: 'cancelled' })
     this.core.record('meeting/cancelled', actor, { meeting_id: meetingId, reason }, { kind: 'meeting', id: meetingId })

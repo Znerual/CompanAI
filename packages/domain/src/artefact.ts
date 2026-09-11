@@ -43,6 +43,9 @@ export const Artefact = z.object({
   cost_usd: z.number().optional(),
   tags: z.array(z.string()).default([]),
   file_path: z.string().optional(),
+  /** How often this artefact was revised in place (a Pre-read gains one per prep round). 0 = published once. */
+  revision: z.number().int().default(0),
+  updated_at: z.number().optional(),
   created_at: z.number(),
 })
 export type Artefact = z.infer<typeof Artefact>

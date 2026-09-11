@@ -215,7 +215,7 @@ function Meetings({ tick }: { tick: number }) {
   return <div>
     <div className="row between"><h2>Meetings</h2><div className="row"><button onClick={() => go('meeting/new')}>Schedule</button><button className="primary" onClick={() => go('meeting/new', { now: '1' })}>Meet now</button></div></div>
     <div className="filter"><input placeholder="Filter by title, purpose, project or status" value={filter} onChange={e => setFilter(e.target.value)} /></div>
-    <div className="rows">{list.map(m => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(m.project_id) }} />{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')} · {m.scheduled_at ? fmtDate(m.scheduled_at) : ago(m.created_at)}</div></div><State v={m.status} /></div>)}{list.length === 0 ? <div className="empty">No meetings yet.</div> : null}</div>
+    <div className="rows">{list.map(m => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(m.project_id) }} />{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')} · {m.scheduled_at ? fmtDate(m.scheduled_at) : ago(m.created_at)}{m.status === 'preparing' && m.prep ? ` · prep round ${m.prep.round}/${m.prep.rounds}` : ''}</div></div><State v={m.status} /></div>)}{list.length === 0 ? <div className="empty">No meetings yet.</div> : null}</div>
   </div>
 }
 
@@ -261,7 +261,7 @@ function ScheduleMeeting({ query }: { query: Record<string, string> }) {
       <div className="row">
         <button className="primary" disabled={act.busy || !agenda || !parts.length} onClick={() => act.run(async () => { const r = await call<Any>('meetings.meet_now', payload()); go(`meeting/${r.meeting.id}`) })}>Meet now</button>
         <button disabled={act.busy || !agenda || !parts.length} onClick={() => act.run(async () => { const r = await call<Any>('meetings.schedule', payload()); go(`meeting/${r.meeting.id}`) })}>Schedule{when ? ` for ${new Date(when).toLocaleString()}` : ''}</button>
-        <span className="faint small">Meet now starts immediately; the participants prepare briefs while you talk.</span>
+        <span className="faint small">Meet now starts immediately; the participants prepare their pre-reads while you talk.</span>
       </div>
       {act.error ? <div className="error">{act.error}</div> : null}
     </div>
@@ -283,7 +283,7 @@ function WorkerRow({ job, who, onEvent }: { job: Any; who: string; onEvent: Even
   const [open, setOpen] = useState(false)
   return <div className="worker">
     <div className="small" style={{ padding: '5px 0' }}>
-      <b>{who}</b> <span className="muted">{job.kind === 'meeting-prepare' ? (job.status === 'done' ? 'prepared briefs' : 'is preparing') : job.status === 'done' ? 'delegated, finished' : job.status === 'failed' ? 'delegated, failed' : 'delegated'} · {job.status === 'running' || job.status === 'queued' ? 'started' : 'ended'} {fmtTime(job.status === 'running' || job.status === 'queued' ? job.created_at : job.updated_at)}</span>{job.error ? <div className="error">{job.error}</div> : null}
+      <b>{who}</b> <span className="muted">{job.kind === 'meeting-prepare' ? (job.status === 'done' ? 'prepared' : 'is preparing') : job.status === 'done' ? 'delegated, finished' : job.status === 'failed' ? 'delegated, failed' : 'delegated'} · {job.status === 'running' || job.status === 'queued' ? 'started' : 'ended'} {fmtTime(job.status === 'running' || job.status === 'queued' ? job.created_at : job.updated_at)}</span>{job.error ? <div className="error">{job.error}</div> : null}
       <div>{job.title}</div>
       {job.ref?.task && job.ref.task !== job.title ? <div className="muted wrap">{job.ref.task}</div> : null}
       <a onClick={() => setOpen(o => !o)}>{open ? 'Hide what it is doing' : 'Show what it is doing'}</a>
@@ -391,7 +391,7 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
     <div className="crumbs"><span><a href="#/meetings">Meetings</a></span>{m.project_id ? <span><a href={`#/project/${m.project_id}`}>{m.project_id}</a></span> : null}<span>{m.title}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{m.title}</div><div className="meta">{m.purpose.replace('_', ' ')}{m.linked_run_id ? <> · <a href={`#/run/${m.linked_run_id}`}>linked run</a></> : null}{m.linked_proposal_id ? <> · <a href={`#/proposal/${m.linked_proposal_id}`}>proposal</a></> : null} · {m.participants.map((p: Any, i: number) => <span key={p.actor}>{i ? ' ' : ''}<a href={`#/persona/${p.actor}`} title={`${p.role} · open this person`}>@{p.display_name}</a></span>)}</div></div><div className="row"><State v={m.status} /><span className="small muted">{fmtUsd(m.cost_usd)}</span></div></div>
     <div className="toolbar" style={{ marginBottom: 8 }}>
-      {m.status === 'scheduled' ? <button disabled={act.busy} onClick={() => act.run(() => call('meetings.prepare', { id }), d.reload)}>Prepare briefs</button> : null}
+      {m.status === 'scheduled' ? <button disabled={act.busy} onClick={() => act.run(() => call('meetings.prepare', { id }), d.reload)}>Prepare</button> : null}
       {['ready', 'scheduled'].includes(m.status) ? <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('meetings.start', { id }), d.reload)}>Start</button> : null}
       {m.status === 'live' ? <button className="danger" disabled={act.busy} onClick={() => act.run(() => call('meetings.close', { id }), d.reload)}>Close and write minutes</button> : null}
       {!['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('meetings.cancel', { id }), d.reload)}>Cancel meeting</button> : null}
