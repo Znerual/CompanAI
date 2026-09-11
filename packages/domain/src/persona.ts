@@ -24,6 +24,13 @@ export const Project = z.object({
   display_name: z.string(),
   description: z.string().optional(),
   kind: ProjectKind.default('delivery'),
+  /**
+   * What this project is for, in one paragraph. A project with a goal is one the company drives on its own: when
+   * nothing is running, management picks the next process from what the goal still needs.
+   */
+  goal: z.string().optional(),
+  /** false: the company does not drive this project on its own, whatever its goal says. */
+  autonomy: z.boolean().optional(),
   charter: ProjectCharter.optional(),
   /** Leitprojekt: spend cap per calendar month (no deliverable bounds the spend, so the calendar does). */
   monthly_cap_usd: z.number().optional(),

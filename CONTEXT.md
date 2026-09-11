@@ -129,3 +129,21 @@ _Avoid_: Throttle, rate limit, quota
 **Gap**:
 The pause between two groups of steps, where a persona in a stage answers its colleagues. A persona answers a bounded number of messages per Gap; the rest wait for the next one and are in its step's inbox either way.
 _Avoid_: Slot, window, break
+
+## Autonomy
+
+**Goal**:
+What a project must achieve, in the project's own words. A project with a Goal is one the company drives itself: whenever nothing is running there, management picks the next process from what the Goal still needs. Clearing it parks the project without deleting anything.
+_Avoid_: Objective, target, mission
+
+**Grace**:
+How long a gate may stay open before the company decides it itself. It starts when the jury last touched the gate, not when the stage finished, so a jury that is still voting is never cut short.
+_Avoid_: Timeout, deadline, SLA
+
+**Final authority**:
+The role that decides a gate the jury left open, when there is no human to ask. It reads the same management card, artefacts and votes the human would have read, and may approve, block for rework, or reject — a block is an instruction, not a stop.
+_Avoid_: Override, veto, tie-breaker
+
+**Unstick**:
+What the company does to its own runs rather than waiting: a failed run is resumed, a run that spent its cap gets one raise. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
+_Avoid_: Retry, heal, recover

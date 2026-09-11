@@ -13,6 +13,7 @@ import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
 import { Settings } from './Settings.tsx'
 import { Usage } from './Usage.tsx'
 import { Scheduling } from './Scheduling.tsx'
+import { AutonomyView, GoalPanel } from './Autonomy.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -28,6 +29,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'usage') return <Usage tick={tick} />
   if (top === 'scheduling') return <Scheduling tick={tick} />
+  if (top === 'autonomy') return <AutonomyView tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
@@ -114,6 +116,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
   return <div>
     <div className="crumbs"><span><a href="#/">Projects</a></span><span>{d.project.display_name}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title"><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}{isLeit ? <span className="state" style={{ marginLeft: 8 }}>Leitprojekt</span> : null}</div><div className="meta">{d.project.description ? `${d.project.description} · ` : ''}{d.runs.length} run{d.runs.length === 1 ? '' : 's'} · {d.personas.length} personas · spent {fmtUsd(d.spent_usd)}</div></div><div className="toolbar">{isLeit ? <button onClick={() => setShowStart(s => !s)}>{showStart ? 'Cancel' : 'Start a process'}</button> : null}<button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></div></div>
+    {isOrphans ? null : <GoalPanel project={d.project} reload={q.reload} />}
     {isLeit ? <LeitPanel project={d.project} overview={d} reload={q.reload} /> : null}
     {isLeit && showStart && processes.data ? <StartRun processes={processes.data} projects={[d.project]} defaultProject={id} defaultProcess="knowledge-index" onDone={rid => { setShowStart(false); go(`run/${rid}`) }} /> : null}
     {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}

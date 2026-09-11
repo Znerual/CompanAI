@@ -185,18 +185,21 @@ export class Specialists {
     return project
   }
   /** Human edits to a project's description, and for a Leitprojekt its charter, monthly cap and default-booking flag. */
-  updateProject(id: string, patch: { display_name?: string; description?: string; charter?: Partial<NonNullable<Project['charter']>>; monthly_cap_usd?: number | null; default_booking?: boolean }, actor = 'human'): Project {
+  updateProject(id: string, patch: { display_name?: string; description?: string; goal?: string | null; autonomy?: boolean | null; charter?: Partial<NonNullable<Project['charter']>>; monthly_cap_usd?: number | null; default_booking?: boolean }, actor = 'human'): Project {
     const p = this.store.projects.get(id)
     if (!p) throw new Error(`Project ${id} not found`)
     if (p.kind !== 'leit' && (patch.charter || patch.monthly_cap_usd !== undefined || patch.default_booking !== undefined)) throw new Error(`${id} is not a Leitprojekt`)
     const next = this.store.transaction(() => {
       if (patch.default_booking) for (const other of this.store.projects.list()) if (other.default_booking && other.id !== id) this.store.projects.put({ ...other, default_booking: false })
-      const { monthly_cap_usd: _cap, ...rest } = p
+      const { monthly_cap_usd: _cap, goal: _goal, autonomy: _auto, ...rest } = p
       const updated = this.store.projects.put({
         ...rest, ...(patch.display_name ? { display_name: patch.display_name } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}),
         ...(patch.charter ? { charter: { mission: patch.charter.mission ?? p.charter?.mission ?? '', standing_questions: patch.charter.standing_questions ?? p.charter?.standing_questions ?? [], roots: (patch.charter.roots ?? p.charter?.roots ?? []).map(r => r.trim()).filter(Boolean) } } : {}),
         ...(patch.monthly_cap_usd === null ? {} : patch.monthly_cap_usd !== undefined ? { monthly_cap_usd: patch.monthly_cap_usd } : p.monthly_cap_usd !== undefined ? { monthly_cap_usd: p.monthly_cap_usd } : {}),
         ...(patch.default_booking !== undefined ? { default_booking: patch.default_booking } : {}),
+        // The goal is what the company works towards on its own; clearing it (null) parks the project without deleting it.
+        ...(patch.goal === null ? {} : patch.goal !== undefined ? { goal: patch.goal } : p.goal !== undefined ? { goal: p.goal } : {}),
+        ...(patch.autonomy === null ? {} : patch.autonomy !== undefined ? { autonomy: patch.autonomy } : p.autonomy !== undefined ? { autonomy: p.autonomy } : {}),
       })
       this.audit?.('project/updated', actor, { project_id: id, patch }, { kind: 'project', id })
       return updated

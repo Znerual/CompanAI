@@ -11,7 +11,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Proposal, type ProcessRun } from '@companai/domain'
+import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Project, type Proposal, type ProcessRun } from '@companai/domain'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
 import { LLM_NS } from './backends.ts'
@@ -22,6 +22,7 @@ import { ProcessError, type ProcessEngine } from './engine.ts'
 import * as read from './readmodels.ts'
 import * as runctx from './runcontext.ts'
 import type { MeetingEngine } from './meetings.ts'
+import type { Autonomy } from './autonomy.ts'
 
 type Params = Record<string, unknown>
 type Op = (params: Params) => unknown | Promise<unknown>
@@ -31,7 +32,7 @@ const MIME: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js
 export class CompanaiApi {
   readonly ops = new Map<string, Op>()
 
-  constructor(private readonly ctx: Context, private readonly core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
+  constructor(private readonly ctx: Context, private readonly core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine, autonomy: Autonomy) {
     const s = (v: unknown, name: string): string => { if (typeof v !== 'string' || !v) throw new ProcessError(`${name} required`, 'BAD_REQUEST'); return v }
     const opt = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
     const num = (v: unknown): number | undefined => { const n = typeof v === 'number' ? v : typeof v === 'string' && v !== '' ? Number(v) : undefined; return n !== undefined && Number.isFinite(n) ? n : undefined }
@@ -112,7 +113,7 @@ export class CompanaiApi {
     o('projects.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the project id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeProject(id, 'human', opt(p.reason) ?? '') })
     o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [],
       ...(opt(p.kind) ? { kind: opt(p.kind) as 'delivery' | 'leit' } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }))
-    o('projects.update', p => core.specialists.updateProject(s(p.id, 'id'), { ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(typeof p.description === 'string' ? { description: p.description } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(p.monthly_cap_usd === null ? { monthly_cap_usd: null } : num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }, opt(p.actor) ?? 'human'))
+    o('projects.update', p => core.specialists.updateProject(s(p.id, 'id'), { ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(typeof p.description === 'string' ? { description: p.description } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(p.monthly_cap_usd === null ? { monthly_cap_usd: null } : num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}), ...(p.goal === null ? { goal: null } : typeof p.goal === 'string' ? { goal: p.goal } : {}), ...(p.autonomy === null ? { autonomy: null } : typeof p.autonomy === 'boolean' ? { autonomy: p.autonomy } : {}) }, opt(p.actor) ?? 'human'))
     // -- catalogue (the company library, maintained by Leitprojekte) ----------------------------------------------------
     o('catalogue.search', p => core.catalogue.search(s(p.query, 'query'), { ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 20))
     o('catalogue.list', p => ({ total: core.store.catalogue.count({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }), entries: core.store.catalogue.list({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }, num(p.limit) ?? 100, num(p.offset) ?? 0) }))
@@ -338,6 +339,19 @@ export class CompanaiApi {
         measured_steps: measured.length,
       }
     })
+    // -- autonomy (what the company does when nobody is watching) --------------------------------------------------
+    o('autonomy.state', () => ({
+      enabled: core.config.autonomy,
+      policy: core.config.autonomyPolicy,
+      idle: autonomy.idle(),
+      projects: autonomy.goalProjects().map((p: Project) => ({
+        id: p.id, display_name: p.display_name, goal: p.goal ?? '', monthly_cap_usd: p.monthly_cap_usd ?? null,
+        month_spent_usd: core.projectSpend(p.id, Companai.monthStart()),
+        live_runs: core.store.runs.list({ project_id: p.id }).filter(r => ['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)).map(r => ({ id: r.id, process_id: r.process_id, state: r.state, stage_id: r.current_stage_id ?? null })),
+      })),
+      recent: core.store.audit.list({ type: 'autonomy/acted', desc: true, limit: 30 }).map(e => ({ ts: e.ts, ...(e.payload as Record<string, unknown>) })),
+    }))
+    o('autonomy.tick', () => autonomy.tick())
     o('budget.summary', () => ({ total_usd: core.store.ledger.total(), default_run_cap_usd: core.config.budget.defaultRunCapUsd, global_cap_usd: core.config.budget.globalCapUsd ?? null, pricing: core.pricing, providers: core.providerHealth(), models: core.models }))
     // -- usage (the Usage pane): tokens and spend over time, grouped by project, Endpoint or model ----------------------
     o('usage.series', p => {
@@ -478,7 +492,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

@@ -64,8 +64,8 @@ describe('applyConfig', () => {
 describe('settings ops', () => {
   const api = () => {
     const { services, ctx } = makeServices(async () => ({ text: 'ok' }))
-    const { core, engine, decisions, meetings } = services
-    return { api: new CompanaiApi(ctx as never, core, engine, decisions, meetings), core }
+    const { core, engine, decisions, meetings, autonomy } = services
+    return { api: new CompanaiApi(ctx as never, core, engine, decisions, meetings, autonomy), core }
   }
   const call = (a: CompanaiApi, op: string, params: Record<string, unknown>) => {
     const fn = a.ops.get(op)

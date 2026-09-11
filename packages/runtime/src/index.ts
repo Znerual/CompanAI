@@ -13,6 +13,7 @@ import { Companai } from './core.ts'
 import { DecisionChain } from './decisions.ts'
 import { ProcessEngine } from './engine.ts'
 import { MeetingEngine } from './meetings.ts'
+import { Autonomy } from './autonomy.ts'
 import { registerCompanaiTools } from './tools.ts'
 import { CompanaiApi } from './api.ts'
 import { recoverAfterRestart } from './recovery.ts'
@@ -30,6 +31,8 @@ export { reembedAll, reembedIfModelChanged } from './reembed.ts'
 export { ProcessEngine, ProcessError } from './engine.ts'
 export { DecisionChain } from './decisions.ts'
 export { MeetingEngine } from './meetings.ts'
+export { Autonomy } from './autonomy.ts'
+export type { AutonomyAction } from './autonomy.ts'
 export { AgentRunner } from './agents.ts'
 export type { AgentSpec, TurnResult, PersonaAgent } from './agents.ts'
 export { Specialists } from './specialists.ts'
@@ -39,7 +42,7 @@ export const name = 'companai'
 export const inject = ['tools', 'agents', 'sessions', 'systemPrompt', 'llm']
 export { Config as schema }
 
-export interface CompanaiServices { core: Companai; engine: ProcessEngine; decisions: DecisionChain; meetings: MeetingEngine }
+export interface CompanaiServices { core: Companai; engine: ProcessEngine; decisions: DecisionChain; meetings: MeetingEngine; autonomy: Autonomy }
 
 declare module '@deepseek-ai/cordis' {
   interface Context { companaiServices?: CompanaiServices }
@@ -52,6 +55,9 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   const decisions = new DecisionChain(ctx, core)
   engine.decisions = decisions
   decisions.engine = engine
+  const autonomy = new Autonomy(ctx, core)
+  autonomy.engine = engine
+  autonomy.decisions = decisions
   const meetings = new MeetingEngine(ctx, core, engine)
   core.meetings = meetings
   core.collaboration.engine = engine
@@ -75,14 +81,14 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   const seeded = core.guidelines.loadDir(core.paths.guidelinesDir)
   core.specialists.reload()
   if (seeded.loaded.length) ctx.logger.info('companai: guidelines loaded %s', seeded.loaded.join(', '))
-  const services = { core, engine, decisions, meetings }
+  const services = { core, engine, decisions, meetings, autonomy }
   ctx.provide('companaiServices', services)
   return services
 }
 
 export function apply(ctx: Context, config: Config): void {
   const services = createCompanai(ctx, config)
-  const { core, engine, decisions, meetings } = services
+  const { core, engine, decisions, meetings, autonomy } = services
   const loaded = engine.loadProcessDir()
   ctx.logger.info('companai: processes %s%s', loaded.loaded.join(', ') || '(none)', loaded.errors.length ? ` — errors: ${loaded.errors.map(e => `${e.file}: ${e.error}`).join('; ')}` : '')
   core.record('system/started', 'system', { processes: loaded.loaded, errors: loaded.errors, roles: core.specialists.listRoles().map(r => r.role), models: core.models })
@@ -116,6 +122,8 @@ export function apply(ctx: Context, config: Config): void {
     timerCtx.interval(() => { decisions.tick().catch(e => ctx.logger.warn('companai sla tick failed: %o', e)) }, Math.max(10, config.slaTickSeconds) * 1000)
     // Memory reviews run only when the company is idle (no stage executing, no live meeting).
     timerCtx.interval(() => { core.memory.scheduleIfIdle().catch(e => ctx.logger.warn('companai memory review tick failed: %o', e)) }, Math.max(30, config.slaTickSeconds) * 1000)
+    // The company looks at itself: gates nobody decided, runs that fell over, and a project with a goal and free hands.
+    timerCtx.interval(() => { autonomy.tick().catch(e => ctx.logger.warn('companai autonomy tick failed: %o', e)) }, Math.max(30, config.autonomyPolicy.tickSeconds) * 1000)
   })
   // Whatever was in flight when the process died is put back to work (or, with recovery off, parked for a human); every step is audited.
   const envResume = process.env.COMPANAI_RESUME_ON_RESTART
@@ -129,5 +137,5 @@ export function apply(ctx: Context, config: Config): void {
   if (rec.jobs_interrupted || rec.runs_reexecuted.length || rec.meetings_kept_live.length || rec.runs_continued || rec.requests_rescheduled) ctx.logger.info('companai: restart recovery — %d job(s) interrupted, %d run(s) re-executed, %d run(s) continue, %d meeting(s) kept live, %d worker(s) respawned, %d request(s) re-scheduled%s', rec.jobs_interrupted, rec.runs_reexecuted.length, rec.runs_continued, rec.meetings_kept_live.length, rec.workers_respawned.length, rec.requests_rescheduled, rec.runs_given_up.length ? `; given up on ${rec.runs_given_up.join(', ')}` : '')
 
   // Console API + UI when a web server is present (web profile); headless/sdk profiles skip it.
-  ctx.inject(['webServer', 'connection'], webCtx => { new CompanaiApi(webCtx, core, engine, decisions, meetings).mount() })
+  ctx.inject(['webServer', 'connection'], webCtx => { new CompanaiApi(webCtx, core, engine, decisions, meetings, autonomy).mount() })
 }

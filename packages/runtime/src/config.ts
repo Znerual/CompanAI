@@ -81,6 +81,20 @@ export interface Config {
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
   /** Runs execute and gates are proposed without a human click; the human steers, decides when a jury cannot, interrupts. */
   autonomy: boolean
+  /** What the autonomy supervisor may do when there is no human at all: decide open gates, unstick runs, start the next run. */
+  autonomyPolicy: {
+    /** How often the company looks at itself. */
+    tickSeconds: number
+    /** How long a gate may stay open before the chairman decides it. */
+    gateGraceMs: number
+    /** How often one run may be resumed after it failed before it is left alone. */
+    maxRunResumes: number
+    /** How often one run's cap may be raised, and by how much each time. */
+    maxCapRaises: number
+    capStepUsd: number
+    /** Runs the supervisor may start per project per day. */
+    maxRunsPerDay: number
+  }
   /** How often a blocked gate may send a stage back for rework before the run stops for the human. */
   /** The secretary joins every project-process jury to check templates and guidelines. */
   secretaryReviews: boolean
@@ -186,6 +200,14 @@ export const Config: z<Config> = z.object({
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(300_000) }).default({} as never),
   autonomy: z.boolean().default(true),
+  autonomyPolicy: z.object({
+    tickSeconds: z.number().default(120),
+    gateGraceMs: z.number().default(1_800_000),
+    maxRunResumes: z.number().default(3),
+    maxCapRaises: z.number().default(2),
+    capStepUsd: z.number().default(5),
+    maxRunsPerDay: z.number().default(8),
+  }).default({} as never),
   secretaryReviews: z.boolean().default(true),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3) }).default({} as never),
   resumeOnRestart: z.boolean().default(true),

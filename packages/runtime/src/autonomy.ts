@@ -1,0 +1,258 @@
+/**
+ * Autonomy — the company keeps working when nobody is watching.
+ *
+ * Three things stall a company that has no human in it, and this supervisor answers each on a tick:
+ *
+ * - **A gate nobody may decide.** A jury that is not unanimous, a jury whose author is its only reviewer, or a gate
+ *   written `decided_by: human` stays pending and the SLA ladder only doubles the deadline. After the grace period
+ *   the chairman — the role that carries `final_authority` — reads the management card, the jury's votes and the
+ *   artefacts, and decides. A block is not a stop: the stage reworks with the feedback and proposes again.
+ * - **A run that fell over.** `failed` is resumed and `blocked_budget` gets one cap raise at a time, both bounded and
+ *   both recorded, so a crash loop costs a few attempts rather than a night of tokens.
+ * - **An idle company with work left to do.** A project with a `goal` and nothing running is the whole point of the
+ *   machine standing still: management is asked which process comes next, with what brief and what cap, and that run
+ *   is started. This is what "idle time is spent on the project" means in practice.
+ *
+ * Everything here is bounded and audited: every action has a counter, a ceiling and an event, and a project whose
+ * ceilings are spent stops with a reason in the inbox rather than looping.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import type { ProcessRun, Project, Proposal, Stage } from '@companai/domain'
+import type { Companai } from './core.ts'
+import type { ProcessEngine } from './engine.ts'
+import type { DecisionChain } from './decisions.ts'
+import * as runctx from './runcontext.ts'
+
+/** What one tick did, for the log, the console and the tests. */
+export interface AutonomyAction {
+  project_id?: string
+  run_id?: string
+  proposal_id?: string
+  action: 'gate-decided' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped'
+  detail: string
+}
+
+const CHAIRMAN_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['outcome', 'reason'],
+  properties: {
+    outcome: { type: 'string', enum: ['approved', 'blocked', 'rejected'], description: 'approved = the stage stands; blocked = it is reworked with your reasons; rejected = this process cannot continue.' },
+    reason: { type: 'string', description: 'Two sentences at most: what decided it. On a block, exactly what must change.' },
+  },
+} as unknown as ObjectJsonSchema
+
+const NEXT_STEP_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['action'],
+  properties: {
+    action: { type: 'string', enum: ['start', 'goal_reached', 'wait'], description: 'start = run this process next; goal_reached = the project goal is met, start nothing; wait = there is nothing sensible to start right now.' },
+    process_id: { type: 'string', description: 'For start: the process to run, exactly as listed.' },
+    brief: { type: 'string', description: 'For start: what this run is for, in the words its first stage should work from.' },
+    budget_cap_usd: { type: 'number', description: 'For start: what this run may spend.' },
+    reason: { type: 'string', description: 'One sentence: why this is the next step (or why the goal is met).' },
+  },
+} as unknown as ObjectJsonSchema
+
+export class Autonomy {
+  engine!: ProcessEngine
+  decisions!: DecisionChain
+  /** Ticks overlap on a slow model (a chairman turn is minutes); one tick at a time, the next one sees what it did. */
+  private running = false
+
+  constructor(private readonly ctx: Context, private readonly core: Companai) {}
+  private get store() { return this.core.store }
+  private get cfg() { return this.core.config.autonomyPolicy }
+
+  /** Projects the company drives on its own: a goal to reach and autonomy not switched off for them. */
+  goalProjects(): Project[] {
+    return this.store.projects.list().filter(p => (p.goal ?? '').trim() && p.autonomy !== false)
+  }
+
+  /** Nothing is executing and no meeting is live: the company has hands free. */
+  idle(): boolean {
+    return this.store.jobs.list({ status: 'running', kind: 'stage-execution' }).length === 0
+      && this.store.jobs.list({ status: 'running', kind: 'autonomy-next-step' }).length === 0
+      && this.store.meetings.list({ status: 'live' }).length === 0
+  }
+
+  /** Runs of a project that are still going somewhere (so the project is not idle and needs no new work). */
+  private liveRuns(projectId: string): ProcessRun[] {
+    return this.store.runs.list({ project_id: projectId }).filter(r => ['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state))
+  }
+
+  async tick(now = Date.now()): Promise<AutonomyAction[]> {
+    if (!this.core.config.autonomy || this.running) return []
+    this.running = true
+    const acted: AutonomyAction[] = []
+    try {
+      // Gates first: a decided gate frees a run, and a freed run may make the project busy again.
+      acted.push(...await this.decideStaleGates(now))
+      for (const project of this.goalProjects()) {
+        acted.push(...this.unstickRuns(project))
+        if (this.liveRuns(project.id).length || !this.idle()) continue
+        const next = await this.nextStep(project)
+        if (next) acted.push(next)
+      }
+    } catch (error) {
+      this.ctx.logger.warn('companai autonomy tick failed: %o', error)
+    } finally { this.running = false }
+    for (const a of acted) this.core.record('autonomy/acted', 'policy:autonomy', { ...a }, a.run_id ? { kind: 'run', id: a.run_id } : a.project_id ? { kind: 'project', id: a.project_id } : undefined)
+    return acted
+  }
+
+  // -- gates ---------------------------------------------------------------------------------
+
+  /** A pending gate whose grace has passed and whose jury could not settle it. */
+  private stale(p: Proposal, now: number): boolean {
+    if (p.status !== 'pending') return false
+    if (typeof p.payload.jury_inflight === 'number' && now - p.payload.jury_inflight < this.core.config.agents.juryTimeoutMs + 60_000) return false
+    const retryAt = p.payload.jury_retry_at
+    if (typeof retryAt === 'number' && retryAt > now) return false
+    return now - p.updated_at >= this.cfg.gateGraceMs
+  }
+
+  private async decideStaleGates(now: number): Promise<AutonomyAction[]> {
+    const out: AutonomyAction[] = []
+    for (const p of this.decisions.pending()) {
+      if (!this.stale(p, now)) continue
+      const run = this.store.runs.get(p.run_id)
+      if (!run?.project_id || !this.goalProjects().some(x => x.id === run.project_id)) continue
+      out.push(await this.chairmanDecides(p))
+    }
+    return out
+  }
+
+  /**
+   * The company's own last word on a gate the jury left open. Not a rubber stamp: the chairman gets the same
+   * management card and artefact pack the human would see, plus every vote, and may block for rework or reject.
+   */
+  private async chairmanDecides(p: Proposal): Promise<AutonomyAction> {
+    const run = this.store.runs.require(p.run_id)
+    const gate = p.payload.gate as Stage['gate']
+    const candidates = [...this.core.specialists.rolesWith('final_authority'), this.core.config.roles.humanDecidesAs, 'management']
+    const decider = candidates
+      .map(role => this.core.specialists.resolveActor(role, run.project_id))
+      .find(a => a.actor !== p.proposer && !p.jury?.votes.some(v => v.instance_id === a.actor))
+    if (!decider) {
+      this.core.record('autonomy/gate-undecidable', 'policy:autonomy', { proposal_id: p.id, run_id: p.run_id, reason: 'every authority already voted or proposed this gate' }, { kind: 'proposal', id: p.id })
+      return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: 'no authority left that did not propose or vote on it' }
+    }
+    const votes = (p.jury?.votes ?? []).map(v => `- ${v.role}: ${v.vote} — ${v.rationale.slice(0, 300)}${v.missing?.length ? ` (missing: ${v.missing.join('; ')})` : ''}`).join('\n')
+    const persona = this.core.specialists.prompt(decider, [
+      { title: 'The gate', text: String(p.payload.management_card ?? '') },
+      { title: 'What the stage produced', text: String(p.payload.artefact_pack ?? '').slice(0, 12000) },
+      ...(votes ? [{ title: 'What the jury said', text: votes }] : []),
+    ], '- Decide. Do not ask questions: there is nobody to answer them.')
+    const prompt = [
+      `This gate (${p.process_id} / ${p.stage_id}, ${gate.type}) has been open for ${Math.round((Date.now() - p.created_at) / 60_000)} minutes and the jury could not settle it${votes ? '' : ' (no jury voted)'}. There is no human to ask: you decide, as the company's final authority.`,
+      'Approve if the stage did its job well enough to build on. Block if it must be reworked — then your reason is the instruction the personas work from, so make it concrete. Reject only when this process cannot lead anywhere.',
+      'Finish with companai_submit.',
+    ].join('\n\n')
+    const r = await this.core.runAgent(
+      { label: `chairman/${p.id}`, persona, route: this.core.specialists.routeFor(decider, this.core.route()), ...(this.core.specialists.tierNameFor(decider) ? { tier: this.core.specialists.tierNameFor(decider)! } : {}), allowTools: [], outputSchema: CHAIRMAN_SCHEMA, priority: this.core.priorityOf(run) },
+      prompt, { run_id: run.id, stage_id: p.stage_id, actor: decider.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs },
+    )
+    const s = (r.structured ?? {}) as { outcome?: string; reason?: string }
+    const outcome = s.outcome === 'blocked' || s.outcome === 'rejected' ? s.outcome : 'approved'
+    const reason = `${s.reason?.trim() || 'decided by the company: the jury left this gate open and there is no human to ask'} (chairman, after ${Math.round(this.cfg.gateGraceMs / 60_000)} min without a decision)`
+    await this.decisions.decide(p.id, outcome, decider.actor, reason)
+    return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-decided', detail: `${outcome} by ${decider.actor}: ${reason.slice(0, 160)}` }
+  }
+
+  // -- stuck runs ----------------------------------------------------------------------------
+
+  /** A run that fell over is put back to work, and one that ran out of budget gets one raise — both bounded. */
+  private unstickRuns(project: Project): AutonomyAction[] {
+    const out: AutonomyAction[] = []
+    for (const run of this.store.runs.list({ project_id: project.id })) {
+      if (run.state === 'failed' || run.state === 'interrupted') {
+        const tries = Number(run.run_context.autonomy_resumes ?? 0)
+        if (tries >= this.cfg.maxRunResumes) continue
+        runctx.patch(this.store, run.id, { autonomy_resumes: tries + 1 })
+        try {
+          this.engine.resume(run.id, 'policy:autonomy')
+          out.push({ project_id: project.id, run_id: run.id, action: 'run-resumed', detail: `resume ${tries + 1}/${this.cfg.maxRunResumes} after: ${(run.last_error ?? run.state).slice(0, 160)}` })
+        } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error) }
+        continue
+      }
+      if (run.state === 'blocked_budget') {
+        const raises = Number(run.run_context.autonomy_cap_raises ?? 0)
+        const cap = this.core.runCap(run.id)
+        const monthLeft = project.monthly_cap_usd === undefined ? Infinity : project.monthly_cap_usd - this.core.projectSpend(project.id, monthStart())
+        if (raises >= this.cfg.maxCapRaises || monthLeft <= 0) {
+          if (!run.run_context.autonomy_stopped) {
+            runctx.patch(this.store, run.id, { autonomy_stopped: true })
+            out.push({ project_id: project.id, run_id: run.id, action: 'stopped', detail: raises >= this.cfg.maxCapRaises ? `the run has had its ${raises} cap raises` : 'the project has spent its month' })
+          }
+          continue
+        }
+        const next = Math.min(cap + this.cfg.capStepUsd, cap + Math.max(0, monthLeft))
+        runctx.patch(this.store, run.id, { autonomy_cap_raises: raises + 1 })
+        this.engine.setBudgetCap(run.id, next, 'policy:autonomy')
+        this.engine.resume(run.id, 'policy:autonomy')
+        out.push({ project_id: project.id, run_id: run.id, action: 'cap-raised', detail: `$${cap.toFixed(2)} → $${next.toFixed(2)} (raise ${raises + 1}/${this.cfg.maxCapRaises})` })
+      }
+    }
+    return out
+  }
+
+  // -- what comes next -----------------------------------------------------------------------
+
+  /**
+   * The project has hands free and a goal that is not reached. Management picks what to run next from what the
+   * project has already produced — or says the goal is met, which is the only way this loop ends by itself.
+   */
+  private async nextStep(project: Project): Promise<AutonomyAction | undefined> {
+    const startedToday = this.store.runs.list({ project_id: project.id }).filter(r => r.created_at > Date.now() - 86_400_000 && r.initiator === 'policy:autonomy').length
+    if (startedToday >= this.cfg.maxRunsPerDay) return undefined
+    const monthLeft = project.monthly_cap_usd === undefined ? Infinity : project.monthly_cap_usd - this.core.projectSpend(project.id, monthStart())
+    if (monthLeft <= 0) return { project_id: project.id, action: 'stopped', detail: 'the project has spent its month; nothing new is started' }
+    const manager = this.core.specialists.resolveActor(this.core.config.roles.defaultAddressee, project.id)
+    const done = this.store.runs.list({ project_id: project.id }).filter(r => ['completed', 'failed', 'aborted'].includes(r.state))
+    const history = done.slice(-12).map(r => `- ${r.process_id} (${r.state}${r.last_error ? `: ${r.last_error.slice(0, 120)}` : ''})`).join('\n') || '- nothing yet'
+    const artefacts = this.store.artefacts.list({ project_id: project.id }, { orderBy: 'created_at DESC', limit: 20 })
+      .map(a => `- \`${a.id}\` **${a.title}** [${a.kind}] — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`).join('\n') || '- nothing published yet'
+    const processes = this.engine.listProcesses().filter(p => p.kind !== 'company')
+      .map(p => `- ${p.id}: ${p.display_name} — ${p.mission ?? p.description ?? ''}`.slice(0, 300)).join('\n')
+    const persona = this.core.specialists.prompt(manager, [
+      { title: 'The project goal', text: project.goal! },
+      { title: 'What the project has run so far', text: history },
+      { title: 'What it has produced', text: artefacts },
+      { title: 'Processes you can start', text: processes },
+      ...(project.monthly_cap_usd !== undefined ? [{ title: 'Budget', text: `$${monthLeft.toFixed(2)} left of this month's $${project.monthly_cap_usd.toFixed(2)}.` }] : []),
+    ], '- Decide from what is in front of you. There is no human to ask.')
+    const prompt = [
+      'The company has nothing running on this project and there is no human watching. Decide what it does next.',
+      'Start the process that moves the goal furthest from where the project actually stands — not the one that would have been first. If what has been produced already meets the goal, say so instead of starting more work.',
+      'The brief you give is what the first stage works from: name the concrete thing this run must deliver, and the artefacts it should build on by id.',
+      'Finish with companai_submit.',
+    ].join('\n\n')
+    const { done: job } = this.core.startJob('autonomy-next-step', `What ${project.display_name} does next`, 'policy:autonomy', { project_id: project.id }, async () => {
+      const r = await this.core.runAgent(
+        { label: `autonomy/${project.id}`, persona, route: this.core.specialists.routeFor(manager, this.core.route()), ...(this.core.specialists.tierNameFor(manager) ? { tier: this.core.specialists.tierNameFor(manager)! } : {}), allowTools: [], outputSchema: NEXT_STEP_SCHEMA, priority: 'background' },
+        prompt, { project_id: project.id, actor: manager.actor } as never, { timeoutMs: this.core.config.agents.stepTimeoutMs },
+      )
+      return (r.structured ?? {}) as Record<string, unknown>
+    })
+    const s = ((await job).result ?? {}) as { action?: string; process_id?: string; brief?: string; budget_cap_usd?: number; reason?: string }
+    if (s.action === 'goal_reached') {
+      this.core.record('autonomy/goal-reached', manager.actor, { project_id: project.id, reason: s.reason ?? '' }, { kind: 'project', id: project.id })
+      return { project_id: project.id, action: 'goal-reached', detail: s.reason ?? 'management says the goal is met' }
+    }
+    if (s.action !== 'start' || !s.process_id) return undefined
+    if (!this.store.processes.get(s.process_id)) {
+      this.ctx.logger.warn('companai autonomy: %s picked the unknown process %s', manager.actor, s.process_id)
+      return undefined
+    }
+    const cap = Math.min(s.budget_cap_usd ?? this.core.config.budget.defaultRunCapUsd, monthLeft === Infinity ? Number.MAX_SAFE_INTEGER : monthLeft)
+    const run = this.engine.createRun({
+      process_id: s.process_id, initiator: 'policy:autonomy', project_id: project.id, budget_cap_usd: cap,
+      run_context: { topic: s.brief ?? project.goal!, goal: project.goal!, started_by_autonomy: true, rationale: s.reason ?? '' },
+    })
+    return { project_id: project.id, run_id: run.id, action: 'run-started', detail: `${run.process_id} (cap $${cap.toFixed(2)}): ${s.reason ?? ''}`.slice(0, 200) }
+  }
+}
+
+function monthStart(): number {
+  const d = new Date()
+  return new Date(d.getFullYear(), d.getMonth(), 1).getTime()
+}

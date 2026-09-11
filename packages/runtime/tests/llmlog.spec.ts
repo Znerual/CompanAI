@@ -66,8 +66,8 @@ describe('LLM traffic (the harness log, read through sessionQuery)', () => {
 
   it('the traffic ops are reads: a polled console must not write audit rows (it fed itself events and refetched)', async () => {
     const { services, ctx } = makeServices(async () => ({ text: 'ok' }))
-    const { core, engine, decisions, meetings } = services
-    const api = new CompanaiApi(ctx as never, core, engine, decisions, meetings)
+    const { core, engine, decisions, meetings, autonomy } = services
+    const api = new CompanaiApi(ctx as never, core, engine, decisions, meetings, autonomy)
     const before = core.store.audit.list({ desc: true, limit: 1 })[0]?.seq ?? 0
     for (const op of ['llm.kinds', 'llm.sessions', 'audit.list']) await api.ops.get(op)!({ limit: 5 })
     expect(core.store.audit.list({ desc: true, limit: 1 })[0]?.seq ?? 0).toBe(before)

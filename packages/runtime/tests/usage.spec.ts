@@ -12,8 +12,8 @@ interface SeriesReply {
 
 function api(overrides: Record<string, unknown> = {}) {
   const { services, ctx } = makeServices(async () => ({ text: 'ok' }), {}, overrides)
-  const { core, engine, decisions, meetings } = services
-  const a = new CompanaiApi(ctx as never, core, engine, decisions, meetings)
+  const { core, engine, decisions, meetings, autonomy } = services
+  const a = new CompanaiApi(ctx as never, core, engine, decisions, meetings, autonomy)
   // Ops may answer synchronously and reject by throwing; the wrapper makes both shapes awaitable.
   const call = async (op: string, params: Record<string, unknown> = {}) => {
     const fn = a.ops.get(op)
