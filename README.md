@@ -44,18 +44,8 @@ pnpm install                 # symlinks the harness (no side effects beyond node
 pnpm build:ui                # build the console once (rebuild after UI changes)
 cp .env.example .env         # set LM_STUDIO_API_KEY / OPENROUTER_API_KEY / MISTRAL_API_KEY
 pnpm dsh                     # = pnpm dsh in ../deepseek-harness with companai.dev.patch.yml, DSH_HOME=./dsh_home
-# or: make setup && make start   # one-command setup (harness + deps + ui + Headroom proxy) + start
+# or: make setup && make start   # one-command setup (harness + deps + ui) + start
 ```
-
-Headroom (context compression proxy in front of every provider) is set up by `make setup` (`make headroom`), not by `pnpm install`:
-
-- Every `llm-pi-ai` provider (`lmstudio`, `mistral` in `companai.dev.patch.yml`) points at the local proxy (`COMPANAI_HEADROOM_PROXY_URL`, default `http://127.0.0.1:8787/v1`) and carries the real upstream in `x-headroom-base-url` / `x-headroom-original-path` headers. The proxy forwards the client's `Authorization` to that upstream — provider identity, model catalogue, pricing/metering and the per-Endpoint `free` flag are unchanged.
-- **What gets compressed: tool results only.** The deployment runs savings profile `general` with `HEADROOM_COMPRESS_USER_MESSAGES=0` / `HEADROOM_COMPRESS_SYSTEM_MESSAGES=0`, mode `cache`: persona prompts (system), step briefs, juror evidence and meeting turns (user messages) reach the model byte-exact; only `tool` messages (bash output, file reads, search hits) are crushed. Telemetry is forced off (`HEADROOM_TELEMETRY=off`, `--no-telemetry`). `scripts/setup-headroom.mjs` re-applies the deployment when its recorded env drifts from this posture and reads the live `/health` config to confirm what is actually in force.
-- `scripts/setup-headroom.mjs` installs `headroom-ai` via `uv tool` if missing, creates the persistent proxy (systemd user service), sets `HEADROOM_ALLOWED_BASE_URLS` so the private LM Studio LAN host plus Mistral pass the proxy's SSRF guard, stops stray deployment profiles (e.g. `headroom init`'s `init-user`, which holds the port with telemetry on) and injects the `headroom` MCP into `~/.config/opencode/opencode.json` when OpenCode is installed. `make headroom-check` / `pnpm headroom:check` verify only.
-- **Proxy down at launch:** `scripts/dsh.sh` tries `headroom install start`, waits up to 10 s, and if the proxy is still unreachable launches with `COMPANAI_HEADROOM_ENABLED=0` (direct upstreams, no compression) and prints `!! HEADROOM STILL DOWN`. `make status` repeats that warning and shows the proxy's current state. Personas never point at a dead proxy.
-- Bypass by hand: `COMPANAI_HEADROOM_ENABLED=0 pnpm dsh`. Override the proxy with `COMPANAI_HEADROOM_PROXY_URL=http://127.0.0.1:8799/v1` or re-apply via `HEADROOM_PORT=8787 HEADROOM_BACKEND=anthropic pnpm headroom` / `node scripts/setup-headroom.mjs --force`.
-- If you change `LMSTUDIO_BASE_URL` / `COMPANAI_OPENROUTER_BASE_URL` / `COMPANAI_MISTRAL_BASE_URL`, rerun `pnpm headroom` so the allowlist picks up the new hosts.
-- OpenCode (optional): `headroom wrap opencode` (or `pnpm opencode`); `headroom doctor` shows health; `headroom unwrap opencode` restores the pre-wrap global config. The committed `opencode.json` only registers the Headroom MCP server.
 
 The harness web app listens on http://127.0.0.1:3080 (the launch URL with `?token=` is printed; `make start OPEN=1` opens it).
 The CompanAI console is at **/companai/** (same cookie auth). The runtime is loaded from source (`tsx`), so edit
@@ -78,8 +68,6 @@ is probed with `GET {baseURL}/models` every 30 s and comes back on the first suc
 ```bash
 make test                    # typecheck + 20 tests: domain, store, engine/decisions/meetings with scripted agents
 pnpm build                   # tsc + tsdown → packages/*/lib (for the installable bundle)
-headroom doctor              # verify proxy health
-pnpm headroom:check          # same check via setup script (incl. dsh upstream allowlist)
 ```
 
 ## Two ways to run

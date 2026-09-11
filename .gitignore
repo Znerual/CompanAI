@@ -18,9 +18,6 @@ legacy/sessions-python-run/
 legacy/**/__pycache__/
 legacy/**/dist/
 .pytest_cache/
-# headroom
-.headroom/
-opencode.json.headroom-backup
 .serena/
 # editors / os
 .idea/

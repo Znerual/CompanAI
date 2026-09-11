@@ -15,7 +15,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui headroom build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -43,13 +43,12 @@ restart: stop start-bg
 
 status:
 	@if [ -f $(PIDFILE) ] && kill -0 $$(cat $(PIDFILE)) 2>/dev/null; then echo "running (pid $$(cat $(PIDFILE)))"; grep -ao "http://127.0.0.1:[0-9]*/?token=[A-Za-z0-9_-]*" $(LOG) | head -1; else echo "not running"; fi
-	@if grep -aq "HEADROOM STILL DOWN" $(LOG) 2>/dev/null; then echo "!! headroom: launched WITHOUT the proxy (no compression) — fix: node scripts/setup-headroom.mjs && make restart"; elif curl -s --max-time 2 http://127.0.0.1:$${HEADROOM_PORT:-8787}/health >/dev/null 2>&1; then echo "headroom: proxy up"; else echo "!! headroom: proxy DOWN now (personas will fail until restarted: headroom install start, or make restart for automatic bypass)"; fi
 
 logs:
 	@tail -f $(LOG)
 
-## setup: everything required, idempotent (harness checkout+build, node deps, harness links, console build, headroom)
-setup: harness sandbox deps ui headroom
+## setup: everything required, idempotent (harness checkout+build, node deps, harness links, console build)
+setup: harness sandbox deps ui
 
 harness:
 	@command -v node >/dev/null || { echo "node >= 24 required"; exit 1; }
@@ -67,14 +66,6 @@ deps:
 
 ui:
 	@if [ ! -f ui/dist/index.html ] || [ -n "$$(find ui/src -newer ui/dist/index.html -type f 2>/dev/null | head -1)" ]; then echo ">> building console"; pnpm build:ui; fi
-
-## headroom: persistent proxy (tool-result compression only, telemetry off) — part of `make setup`, never of `pnpm install`
-headroom:
-	@echo ">> headroom setup (persistent proxy, tool-result compression only, telemetry off)"
-	@node scripts/setup-headroom.mjs || echo ">> headroom setup skipped (install with: uv tool install headroom-ai)"
-
-headroom-check:
-	@node scripts/setup-headroom.mjs --check
 
 check-env:
 	@if [ -z "$$LM_STUDIO_API_KEY" ] && ! grep -qE '^export LM_STUDIO_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^LM_STUDIO_API_KEY=.+' .env 2>/dev/null; then echo "warning: LM_STUDIO_API_KEY not found (env, ~/.bashrc or .env) — LM Studio route will fail, runs fall back to Mistral"; fi

@@ -433,28 +433,20 @@ describe('meetings (scripted agents)', () => {
     }
     // large tier: Mistral Medium served by Mistral La Plateforme (companai.dev.patch.yml), priced per provider/model.
     // The overlay is evaluated (its `!!js` scalars run against a given env), not regexed: what matters is where each
-    // provider sends requests with Headroom on / off, not how the expression is spelled.
+    // provider sends requests, not how the expression is spelled.
     const repo = join(import.meta.dirname, '../../..')
     const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
     const providersWith = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'llm-pi-ai') as { config: { providers: Record<string, { baseURL: string; apiKeyEnv: string; headers?: Record<string, string>; models: { id: string }[] }> } }).config.providers
     const upstreams = { lmstudio: 'http://192.0.2.10:11242/v1', mistral: 'https://api.mistral.ai/v1' }
-    const viaProxy = providersWith({})
+    const providers = providersWith({})
     // LM Studio for everything local, Mistral for the large tier; no third provider carries an LLM route.
-    expect(Object.keys(viaProxy).sort()).toEqual(['lmstudio', 'mistral'])
+    expect(Object.keys(providers).sort()).toEqual(['lmstudio', 'mistral'])
     for (const [name, upstream] of Object.entries(upstreams)) {
-      const p = viaProxy[name]!
-      expect(p.baseURL, `${name} goes through the Headroom proxy by default`).toBe('http://127.0.0.1:8787/v1')
-      // the real upstream rides in headers: origin + full upstream path
-      expect(p.headers?.['x-headroom-base-url']).toBe(new URL(upstream).origin)
-      expect(p.headers?.['x-headroom-original-path']).toBe(new URL(upstream).pathname + '/chat/completions')
+      expect(providers[name]!.baseURL, `${name} talks to its upstream directly`).toBe(upstream)
     }
-    expect(providersWith({ COMPANAI_HEADROOM_PROXY_URL: 'http://127.0.0.1:8799/v1' }).mistral!.baseURL).toBe('http://127.0.0.1:8799/v1')
-    const direct = providersWith({ COMPANAI_HEADROOM_ENABLED: '0' })
-    for (const [name, upstream] of Object.entries(upstreams)) expect(direct[name]!.baseURL, `${name} direct when the proxy is bypassed`).toBe(upstream)
-    expect(providersWith({ COMPANAI_HEADROOM_ENABLED: '0', LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.baseURL).toBe('http://lm.local:1234/v1')
-    expect(providersWith({ COMPANAI_HEADROOM_ENABLED: '0', COMPANAI_MISTRAL_BASE_URL: 'https://mistral.example/v1' }).mistral!.baseURL).toBe('https://mistral.example/v1')
-    expect(providersWith({ LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.headers?.['x-headroom-base-url']).toBe('http://lm.local:1234')
-    expect(viaProxy.mistral!.apiKeyEnv).toBe('MISTRAL_API_KEY')
+    expect(providersWith({ LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.baseURL).toBe('http://lm.local:1234/v1')
+    expect(providersWith({ COMPANAI_MISTRAL_BASE_URL: 'https://mistral.example/v1' }).mistral!.baseURL).toBe('https://mistral.example/v1')
+    expect(providers.mistral!.apiKeyEnv).toBe('MISTRAL_API_KEY')
     // Tiers are a dict keyed by name; each lists its Candidates in the order a turn tries them.
     type TierRow = { rank: number; candidates: { endpoint: string; model: string }[] }
     const models = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: Record<string, TierRow>; defaultTier: string; utilityTier: string } } }).config.models
@@ -474,7 +466,7 @@ describe('meetings (scripted agents)', () => {
     // never consult the table.
     const free = new Set(core.config.freeProviders) // schema default ['lmstudio']; the overlay does not override it
     expect(free, 'the local route is metered at zero').toContain('lmstudio')
-    for (const [name, provider] of Object.entries(viaProxy)) {
+    for (const [name, provider] of Object.entries(providers)) {
       if (free.has(name)) continue
       for (const m of provider.models) {
         expect(pricing.models[`${name}/${m.id}`] ?? pricing.models[m.id], `${name}/${m.id} needs a pricing.yaml row`).toBeDefined()

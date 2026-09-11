@@ -15,10 +15,6 @@
     "dsh": "bash scripts/dsh.sh",
     "dsh:dump": "bash scripts/dsh.sh --dump-config",
     "postinstall": "node scripts/link-harness.mjs",
-    "headroom": "node scripts/setup-headroom.mjs",
-    "headroom:check": "node scripts/setup-headroom.mjs --check",
-    "headroom:wrap": "headroom wrap opencode",
-    "opencode": "headroom wrap opencode",
     "ui:dev": "pnpm --filter companai-ui run dev",
     "test:watch": "vitest",
     "check": "pnpm typecheck && pnpm test && pnpm build:ui"
