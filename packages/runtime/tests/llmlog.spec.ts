@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { makeServices } from './harness.ts'
 import { LLM_KINDS, parseSession, sessions } from '../src/llmlog.ts'
-import { CompanaiApi } from '../src/api.ts'
+import { CompanaiApi, READ_OPS } from '../src/api.ts'
 
 /** A session log the way the harness writes one: the request header, the task, a tool round trip, a failed turn. */
 const log = (): SessionEvent[] => [
@@ -74,6 +74,16 @@ describe('LLM traffic (the harness log, read through sessionQuery)', () => {
     // and a mutating op still is audited
     await api.ops.get('projects.create')!({ id: 'audited', display_name: 'Audited' })
     expect(core.store.audit.list({ desc: true, limit: 1 })[0]!.seq).toBeGreaterThan(before)
+  })
+
+  it('every op the console polls is a read: one that is not feeds itself events and refetches', () => {
+    // The panes poll these on the console-wide tick. A miss here is not a wrong answer, it is a loop.
+    for (const op of ['state', 'inbox.list', 'timeline.list', 'runs.list', 'runs.get', 'meetings.get', 'meetings.turns', 'projects.overview', 'personas.activity', 'budget.summary', 'usage.series', 'schedule.load', 'store.doctor', 'llm.sessions', 'audit.list', 'jobs.list']) {
+      expect(READ_OPS.test(op), `${op} is polled by the console and must be a read`).toBe(true)
+    }
+    for (const op of ['meetings.say', 'runs.execute', 'runs.set_priority', 'projects.create', 'proposals.decide']) {
+      expect(READ_OPS.test(op), `${op} changes something and must be audited`).toBe(false)
+    }
   })
 
   it('the newest audit events are readable, not only the oldest page', () => {
