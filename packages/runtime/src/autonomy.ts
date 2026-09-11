@@ -9,6 +9,10 @@
  *   artefacts, and decides. A block is not a stop: the stage reworks with the feedback and proposes again.
  * - **A run that fell over.** `failed` is resumed and `blocked_budget` gets one cap raise at a time, both bounded and
  *   both recorded, so a crash loop costs a few attempts rather than a night of tokens.
+ * - **A question waiting for a human who is not coming.** Triage marks what it cannot answer inside the company and
+ *   escalates it; with nobody there it sits open while the work goes on around it, on stated assumptions nobody ever
+ *   confirms. After the grace, management answers it in the human's place, and the asker is told the answer came
+ *   from the company rather than from a person.
  * - **An idle company with work left to do.** A project with a `goal` and nothing running is the whole point of the
  *   machine standing still: management is asked which process comes next, with what brief and what cap, and that run
  *   is started. This is what "idle time is spent on the project" means in practice.
@@ -29,7 +33,7 @@ export interface AutonomyAction {
   project_id?: string
   run_id?: string
   proposal_id?: string
-  action: 'gate-decided' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped'
+  action: 'gate-decided' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered'
   detail: string
 }
 
@@ -38,6 +42,14 @@ const CHAIRMAN_SCHEMA = {
   properties: {
     outcome: { type: 'string', enum: ['approved', 'blocked', 'rejected'], description: 'approved = the stage stands; blocked = it is reworked with your reasons; rejected = this process cannot continue.' },
     reason: { type: 'string', description: 'Two sentences at most: what decided it. On a block, exactly what must change.' },
+  },
+} as unknown as ObjectJsonSchema
+
+const ANSWER_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['answer'],
+  properties: {
+    answer: { type: 'string', description: 'The binding answer, in two or three sentences. Decide; do not list options.' },
+    assumption: { type: 'string', description: 'What you had to assume to answer it, if anything.' },
   },
 } as unknown as ObjectJsonSchema
 
@@ -88,6 +100,7 @@ export class Autonomy {
       acted.push(...await this.decideStaleGates(now))
       for (const project of this.goalProjects()) {
         acted.push(...this.unstickRuns(project))
+        acted.push(...await this.answerEscalatedQuestions(project, now))
         if (this.liveRuns(project.id).length || !this.idle()) continue
         const next = await this.nextStep(project)
         if (next) acted.push(next)
@@ -190,6 +203,45 @@ export class Autonomy {
         this.engine.setBudgetCap(run.id, next, 'policy:autonomy')
         this.engine.resume(run.id, 'policy:autonomy')
         out.push({ project_id: project.id, run_id: run.id, action: 'cap-raised', detail: `$${cap.toFixed(2)} → $${next.toFixed(2)} (raise ${raises + 1}/${this.cfg.maxCapRaises})` })
+      }
+    }
+    return out
+  }
+
+  // -- questions nobody is coming to answer ----------------------------------------------------
+
+  /**
+   * A question triage escalated to the human, answered by the company once the grace has passed. The answer is
+   * binding the way the human's would be, and is recorded as the company's own — a run that worked around an open
+   * question for an hour is a run built on an assumption nobody ever checked.
+   */
+  private async answerEscalatedQuestions(project: Project, now: number): Promise<AutonomyAction[]> {
+    const out: AutonomyAction[] = []
+    for (const run of this.store.runs.list({ project_id: project.id })) {
+      if (['completed', 'aborted'].includes(run.state)) continue
+      for (const q of runctx.questions(run)) {
+        if (q.answer || !q.escalated_at || now - q.escalated_at < this.cfg.gateGraceMs) continue
+        const manager = this.core.specialists.resolveActor(this.core.config.roles.defaultAddressee, project.id)
+        if (manager.actor === q.actor) continue
+        const proc = this.store.processes.get(run.process_id, run.process_version)
+        const artefacts = this.store.artefacts.list({ run_id: run.id }, { orderBy: 'created_at DESC', limit: 10 })
+          .map(a => `- \`${a.id}\` **${a.title}** — ${a.content.slice(0, 200).replace(/\s+/g, ' ')}`).join('\n') || '- nothing published yet'
+        const persona = this.core.specialists.prompt(manager, [
+          { title: 'The project goal', text: project.goal ?? '' },
+          { title: 'The run', text: `${proc?.display_name ?? run.process_id} — stage ${q.stage_id}, step ${q.step_id}. ${String(run.run_context.topic ?? '')}` },
+          { title: 'What the run has produced', text: artefacts },
+          ...(q.escalation_reason ? [{ title: 'Why it was escalated', text: q.escalation_reason }] : []),
+        ], '- Answer it. There is nobody else to ask, and an unanswered question is worked around on an assumption.')
+        const r = await this.core.runAgent(
+          { label: `question/${run.id}/${q.id}`, persona, route: this.core.specialists.routeFor(manager, this.core.route()), ...(this.core.specialists.tierNameFor(manager) ? { tier: this.core.specialists.tierNameFor(manager)! } : {}), allowTools: [], outputSchema: ANSWER_SCHEMA, priority: this.core.priorityOf(run) },
+          [`\`${q.actor}\` asked this while working on ${q.stage_id}/${q.step_id} and it was escalated to the human ${Math.round((now - q.escalated_at) / 60_000)} minutes ago:`, '', q.text, '', 'Answer it on the company\'s behalf. Finish with companai_submit.'].join('\n'),
+          { run_id: run.id, stage_id: q.stage_id, actor: manager.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs },
+        )
+        const s = (r.structured ?? {}) as { answer?: string; assumption?: string }
+        const answer = s.answer?.trim()
+        if (!answer) continue
+        this.engine.answerQuestion(run.id, q.id, `${answer}${s.assumption ? `\n\nAssumed: ${s.assumption}` : ''}\n\n(Answered by the company: no human answered within ${Math.round(this.cfg.gateGraceMs / 60_000)} minutes.)`, manager.actor)
+        out.push({ project_id: project.id, run_id: run.id, action: 'question-answered', detail: `${q.text.slice(0, 100)} → ${answer.slice(0, 100)}` })
       }
     }
     return out

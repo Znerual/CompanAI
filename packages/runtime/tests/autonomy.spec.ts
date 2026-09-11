@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest'
 import { makeServices, type Script } from './harness.ts'
 import type { CompanaiServices } from '../src/index.ts'
 
+type Any = Record<string, any>
+
 async function until(pred: () => boolean, what: string, ms = 8000): Promise<void> {
   const t0 = Date.now()
   while (!pred()) {
@@ -37,7 +39,11 @@ function withGoal(services: CompanaiServices, id: string, goal: string, patch: R
   core.store.projects.put({ ...core.store.projects.require(id), goal, ...patch })
   for (const role of ['management', 'scientific', 'engineering', 'business', 'budget', 'chairman']) core.specialists.resolveActor(role, id)
   const members = core.specialists.listInstances({ project_id: id }).map(i => i.id)
-  core.collaboration.apply(id, [{ id: `all-hands-${id}`, kind: 'broadcast', name: 'all hands', members: [...members, 'human'] }], 'human', 'decided for the test', 'project_start')
+  core.collaboration.apply(id, [
+    // A working group, not a broadcast: a broadcast channel only routes to and from the human.
+    { id: `group-${id}`, kind: 'group', name: 'working group', members, purpose: 'the project team', cross_project: false },
+    { id: `all-hands-${id}`, kind: 'broadcast', name: 'all hands', members: [...members, 'human'], purpose: '', cross_project: false },
+  ], 'human', 'decided for the test', 'project_start')
 }
 
 describe('gates nobody decided', () => {
@@ -152,5 +158,79 @@ describe('an idle company with a goal', () => {
     const { autonomy, core } = services
     core.specialists.createProject({ id: 'quiet-p', display_name: 'Quiet' })
     expect(await autonomy.tick()).toEqual([])
+  })
+})
+
+describe('questions nobody is coming to answer', () => {
+  it('is answered by the company once the grace has passed, and the asker is told', async () => {
+    let asked = ''
+    const { services } = autonomous(async call => {
+      if (call.spec.label.startsWith('question/')) { asked = call.prompt; return { structured: { answer: 'Use the fixed FlyingDrones split; mAP@0.5 is the metric.', assumption: 'that the split has not changed since March' } } }
+      return { text: 'ok' }
+    })
+    const { engine, autonomy, core } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: {
+      topic: 'go',
+      open_questions: [{ id: 'q1', text: 'Which test split counts as the baseline?', stage_id: 'ideation', step_id: 'frame', actor: 'engineering:auto-p:default', asked_at: Date.now() - 7_200_000, escalated_at: Date.now() - 3_600_000, escalation_reason: 'engineering: nobody in the company knows which split was agreed' }],
+    } })
+
+    const acted = await autonomy.tick()
+    expect(acted.map(a => a.action)).toContain('question-answered')
+    const q = (engine.run(run.id).run_context.open_questions as Any[])[0]!
+    expect(q.answer).toContain('FlyingDrones')
+    expect(q.answer, 'the asker is told where the answer came from').toContain('Answered by the company')
+    expect(q.answered_by).toContain('management:')
+    expect(asked).toContain('escalated to the human')
+    // The asker hears about it through the ordinary message path.
+    const msgs = core.store.messages.list({ project_id: 'auto-p' })
+    expect(msgs.some(m => m.kind === 'answer' && m.to === 'engineering:auto-p:default')).toBe(true)
+  })
+
+  it('leaves a question that was never escalated to the run itself', async () => {
+    const { services } = autonomous(async () => ({ structured: { answer: 'no' } }))
+    const { engine, autonomy } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: {
+      topic: 'go',
+      open_questions: [{ id: 'q2', text: 'Which split?', stage_id: 'ideation', step_id: 'frame', actor: 'engineering:auto-p:default', asked_at: Date.now() }],
+    } })
+    expect((await autonomy.tick()).filter(a => a.action === 'question-answered')).toHaveLength(0)
+  })
+})
+
+describe('the whole loop, with nobody watching', () => {
+  it('blocks a gate, reworks the stage with the feedback in the prompt, passes it, and moves on', async () => {
+    const prompts: string[] = []
+    let blocked = false
+    const { services } = autonomous(async (call, tools) => {
+      // The chairman blocks the first gate it sees and approves what comes back.
+      if (call.spec.label.startsWith('chairman/')) {
+        if (!blocked) { blocked = true; return { structured: { outcome: 'blocked', reason: 'no negative control: name the split you did NOT train on' } } }
+        return { structured: { outcome: 'approved', reason: 'the negative control is there now' } }
+      }
+      if (call.spec.label.includes('/ideation/')) prompts.push(call.prompt)
+      return works(call, tools)
+    })
+    const { engine, autonomy, core } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => engine.run(run.id).state === 'waiting_gate', 'the first gate')
+
+    // 1. The company decides its own gate — and blocks it.
+    await autonomy.tick()
+    expect(core.store.audit.list({ type: 'decision/blocked' }).length).toBe(1)
+
+    // 2. The block is an instruction: the stage runs again with the feedback in the prompt, without anyone asking.
+    await until(() => prompts.some(x => x.includes('Gate feedback to work in')), 'the stage to be reworked with the feedback')
+    expect(prompts.find(x => x.includes('Gate feedback to work in'))).toContain('negative control')
+
+    // 3. The reworked stage proposes again and the company approves it; the run moves to the next stage.
+    await until(() => engine.run(run.id).state === 'waiting_gate', 'the reworked gate')
+    await autonomy.tick()
+    await until(() => engine.run(run.id).completed_stages.includes('ideation'), 'the stage to be behind it')
+    expect(engine.run(run.id).current_stage_id, 'the run went on by itself').not.toBe('ideation')
+    // Nobody human decided anything along the way.
+    expect(core.store.decisions.list({}).every(d => !d.decided_by.startsWith('human'))).toBe(true)
   })
 })
