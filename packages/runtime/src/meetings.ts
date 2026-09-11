@@ -15,7 +15,7 @@ import {
   TEMPLATE_SECTIONS, detectTemplate, extractMarkedDeltas, newId, preReadArtefactId, renderManagementCard, renderTranscript, serializeProcessYaml, shortName,
   type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingPrep, type MeetingPurpose, type MeetingTurn,
 } from '@companai/domain'
-import { meetingPriority } from '@companai/domain'
+import { meetingPriority, type Commitment } from '@companai/domain'
 import type { Message } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { PersonaAgent } from './agents.ts'
@@ -147,7 +147,7 @@ export class MeetingEngine {
     const cfg = this.core.config.meeting
     const meeting: Meeting = {
       id: newId('mtg'), title: input.title ?? input.agenda_md.split('\n')[0]!.replace(/^#+\s*/, '').slice(0, 80), agenda_md: input.agenda_md, purpose: input.purpose ?? (input.linked_proposal_id ? 'gate' : run ? 'status' : 'general'), template: detectTemplate(input.agenda_md), status: 'scheduled',
-      participants, former_participants: [], contributors, created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
+      participants, former_participants: [], contributors, commitments: [], created_by: input.created_by ?? 'human', settings: { max_speakers_per_turn: cfg.maxSpeakersPerTurn, reply_sentences: cfg.replySentences, allow_crosstalk: cfg.allowCrosstalk, ...input.settings },
       cost_usd: 0, created_at: now, updated_at: now,
       ...(input.scheduled_at ? { scheduled_at: input.scheduled_at } : {}), ...(run ? { linked_run_id: run.id, linked_process_id: run.process_id, ...(run.current_stage_id ? { linked_stage_id: run.current_stage_id } : {}) } : {}),
       ...(input.linked_proposal_id ? { linked_proposal_id: input.linked_proposal_id } : {}), ...(projectId ? { project_id: projectId } : {}),
@@ -490,8 +490,8 @@ export class MeetingEngine {
     },
     new_project: {
       label: 'Plan a new project', participants: ['management', 'business', 'budget'], needs: 'project',
-      agenda: 'New project "{project}": goal, which process to run, the brief for the first stage, budget cap, and who should staff it.',
-      context: () => ['Purpose of this meeting: define a new project — its goal, the process to run, the brief for the first stage, budget cap and the personas to staff it. End with a concrete proposal the human can approve.', `### Available processes\n${this.store.processes.list().map(p => `- ${p.id} v${p.version}: ${p.display_name} — ${p.mission ?? ''}`).join('\n')}`],
+      agenda: 'New project "{project}": goal, which process to run, the brief for the first stage, budget cap, and who should staff it. End by putting the decision on the record with companai_propose_run.',
+      context: () => ['Purpose of this meeting: define a new project — its goal, the process to run, the brief for the first stage, budget cap and the personas to staff it. When the room agrees, one of you calls `companai_propose_run` with the process id, the brief, the cap and the staffing: closing this meeting starts exactly that run, so a decision that is not on the record is a decision that never happens.', `### Available processes\n${this.store.processes.list().map(p => `- ${p.id} v${p.version}: ${p.display_name} — ${p.mission ?? ''}`).join('\n')}`],
     },
   }
   purposes(): { id: MeetingPurpose; label: string; participants: string[]; agenda: string; needs: string | null }[] {
@@ -626,6 +626,7 @@ export class MeetingEngine {
         '- End with at most one short question when a decision needs the human; otherwise end with a statement.',
         `- Your turn has about ${Math.round(this.core.config.agents.replyTimeoutMs / 60_000)} minutes of wall clock and colleagues are waiting. One quick lookup (a library search, the library index, one \`web_search\` or \`web_fetch\` when the answer is outside the company) is fine; a second search that did not find it means the answer is not at hand — do not keep searching.`,
         '- Anything that takes real work (searching several places, reading documents, analysis, chart, memo) is NOT done in the conversation: call companai_spawn_worker with a precise task, then answer with what you know and say you started it. The worker reports back into this meeting.',
+        '- A meeting exists to produce work, not minutes. The moment the room agrees that something must be done, put it on the record: companai_assign_task for work one colleague owes, companai_propose_run for a process the company should run. Both start when this meeting closes, or at once with start=now when it is already clear the work is needed. What is not on the record does not happen — the human is not going to start it for you.',
       ].join('\n'))
       const agent = await this.core.createPersistentAgent({
         // The room gets the web, nothing else from the harness: asked for the link to a call text, a participant with
@@ -790,8 +791,124 @@ export class MeetingEngine {
           return `worker started (job ${job.id}); its result will appear in the meeting when done`
         },
       }),
+      defineTool({
+        name: 'companai_propose_run',
+        description: `Put on the record what this meeting decided to start: the process, the brief its first stage works from, the cap it may spend and who should staff it. When the meeting is closed the company starts exactly this — so propose it once the room agrees, and call it again to correct it (the last proposal wins). Processes you can name: ${core.store.processes.list().filter(p => p.kind !== 'company').map(p => p.id).join(', ') || 'none'}.`,
+        parameters: {
+          process_id: { type: 'string', required: true, description: 'Id of the process to run, exactly as listed.' },
+          brief: { type: 'string', required: true, description: 'What the run is for, in the words its first stage should work from.' },
+          budget_cap_usd: { type: 'number', description: 'What this run may spend. Leave out for the company default.' },
+          staffing: { type: 'array', items: { type: 'string' }, description: 'Roles or persona ids that should work on it.' },
+          rationale: { type: 'string', description: 'One sentence: why this process and this cap.' },
+          start: { type: 'string', enum: ['now', 'at_close'], description: 'now = the company starts it while this meeting runs (use it when the room already knows the work is needed); at_close = when the meeting ends. Default at_close.' },
+        },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const known = core.store.processes.get(args.process_id)
+          if (!known) return `no process "${args.process_id}". Name one of: ${core.store.processes.list().filter(p => p.kind !== 'company').map(p => p.id).join(', ')}`
+          if (known.kind === 'company') return `${args.process_id} is a process the company runs on itself; it is not started from a meeting`
+          const c = self.commit(m.id, actor, { kind: 'run', process_id: args.process_id, brief: args.brief, ...(typeof args.budget_cap_usd === 'number' ? { budget_cap_usd: args.budget_cap_usd } : {}), staffing: args.staffing ?? [], rationale: args.rationale ?? '', start: args.start === 'now' ? 'now' : 'at_close' })
+          return c.status === 'started' ? `started: run ${c.run_id}` : c.status === 'failed' ? `could not start it: ${c.error}` : `recorded: closing this meeting starts ${args.process_id}. Call this tool again to correct it.`
+        },
+      }),
+      defineTool({
+        name: 'companai_assign_task',
+        description: 'Give one piece of work to one colleague. They are asked for it directly, so this is how a meeting turns into work rather than into minutes: use it for anything a person must do afterwards. It starts when the meeting is closed, or at once with start=now.',
+        parameters: {
+          to: { type: 'string', required: true, description: 'The colleague: @handle, a role (engineering) or a persona id.' },
+          task: { type: 'string', required: true, description: 'What exactly they must do, and what they should come back with.' },
+          rationale: { type: 'string', description: 'One sentence: why it is needed.' },
+          start: { type: 'string', enum: ['now', 'at_close'], description: 'now = they are asked while the meeting runs; at_close = when it ends. Default at_close.' },
+        },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const c = self.commit(m.id, actor, { kind: 'task', to: args.to.replace(/^@/, ''), task: args.task, rationale: args.rationale ?? '', staffing: [], start: args.start === 'now' ? 'now' : 'at_close' })
+          return c.status === 'started' ? `asked (message ${c.message_id})` : c.status === 'failed' ? `could not ask them: ${c.error}` : `recorded: ${shortName(args.to)} is asked for this when the meeting closes`
+        },
+      }),
       readArtefactTool(this.core),
     ]
+  }
+
+  /**
+   * Record work this meeting commits the company to. Kept as fields on the meeting rather than parsed back out of the
+   * minutes: a model that has to re-extract a process id, a cap and an owner from its own prose gets them wrong.
+   * `now` is for work the room already knows is needed — it starts while the meeting is still running.
+   */
+  commit(meetingId: string, by: string, input: Omit<Commitment, 'id' | 'by' | 'at' | 'status'> & { start?: 'now' | 'at_close' }): Commitment {
+    const { start = 'at_close', ...rest } = input
+    const m = this.meeting(meetingId)
+    const c: Commitment = { ...rest, id: newId('cmt'), by, at: Date.now(), status: 'proposed', staffing: rest.staffing ?? [], rationale: rest.rationale ?? '' }
+    this.save({ ...m, commitments: [...m.commitments, c] })
+    this.core.record('meeting/committed', by, { meeting_id: m.id, commitment: c, start }, { kind: 'meeting', id: m.id })
+    return start === 'now' ? this.startCommitment(this.meeting(meetingId), c.id) : c
+  }
+
+  /**
+   * Who asks. The facilitator is not on the topology — it chairs the meeting, it is not a colleague — so the request
+   * comes from whoever in the room can actually reach the addressee: the persona that committed it, else a
+   * participant with a line to them, else the human, who called the meeting.
+   */
+  private senderFor(m: Meeting, to: string, by: string): string {
+    const reaches = (from: string) => this.core.collaboration.contacts(m.project_id!, from).some(c => c.actor === to)
+    const candidates = [...(by.includes(':') ? [by] : []), ...m.participants.map(p => p.actor), 'human']
+    return candidates.find(from => from !== to && reaches(from)) ?? 'human'
+  }
+
+  /** What a commitment says, in one line for the room, the console and the minutes. */
+  private commitmentLine(c: Commitment): string {
+    return c.kind === 'run'
+      ? `run ${c.process_id}${c.budget_cap_usd !== undefined ? ` (cap $${c.budget_cap_usd})` : ''}${c.staffing.length ? `, staffed by ${c.staffing.join(', ')}` : ''} — ${(c.brief ?? '').slice(0, 200)}`
+      : `${shortName(c.to ?? 'someone')}: ${(c.task ?? '').slice(0, 200)}`
+  }
+
+  /**
+   * Make one commitment real: a run the company starts (`project-start` runs ahead of it when the project has no
+   * decided topology yet), or a request to the persona that owes the work — which the scheduler picks up the way it
+   * picks up any request, so the work begins without the human.
+   */
+  private startCommitment(m: Meeting, commitmentId: string, minutesId?: string): Commitment {
+    const c = m.commitments.find(x => x.id === commitmentId)!
+    if (c.status !== 'proposed') return c
+    const settle = (patch: Partial<Commitment>): Commitment => {
+      const next = { ...c, ...patch }
+      const fresh = this.meeting(m.id)
+      this.save({ ...fresh, commitments: fresh.commitments.map(x => x.id === c.id ? next : x) })
+      return next
+    }
+    try {
+      if (c.kind === 'run') {
+        const run = this.engine.createRun({
+          process_id: c.process_id!, initiator: m.created_by === 'human' ? 'human' : m.created_by,
+          ...(m.project_id ? { project_id: m.project_id } : {}),
+          ...(c.budget_cap_usd !== undefined ? { budget_cap_usd: c.budget_cap_usd } : {}),
+          run_context: { topic: c.brief ?? m.agenda_md, source_meeting_id: m.id, ...(minutesId ? { minutes_artefact_id: minutesId } : {}), ...(c.staffing.length ? { proposed_staffing: c.staffing } : {}) },
+        })
+        const fresh = this.meeting(m.id)
+        if (!fresh.linked_run_id) this.save({ ...fresh, linked_run_id: run.id, linked_process_id: run.process_id })
+        this.addTurn(this.meeting(m.id), 'system', 'facilitator', `Started ${run.process_id} as run ${run.id}${run.state === 'waiting_project_start' ? ' — it waits for the project to be started and staffed first' : ` at stage ${run.current_stage_id}`}.`, this.currentRound(m.id))
+        this.core.record('meeting/commitment-started', c.by, { meeting_id: m.id, commitment_id: c.id, kind: c.kind, run_id: run.id, process_id: run.process_id, state: run.state }, { kind: 'run', id: run.id })
+        return settle({ status: 'started', run_id: run.id, started_at: Date.now() })
+      }
+      if (!m.project_id) throw new Error('a task needs a project: this meeting belongs to none')
+      const to = this.core.specialists.resolveActor(c.to!, m.project_id)
+      this.core.collaboration.ensureTopology(m.project_id)
+      const msg = this.core.collaboration.send({
+        project_id: m.project_id, from: this.senderFor(m, to.actor, c.by), to: to.actor, kind: 'request',
+        text: `From the meeting "${m.title}": ${c.task}${c.rationale ? `\n\nWhy: ${c.rationale}` : ''}${minutesId ? `\n\nMinutes: ${minutesId}` : ''}`,
+        artefact_ids: minutesId ? [minutesId] : [],
+      })
+      this.addTurn(this.meeting(m.id), 'system', 'facilitator', `${to.instance?.display_name ?? shortName(to.actor)} was asked to do it: ${(c.task ?? '').slice(0, 200)}`, this.currentRound(m.id))
+      this.core.record('meeting/commitment-started', c.by, { meeting_id: m.id, commitment_id: c.id, kind: c.kind, to: to.actor, message_id: msg.id }, { kind: 'meeting', id: m.id })
+      return settle({ status: 'started', message_id: msg.id, started_at: Date.now() })
+    } catch (error) {
+      // A commitment the company cannot honour (a retired process, a persona that is gone) must not fail the meeting:
+      // it is on the record as failed, with why, for the human to pick up.
+      const why = error instanceof Error ? error.message : String(error)
+      this.ctx.logger.warn('companai meeting %s could not start a commitment: %s', m.id, why)
+      this.core.record('meeting/commitment-failed', c.by, { meeting_id: m.id, commitment_id: c.id, kind: c.kind, error: why }, { kind: 'meeting', id: m.id })
+      return settle({ status: 'failed', error: why })
+    }
   }
 
   /**
@@ -1067,7 +1184,7 @@ export class MeetingEngine {
   }
 
   // -- close ------------------------------------------------------------------------------------
-  async close(meetingId: string, actor = 'human'): Promise<{ meeting: Meeting; deltas: GuidelineDelta[]; summary_artefact_id?: string }> {
+  async close(meetingId: string, actor = 'human'): Promise<{ meeting: Meeting; deltas: GuidelineDelta[]; summary_artefact_id?: string; run_id?: string; commitments?: Commitment[] }> {
     return this.locks.run(meetingId, async () => {
       const m = this.meeting(meetingId)
       if (m.status === 'done') return { meeting: m, deltas: this.deltas(meetingId), ...(m.summary_artefact_id ? { summary_artefact_id: m.summary_artefact_id } : {}) }
@@ -1109,8 +1226,36 @@ export class MeetingEngine {
       this.core.record('meeting/done', actor, { meeting_id: m.id, turns: turns.length, deltas: deltas.map(d => ({ id: d.id, kind: d.kind, title: d.title })), summary_artefact_id: art.id, cost_usd: done.cost_usd }, { kind: 'meeting', id: m.id })
       // Guideline outcomes go straight to management: one guideline-change run per target (new guidelines one each); the jury decides, not the human.
       const submitted = this.submitDeltas(done, deltas.filter(d => d.kind === 'guideline' || d.kind === 'adaptation'), art.id)
-      return { meeting: done, deltas: submitted.length ? this.deltas(meetingId) : deltas, summary_artefact_id: art.id }
+      const started = this.startCommitments(done, deltas, art.id)
+      if (started.length) {
+        // The minutes say what the company is now doing because of this meeting, not only what was said in it.
+        const lines = started.map(c => `- ${c.status === 'started' ? '' : 'NOT STARTED — '}${this.commitmentLine(c)}${c.run_id ? ` (run ${c.run_id})` : ''}${c.error ? ` — ${c.error}` : ''}`)
+        this.core.publishArtefact({ process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, kind: 'markdown', title: `Minutes — ${m.title}`, content: `${summaryMd}\n\n## What this meeting started\n${lines.join('\n')}`, created_by: 'facilitator', meeting_id: m.id, revise: art.id, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.linked_run_id ? { run_id: m.linked_run_id } : {}) })
+      }
+      const runId = started.find(c => c.kind === 'run' && c.run_id)?.run_id
+      return { meeting: this.meeting(meetingId), deltas: submitted.length ? this.deltas(meetingId) : deltas, summary_artefact_id: art.id, commitments: started, ...(runId ? { run_id: runId } : {}) }
     })
+  }
+
+  /**
+   * Everything this meeting committed the company to, started — at the latest now. Anything the room agreed as an
+   * action with an owner but never put on the record with a tool is committed here too, so the rule holds whatever
+   * the personas remembered to call: a meeting ends in work, not in a document.
+   */
+  private startCommitments(m: Meeting, deltas: GuidelineDelta[], minutesId: string): Commitment[] {
+    const owned = deltas.filter(d => d.kind === 'action' && d.targets.length)
+    for (const d of owned) {
+      const task = d.content.replace(/\s*\(owner:[^)]*\)\s*$/, '').trim()
+      const already = this.meeting(m.id).commitments.some(c => c.kind === 'task' && (c.task ?? '').trim() === task)
+      if (!already) this.commit(m.id, 'facilitator', { kind: 'task', to: d.targets[0]!, task, rationale: 'agreed as an action in this meeting', staffing: [] })
+    }
+    const pending = this.meeting(m.id).commitments.filter(c => c.status === 'proposed')
+    const settled = pending.map(c => this.startCommitment(this.meeting(m.id), c.id, minutesId))
+    if (!this.meeting(m.id).commitments.length) {
+      // Nothing to hand on. That is a fact about the meeting, not an absence of news: it is on the record and in the minutes.
+      this.core.record('meeting/no-outcome', m.created_by, { meeting_id: m.id, turns: this.publicTurns(m.id).length }, { kind: 'meeting', id: m.id })
+    }
+    return settled
   }
 
   /**

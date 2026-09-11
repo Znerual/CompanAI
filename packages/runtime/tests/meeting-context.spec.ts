@@ -222,3 +222,89 @@ describe('minutes the minute-taker could not write', () => {
     expect(core.store.audit.list({ type: 'meeting/minutes-degraded' })).toHaveLength(1)
   })
 })
+
+describe('a meeting that decides to start something', () => {
+  it('starts exactly the run it put on the record when it is closed', async () => {
+    const { services } = makeServices(async (call, tools) => {
+      if (tools.has('companai_propose_run') && call.prompt.includes('What should we start')) {
+        await callTool(tools, 'companai_propose_run', { process_id: 'research-to-product', brief: 'Beat the YOLO26-large baseline on the fixed FlyingDrones split.', budget_cap_usd: 12, staffing: ['engineering'], rationale: 'the evaluation contract fits this process' })
+        return { text: 'Recorded: research-to-product, cap $12.' }
+      }
+      return { text: 'Agreed.' }
+    }, { json: () => ({ summary_md: 'We agreed to start.', decisions: ['Start research-to-product'], actions: [], guidelines: [], adaptations: [], ideas: [] }) })
+    const { meetings, engine, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'New project: drone detection', participants: ['engineering'], project_id: 'drone-p', purpose: 'new_project', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What should we start?').done
+    expect(meetings.meeting(meeting.id).commitments.map(c => c.process_id)).toEqual(['research-to-product'])
+
+    const closed = await meetings.close(meeting.id)
+    expect(closed.run_id, 'closing the meeting starts the run it proposed').toBeDefined()
+    const run = engine.run(closed.run_id!)
+    expect(run.process_id).toBe('research-to-product')
+    expect(run.budget_cap_usd).toBe(12)
+    expect(run.run_context.topic).toContain('FlyingDrones')
+    expect(run.run_context.source_meeting_id).toBe(meeting.id)
+    // A project with no decided topology yet: the run waits and project-start runs ahead of it.
+    expect(run.state).toBe('waiting_project_start')
+    expect(core.store.runs.list({}).some(r => r.process_id === 'project-start' && r.project_id === 'drone-p')).toBe(true)
+    expect(meetings.meeting(meeting.id).linked_run_id).toBe(run.id)
+  })
+
+  it('does not start anything when the room put nothing on the record', async () => {
+    const { services } = makeServices(async () => ({ text: 'We talked about it.' }), { json: () => ({ summary_md: 'Talked.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] }) })
+    const { meetings } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'New project: drone detection', participants: ['engineering'], project_id: 'drone-p', purpose: 'new_project', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What should we start?').done
+    expect((await meetings.close(meeting.id)).run_id).toBeUndefined()
+  })
+})
+
+describe('a meeting always ends in work', () => {
+  it('asks the owner of an agreed action for it, without anyone calling a tool', async () => {
+    const { services } = makeServices(async () => ({ text: 'Engineering should pin the baseline.' }), {
+      json: () => ({ summary_md: 'Agreed.', decisions: [], actions: [{ text: 'Pin the YOLO26-large baseline and publish the config', owner: 'engineering' }], guidelines: [], adaptations: [], ideas: [] }),
+    })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — where do we stand?', participants: ['engineering'], project_id: 'qwen-eval', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What is missing?').done
+    const closed = await meetings.close(meeting.id)
+    const task = closed.commitments!.find(c => c.kind === 'task')!
+    expect(task.status).toBe('started')
+    const asked = core.store.messages.require(task.message_id!)
+    expect(asked.kind).toBe('request')
+    expect(asked.to).toContain('engineering:')
+    expect(asked.text).toContain('Pin the YOLO26-large baseline')
+  })
+
+  it('starts work during the meeting when the room already knows it is needed', async () => {
+    const { services } = makeServices(async (call, tools) => {
+      if (tools.has('companai_assign_task') && call.prompt.includes('Who checks the licence')) {
+        await callTool(tools, 'companai_assign_task', { to: 'engineering', task: 'Check the licence of the FlyingDrones split', start: 'now' })
+        return { text: 'Asked engineering already.' }
+      }
+      return { text: 'Fine.' }
+    }, { json: () => ({ summary_md: 'Done.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] }) })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — licences', participants: ['scientific'], project_id: 'qwen-eval', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'Who checks the licence?').done
+    // Already a request, while the meeting is still live.
+    const live = meetings.meeting(meeting.id).commitments[0]!
+    expect(live.status).toBe('started')
+    expect(meetings.meeting(meeting.id).status).toBe('live')
+    expect(core.store.messages.require(live.message_id!).text).toContain('Check the licence')
+  })
+
+  it('records that a meeting handed nothing on', async () => {
+    const { services } = makeServices(async () => ({ text: 'Nothing to add.' }), { json: () => ({ summary_md: 'Nothing.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] }) })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — anything new?', participants: ['engineering'], project_id: 'qwen-eval', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'Anything new?').done
+    await meetings.close(meeting.id)
+    expect(core.store.audit.list({ type: 'meeting/no-outcome' })).toHaveLength(1)
+  })
+})

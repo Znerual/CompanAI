@@ -59,6 +59,35 @@ export function preReadArtefactId(p: { pre_read_artefact_id?: string | undefined
 export const MeetingPurpose = z.enum(['status', 'gate', 'process_change', 'new_project', 'guideline_change', 'template_change', 'general'])
 export type MeetingPurpose = z.infer<typeof MeetingPurpose>
 
+/**
+ * Work a meeting committed the company to: a process to run, or a task for one persona. A meeting that talks and
+ * hands nothing on is a meeting that produced a document; these are what it produced instead. A commitment is made
+ * during the meeting (`companai_propose_run`, `companai_assign_task`) and started at once when the room already
+ * knows it is needed, or when the meeting is closed — never later, and never by the human.
+ */
+export const Commitment = z.object({
+  id: z.string(),
+  kind: z.enum(['run', 'task']),
+  status: z.enum(['proposed', 'started', 'failed']).default('proposed'),
+  by: z.string(),
+  at: z.number(),
+  rationale: z.string().default(''),
+  /** `run`: the process to start, the brief its first stage works from, what it may spend and who should staff it. */
+  process_id: z.string().optional(),
+  brief: z.string().optional(),
+  budget_cap_usd: z.number().optional(),
+  staffing: z.array(z.string()).default([]),
+  /** `task`: the persona that owes the work, and what it is. */
+  to: z.string().optional(),
+  task: z.string().optional(),
+  /** What it became: the run that was created, or the request the persona was sent. */
+  run_id: z.string().optional(),
+  message_id: z.string().optional(),
+  error: z.string().optional(),
+  started_at: z.number().optional(),
+})
+export type Commitment = z.infer<typeof Commitment>
+
 export const Meeting = z.object({
   id: z.string(),
   title: z.string(),
@@ -84,6 +113,8 @@ export const Meeting = z.object({
   linked_guideline_id: z.string().optional(),
   linked_template_id: z.string().optional(),
   project_id: z.string().optional(),
+  /** What this meeting committed the company to. Started during the meeting or, at the latest, when it is closed. */
+  commitments: z.array(Commitment).default([]),
   deck_artefact_id: z.string().optional(),
   summary_artefact_id: z.string().optional(),
   /** Facilitator settings. */

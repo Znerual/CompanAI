@@ -396,6 +396,7 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
   // The people who owe the room an answer, longest first: the one that has been at it for four minutes is the one
   // the human wonders about. A speaker whose text is already streaming is shown by its own turn, not here.
   const waiting = useMemo(() => Object.entries(working).filter(([, w]) => w.state === 'thinking').sort((a, b) => a[1].since - b[1].since), [working])
+  const commitments: Any[] = (data?.meeting.commitments ?? []) as Any[]
   const dmCounts = useMemo(() => { const c = new Map<string, number>(); for (const t of data?.turns ?? []) if (t.private) { for (const a of [t.addressed_to, t.speaker]) if (a) c.set(a, (c.get(a) ?? 0) + 1) } return c }, [data?.turns])
   if (d.error) return <div className="error">{d.error}</div>
   if (!data) return <div className="muted">Loading…</div>
@@ -426,6 +427,14 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
       {['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} title="Deletes the meeting, its turns and its artefacts; it leaves the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the meeting "${m.title}" for good? Its turns and artefacts go with it. What it cost stays counted.`)) act.run(() => call('meetings.delete', { id, confirm: id }), () => { location.hash = '#/meetings' }) }}>Remove meeting</button> : null}
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
+    {commitments.length ? <details className="disclosure" open={m.status !== 'done'}><summary>{m.status === 'done' ? 'What this meeting started' : 'What this meeting will start when it closes'} ({commitments.length})</summary><div>
+      {commitments.map((c: Any) => <div key={c.id} className="small" style={{ padding: '6px 0', borderBottom: '1px solid var(--rule-2)' }}>
+        <State v={c.status} /> {c.kind === 'run'
+          ? <>run <b>{c.process_id}</b>{c.budget_cap_usd !== undefined ? ` · cap ${fmtUsd(c.budget_cap_usd)}` : ''}{c.staffing?.length ? ` · ${c.staffing.join(', ')}` : ''} — {c.brief}{c.run_id ? <> · <a href={`#/run/${c.run_id}`}>open the run</a></> : null}</>
+          : <><b>{name(c.to)}</b>: {c.task}{c.message_id ? ' · asked' : ''}</>}
+        {c.error ? <div className="error">{c.error}</div> : null}
+      </div>)}
+    </div></details> : m.status === 'done' ? <div className="muted small" style={{ margin: '6px 0' }}>This meeting handed nothing on: no run was started and nobody was asked for anything.</div> : null}
     {listedJobs.length ? <details className="disclosure workers"><summary>{activeJobs.length ? <span className="pulse" /> : null}{activeJobs.length === 1 ? 'One background worker running' : activeJobs.length ? `${activeJobs.length} background workers running` : 'No background worker running'}{recentJobs.length ? ` · ${recentJobs.length} finished recently` : ''}</summary><div>{listedJobs.map(j => <WorkerRow key={j.id} job={j} who={name(j.requested_by)} onEvent={onEvent} />)}</div></details> : null}
     {dmPartner ? <div className="dmbar"><span>Direct message with <b>{dmPartner.display_name}</b>. The other participants do not see this.</span><button className="quiet" onClick={() => setDm(null)}>Back to the meeting</button></div> : null}
     <div className="chat">
