@@ -104,6 +104,8 @@ export class Autonomy {
   }
 
   private nudged: ReturnType<typeof setTimeout> | undefined
+  /** project → when it is worth asking again what comes next. A company that has nothing to do must not pay to be asked every tick. */
+  private readonly askAgainAt = new Map<string, number>()
 
   /**
    * Something freed the company's hands (a run finished). Look at it shortly — coalesced, so ten runs finishing
@@ -111,6 +113,8 @@ export class Autonomy {
    */
   nudge(delayMs = 1000): void {
     if (!this.core.config.autonomy || this.nudged) return
+    // A run finishing is new information: whatever the company said last time, it is worth asking again.
+    this.askAgainAt.clear()
     this.nudged = setTimeout(() => { this.nudged = undefined; void this.tick() }, delayMs)
     this.nudged.unref?.()
   }
@@ -126,6 +130,7 @@ export class Autonomy {
         acted.push(...this.unstickRuns(project))
         acted.push(...await this.answerEscalatedQuestions(project, now))
         if (this.liveRuns(project.id).length || !this.idle()) continue
+        if ((this.askAgainAt.get(project.id) ?? 0) > now) continue
         const next = await this.nextStep(project)
         if (next) acted.push(next)
       }
@@ -327,15 +332,21 @@ export class Autonomy {
     try { s = ((await job).result ?? {}) as typeof s } catch (error) {
       // The turn that picks the next step failed (a Down Endpoint, a timeout). The next tick asks again; nothing is started.
       this.ctx.logger.warn('companai autonomy: %s could not say what comes next on %s: %o', manager.actor, project.id, error)
+      this.askAgainAt.set(project.id, Date.now() + this.cfg.nextStepBackoffMs)
       return undefined
     }
     if (s.action === 'goal_reached') {
       this.core.record('autonomy/goal-reached', manager.actor, { project_id: project.id, reason: s.reason ?? '' }, { kind: 'project', id: project.id })
       return { project_id: project.id, action: 'goal-reached', detail: s.reason ?? 'management says the goal is met' }
     }
-    if (s.action !== 'start' || !s.process_id) return undefined
+    if (s.action !== 'start' || !s.process_id) {
+      // "Nothing sensible right now" is an answer: hold off rather than paying for the same turn every tick.
+      this.askAgainAt.set(project.id, Date.now() + this.cfg.nextStepBackoffMs)
+      return undefined
+    }
     if (!this.store.processes.get(s.process_id)) {
       this.ctx.logger.warn('companai autonomy: %s picked the unknown process %s', manager.actor, s.process_id)
+      this.askAgainAt.set(project.id, Date.now() + this.cfg.nextStepBackoffMs)
       return undefined
     }
     const cap = Math.min(s.budget_cap_usd ?? this.core.config.budget.defaultRunCapUsd, monthLeft === Infinity ? Number.MAX_SAFE_INTEGER : monthLeft)
@@ -343,6 +354,7 @@ export class Autonomy {
       process_id: s.process_id, initiator: 'policy:autonomy', project_id: project.id, budget_cap_usd: cap,
       run_context: { topic: s.brief ?? project.goal!, goal: project.goal!, started_by_autonomy: true, rationale: s.reason ?? '' },
     })
+    this.askAgainAt.delete(project.id)
     return { project_id: project.id, run_id: run.id, action: 'run-started', detail: `${run.process_id} (cap $${cap.toFixed(2)}): ${s.reason ?? ''}`.slice(0, 200) }
   }
 }

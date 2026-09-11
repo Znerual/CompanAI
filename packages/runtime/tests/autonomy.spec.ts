@@ -272,6 +272,38 @@ describe('one run finished is the next one started', () => {
   })
 })
 
+describe('a company with nothing to do', () => {
+  it('is not asked again every tick when management says there is nothing sensible to start', async () => {
+    let asks = 0
+    const { services } = autonomous(async call => {
+      if (call.spec.label.startsWith('autonomy/')) { asks++; return { structured: { action: 'wait', reason: 'the last run is still being reviewed elsewhere' } } }
+      return { text: 'ok' }
+    }, { autonomyPolicy: { nextStepBackoffMs: 3_600_000, gateGraceMs: 0 } })
+    const { autonomy } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+
+    await autonomy.tick()
+    await autonomy.tick()
+    await autonomy.tick()
+    expect(asks, 'asked once, then held off').toBe(1)
+  })
+
+  it('asks again as soon as a run finishes, whatever it said before', async () => {
+    let asks = 0
+    const { services } = autonomous(async call => {
+      if (call.spec.label.startsWith('autonomy/')) { asks++; return { structured: { action: 'wait', reason: 'nothing yet' } } }
+      return { text: 'ok' }
+    }, { autonomyPolicy: { nextStepBackoffMs: 3_600_000, gateGraceMs: 0 } })
+    const { autonomy } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    await autonomy.tick()
+    expect(asks).toBe(1)
+    autonomy.nudge(5)
+    await new Promise(r => setTimeout(r, 60))
+    expect(asks, 'a finished run is new information').toBe(2)
+  })
+})
+
 describe('one bad decision does not stop the company', () => {
   it('records a gate it may not decide and carries on with the rest of the tick', async () => {
     const { services } = autonomous(async (call, tools) => {
