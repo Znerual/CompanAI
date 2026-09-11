@@ -3,6 +3,7 @@
  * runs that fell over back to work, and spends its idle time on the project goal.
  */
 import { describe, expect, it } from 'vitest'
+import { parseProcess } from '@companai/domain'
 import { makeServices, type Script } from './harness.ts'
 import type { CompanaiServices } from '../src/index.ts'
 
@@ -240,40 +241,55 @@ describe('the whole loop, with nobody watching', () => {
 })
 
 describe('one run finished is the next one started', () => {
-  it('keeps working through the goal without a tick timer or a human', async () => {
-    const started: string[] = []
+  it('asks management again the moment a run is done, and stops when the goal is reached', async () => {
+    const asked: string[] = []
     const { services } = autonomous(async (call, tools) => {
-      if (call.spec.label.startsWith('jury/')) return abstains
-      if (call.spec.label.startsWith('chairman/')) return { structured: { outcome: 'approved', reason: 'good enough to build on' } }
       if (call.spec.label.startsWith('autonomy/')) {
-        started.push(call.spec.label)
-        return started.length > 1
-          ? { structured: { action: 'goal_reached', reason: 'the baseline is beaten and written up' } }
-          : { structured: { action: 'start', process_id: 'research-to-product', brief: 'measure it', budget_cap_usd: 5, reason: 'nothing is measured yet' } }
+        asked.push(call.prompt)
+        return asked.length > 1
+          ? { structured: { action: 'goal_reached', reason: 'the measurement is published' } }
+          : { structured: { action: 'start', process_id: 'one-shot', brief: 'measure it', budget_cap_usd: 5, reason: 'nothing is measured yet' } }
       }
       return works(call, tools)
     })
     const { autonomy, engine, core } = services
-    withGoal(services, 'auto-p', 'Beat the baseline and write it up.')
+    // One stage, no gate: the run finishes by itself, which is what the nudge is about.
+    core.store.processes.put(parseProcess({
+      id: 'one-shot', version: '1.0.0', display_name: 'Measure it once', kind: 'project',
+      stages: [{ id: 'measure', display_name: 'Measure', owner: 'engineering', metadata: { description: 'Measure the baseline and publish the number.' }, gate: { type: 'none' }, steps: [] }],
+    }))
+    withGoal(services, 'auto-p', 'Measure the baseline and write it up.')
 
-    // The first tick starts a run; it drives itself through its gates (the chairman decides them) and finishes.
     await autonomy.tick()
-    const run = engine.listRuns({ project_id: 'auto-p' }).find(r => r.process_id === 'research-to-product')!
-    // Every stage ends at a gate the jury leaves open; the company decides each one and the run walks itself through.
-    for (let i = 0; i < 12 && engine.run(run.id).state !== 'completed'; i++) {
-      await until(() => ['waiting_gate', 'completed', 'failed'].includes(engine.run(run.id).state), `a gate (state ${engine.run(run.id).state})`)
-      if (engine.run(run.id).state !== 'waiting_gate') break
-      const proposal = core.store.proposals.list({ run_id: run.id, status: 'pending' })[0]!
-      await autonomy.tick()
-      await until(() => core.store.proposals.require(proposal.id).status !== 'pending', 'the company to decide that gate')
-    }
-    expect(engine.run(run.id).state, engine.run(run.id).last_error ?? '').toBe('completed')
+    const run = engine.listRuns({ project_id: 'auto-p' }).find(r => r.process_id === 'one-shot')!
+    await until(() => engine.run(run.id).state === 'completed', `the run to finish (${engine.run(run.id).state})`)
 
-    // Finishing is what makes the company look again (the run-finished nudge, or the next tick) — and this time
-    // management says the goal is met, which is the only way the loop ends by itself.
+    // Finishing is what makes the company look again: management is asked a second time, and says the goal is met.
     for (let i = 0; i < 10 && !core.store.audit.list({ type: 'autonomy/goal-reached' }).length; i++) { await autonomy.tick(); await new Promise(r => setTimeout(r, 20)) }
+    expect(asked.length, 'management was asked again after the run finished').toBeGreaterThan(1)
     expect(core.store.audit.list({ type: 'autonomy/goal-reached' })).toHaveLength(1)
-    expect(started.length, 'management was asked again after the run finished').toBeGreaterThan(1)
     expect(core.store.decisions.list({}).every(d => !d.decided_by.startsWith('human'))).toBe(true)
+  })
+})
+
+describe('one bad decision does not stop the company', () => {
+  it('records a gate it may not decide and carries on with the rest of the tick', async () => {
+    const { services } = autonomous(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return abstains
+      if (call.spec.label.startsWith('chairman/')) return { structured: { outcome: 'approved', reason: 'fine' } }
+      return works(call, tools)
+    })
+    const { engine, autonomy, core, decisions } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => engine.run(run.id).state === 'waiting_gate', 'the gate')
+    const p = core.store.proposals.list({ run_id: run.id, status: 'pending' })[0]!
+    // The gate's own rules refuse the decider the supervisor picked (author ≠ reviewer, or a gate type it may not decide).
+    decisions.decide = (async () => { throw new Error('Author≠Reviewer: the only authority left wrote this') }) as never
+
+    const acted = await autonomy.tick()
+    expect(acted.map(a => a.action)).toContain('gate-undecidable')
+    expect(core.store.proposals.require(p.id).status, 'the gate is still open for the human').toBe('pending')
+    expect(core.store.audit.list({ type: 'autonomy/gate-undecidable' })).toHaveLength(1)
   })
 })

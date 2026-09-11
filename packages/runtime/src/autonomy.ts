@@ -149,11 +149,12 @@ export class Autonomy {
 
   private async decideStaleGates(now: number): Promise<AutonomyAction[]> {
     const out: AutonomyAction[] = []
+    const driven = new Set(this.goalProjects().map(x => x.id))
     for (const p of this.decisions.pending()) {
       if (!this.stale(p, now)) continue
       const run = this.store.runs.get(p.run_id)
-      if (!run?.project_id || !this.goalProjects().some(x => x.id === run.project_id)) continue
-      out.push(await this.chairmanDecides(p))
+      if (!run?.project_id || !driven.has(run.project_id)) continue
+      try { out.push(await this.chairmanDecides(p)) } catch (error) { this.ctx.logger.warn('companai autonomy could not decide gate %s: %o', p.id, error) }
     }
     return out
   }
@@ -194,8 +195,16 @@ export class Autonomy {
     )
     const s = (r.structured ?? {}) as { outcome?: string; reason?: string }
     const outcome = s.outcome === 'blocked' || s.outcome === 'rejected' ? s.outcome : 'approved'
-    const reason = `${s.reason?.trim() || 'decided by the company: the jury left this gate open and there is no human to ask'} (chairman, after ${Math.round(this.cfg.gateGraceMs / 60_000)} min without a decision)`
-    await this.decisions.decide(p.id, outcome, decider.actor, reason)
+    const reason = `${s.reason?.trim() || 'decided by the company: the jury left this gate open and there is no human to ask'} (${decider.role.role}, after ${Math.round(this.cfg.gateGraceMs / 60_000)} min without a decision)`
+    try {
+      await this.decisions.decide(p.id, outcome, decider.actor, reason)
+    } catch (error) {
+      // The gate's own rules may refuse this decider (author ≠ reviewer, a gate type it may not decide). That is one
+      // gate the company cannot close, not a reason to abandon the tick: it is recorded and the human sees it.
+      const why = error instanceof Error ? error.message : String(error)
+      this.core.record('autonomy/gate-undecidable', 'policy:autonomy', { proposal_id: p.id, run_id: p.run_id, decider: decider.actor, error: why }, { kind: 'proposal', id: p.id })
+      return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: `${decider.actor} may not decide it: ${why.slice(0, 160)}` }
+    }
     return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-decided', detail: `${outcome} by ${decider.actor}: ${reason.slice(0, 160)}` }
   }
 
@@ -266,6 +275,7 @@ export class Autonomy {
           { run_id: run.id, stage_id: q.stage_id, actor: manager.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs },
         )
         const s = (r.structured ?? {}) as { answer?: string; assumption?: string }
+        if (r.error) { this.ctx.logger.warn('companai autonomy: answering %s failed: %s', q.id, r.error); continue }
         const answer = s.answer?.trim()
         if (!answer) continue
         this.engine.answerQuestion(run.id, q.id, `${answer}${s.assumption ? `\n\nAssumed: ${s.assumption}` : ''}\n\n(Answered by the company: no human answered within ${Math.round(this.cfg.gateGraceMs / 60_000)} minutes.)`, manager.actor)
@@ -313,7 +323,12 @@ export class Autonomy {
       )
       return (r.structured ?? {}) as Record<string, unknown>
     })
-    const s = ((await job).result ?? {}) as { action?: string; process_id?: string; brief?: string; budget_cap_usd?: number; reason?: string }
+    let s: { action?: string; process_id?: string; brief?: string; budget_cap_usd?: number; reason?: string } = {}
+    try { s = ((await job).result ?? {}) as typeof s } catch (error) {
+      // The turn that picks the next step failed (a Down Endpoint, a timeout). The next tick asks again; nothing is started.
+      this.ctx.logger.warn('companai autonomy: %s could not say what comes next on %s: %o', manager.actor, project.id, error)
+      return undefined
+    }
     if (s.action === 'goal_reached') {
       this.core.record('autonomy/goal-reached', manager.actor, { project_id: project.id, reason: s.reason ?? '' }, { kind: 'project', id: project.id })
       return { project_id: project.id, action: 'goal-reached', detail: s.reason ?? 'management says the goal is met' }
