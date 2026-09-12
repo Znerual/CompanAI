@@ -41,9 +41,9 @@ models:
     output_per_1k: 0.0015
     mem_mb_per_1k: 0.5
     compute_ms_per_1k: 80
-  mistral/devstral-latest:
-    input_per_1k: 0.0004
-    output_per_1k: 0.002
+  mistral/codestral-latest:
+    input_per_1k: 0.0003
+    output_per_1k: 0.0009
     mem_mb_per_1k: 0.4
     compute_ms_per_1k: 70
 
