@@ -308,3 +308,35 @@ describe('a meeting always ends in work', () => {
     expect(core.store.audit.list({ type: 'meeting/no-outcome' })).toHaveLength(1)
   })
 })
+
+describe('the goal comes from the meeting, not from a form', () => {
+  it('sets the project goal from the minutes when the project has none', async () => {
+    const { services } = makeServices(async () => ({ text: 'We want to beat the published baseline.' }), {
+      json: () => ({ summary_md: 'Agreed.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [], project_goal: 'Beat the YOLO26-large baseline on the fixed FlyingDrones split and publish the evaluation.' }),
+    })
+    const { meetings, core } = services
+    core.specialists.createProject({ id: 'goal-p', display_name: 'Drone detection' })
+    const { meeting } = meetings.schedule({ agenda_md: 'What is this project for?', participants: ['management'], project_id: 'goal-p', purpose: 'new_project', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What are we trying to do?').done
+    await meetings.close(meeting.id)
+
+    expect(core.store.projects.require('goal-p').goal).toContain('FlyingDrones')
+    expect(core.store.audit.list({ type: 'project/goal-set' })).toHaveLength(1)
+    // The room is told, so the goal is not a silent side effect of closing.
+    expect(meetings.turns(meeting.id).some(t => t.text.includes('The goal of Drone detection is now'))).toBe(true)
+  })
+
+  it('does not overwrite a goal a project already has unless the meeting was called for it', async () => {
+    const summary = { summary_md: 'x', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [], project_goal: 'Something else entirely' }
+    const { services } = makeServices(async () => ({ text: 'ok' }), { json: () => summary })
+    const { meetings, core } = services
+    core.specialists.createProject({ id: 'goal-p', display_name: 'Drone detection' })
+    core.specialists.updateProject('goal-p', { goal: 'The goal we already had' })
+    const { meeting } = meetings.schedule({ agenda_md: 'Status', participants: ['management'], project_id: 'goal-p', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'How are we doing?').done
+    await meetings.close(meeting.id)
+    expect(core.store.projects.require('goal-p').goal).toBe('The goal we already had')
+  })
+})

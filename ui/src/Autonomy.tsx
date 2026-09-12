@@ -1,7 +1,7 @@
 /** Autonomy: what the company is doing on its own — the projects it drives, and what it last decided. */
 import { useState } from 'react'
-import { call, fmtDate, fmtUsd } from './api.ts'
-import { State, go, useAction, useAsync } from './App.tsx'
+import { call, fmtDate } from './api.ts'
+import { State, useAction, useAsync } from './App.tsx'
 
 type Any = Record<string, any>
 
@@ -13,42 +13,37 @@ interface AutonomyState {
   recent: { ts: number; action: string; detail: string; project_id?: string; run_id?: string }[]
 }
 
-const MIN = 60_000
-
-export function AutonomyView({ tick }: { tick: number }) {
+/**
+ * What the company is doing on its own, as one line above the project list: whether it is working, what it last
+ * decided, and which projects it drives. Autonomy is a property of the projects, so it lives with them.
+ */
+export function AutonomyBar({ tick }: { tick: number }) {
   const q = useAsync(() => call<AutonomyState>('autonomy.state'), [tick])
+  const [open, setOpen] = useState(false)
   const act = useAction()
   const d = q.data
-  if (!d) return <div className="empty">{q.error ? String(q.error) : 'Reading what the company is up to…'}</div>
-  return <div className="panel">
-    <h2>Autonomy</h2>
-    <p className="muted small">
-      {d.enabled ? 'The company runs itself' : 'Autonomy is off: nothing runs without a click'} · {d.idle ? 'nothing executing right now' : 'work in flight'} ·
-      {' '}a gate nobody decides is settled by the chairman after {Math.round(d.policy.gateGraceMs / MIN)} min · a failed run is resumed up to {d.policy.maxRunResumes} times ·
-      {' '}a spent cap is raised {d.policy.maxCapRaises}× by {fmtUsd(d.policy.capStepUsd)} · at most {d.policy.maxRunsPerDay} runs started per project per day.
-    </p>
-    <div className="toolbar"><button disabled={act.busy} onClick={() => act.run(() => call('autonomy.tick'), q.reload)}>Look at the company now</button></div>
+  if (!d) return null
+  const last = d.recent[0]
+  return <div className="panel" style={{ marginBottom: 10 }}>
+    <div className="row between">
+      <div className="small">
+        <b>{d.enabled ? 'The company runs itself' : 'Autonomy is off'}</b>
+        {' · '}{d.idle ? 'nothing executing' : 'work in flight'}
+        {' · '}{d.projects.length ? `${d.projects.length} project${d.projects.length === 1 ? '' : 's'} with a goal` : 'no project has a goal yet'}
+        {last ? <> · last: {last.detail?.slice(0, 90)}</> : null}
+      </div>
+      <div className="row">
+        <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('autonomy.tick'), q.reload)}>Look now</button>
+        <button className="quiet" onClick={() => setOpen(o => !o)}>{open ? 'Hide' : 'What it did'}</button>
+      </div>
+    </div>
     {act.error ? <div className="error">{act.error}</div> : null}
-
-    <h3>Projects the company drives</h3>
-    {d.projects.length === 0
-      ? <div className="muted small">No project has a goal yet. Give one a goal on its page and the company works on it whenever it has free hands.</div>
-      : <div className="rows">{d.projects.map(p => <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}>
-        <div>
-          <div className="t">{p.display_name}</div>
-          <div className="d">{p.goal}</div>
-          <div className="d faint">{p.live_runs.length ? p.live_runs.map(r => `${r.process_id} (${r.state}${r.stage_id ? ` · ${r.stage_id}` : ''})`).join(', ') : 'nothing running — the next tick decides what comes next'}{p.monthly_cap_usd !== null ? ` · ${fmtUsd(p.month_spent_usd)} of ${fmtUsd(p.monthly_cap_usd)} this month` : ''}</div>
-        </div>
-      </div>)}</div>}
-
-    <h3>What it did</h3>
-    {d.recent.length === 0 ? <div className="muted small">Nothing yet.</div> :
-      <table><thead><tr><th>When</th><th>What</th><th>Detail</th></tr></thead>
-        <tbody>{d.recent.map((e, i) => <tr key={i}>
-          <td className="muted">{fmtDate(e.ts)}</td>
-          <td><State v={e.action} /></td>
-          <td>{e.run_id ? <a href={`#/run/${e.run_id}`}>{e.detail}</a> : e.detail}</td>
-        </tr>)}</tbody></table>}
+    {open ? <table style={{ marginTop: 6 }}><thead><tr><th>When</th><th>What</th><th>Detail</th></tr></thead>
+      <tbody>{d.recent.length ? d.recent.map((e, i) => <tr key={i}>
+        <td className="muted">{fmtDate(e.ts)}</td>
+        <td><State v={e.action} /></td>
+        <td>{e.run_id ? <a href={`#/run/${e.run_id}`}>{e.detail}</a> : e.project_id ? <a href={`#/project/${e.project_id}`}>{e.detail}</a> : e.detail}</td>
+      </tr>) : <tr><td colSpan={3} className="muted small">Nothing yet. A project with a goal is worked on whenever the company has free hands.</td></tr>}</tbody></table> : null}
   </div>
 }
 
@@ -72,7 +67,7 @@ export function GoalPanel({ project, reload }: { project: Any; reload: () => voi
         </div>
       </>
       : current
-        ? <><div className="wrap">{current}</div><div className="muted small">When nothing is running here, the company asks management what comes next and starts it. <a href="#/autonomy">What it did</a>.</div></>
+        ? <><div className="wrap">{current}</div><div className="muted small">When nothing is running here, the company asks management what comes next and starts it — a gate nobody decides is settled after the grace, a failed run is resumed, a spent cap is raised once or twice. Every one of those is a line in “What happened here”.</div></>
         : <div className="muted small">No goal: the company does not start work here on its own.</div>}
     {act.error ? <div className="error">{act.error}</div> : null}
   </div>

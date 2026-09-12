@@ -272,6 +272,7 @@ export class CompanaiApi {
     o('meetings.people', p => meetings.people(s(p.id, 'id')))
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
     o('meetings.turns', p => meetings.turns(s(p.id, 'id'), num(p.since_seq) ?? 0))
+    o('meetings.derive_goal', p => meetings.deriveGoal(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? 'human'))
     o('meetings.delete', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the meeting id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeMeeting(id, 'human', opt(p.reason) ?? '') })
     o('meetings.reopen', p => meetings.reopen(s(p.id, 'id'), opt(p.actor) ?? 'human'))
@@ -305,6 +306,8 @@ export class CompanaiApi {
       return { project: project ?? { id, display_name: id }, runs, personas: core.specialists.listInstances({ project_id: id }), meetings: meetings.list().filter(m => m.project_id === id), pending: decisions.pending().filter(pp => runs.some(r => r.id === pp.run_id)), artefacts: core.store.artefacts.list({ project_id: id }, { orderBy: 'created_at DESC', limit: 50 }).map(a => ({ id: a.id, title: a.title, kind: a.kind, stage_id: a.stage_id, run_id: a.run_id, created_by: a.created_by, created_at: a.created_at })), spent_usd: spent,
         ...(project?.kind === 'leit' ? { month_spent_usd: core.projectSpend(id, Companai.monthStart()), catalogue: { total: core.store.catalogue.count({ project_id: id }), annotated: core.store.catalogue.count({ project_id: id, annotated: true }) } } : {}) }
     })
+    // -- one project's history: who did what, in order, each row a click into the work itself ----------------------
+    o('projects.activity', p => projectActivity(core, s(p.id, 'id'), num(p.limit) ?? 200))
     o('personas.activity', p => {
       const id = s(p.id, 'id')
       const artefacts = core.store.artefacts.list({ created_by: id }, { orderBy: 'created_at DESC', limit: 50 })
@@ -492,7 +495,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -573,6 +576,48 @@ export function timeline(core: Companai, from?: number, to?: number) {
   const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' }).filter(m => (m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi)
     .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null, lane_run_id: laneOf(m) }))
   return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }
+}
+
+/**
+ * What happened in one project, newest first: runs started and finished, stages, the steps personas actually ran,
+ * what they published, the gates and who decided them, the meetings, and what the company decided on its own.
+ * One row per event with an actor and a link target, because "who did what" is the question this answers.
+ */
+export function projectActivity(core: Companai, projectId: string, limit: number) {
+  type Row = { at: number; kind: string; actor: string; text: string; run_id?: string; stage_id?: string; meeting_id?: string; artefact_id?: string; proposal_id?: string; state?: string }
+  const rows: Row[] = []
+  const runs = core.store.runs.list({ project_id: projectId }, { orderBy: 'created_at ASC' })
+  const runIds = new Set(runs.map(r => r.id))
+  for (const r of runs) {
+    rows.push({ at: r.created_at, kind: 'run-started', actor: r.initiator ?? 'system', text: `${r.process_id} started`, run_id: r.id, state: r.state })
+    if (['completed', 'aborted', 'failed'].includes(r.state)) rows.push({ at: r.updated_at, kind: `run-${r.state}`, actor: r.initiator ?? 'system', text: `${r.process_id} ${r.state}${r.last_error ? `: ${r.last_error.slice(0, 160)}` : ''}`, run_id: r.id, state: r.state })
+  }
+  for (const sr of core.store.stageRuns.list({}, { orderBy: 'created_at ASC', limit: 4000 })) {
+    if (!runIds.has(sr.run_id) || !sr.ended_at) continue
+    rows.push({ at: sr.ended_at, kind: `stage-${sr.state}`, actor: 'system', text: `stage ${sr.stage_id} ${sr.state}${sr.error ? `: ${sr.error.slice(0, 160)}` : ''}`, run_id: sr.run_id, stage_id: sr.stage_id, state: sr.state })
+  }
+  for (const st of core.store.stepRuns.list({}, { orderBy: 'created_at ASC', limit: 4000 })) {
+    if (!runIds.has(st.run_id) || !st.ended_at) continue
+    const stage = core.store.stageRuns.get(st.stage_run_id)?.stage_id
+    rows.push({ at: st.ended_at, kind: `step-${st.state}`, actor: st.actor, text: `${st.step_id}${st.summary ? `: ${st.summary.slice(0, 200)}` : st.error ? `: ${st.error.slice(0, 160)}` : ''}`, run_id: st.run_id, ...(stage ? { stage_id: stage } : {}), state: st.state })
+  }
+  for (const a of core.store.artefacts.list({ project_id: projectId }, { orderBy: 'created_at ASC', limit: 500 })) {
+    rows.push({ at: a.created_at, kind: 'artefact', actor: a.created_by, text: `published ${a.title}${a.revision && a.revision > 1 ? ` (revision ${a.revision})` : ''}`, artefact_id: a.id, ...(a.run_id ? { run_id: a.run_id } : {}), ...(a.meeting_id ? { meeting_id: a.meeting_id } : {}) })
+  }
+  for (const d of core.store.decisions.list({}, 2000)) {
+    if (!runIds.has(d.run_id)) continue
+    rows.push({ at: d.created_at, kind: `gate-${d.outcome}`, actor: d.decided_by, text: `${d.stage_id} gate ${d.outcome.replace('_', ' ')}: ${d.reason.slice(0, 200)}`, run_id: d.run_id, stage_id: d.stage_id, proposal_id: d.proposal_id })
+  }
+  for (const m of core.store.meetings.list({}, { orderBy: 'created_at ASC', limit: 500 })) {
+    if (m.project_id !== projectId) continue
+    rows.push({ at: m.scheduled_at ?? m.created_at, kind: 'meeting', actor: m.created_by, text: `${m.title} (${m.status})`, meeting_id: m.id, state: m.status })
+  }
+  for (const e of core.store.audit.list({ type: 'autonomy/acted', desc: true, limit: 200 })) {
+    const pay = e.payload as { project_id?: string; action?: string; detail?: string; run_id?: string }
+    if (pay.project_id !== projectId) continue
+    rows.push({ at: e.ts, kind: `autonomy-${pay.action ?? 'acted'}`, actor: 'the company', text: pay.detail ?? '', ...(pay.run_id ? { run_id: pay.run_id } : {}) })
+  }
+  return { project_id: projectId, rows: rows.sort((a, b) => b.at - a.at).slice(0, limit) }
 }
 
 /** Line diff (LCS) for process versions: [' ' | '+' | '-', text]. */

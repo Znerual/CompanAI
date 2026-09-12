@@ -99,6 +99,8 @@ const Summary = z.object({
   guidelines: z.array(z.union([z.string(), z.object({ text: z.string(), guideline_id: z.string().nullable().optional(), roles: z.array(z.string()).optional() })])).default([]),
   adaptations: z.array(z.union([z.string(), z.object({ text: z.string(), guideline_id: z.string().nullable().optional(), roles: z.array(z.string()).optional() })])).default([]),
   ideas: z.array(z.string()).default([]),
+  /** What the project this meeting belongs to is for, in the room's own words. Sets the project's goal when it has none. */
+  project_goal: z.string().default(''),
 })
 
 export class MeetingEngine {
@@ -1199,10 +1201,11 @@ export class MeetingEngine {
       const mk = (kind: DeltaKind, content: string, targets: string[] = [], guidelineId?: string | null) => { if (earlier.has(content)) return; deltas.push({ id: newId('delta'), meeting_id: m.id, kind, title: content.slice(0, 80), content, targets, status: 'proposed', created_at: Date.now(), ...(guidelineId && known.has(guidelineId) ? { guideline_id: guidelineId } : {}) }) }
       for (const d of extractMarkedDeltas(transcript)) mk(d.kind, d.content, m.participants.map(p => p.role))
       let summaryMd = `# ${m.title} — summary\n\n${turns.length} turns, ${m.participants.length} participants.\n\n## Transcript\n\n${transcript}`
+      let goalFromMinutes = ''
       if (turns.some(t => t.kind !== 'system')) {
         try {
           const { value } = await this.core.llm.json(this.core.route('utility'),
-            `You are the minute-taker of a company meeting. From the transcript, produce JSON: {"summary_md": markdown ≤ 300 words, "decisions": [..], "actions": [{"text","owner"}], "guidelines": [{"text": a standing rule the team agreed, "guideline_id": id of the existing guideline it amends or null for a new one, "roles": [roles it applies to, empty = all]}], "adaptations": [{"text": a change to existing practice, "guideline_id", "roles"}], "ideas": [..]}. Existing guidelines: ${this.core.guidelines.active().map(g => `${g.guideline_id} (${g.title})`).join('; ') || 'none'}. Only include items actually agreed or clearly proposed.`,
+            `You are the minute-taker of a company meeting. From the transcript, produce JSON: {"summary_md": markdown ≤ 300 words, "decisions": [..], "actions": [{"text","owner"}], "guidelines": [{"text": a standing rule the team agreed, "guideline_id": id of the existing guideline it amends or null for a new one, "roles": [roles it applies to, empty = all]}], "adaptations": [{"text": a change to existing practice, "guideline_id", "roles"}], "ideas": [..], "project_goal": what this project is for in one paragraph, as this meeting understands it — concrete enough that someone can tell whether it has been reached; "" if the meeting was not about a project's direction}. Existing guidelines: ${this.core.guidelines.active().map(g => `${g.guideline_id} (${g.title})`).join('; ') || 'none'}. Only include items actually agreed or clearly proposed.`,
             `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`, v => Summary.parse(v), { maxTokens: 2000 })
           summaryMd = `# ${m.title} — summary\n\n${value.summary_md}\n\n${value.decisions.length ? `## Decisions\n${value.decisions.map(d => `- ${d}`).join('\n')}\n\n` : ''}${value.actions.length ? `## Actions\n${value.actions.map(a => `- ${a.text}${a.owner ? ` (owner: ${a.owner})` : ''}`).join('\n')}\n\n` : ''}## Transcript\n\n${transcript}`
           const norm = (x: string | { text: string; guideline_id?: string | null | undefined; roles?: string[] | undefined }) => typeof x === 'string' ? { text: x, guideline_id: null, roles: [] as string[] } : { text: x.text, guideline_id: x.guideline_id ?? null, roles: x.roles ?? [] }
@@ -1211,6 +1214,7 @@ export class MeetingEngine {
           for (const d of value.decisions) mk('decision', d)
           for (const a of value.actions) mk('action', a.owner ? `${a.text} (owner: ${a.owner})` : a.text, a.owner ? [a.owner] : [])
           for (const i of value.ideas) mk('idea', i)
+          goalFromMinutes = value.project_goal.trim()
         } catch (error) {
           // The minute-taker is the only thing that turns a transcript into decisions, actions and deltas. When it
           // fails, the meeting looks finished and produced nothing — so the minutes say so and the audit keeps why.
@@ -1226,6 +1230,7 @@ export class MeetingEngine {
       this.core.record('meeting/done', actor, { meeting_id: m.id, turns: turns.length, deltas: deltas.map(d => ({ id: d.id, kind: d.kind, title: d.title })), summary_artefact_id: art.id, cost_usd: done.cost_usd }, { kind: 'meeting', id: m.id })
       // Guideline outcomes go straight to management: one guideline-change run per target (new guidelines one each); the jury decides, not the human.
       const submitted = this.submitDeltas(done, deltas.filter(d => d.kind === 'guideline' || d.kind === 'adaptation'), art.id)
+      this.setGoalFromMinutes(done, goalFromMinutes)
       const started = this.startCommitments(done, deltas, art.id)
       if (started.length) {
         // The minutes say what the company is now doing because of this meeting, not only what was said in it.
@@ -1235,6 +1240,45 @@ export class MeetingEngine {
       const runId = started.find(c => c.kind === 'run' && c.run_id)?.run_id
       return { meeting: this.meeting(meetingId), deltas: submitted.length ? this.deltas(meetingId) : deltas, summary_artefact_id: art.id, commitments: started, ...(runId ? { run_id: runId } : {}) }
     })
+  }
+
+  /**
+   * Read the project's goal out of a meeting that already happened. The minutes do this on close; this is for the
+   * meetings held before they did, and for a room that talked its way to a goal after the minutes were written.
+   */
+  async deriveGoal(meetingId: string, actor = 'human'): Promise<{ goal: string; project_id?: string }> {
+    const m = this.meeting(meetingId)
+    if (!m.project_id) throw new ProcessError(`meeting ${meetingId} belongs to no project`, 'BAD_REQUEST')
+    const transcript = renderTranscript(this.publicTurns(meetingId))
+    if (!transcript.trim()) return { goal: '', project_id: m.project_id }
+    const { value } = await this.core.llm.json(this.core.route('utility'),
+      'You are the minute-taker. From this meeting, write in one paragraph what the project is for: concrete enough that someone can tell whether it has been reached. Produce JSON: {"project_goal": "..."}. Empty string if the meeting says nothing about the project\'s direction.',
+      `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`,
+      v => z.object({ project_goal: z.string().default('') }).parse(v), { maxTokens: 600 })
+    const goal = value.project_goal.trim()
+    if (goal) {
+      const project = this.store.projects.require(m.project_id)
+      this.core.specialists.updateProject(project.id, { goal }, actor)
+      this.core.record('project/goal-set', actor, { project_id: project.id, meeting_id: m.id, goal, previous: project.goal ?? null, derived: true }, { kind: 'project', id: project.id })
+    }
+    return { goal, project_id: m.project_id }
+  }
+
+  /**
+   * A project's goal, as the meeting that discussed it understood it. Nobody should have to type into a form what a
+   * room full of personas just spent an hour agreeing: a project with no goal gets one here, and from then on the
+   * company drives it — a meeting about a project's direction is what sets that direction.
+   */
+  private setGoalFromMinutes(m: Meeting, goal: string): void {
+    if (!goal || !m.project_id) return
+    const project = this.store.projects.get(m.project_id)
+    if (!project) return
+    // An existing goal is not overwritten by a passing remark: changing it is the human's call, or a meeting called for it.
+    if ((project.goal ?? '').trim() && m.purpose !== 'new_project') return
+    if ((project.goal ?? '').trim() === goal) return
+    this.core.specialists.updateProject(project.id, { goal }, 'facilitator')
+    this.addTurn(this.meeting(m.id), 'system', 'facilitator', `The goal of ${project.display_name} is now: ${goal}`, this.currentRound(m.id))
+    this.core.record('project/goal-set', 'facilitator', { project_id: project.id, meeting_id: m.id, goal, previous: project.goal ?? null }, { kind: 'project', id: project.id })
   }
 
   /**

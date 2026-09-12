@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseProcess } from '@companai/domain'
 import { makeServices, type Script } from './harness.ts'
+import { CompanaiApi } from '../src/api.ts'
 import type { CompanaiServices } from '../src/index.ts'
 
 type Any = Record<string, any>
@@ -323,5 +324,33 @@ describe('one bad decision does not stop the company', () => {
     expect(acted.map(a => a.action)).toContain('gate-undecidable')
     expect(core.store.proposals.require(p.id).status, 'the gate is still open for the human').toBe('pending')
     expect(core.store.audit.list({ type: 'autonomy/gate-undecidable' })).toHaveLength(1)
+  })
+})
+
+describe('what happened in a project', () => {
+  it('reads back who did what, newest first, each row pointing at the work', async () => {
+    const { services, ctx } = autonomous(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return abstains
+      if (call.spec.label.startsWith('chairman/')) return { structured: { outcome: 'approved', reason: 'good' } }
+      return works(call, tools)
+    })
+    const { engine, autonomy, core, decisions, meetings } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => engine.run(run.id).state === 'waiting_gate', 'the gate')
+    await autonomy.tick()
+
+    const api = new CompanaiApi(ctx as never, core, engine, decisions, meetings, autonomy)
+    const { rows } = await api.ops.get('projects.activity')!({ id: 'auto-p' }) as { rows: Any[] }
+    expect(rows.length).toBeGreaterThan(3)
+    expect(rows.map(r => r.at)).toEqual([...rows.map(r => r.at)].sort((a, b) => b - a))
+    // The work itself: a step with the persona that ran it, an artefact it published, and the gate the company decided.
+    const step = rows.find(r => r.kind.startsWith('step-'))!
+    expect(step.actor).toContain(':auto-p:')
+    expect(step.run_id).toBe(run.id)
+    expect(rows.some(r => r.kind === 'artefact' && r.artefact_id)).toBe(true)
+    const gate = rows.find(r => r.kind.startsWith('gate-'))!
+    expect(gate.proposal_id).toBeDefined()
+    expect(gate.actor, 'the gate was decided by the company, not a human').not.toContain('human')
   })
 })

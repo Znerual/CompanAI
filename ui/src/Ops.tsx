@@ -13,7 +13,7 @@ import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
 import { Settings } from './Settings.tsx'
 import { Usage } from './Usage.tsx'
 import { Scheduling } from './Scheduling.tsx'
-import { AutonomyView, GoalPanel } from './Autonomy.tsx'
+import { AutonomyBar, GoalPanel } from './Autonomy.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -29,7 +29,6 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'usage') return <Usage tick={tick} />
   if (top === 'scheduling') return <Scheduling tick={tick} />
-  if (top === 'autonomy') return <AutonomyView tick={tick} />
   if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
@@ -47,6 +46,31 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
   return <div className="empty">Nothing here. <a href="#/">Back to projects</a></div>
+}
+
+/** What happened in this project, newest first: who did what, each row a click into the work itself. */
+function ProjectActivity({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<{ rows: Any[] }>('projects.activity', { id }), [id, tick])
+  const [all, setAll] = useState(false)
+  const rows = q.data?.rows ?? []
+  const shown = all ? rows : rows.slice(0, 25)
+  const href = (r: Any) => r.meeting_id ? `#/meeting/${r.meeting_id}` : r.proposal_id ? `#/proposal/${r.proposal_id}` : r.artefact_id ? `#/artefact/${r.artefact_id}` : r.run_id ? `#/run/${r.run_id}${r.stage_id ? `?stage=${r.stage_id}` : ''}` : ''
+  return <>
+    <h3>What happened here <span className="faint">newest first; click a line to open the work behind it</span></h3>
+    {rows.length === 0
+      ? <div className="muted small">Nothing has happened in this project yet. Give it a goal (or hold a meeting about it) and the company starts working.</div>
+      : <><div className="rows">{shown.map((r, i) => {
+        const to = href(r)
+        return <div key={i} className={`rowitem${to ? '' : ' static'}`} onClick={to ? () => { location.hash = to.slice(1) } : undefined}>
+          <div>
+            <div className="t">{r.text}</div>
+            <div className="d">{fmtDate(r.at)} · <a href={`#/persona/${r.actor}`} onClick={e => e.stopPropagation()}>{r.actor}</a>{r.stage_id ? ` · ${r.stage_id}` : ''}</div>
+          </div>
+          <State v={r.kind} />
+        </div>
+      })}</div>
+      {rows.length > shown.length ? <button className="quiet" onClick={() => setAll(true)}>Show the other {rows.length - shown.length}</button> : null}</>}
+  </>
 }
 
 function Crumbs({ runId, tick, extra }: { runId?: string; tick: number; extra?: { label: string }[] }) {
@@ -72,6 +96,7 @@ function Projects({ tick }: { tick: number }) {
   const delivery = list.filter(p => p.kind !== 'leit')
   return <div>
     <div className="row between"><h2>Projects</h2><div className="row"><button onClick={() => go('meeting/new', { purpose: 'new_project' })}>Plan a new project in a meeting</button><button onClick={() => setShowNew(s => s === 'leit' ? '' : 'leit')}>{showNew === 'leit' ? 'Cancel' : 'New Leitprojekt'}</button><button className="primary" onClick={() => setShowNew(s => s === 'run' ? '' : 'run')}>{showNew === 'run' ? 'Cancel' : 'Start a process'}</button></div></div>
+    <AutonomyBar tick={tick} />
     {showNew === 'run' && processes.data ? <StartRun processes={processes.data} projects={projects.data ?? []} onDone={id => { setShowNew(''); go(`run/${id}`) }} /> : null}
     {showNew === 'leit' ? <NewLeitprojekt onDone={id => { setShowNew(''); go(`project/${id}`) }} /> : null}
     <div className="filter"><input placeholder="Filter projects" value={filter} onChange={e => setFilter(e.target.value)} /></div>
@@ -122,6 +147,7 @@ function Project({ id, tick }: { id: string; tick: number }) {
     {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}
     <h3>Processes in progress <span className="faint">each runs on its own; open one to steer, interrupt or decide</span></h3>
     <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.topic ? ` · ${String(r.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
+    <ProjectActivity id={id} tick={tick} />
     {past.length ? <details className="disclosure"><summary>Completed processes ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
     {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} /> : null}
@@ -427,6 +453,7 @@ function MeetingRoom({ id, onEvent }: { id: string; tick: number; onEvent: Event
       {m.status === 'live' ? <button className="danger" disabled={act.busy} onClick={() => act.run(() => call('meetings.close', { id }), d.reload)}>Close and write minutes</button> : null}
       {!['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('meetings.cancel', { id }), d.reload)}>Cancel meeting</button> : null}
       {['done', 'cancelled'].includes(m.status) ? <button disabled={act.busy} onClick={() => act.run(() => call('meetings.reopen', { id }), d.reload)}>Reopen meeting</button> : null}
+      {m.project_id && m.status === 'done' ? <button className="quiet" disabled={act.busy} title="Read the project's goal out of what this meeting said; the company then works towards it on its own" onClick={() => act.run(() => call('meetings.derive_goal', { id }), d.reload)}>Take the project goal from this meeting</button> : null}
       {['done', 'cancelled'].includes(m.status) ? <button className="quiet" disabled={act.busy} title="Deletes the meeting, its turns and its artefacts; it leaves the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the meeting "${m.title}" for good? Its turns and artefacts go with it. What it cost stays counted.`)) act.run(() => call('meetings.delete', { id, confirm: id }), () => { location.hash = '#/meetings' }) }}>Remove meeting</button> : null}
     </div>
     {act.error ? <div className="error">{act.error}</div> : null}
