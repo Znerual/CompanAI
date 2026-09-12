@@ -86,7 +86,12 @@ export const Step = z.object({
   agent_role: RoleName.optional(),
   inputs: z.array(z.string()).default([]),
   outputs: z.array(z.string()).default([]),
-  timeout_seconds: z.number().int().min(1).default(600),
+  /**
+   * A step's wall clock. The default is what a step on a `Free Endpoint` needs: a local 27B thinks for a minute
+   * before its first token and then works its tools twenty or thirty times, and ten minutes cancelled such steps
+   * after they had done the work but before they could publish. A process that wants a shorter one says so.
+   */
+  timeout_seconds: z.number().int().min(1).default(1200),
   retry: z.number().int().min(0).default(0),
   /**
    * Long steps: a tool set may report unfinished work after the agent returns (e.g. catalogue entries still without a
