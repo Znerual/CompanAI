@@ -53,6 +53,22 @@
   config:
     fetch: true
     searchTimeoutMs: 60000
+# Context housekeeping. Both rows ship in dsh-base and are disabled by the web-app bundle, which hands compaction to
+# its chat presets instead; a CompanAI agent runs on the host plane with no preset (`agentPreset: null`), so without
+# these its context only ever grew. The pruner is the one that matters day to day: 57% of every tool result byte this
+# company has produced sits past the 8k threshold, most of it one `read` of a whole file. Compaction is the safety
+# net above it — it summarises the older history at 80% of the window, and recovers a turn the provider refused for
+# context overflow instead of failing the step. No summarisation model is named on purpose: it inherits the route the
+# conversation is on, which is a Free Endpoint, so housekeeping costs nothing.
+- id: tool-result-pruner
+  disabled: false
+  config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }
+- id: compaction-basic
+  disabled: false
+  config: { auto: true, thresholdRatio: 0.8, retainRatio: 0.2 }
+- id: command-compact
+  disabled: false
+
 # Skills. The web-app bundle disables local skill discovery and the model-facing `skill` tool (presets own them there);
 # CompanAI agents are host-plane sessions, so both come back on. Only the vendored folder is scanned (no ~/.agents or
 # project .agents/skills): the catalogue an agent sees is the one in the repo. Which roles see it is the role file's
