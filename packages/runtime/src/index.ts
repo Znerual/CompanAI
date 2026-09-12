@@ -134,8 +134,14 @@ export function apply(ctx: Context, config: Config): void {
   // conversion runs itself rather than waiting to be remembered.
   const reindex = reembedIfModelChanged(core)
   ctx.logger.info('companai embeddings: %s — %s', core.embeddings.describe(), reindex.started ? `re-embedding in job ${reindex.job}` : reindex.reason)
-  const rec = recoverAfterRestart(services, { recover })
-  if (rec.jobs_interrupted || rec.runs_reexecuted.length || rec.meetings_kept_live.length || rec.runs_continued || rec.requests_rescheduled) ctx.logger.info('companai: restart recovery — %d job(s) interrupted, %d run(s) re-executed, %d run(s) continue, %d meeting(s) kept live, %d worker(s) respawned, %d request(s) re-scheduled%s', rec.jobs_interrupted, rec.runs_reexecuted.length, rec.runs_continued, rec.meetings_kept_live.length, rec.workers_respawned.length, rec.requests_rescheduled, rec.runs_given_up.length ? `; given up on ${rec.runs_given_up.join(', ')}` : '')
+  // Recovery waits for the agent loop. Plugin setup order is not a guarantee: booting without this, three runs were
+  // re-executed before `@deepseek-ai/dsh-agent-loop` had registered its factory and failed on the spot with
+  // "no agent factory registered (load an agent-loop plugin)" — a restart that marked live work failed instead of
+  // resuming it. Injecting the service makes the wait explicit and costs nothing when the loop is already up.
+  ctx.inject(['agentLoop'], () => {
+    const rec = recoverAfterRestart(services, { recover })
+    if (rec.jobs_interrupted || rec.runs_reexecuted.length || rec.meetings_kept_live.length || rec.runs_continued || rec.requests_rescheduled) ctx.logger.info('companai: restart recovery — %d job(s) interrupted, %d run(s) re-executed, %d run(s) continue, %d meeting(s) kept live, %d worker(s) respawned, %d request(s) re-scheduled%s', rec.jobs_interrupted, rec.runs_reexecuted.length, rec.runs_continued, rec.meetings_kept_live.length, rec.workers_respawned.length, rec.requests_rescheduled, rec.runs_given_up.length ? `; given up on ${rec.runs_given_up.join(', ')}` : '')
+  })
 
   // Console API + UI when a web server is present (web profile); headless/sdk profiles skip it.
   ctx.inject(['webServer', 'connection'], webCtx => { new CompanaiApi(webCtx, core, engine, decisions, meetings, autonomy).mount() })
