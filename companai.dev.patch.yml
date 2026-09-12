@@ -10,12 +10,16 @@
         # Local 27B models pause for minutes while they think before the first token; 45 s killed jurors mid-thought.
         streamIdleTimeoutMs: 180000
         models:
-          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 32768, input: [text, image] }
-          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 32768, input: [text, image] }
+          # Windows checked against `GET /api/v0/models` on 2026-09-12: every 27B/26B/31B row serves 262144, and the
+          # one model loaded at the time reported `loaded_context_length: 262144` too. LM Studio has no separate output
+          # cap — an answer is bounded by the window — so `maxTokens` here is our own conservative ceiling, not the
+          # server's. If a model is ever loaded with a narrower context in LM Studio, this number has to come down with it.
+          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 262144, maxTokens: 32768, input: [text, image] }
+          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 262144, maxTokens: 32768, input: [text, image] }
           # gpt-oss-20b was the small tier until 2026-09-07: LM Studio rejected its tool calls with 500 "peg-native format" on 10
           # of ~30 tool-heavy turns and 19 more failed otherwise; every persona on it (management, budget, chairman) stalled.
-          - { id: gemma-4-26b-a4b-it, name: Gemma 4 26B MoE (4B active, fast), contextWindow: 131072, maxTokens: 32768, input: [text, image] }
-          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 32768, input: [text, image] }
+          - { id: gemma-4-26b-a4b-it, name: Gemma 4 26B MoE (4B active, fast), contextWindow: 262144, maxTokens: 32768, input: [text, image] }
+          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 262144, maxTokens: 32768, input: [text, image] }
 
       # Mistral La Plateforme (EU-hosted, OpenAI-compatible chat completions). Serves Mistral's own models including
       # Mistral Medium (`mistral-medium-latest`), which is the large tier. Needs MISTRAL_API_KEY.
@@ -31,10 +35,14 @@
           supportsReasoningEffort: false  # reasoning is model-side (GLM, Magistral); no `reasoning_effort` field
           supportsUsageInStreaming: true
         models:
+          # Windows from `GET https://api.mistral.ai/v1/models` on 2026-09-12 (`max_context_length`). GLM serves
+          # 1048576; 1000000 is kept deliberately, because a window claimed short only loses room, never a request.
           - { id: zai-glm-5-2, name: GLM 5.2 (Z.ai via Mistral, preview), contextWindow: 1000000, maxTokens: 65536 }
           - { id: mistral-medium-latest, name: Mistral Medium 3.5, contextWindow: 262144, maxTokens: 32768, input: [text, image] }
           - { id: mistral-large-latest, name: Mistral Large 3, contextWindow: 262144, maxTokens: 32768, input: [text, image] }
-          - { id: devstral-latest, name: Devstral (coding), contextWindow: 262144, maxTokens: 32768 }
+          # Mistral no longer lists `devstral-latest` (the coding model is `codestral-latest`, window 256000); the row
+          # stays out rather than naming a model every request would 404 on.
+          - { id: codestral-latest, name: Codestral (coding), contextWindow: 256000, maxTokens: 32768 }
 # Tools for the personas. The web-app bundle moves bash and web tools into its chat presets and disables the host-plane
 # rows (file, search, bash, web); CompanAI agents are host-plane sessions, so they are switched back on here. Reads are unconfined by the file
 # sandbox (writes outside a project folder are held for management by CompanAI's own guard); bash is confined the same way.
