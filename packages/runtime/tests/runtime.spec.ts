@@ -213,13 +213,20 @@ describe('process engine end-to-end (scripted agents)', () => {
       return cooperative(call, tools)
     }
     const { services } = makeServices(kindly)
-    const { engine } = services
+    const { engine, core } = services
     const run = await projectReady(services, engine.createRun({ process_id: 'project-initiation', initiator: 'human', project_id: 'drone' }).id)
     await engine.executeStageNow(run.id)
     // `strategy-fit` is a manual requirement: only a human ticks it, so the gate cannot be proposed yet.
     await expect(engine.proposeGate(run.id)).rejects.toThrow(/strategy-fit/)
     const stage = engine.currentStage(engine.run(run.id))!
     expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'strategy-fit')!.satisfied).toBe(false)
+    // Parked on the human, the inbox asks for the confirmation in the requirement's own words — not for a retry.
+    core.store.runs.put({ ...engine.run(run.id), state: 'waiting_requirements', updated_at: Date.now() })
+    const parked = inbox(core, engine, services.decisions, services.meetings).find(i => i.ref_id === run.id)!
+    expect(parked.kind).toBe('requirement')
+    expect(parked.title).toMatch(/Confirm: Management confirms the idea aligns/)
+    expect(parked.detail).toMatch(/waits only for you/)
+    core.store.runs.put({ ...engine.run(run.id), state: 'running', updated_at: Date.now() })
     engine.tickRequirement(run.id, 'strategy-fit', 'manual', 'human')
     expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'strategy-fit')!.satisfied).toBe(true)
     const p = await engine.proposeGate(run.id)

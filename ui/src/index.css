@@ -323,6 +323,13 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .memrow .d { color: var(--ink-2); }
 .state.waiting_project_start { background: var(--warn-soft); color: var(--warn); }
 
+/* What the run needs from the human, said once at the top of the run: an instruction, not an error. */
+.waiting { border: 1px solid var(--warn); background: var(--warn-soft); padding: 10px 12px; margin: 8px 0; border-radius: 4px; }
+.waiting .t { font-weight: 600; color: var(--warn); }
+.waiting .ask { padding: 6px 0; border-top: 1px solid var(--rule-2); gap: 12px; }
+.waiting .ask:first-of-type { border-top: 0; }
+
+
 /* Guidelines and workspace */
 .diff { font-size: 12.5px; background: #fff; border: 1px solid var(--rule-2); padding: 8px 10px; overflow: auto; }
 .diff .add { background: var(--ok-soft); } .diff .del { background: var(--bad-soft); }

@@ -514,6 +514,16 @@ function refOf(p: Params): { kind: string; id: string } | undefined {
 }
 
 /** Tasks that need the human: derived from live state, never stored. */
+/** The blocking requirements of a run's current stage that are still open, in the words the process wrote. */
+function openRequirements(engine: ProcessEngine, run: ProcessRun): { id: string; description: string; kind: string }[] {
+  try {
+    const proc = engine.process(run.process_id, run.process_version)
+    const stage = proc.stages.find(s => s.id === run.current_stage_id)
+    if (!stage) return []
+    return engine.evaluateRequirements(stage, run).filter(r => r.blocking && !r.satisfied).map(r => ({ id: r.id, description: r.description, kind: r.kind }))
+  } catch { return [] }
+}
+
 export function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
   const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string }[] = []
   for (const p of decisions.pending()) {
@@ -523,7 +533,13 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   for (const r of engine.listRuns()) {
     // A failed reflection or question triage is housekeeping of another run: audited, visible in that run, not a task for the human.
     if (read.parentRunId(r) && (r.state === 'failed' || r.state === 'interrupted')) continue
-    if (r.state === 'waiting_requirements') items.push({ id: `requirement:${r.id}`, kind: 'requirement', title: `Confirm what ${r.process_id} still needs (${r.current_stage_id})`, detail: r.last_error ?? 'a gate requirement waits for you', ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    if (r.state === 'waiting_requirements') {
+      // The requirement's own words, not the engine's sentence about it: the human is being asked to confirm
+      // something specific, and "could not propose the gate: Gate discovery blocked — unsatisfied requirement(s)…"
+      // is a description of the machinery rather than of what they have to do.
+      const open = openRequirements(engine, r)
+      items.push({ id: `requirement:${r.id}`, kind: 'requirement', title: open.length === 1 ? `Confirm: ${open[0]!.description}` : `Confirm ${open.length} things before the ${r.current_stage_id} gate`, detail: `${r.process_id} · the stage is done and waits only for you${open.length > 1 ? `: ${open.map(o => o.description).join('; ')}` : ''}`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    }
     else if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.state === 'interrupted' ? `interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}` : r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
     else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id)) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
     const oq = runctx.questions(r).filter(read.waitsForHuman).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)

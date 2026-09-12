@@ -59,7 +59,9 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></div>
       </div>
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
-      {run.last_error ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
+      {/* A run parked on a requirement explains itself in the block below; its `last_error` is the machinery talking. */}
+      {run.last_error && run.state !== 'waiting_requirements' ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
+      {requirements.length ? <WaitingOnYou reqs={requirements} runId={id} onTick={refresh} /> : null}
       <div className="toolbar" style={{ margin: '4px 0 10px' }}>
         {activeJob ? <span className="state running">agents working</span> : run.state === 'running' ? <span className="state running">runs on its own</span> : <State v={run.state} />}
         <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
@@ -191,9 +193,35 @@ function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[];
     {decisions.length ? <p className="small muted" style={{ marginTop: 8 }}>Led to: {decisions.map(x => `${x.outcome.replace('_', ' ')} by ${x.decided_by} (${x.reason})`).join('; ')}</p> : <p className="small faint" style={{ marginTop: 8 }}>No gate decision on this stage yet.</p>}
   </div>
 }
+/** Requirements a person ticks; everything else the company satisfies from its own record. */
+const HUMAN_KINDS = ['checklist', 'manual', 'web_search']
+
+/**
+ * What the run is waiting for from the human, said once and at the top. A stage that has done its work and cannot
+ * propose its gate used to show a red error sentence about "unsatisfied requirement(s)" and hide the tick behind a
+ * closed disclosure, which reads as a failure and gives no instruction.
+ */
+function WaitingOnYou({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
+  const act = useAction()
+  const open = reqs.filter(r => !r.satisfied && r.blocking)
+  const yours = open.filter(r => HUMAN_KINDS.includes(r.kind))
+  const theirs = open.filter(r => !HUMAN_KINDS.includes(r.kind))
+  if (!open.length) return null
+  return <div className="waiting">
+    <div className="t">{yours.length ? `Waiting for you: ${yours.length === 1 ? 'one confirmation' : `${yours.length} confirmations`}` : 'Waiting for evidence the company has not produced yet'}</div>
+    <p className="small muted" style={{ margin: '2px 0 8px' }}>The stage is finished. Its gate is not proposed — and nobody is asked to decide it — until this is settled.{yours.length ? ' Nobody else can do it: a manual requirement is a person\u2019s word, which is why the process asks for one.' : ''}</p>
+    {yours.map(r => <div key={r.id} className="row between ask">
+      <span>{r.description} <span className="faint">({r.kind})</span></span>
+      <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>{r.kind === 'manual' ? 'I confirm' : 'Mark done'}</button>
+    </div>)}
+    {theirs.map(r => <div key={r.id} className="small ask"><State v="pending" /> {r.description} <span className="faint">— the company satisfies this itself ({r.kind}): {r.evidence}</span></div>)}
+    {act.error ? <div className="error">{act.error}</div> : null}
+  </div>
+}
+
 function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
   const act = useAction()
-  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'blocked' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.abort_on_match ? ', aborts on match' : ''}) {r.evidence}</span>{['checklist', 'manual', 'web_search'].includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>Mark done</button> : null}</div>)}</div>
+  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'blocked' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.blocking ? '' : ', not blocking'}{r.abort_on_match ? ', aborts on match' : ''}) {HUMAN_KINDS.includes(r.kind) ? (r.satisfied ? 'ticked by a person' : 'only a person can tick this') : r.evidence}</span>{HUMAN_KINDS.includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>{r.kind === 'manual' ? 'I confirm' : 'Mark done'}</button> : null}</div>)}</div>
 }
 
 type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }
