@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { GuidelineAppliesTo, compareSemver, guidelineApplies, guidelineContentHash, guidelineRecordId, parseGuidelineFile, renderGuideline, sha256, type Guideline, type ProcessRun } from '@companai/domain'
+import { GuidelineAppliesTo, compareSemver, guidelineApplies, guidelineBody, guidelineContentHash, guidelineRecordId, parseGuidelineFile, renderGuideline, sha256, type Guideline, type ProcessRun } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
@@ -85,7 +85,8 @@ export class GuidelineEngine {
     const explicit = new Set(ctx.explicit ?? [])
     return this.active().filter(g => explicit.has(g.guideline_id) || guidelineApplies(g, ctx))
   }
-  render(gs: Guideline[]): { name: string; text: string }[] { return gs.map(g => ({ name: `${g.title} (${g.guideline_id} v${g.version})`, text: renderGuideline(g) })) }
+  /** For the persona prompt: the heading is the caller's (`### name`), so the text is the body alone. */
+  render(gs: Guideline[]): { name: string; text: string }[] { return gs.map(g => ({ name: `${g.title} (${g.guideline_id} v${g.version})`, text: guidelineBody(g) })) }
   /** Guidelines agents read only when they need them (listed in every prompt, fetched with companai_read_guideline). */
   onDemand(): Guideline[] { return this.active().filter(g => g.on_demand) }
   onDemandNote(): string {

@@ -633,7 +633,22 @@ export class ProcessEngine {
     const result = await this.core.runAgent(
       { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
-      { timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}), onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
+      {
+        timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}),
+        onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }),
+        // What the persona is doing, while it does it. A tool-using model writes no prose until it is finished, so a
+        // console watching only the text saw an empty panel for the whole stage and a summary at the end.
+        onToolCall: (name: string, args: string) => this.core.emitEphemeral('process/step-tool', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, tool: name, detail: toolDetail(args) }, { kind: 'run', id: run.id }),
+        onEvent: event => {
+          const e = event as unknown as { type: string; data?: Record<string, unknown> }
+          if (e.type !== 'tool/result') return
+          const d = e.data ?? {}
+          const msg = d.message as { content?: unknown } | undefined
+          const blocks = Array.isArray(msg?.content) ? msg.content as { content?: unknown }[] : []
+          const text = blocks.flatMap(b => Array.isArray(b.content) ? (b.content as { text?: string }[]).map(x => x.text ?? '') : []).join(' ').replace(/\s+/g, ' ').trim()
+          this.core.emitEphemeral('process/step-tool-result', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, tool: String(d.name ?? ''), detail: text.slice(0, 300), chars: text.length }, { kind: 'run', id: run.id })
+        },
+      },
     )
     const structured = result.structured as { summary?: string; artefact_ids?: string[]; open_questions?: string[] } | undefined
     const spent = this.core.store.ledger.sum({ step_run_id: stepRun.id }).cost_usd - before.cost_usd
@@ -1287,6 +1302,19 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
     'Checklist to satisfy before finishing:', ...stage.metadata.checklist.map(c => `- ${c}`),
     '', 'Work step by step. Do the work yourself; spawn a worker (`companai_spawn_worker`) only for a narrow sub-task that would flood your context. Share findings colleagues need with `companai_send_message`. Publish every deliverable with `companai_publish_artefact`, then finish by calling `companai_submit` with a summary and the artefact ids.')
   return lines.join('\n')
+}
+
+/**
+ * One line of what a tool call is actually doing: the argument that says it (a path, a query, a title, an
+ * addressee), not the whole JSON. What the console shows while a persona works.
+ */
+function toolDetail(args: string): string {
+  try {
+    const a = JSON.parse(args) as Record<string, unknown>
+    const first = ['path', 'file_path', 'pattern', 'query', 'title', 'to', 'task', 'artefact_id', 'command', 'url', 'question']
+      .map(k => (typeof a[k] === 'string' ? `${k}=${a[k] as string}` : undefined)).find(Boolean)
+    return (first ?? JSON.stringify(a)).slice(0, 200)
+  } catch { return args.slice(0, 200) }
 }
 
 function lexicalQuery(q: string): Float32Array {

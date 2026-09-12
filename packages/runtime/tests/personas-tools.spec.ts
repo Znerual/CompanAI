@@ -235,3 +235,15 @@ describe('personas use their own tools and skills', () => {
     expect(reply.scopedTools?.map(t => t.name)).toEqual(expect.arrayContaining(['companai_send_message', 'companai_read_artefact', 'companai_read_messages']))
   })
 })
+
+describe('what reaches the model', () => {
+  it('names a guideline once, and never repeats the heading the file carries', async () => {
+    const { services } = makeServices(async () => ({ structured: { summary: 'done', artefact_ids: [] } }))
+    const { core } = services
+    const actor = core.specialists.resolveActor('engineering', 'prompt-p')
+    const prompt = core.specialists.prompt(actor, [])
+    const heads = prompt.split('\n').filter(l => /^#{1,3} .*artefact standards/i.test(l))
+    expect(heads, `one heading per guideline, got:\n${heads.join('\n')}`).toHaveLength(1)
+    expect(prompt).toContain('## Company guidelines (binding)')
+  })
+})

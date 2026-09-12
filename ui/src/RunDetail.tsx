@@ -28,8 +28,12 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
   useEffect(() => onEvent(e => {
     if (e.ref_id !== id) return
     if (e.type === 'process/step-delta') setLive(l => appendDelta(l, e.actor, String(e.payload.delta)))
-    else if (e.type === 'process/step-started') setLive(l => [...l, `${e.actor} started ${e.payload.step_id}`])
-    else if (e.type === 'agent/retry' || e.type === 'agent/error') setLive(l => [...l, `${e.type}: ${String(e.payload.detail)}`])
+    else if (e.type === 'process/step-started') setLive(l => [...l, `▶ ${short(e.actor, 24)} started ${e.payload.step_id}`])
+    // What the persona is doing right now: a tool-using model writes no prose until it is done, so its calls are the
+    // only sign of life during a long step.
+    else if (e.type === 'process/step-tool') setLive(l => [...l, `· ${short(e.actor, 24)} ${e.payload.tool}(${String(e.payload.detail ?? '')})`])
+    else if (e.type === 'process/step-tool-result') setLive(l => [...l, `  ← ${String(e.payload.tool)}: ${String(e.payload.detail ?? '').slice(0, 160)}${Number(e.payload.chars ?? 0) > 160 ? ` … (${Number(e.payload.chars).toLocaleString()} chars)` : ''}`])
+    else if (e.type === 'agent/retry' || e.type === 'agent/error') setLive(l => [...l, `! ${e.type}: ${String(e.payload.detail)}`])
     else if (!e.ephemeral) setLive(l => [...l, e.type])
   }), [id, onEvent])
   if (d.error) return <div className="error">{d.error}</div>
@@ -71,7 +75,10 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose the gate now</button>
       </div></details>
       {act.error ? <div className="error">{act.error}</div> : null}
-      {activeJob || live.length ? <details className="disclosure" open={Boolean(activeJob)}><summary>{activeJob ? 'Agents working — live activity' : 'Activity log'}</summary><div className="log">{live.slice(-80).map((l, i) => <div key={i}>{l}</div>)}</div></details> : null}
+      {activeJob || live.length ? <details className="disclosure" open={Boolean(activeJob)}>
+        <summary>{activeJob ? 'Agents working — live activity' : 'Activity log'} <span className="faint">{live.length ? `${live.length} line${live.length === 1 ? '' : 's'}` : 'nothing yet'}</span></summary>
+        <div className="log">{live.length ? live.slice(-200).map((l, i) => <div key={i}>{l}</div>) : <div className="muted">Waiting for the first tool call or sentence. A persona that is reading and thinking writes nothing until it acts.</div>}</div>
+      </details> : null}
 
       {selection.kind === 'gate' ? (selProposal ? <><div className="row between" style={{ margin: '14px 0 4px' }}><h2 style={{ margin: 0 }}>Gate after {selStage.display_name}</h2><State v={selProposal.status} /></div><GateDetail proposal={selProposal} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
         <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>

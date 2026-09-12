@@ -87,5 +87,14 @@ export function parseGuidelineFile(text: string, fallbackId: string): { guidelin
 
 /** Prompt rendering: title, id and version so agents can cite the exact rule they follow. */
 export function renderGuideline(g: Guideline, maxChars = 4000): string {
-  return `### ${g.title} (\`${g.guideline_id}\` v${g.version})\n${g.body_md.trim().slice(0, maxChars)}`
+  return `### ${g.title} (\`${g.guideline_id}\` v${g.version})\n${guidelineBody(g, maxChars)}`
+}
+
+/**
+ * A guideline's text without its own title line. The file starts with `# Artefact standards`, the prompt already
+ * names it above, and the model was reading the same heading three times — once from the prompt, once from the
+ * renderer, once from the file.
+ */
+export function guidelineBody(g: Guideline, maxChars = 4000): string {
+  return g.body_md.trim().replace(/^#{1,6}\s+[^\n]*\n+/, '').trim().slice(0, maxChars)
 }

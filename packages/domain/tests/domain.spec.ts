@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
+  guidelineBody, renderGuideline,
   parseProcessYaml, parseProcess, ProcessValidationError, renderManagementCard, renderProcessOverview, nextStageId,
   evaluatePolicy, synthesizeVotes, violatesAuthorReviewer, isAuthorizedDecider, deltaDiff, renderAbstract,
   computeAuditHash, verifyAuditChain, type AuditEvent,
@@ -109,5 +110,24 @@ describe('misc', () => {
     expect(p).toContain('Dr Aris')
     expect(p).toContain('mission.md')
     expect(costUsd(DEFAULT_PRICING, 'x', 'y', { input_tokens: 1000, output_tokens: 1000 })).toBeCloseTo(0.0035)
+  })
+})
+
+describe('a guideline in a prompt', () => {
+  const g = {
+    id: 'gl_1', guideline_id: 'artefact-standards', version: '1.0.0', title: 'Artefact standards',
+    body_md: '# Artefact standards\n\n- An artefact is an outcome, human-readable and self-contained.\n',
+    applies_to: { roles: [], processes: [], stages: [] }, status: 'active', current: true, on_demand: false,
+    content_hash: 'h', created_by: 'human', created_at: 1,
+  } as never
+
+  it('drops the title the file repeats: the prompt already names it', () => {
+    expect(guidelineBody(g)).toBe('- An artefact is an outcome, human-readable and self-contained.')
+  })
+
+  it('keeps one heading when the whole guideline is rendered for a reader', () => {
+    const text = renderGuideline(g)
+    expect(text.split('\n')[0]).toBe('### Artefact standards (`artefact-standards` v1.0.0)')
+    expect(text.match(/Artefact standards/g), 'named once, not three times').toHaveLength(1)
   })
 })

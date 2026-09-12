@@ -23,6 +23,12 @@ const SUBMIT_INSTRUCTION = `When your work is complete you MUST report the resul
 
 export interface UsageReport { provider: string; model: string; usage: TokenUsage; sessionId: string }
 
+/**
+ * Harness-owned prompt openers a company persona has no use for: who runs it, where the harness source is, and the
+ * Web GUI it is not looking at. Shadowed per agent — the console's own sessions keep them.
+ */
+const SHADOWED_HARNESS_SECTIONS = ['harness:identity', 'harness:source', 'app:web-surface'] as const
+
 export interface AgentSpec {
   label: string
   /** Observe retries / turn errors (metered separately from usage). */
@@ -135,6 +141,11 @@ export class AgentRunner {
       agentOptions: { provider: spec.route.provider, model: spec.route.model, maxTokens: spec.maxTokens ?? this.defaults.maxTokens },
       setup: (agentCtx: Context) => {
         agentCtx.systemPrompt.section({ name: PERSONA_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA'), text: spec.persona })
+        // A persona is a member of a company, not a user of this harness. The harness's own openers told it that it
+        // is an AI agent powered by DeepSeek Harness, where the harness checkout lives, and how the Web GUI's HMR
+        // works — a page it cannot see, about a product it is not working on, ahead of its own role. A scoped section
+        // shadows the global one of the same name, and an empty section renders as nothing.
+        for (const name of SHADOWED_HARNESS_SECTIONS) agentCtx.systemPrompt.section({ name, order: agentCtx.systemPrompt.getSectionOrder('HARNESS_IDENTITY'), text: '' })
         agentCtx.tools.restrict({ allow })
         if (spec.guard) agentCtx.tools.guard(spec.guard)
         // `toolsClosed` shuts the research tools for a turn, never the reporting channel: a structured agent that
