@@ -328,6 +328,8 @@ export class AgentRunner {
         const startSeq = agent.session.seq as number
         const ac = new AbortController()
         const timeoutMs = turnHooks.timeoutMs ?? runner.defaults.stepTimeoutMs
+        /** Whether this turn has a wall clock at all. 0 (or less) means it runs until it is done. */
+        const timed = timeoutMs > 0
         const onAbort = () => agent.cancel({ kind: 'hook', reason: 'companai aborted' })
         turnHooks.signal?.addEventListener('abort', onAbort, { once: true })
         let hung = false
@@ -342,29 +344,36 @@ export class AgentRunner {
         const queuedMs = Date.now() - queuedAt
         // The clock starts when the Endpoint admits the turn, not when it joins the queue: a background turn held
         // back by the floor would otherwise spend its whole timeout waiting and be cancelled the moment it got in.
-        const timer = setTimeout(() => { ac.abort('timeout'); agent.cancel({ kind: 'hook', reason: `companai timeout after ${timeoutMs}ms` }) }, timeoutMs)
+        // A turn may have no clock at all (`timeoutMs` 0), which is what a step on hardware the company owns gets:
+        // there is nothing to save by cutting a persona off mid-thought, and a cut-off turn publishes nothing.
+        // What still bounds such a turn is the context watchdog below and the Endpoint's own stream idle timeout —
+        // a provider that stops sending is a dead stream, not a slow one.
+        const timer = timed ? setTimeout(() => { ac.abort('timeout'); agent.cancel({ kind: 'hook', reason: `companai timeout after ${timeoutMs}ms` }) }, timeoutMs) : undefined
         // Long before that: close the tools and ask for the result. A step cancelled at its timeout publishes nothing,
         // however much it found — this is what turns those minutes into an artefact instead of a failed run.
-        const wrapTimer = setTimeout(() => {
+        const wrapTimer = timed ? setTimeout(() => {
           if (watchdog.closed || turnHooks.toolsClosed) return
           watchdog.closed = WRAPUP_TIME
           spec.onIncident?.({ kind: 'error', detail: `time watchdog at ${Math.round(wrap.timeFraction * 100)}% of ${timeoutMs}ms — tools closed, asked for the result`, sessionId })
           ctx.logger.info('companai agent %s: time watchdog — tools closed with %dms left', spec.label, Math.round(timeoutMs * (1 - wrap.timeFraction)))
-        }, Math.max(1_000, Math.floor(timeoutMs * wrap.timeFraction)))
+        }, Math.max(1_000, Math.floor(timeoutMs * wrap.timeFraction))) : undefined
         // Set once the turn is over and its real usage is about to be read; while it is false the reservation is
         // settled at the estimate instead, so a throw on the way in never leaks tokens out of the Window.
         let finished = false
         try {
           agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
-          // Hard bound: cancel at the timeout, then give the loop a grace period to drain; never wait forever on a stuck provider.
-          hung = !(await Promise.race([agent.whenIdle().then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), timeoutMs + 30_000))]))
-          if (hung) agent.cancel({ kind: 'hook', reason: 'companai hard timeout' })
+          // Hard bound: cancel at the timeout, then give the loop a grace period to drain; never wait forever on a
+          // stuck provider. An untimed turn waits for the loop itself, which ends when the provider's stream does.
+          if (timed) {
+            hung = !(await Promise.race([agent.whenIdle().then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), timeoutMs + 30_000))]))
+            if (hung) agent.cancel({ kind: 'hook', reason: 'companai hard timeout' })
+          } else await agent.whenIdle()
           finished = true
         } finally {
           if (!finished) reservation?.settle(estimate)
           release()
-          clearTimeout(timer)
-          clearTimeout(wrapTimer)
+          if (timer) clearTimeout(timer)
+          if (wrapTimer) clearTimeout(wrapTimer)
           turnHooks.signal?.removeEventListener('abort', onAbort)
           hooks.current = {}
         }

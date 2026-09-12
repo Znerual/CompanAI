@@ -25,6 +25,16 @@ describe('process DSL', () => {
     expect(nextStageId(proc, 'publication')).toBeUndefined()
     expect(nextStageId(proc, 'ideation')).toBe('validation')
   })
+  it('gives a step no wall clock unless its process asks for one', () => {
+    const yaml = readFileSync(resolve(root, 'processes/company/reflection.yaml'), 'utf8')
+    const withClock = parseProcessYaml(yaml).stages.flatMap(st => st.steps).filter(st => st.timeout_seconds > 0)
+    // reflection is the process that deliberately keeps a short one.
+    expect(withClock.length).toBeGreaterThan(0)
+    const plain = parseProcessYaml(readFileSync(resolve(root, 'processes/company/project-start.yaml'), 'utf8'))
+    // Everything else runs until the work is done: a cut-off step publishes nothing, so a clock destroys what it bounds.
+    for (const st of plain.stages.flatMap(x => x.steps)) expect(st.timeout_seconds).toBe(0)
+  })
+
   it('parses the linked follow-up process with gate requirements', () => {
     const proc = parseProcessYaml(readFileSync(resolve(root, 'processes/examples/qwen-eval-followup.yaml'), 'utf8'))
     const req = proc.stages[0]!.gate.requires

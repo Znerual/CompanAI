@@ -87,11 +87,14 @@ export const Step = z.object({
   inputs: z.array(z.string()).default([]),
   outputs: z.array(z.string()).default([]),
   /**
-   * A step's wall clock. The default is what a step on a `Free Endpoint` needs: a local 27B thinks for a minute
-   * before its first token and then works its tools twenty or thirty times, and ten minutes cancelled such steps
-   * after they had done the work but before they could publish. A process that wants a shorter one says so.
+   * A step's wall clock, or 0 for none — which is the default, because a step has as long as the work takes.
+   * Every clock we tried was wrong: ten minutes cancelled steps after 30 or 60 tool calls, twenty minutes
+   * cancelled the same steps once two runs shared one Endpoint and each turn queued behind the other's. A step
+   * that is cut off publishes nothing, so the clock destroyed the work it was meant to bound. What bounds a step
+   * now is the context watchdog (tools close, the persona is asked for its result) and the Endpoint's own stream
+   * idle timeout. A process that genuinely needs a deadline still sets one.
    */
-  timeout_seconds: z.number().int().min(1).default(1200),
+  timeout_seconds: z.number().int().min(0).default(0),
   retry: z.number().int().min(0).default(0),
   /**
    * Long steps: a tool set may report unfinished work after the agent returns (e.g. catalogue entries still without a

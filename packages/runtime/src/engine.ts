@@ -642,6 +642,7 @@ export class ProcessEngine {
       },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
       {
+        // 0 seconds is a step with no clock — the default. `timeoutMs` 0 reaches the runner as "untimed".
         timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}),
         onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }),
         // What the persona is doing, while it does it. A tool-using model writes no prose until it is finished, so a
