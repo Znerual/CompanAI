@@ -124,14 +124,25 @@ th { color: var(--ink-2); font-weight: 500; }
 .bar > div { height: 100%; background: var(--accent); }
 
 .chat { display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 160px; overflow: auto; padding: 4px 0; }
-.turn { display: grid; grid-template-columns: 150px 1fr; gap: 12px; font-size: 13.5px; padding: 6px 0; border-bottom: 1px solid var(--rule-2); }
-.turn .who { color: var(--ink-2); font-size: 12.5px; padding-top: 2px; }
+/* The speaker is a line of its own, so what they said has the whole panel: a meeting turn is prose, and prose in a
+   240px column next to an empty 150px name column is the one thing the room cannot afford. */
+.turn { display: block; font-size: 13.5px; padding: 6px 0; border-bottom: 1px solid var(--rule-2); }
+.turn .who { color: var(--ink-2); font-size: 12.5px; display: flex; align-items: baseline; gap: 8px; margin-bottom: 3px; }
+.turn .who .faint { display: inline; }
+.turn .text { width: 100%; }
+/* Consecutive turns of one speaker are one block: the name is said once, the turns keep their own spacing. */
+.turn .text + .text { margin-top: 6px; }
 /* A reply still streaming is shown as text; markdown is rendered once when the turn is final. */
 .turn .text.plain { white-space: pre-wrap; }
 .turn.user .who { color: var(--ink); font-weight: 500; }
-.turn.question .text { color: var(--accent); }
-.turn.system .text, .turn.worker .text { color: var(--ink-2); font-size: 12.5px; }
-.turn.crosstalk .text::before { content: 'to colleague · '; color: var(--ink-3); font-size: 12px; }
+.turn .text.question { color: var(--accent); }
+.turn .text.system, .turn .text.worker { color: var(--ink-2); font-size: 12.5px; }
+/* "to Maria ·" runs into the first line of what was said, not above it. */
+.turn .to { color: var(--ink-3); font-size: 12px; margin-right: 4px; }
+/* The row the inbox sent the human to: marked until they act on it. */
+.focusrow { background: var(--paper-2); box-shadow: inset 3px 0 0 var(--accent); padding-left: 8px !important; }
+.turn .text.crosstalk > .markdown { display: inline; }
+.turn .text.crosstalk > .markdown > p:first-child { display: inline; }
 .streaming::after { content: '▍'; animation: blink 1s steps(1) infinite; color: var(--ink-3); }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .streaming::after { animation: none; } }
@@ -151,7 +162,7 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 /* Meeting views take the whole window below the top bar; the inbox and calendar come back when the meeting route is left. */
 .focus { min-height: 0; overflow: auto; display: flex; justify-content: center; }
 .focus .focusops { width: 100%; padding: 14px 28px 40px; }
-.focus .turn { grid-template-columns: 190px 1fr; font-size: 14.5px; padding: 9px 0; }
+.focus .turn { font-size: 14.5px; padding: 9px 0; }
 .focus .turn .who { font-size: 13px; }
 .left { display: grid; min-height: 0; }
 .right { min-height: 0; overflow: auto; padding: 18px 22px; }
@@ -338,7 +349,8 @@ button.link:hover { color: var(--accent); border: 0; text-decoration: underline;
 .qrow .qanswer { font-size: 13px; padding: 4px 8px; background: var(--ok-soft); border-radius: 4px; }
 
 .tpl { white-space: pre-wrap; font-size: 12.5px; background: #fff; border: 1px solid var(--rule-2); padding: 10px 12px; }
-.turn .text .markdown { max-width: none; line-height: 1.5; } .turn .text .markdown p { margin: 0 0 6px; } .turn .text .markdown p:last-child { margin-bottom: 0; } .turn .text .markdown ul, .turn .text .markdown ol { margin: 4px 0; } .turn .text .markdown h1, .turn .text .markdown h2, .turn .text .markdown h3 { font-size: 13.5px; margin: 6px 0 4px; }
+/* A turn uses the whole panel: the 78ch prose cap belongs to documents, not to the room. */
+.turn .text .markdown { max-width: none; line-height: 1.5; } .turn .text .markdown p, .turn .text .markdown ul, .turn .text .markdown ol, .turn .text .markdown blockquote { max-width: none; } .turn .text .markdown p { margin: 0 0 6px; } .turn .text .markdown p:last-child { margin-bottom: 0; } .turn .text .markdown ul, .turn .text .markdown ol { margin: 4px 0; } .turn .text .markdown h1, .turn .text .markdown h2, .turn .text .markdown h3 { font-size: 13.5px; margin: 6px 0 4px; }
 .turn .text.streaming .markdown p:last-child::after { content: '▍'; opacity: .6; }
 /* The meeting room fills its pane: transcript scrolls inside, the input stays visible under it, details fold below. */
 /* The pane itself never scrolls: the main column scrolls on its own when folded details grow, so the people bar always

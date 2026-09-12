@@ -267,10 +267,12 @@ describe('meetings (scripted agents)', () => {
     expect(reply.text).toContain('From the two searches')
     expect(reply.text).not.toContain('could not answer')
     // the pre-read writer is a persistent agent too now, so count this participant's turns only
+    // (the opening round the room runs on the agenda is two of them: the turn and its wrap-up)
     const turnSends = sends.filter(x => x.label.startsWith('meeting/'))
-    expect(turnSends.length).toBe(2)
-    expect(turnSends[1]!.toolsClosed).toMatch(/closed/)
-    expect(turnSends[1]!.prompt).toMatch(/Time for this turn is up/)
+    expect(turnSends.length).toBe(4)
+    expect(turnSends[0]!.prompt).toMatch(/The meeting opens now/)
+    expect(turnSends[3]!.toolsClosed).toMatch(/closed/)
+    expect(turnSends[3]!.prompt).toMatch(/Time for this turn is up/)
     // …and a pre-read that spent its budget on lookups gets the same second chance
     const preReadSends = sends.filter(x => x.label.startsWith('pre-read/'))
     expect(preReadSends.length).toBe(2)
@@ -281,6 +283,33 @@ describe('meetings (scripted agents)', () => {
     expect(rec?.payload.tool_calls).toEqual(['companai_catalogue_search', 'companai_catalogue_search'])
   })
 
+
+  it('opens on the agenda: starting a prepared meeting produces contributions without the human typing', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({ speakers: ['scientific:qwen-eval:default'] }), text: () => 'Which metric should be primary?' })
+    const { meetings, core } = services
+    core.createPersistentAgent = (async (spec) => ({
+      sessionId: `ses_live_${spec.label}`, agent: {} as never, route: spec.route,
+      async send(prompt: string, hooks: { onText?: (d: string) => void } = {}) {
+        const text = 'The 12% MMLU lift is the point this agenda turns on (art hash abc).'
+        hooks.onText?.(text)
+        return { sessionId: `ses_live_${spec.label}`, text, usage: { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0 }, toolCalls: [], retries: 0, turnEnd: 'completed', route: spec.route, startSeq: 0, endSeq: 1 }
+      },
+      inject() {}, cancel() {}, async dispose() {},
+    })) as never
+    const { meeting, job } = meetings.schedule({ agenda_md: 'Review validation evidence spec — research: should we tighten metrics?', participants: ['scientific', 'business'], project_id: 'qwen-eval' })
+    await waitJob(services, job!.id)
+    await meetings.start(meeting.id)
+    // The opening round runs in the background; the next thing on the meeting's lock resolves after it.
+    await meetings.invite(meeting.id, 'scientific')
+    const turns = meetings.turns(meeting.id)
+    expect(turns.some(t => t.kind === 'question' && t.speaker === 'facilitator' && t.text.includes('Review validation evidence spec'))).toBe(true)
+    expect(turns.some(t => t.kind === 'agent')).toBe(true)
+    // Starting again continues the conversation instead of reading the agenda into the room a second time.
+    const openings = () => meetings.turns(meeting.id).filter(t => t.text.startsWith('Agenda of this meeting:')).length
+    const before = openings()
+    await meetings.start(meeting.id)
+    expect(openings()).toBe(before)
+  })
 
   it('schedules, prepares briefs + deck, runs facilitated rounds, closes with deltas', async () => {
     const { services, ctx } = makeServices(cooperative, {
@@ -1190,6 +1219,39 @@ describe('workspace guard: bash write intent', () => {
     expect(bashWriteTargets('tar -xzf a.tgz -C /home/me/unpack')).toEqual(['/home/me/unpack'])
     expect(bashWriteTargets('pdftotext -l 1 /home/me/paper.pdf -')).toEqual([])
     expect(bashWriteTargets('pdftotext /home/me/paper.pdf /home/me/paper.txt')).toEqual([])
+  })
+})
+
+describe('workspace: the project folder a step writes in', () => {
+  it('creates the folder instead of falling back, so the setup step is not held for writing its own README', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const root = core.workspace.rootFor('fresh-p')
+    expect(existsSync(root), 'not created before the first step').toBe(false)
+    const cwd = core.workspace.cwdFor('fresh-p', 'engineering:fresh-p:default')
+    // The cwd the harness sandbox bounds writes by, and the root the guard bounds them by, are the same folder.
+    expect(cwd).toBe(root)
+    expect(existsSync(root)).toBe(true)
+    const guard = core.workspace.guardFor({ project_id: 'fresh-p', actor: 'engineering:fresh-p:default', cwd })
+    expect(guard({ name: 'write', arguments: { file_path: 'README.md' } } as never), 'its own README is not a held write').toBeUndefined()
+    expect(guard({ name: 'write', arguments: { file_path: join(root, 'PM', 'charter.md') } } as never)).toBeUndefined()
+    const held = guard({ name: 'write', arguments: { file_path: '/etc/companai-probe' } } as never)
+    expect(String(held), 'a write that really is outside is still held').toMatch(/outside the project folder/)
+    expect(core.workspace.pending('fresh-p')).toHaveLength(1)
+  })
+})
+
+describe('the answer ceiling', () => {
+  it('staffs no higher than the model can write, and lets a persona raise it up to that', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const route = { provider: 'test', model: 'fake-model' }
+    // No Endpoint profile in a bare test context: the configured cap stands and a raise is bounded by the multiple.
+    const staffed = core.maxTokensFor(route)
+    expect(staffed).toBe(core.config.agents.maxTokens)
+    expect(core.ceilingLimitFor(route, staffed)).toBe(staffed * core.config.agents.answerCeilingRaiseMax)
+    // A stage staffed below the default may still only quadruple it.
+    expect(core.ceilingLimitFor(route, 2_000)).toBe(8_000)
   })
 })
 

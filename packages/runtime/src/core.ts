@@ -13,6 +13,7 @@ import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
 import { Backends } from './backends.ts'
 import { Endpoints } from './endpoints.ts'
+import type { AllowanceReason } from './allowance.ts'
 import { createEmbeddings, type Embeddings } from './embeddings.ts'
 import { EventHub, type CompanaiEvent } from './events.ts'
 import { DirectLlm } from './llm.ts'
@@ -49,6 +50,13 @@ export interface JobTrace {
   events: { ts: number; label: string; kind: 'tool' | 'result'; name: string; detail: string }[]
   sessions: Record<string, string>
   started_at: number
+}
+
+/** One Endpoint as the console reads it: health, policy flags, and what its `Allowance` admits right now. */
+export interface EndpointStatus {
+  healthy: boolean; down: boolean; since: number; failures: number; last_error?: string
+  enabled: boolean; free: boolean
+  allowance: { reason: AllowanceReason; window?: string; index?: number; openedAt?: number; rate: number; total: number; used: number }
 }
 
 export class Companai extends Service {
@@ -129,6 +137,9 @@ export class Companai extends Service {
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
+    // Every turn on an Endpoint passes its Allowance: the Window's rate makes a turn wait, the Window's total
+    // takes the Endpoint out of candidate selection (docs/adr/0006-endpoint-allowances.md).
+    this.runner.admission = this.endpoints.allowances
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
     ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))
   }
@@ -172,11 +183,13 @@ export class Companai extends Service {
     return this.endpoints.pick(tier)
   }
   isHealthy(endpoint: string): boolean { return this.endpoints.usable(endpoint) }
-  /** Health of every Endpoint, keyed by route, for the console's budget and ops views. */
-  providerHealth(): Record<string, { healthy: boolean; down: boolean; since: number; failures: number; last_error?: string; enabled: boolean; free: boolean }> {
-    const out: Record<string, { healthy: boolean; down: boolean; since: number; failures: number; last_error?: string; enabled: boolean; free: boolean }> = {}
+  /** Input plus output tokens booked to one Endpoint since a moment: what an `Allowance`'s Window total is measured against. */
+  tokensSince(route: string, since: number): number { return this.store.ledger.tokensByProvider(route, since) }
+  /** One Endpoint as the console reads it: its health, its policy flags, and what its `Allowance` admits now. */
+  providerHealth(): Record<string, EndpointStatus> {
+    const out: Record<string, EndpointStatus> = {}
     for (const e of this.endpoints.list()) {
-      out[e.route] = { healthy: !e.down, down: e.down, since: e.since, failures: e.failures, ...(e.lastError ? { last_error: e.lastError } : {}), enabled: e.policy.enabled, free: e.policy.free }
+      out[e.route] = { healthy: !e.down, down: e.down, since: e.since, failures: e.failures, ...(e.lastError ? { last_error: e.lastError } : {}), enabled: e.policy.enabled, free: e.policy.free, allowance: e.allowance }
     }
     return out
   }
@@ -208,7 +221,9 @@ export class Companai extends Service {
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
     const attempt = async (route: ModelRoute): Promise<TurnResult> => {
       const result = await this.runner.runOnce({
-        ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), onUsage: r => this.meter(r, attribution),
+        ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
+        answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
+        onUsage: r => this.meter(r, attribution),
         onIncident: i => {
           this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail)
           this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref)
@@ -263,7 +278,9 @@ export class Companai extends Service {
   async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
     const ref = attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined
     const make = (route: ModelRoute) => this.runner.create({
-      ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), onUsage: r => this.meter(r, attribution),
+      ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
+      answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
+      onUsage: r => this.meter(r, attribution),
       onIncident: i => { this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail); this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref) },
     })
     // A route from a role file or a human-chosen model may belong to no tier at all; when its own Endpoint cannot
@@ -327,8 +344,40 @@ export class Companai extends Service {
   /** Input+output list price per 1k tokens for a route (0 when unpriced). */
   isFree(endpoint: string): boolean { return this.endpoints.isFree(endpoint) }
   tokenPrice(route: ModelRoute): number { if (this.isFree(route.provider)) return 0; const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
-  /** Output cap per turn: local models cost nothing, so they get the large cap; paid routes keep the budgeted one. */
-  maxTokensFor(route: ModelRoute): number { return this.isFree(route.provider) ? this.config.agents.maxTokensFree : this.config.agents.maxTokens }
+  /**
+   * Output cap per turn: local models cost nothing, so they get the large cap; paid routes keep the budgeted one.
+   * Never more than the model itself can write in one answer, where its Endpoint reports that: staffing a persona at
+   * 131k on a model that stops at 32k is a ceiling that only exists in this process.
+   */
+  maxTokensFor(route: ModelRoute): number {
+    const configured = this.isFree(route.provider) ? this.config.agents.maxTokensFree : this.config.agents.maxTokens
+    const model = this.backends.profile(route.provider)?.models.find(m => m.id === route.model)?.maxTokens
+    return model !== undefined ? Math.min(configured, model) : configured
+  }
+  /**
+   * How wide the model behind a route is, as its Endpoint reported it. Unknown is not guessed: without a number the
+   * turn watchdog keeps the tools open and only the wall clock bounds the step, which is what happened before this
+   * existed.
+   */
+  /**
+   * The highest `Answer ceiling` a persona may raise itself to on this route: a multiple of what it was staffed with,
+   * never past what the model can write in one answer (as its Endpoint reports it). A persona staffed at the model's
+   * own maximum cannot raise anything, and is told to write in parts instead.
+   */
+  ceilingLimitFor(route: ModelRoute, staffed: number): number {
+    const model = this.backends.profile(route.provider)?.models.find(m => m.id === route.model)?.maxTokens
+    const wanted = staffed * this.config.agents.answerCeilingRaiseMax
+    // What the model itself can write is the real bound; without a reported number, the multiple is.
+    return Math.max(staffed, model !== undefined ? Math.min(wanted, model) : wanted)
+  }
+
+  /** When a turn's tools are closed and the result is asked for. */
+  private get wrapUp(): { contextFraction: number; timeFraction: number } {
+    return { contextFraction: this.config.agents.wrapUpContextFraction, timeFraction: this.config.agents.wrapUpTimeFraction }
+  }
+  contextWindowFor(route: ModelRoute): number | undefined {
+    return this.backends.profile(route.provider)?.models.find(m => m.id === route.model)?.contextWindow
+  }
   runSpend(runId: string): number { return this.store.ledger.sum({ run_id: runId }).cost_usd }
   runCap(runId: string): number { return this.store.runs.get(runId)?.budget_cap_usd ?? this.config.budget.defaultRunCapUsd }
   /** Pessimistic pre-flight: throws BudgetExceededError when the worst-case stage cost cannot fit the remaining run budget. */

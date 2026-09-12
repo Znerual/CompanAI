@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as policy from '../src/steppolicy.ts'
+import { grantCeiling, wrapUpCeiling } from '../src/agents.ts'
 
 const failed = (error: string, over: Partial<policy.Attempt> = {}): policy.Attempt => ({ state: 'failed', error, artefacts: 0, toolCalls: 0, ...over })
 const done = (over: Partial<policy.Attempt> = {}): policy.Attempt => ({ state: 'done', artefacts: 1, toolCalls: 3, ...over })
@@ -11,6 +12,16 @@ describe('step policy', () => {
       expect(policy.retryAttempt(a, 1)).toBe(true)
       expect(policy.retryAttempt(a, 2)).toBe(true)
       expect(policy.retryAttempt(a, 3)).toBe(false)
+    })
+
+    it('retries a context window blown by the turn\'s own tool calls, on a fresh agent', () => {
+      // The prompt fits; the conversation the tool calls grew does not. A new agent starts from a short context.
+      const grown = failed('CONTEXT_WINDOW_EXCEEDED: 400 status code (no body)', { toolCalls: 42 })
+      expect(policy.retryAttempt(grown, 1)).toBe(true)
+      expect(policy.retryAttempt(grown, 3)).toBe(false)
+      // Nothing was looked up, so the request itself is too big: repeating it changes nothing.
+      expect(policy.retryAttempt(failed('CONTEXT_WINDOW_EXCEEDED: 400 status code (no body)'), 1)).toBe(false)
+      expect(policy.retryAttempt(failed('CONTEXT_WINDOW_EXCEEDED', { toolCalls: 9, artefacts: 1 }), 1)).toBe(false)
     })
 
     it('never repeats an attempt that already published: the work would be duplicated', () => {
@@ -70,5 +81,28 @@ describe('step policy', () => {
       for (const m of ['the template requires a risk section', 'author≠reviewer', 'budget exceeded'])
         expect(policy.transientError(m), m).toBe(false)
     })
+  })
+})
+
+describe('the turn watchdog', () => {
+  it('closes the tools with room left for the answer, and stays out of the way when the window is unknown', () => {
+    // A 32k window with an 8k answer cap: the tools close at 75% of the 24k that is left.
+    expect(wrapUpCeiling(32_768, 8_192, 0.75)).toBe(18_432)
+    // A free Endpoint's wide window with the wide answer cap.
+    expect(wrapUpCeiling(131_072, 131_072, 0.75), 'no room for an answer: no ceiling to enforce').toBe(0)
+    expect(wrapUpCeiling(undefined, 8_192, 0.75), 'an Endpoint that reports no window is not guessed at').toBe(0)
+    expect(wrapUpCeiling(0, 8_192, 0.8)).toBe(0)
+  })
+})
+
+describe('the answer ceiling a persona may raise', () => {
+  it('grants up to the limit, never below what it already has, and says when it capped the request', () => {
+    expect(grantCeiling(16_000, 8_192, 32_768)).toEqual({ granted: 16_000, capped: false })
+    // More than the limit: it gets the limit and is told, so it knows the real number it writes under.
+    expect(grantCeiling(200_000, 8_192, 32_768)).toEqual({ granted: 32_768, capped: true })
+    // Asking for less than it has changes nothing.
+    expect(grantCeiling(4_000, 8_192, 32_768)).toEqual({ granted: 8_192, capped: false })
+    // Staffed at the model's own maximum: there is nothing to grant.
+    expect(grantCeiling(64_000, 32_768, 32_768)).toEqual({ granted: 32_768, capped: true })
   })
 })

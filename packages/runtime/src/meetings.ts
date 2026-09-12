@@ -56,6 +56,13 @@ const TURN_RECALL_CHARS = 1_200
  * not, and the wrap-up turn turns whatever was found into a Pre-read either way.
  */
 const PRE_READ_FILE_TOOLS = ['read', 'read_image', 'glob', 'grep', 'bash', 'web_search', 'web_fetch']
+/**
+ * What a participant owes the room right now. `preparing` writes a Pre-read artefact and never a chat message;
+ * `thinking` and `writing` are a live turn, which always ends in one. The room shows the difference, so a long
+ * silence says whether a message is coming.
+ */
+export type MeetingWorkState = 'preparing' | 'thinking' | 'writing'
+
 /** A prep state without its armed time. */
 function omitNextAt(prep: MeetingPrep): MeetingPrep {
   const { next_at: _dropped, ...rest } = prep
@@ -111,9 +118,17 @@ export class MeetingEngine {
    * room says "thinking, 40 s" instead of looking stale — and says it after a console reload too, which an ephemeral
    * event alone could not.
    */
-  private readonly working = new Map<string, { meeting_id: string; actor: string; state: 'thinking' | 'writing'; since: number }>()
+  private readonly working = new Map<string, { meeting_id: string; actor: string; state: MeetingWorkState; since: number }>()
 
   private readonly roundRobin = new Map<string, number>()
+  /**
+   * Colleagues a round named but never heard from: the exchange ran out of hops, or they had already taken their two
+   * turns in it. They speak first in the next round, so being addressed always leads to an answer instead of to a
+   * question that scrolled away.
+   */
+  private readonly owed = new Map<string, string[]>()
+  /** Colleagues already reported as addressed-but-absent, per meeting: the room is told once, not every round. */
+  private readonly notedAbsent = new Map<string, Set<string>>()
 
   constructor(private readonly ctx: Context, private readonly core: Companai, private readonly engine: ProcessEngine) {
     ctx.effect(() => async () => {
@@ -277,7 +292,9 @@ export class MeetingEngine {
         const prompt = this.roundPrompt(m, { round, totalRounds, budgetMs, nextAt, mayDelegate, refresh: opts.refresh ?? false, hasPreRead: Boolean(own), reachable: this.reachableInPrep(m, part.actor) })
         const agent = await this.core.createPersistentAgent({ label: `pre-read/${m.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: actor.role.tools.filter(t => PRE_READ_FILE_TOOLS.includes(t)), scopedTools: this.preReadTools(m, actor.actor, mayDelegate), outputSchema: PRE_READ_SCHEMA, priority: meetingPriority(m) }, { meeting_id: m.id, actor: actor.actor })
         const trace = this.core.traceHooks(job.id, { kind: 'meeting', id: m.id }, part.display_name)
-        this.mark(m.id, part.actor, 'thinking')
+        // Preparation, not a turn in the room: a Pre-read writes an artefact and never a chat message, so the room
+        // must say "preparing" rather than "thinking" — otherwise it promises a message that is not coming.
+        this.mark(m.id, part.actor, 'preparing')
         let r = await agent.send(prompt, { timeoutMs: budgetMs, ...trace })
         turnsTaken++
         let s = r.structured as { pre_read_md?: string; questions?: string[]; no_change?: boolean } | undefined
@@ -518,20 +535,44 @@ export class MeetingEngine {
   }
 
   // -- live ------------------------------------------------------------------------------------
+  /**
+   * Open the room. The agenda is an instruction, not a document: the facilitator puts it to the room at once and the
+   * first round runs on it, so a meeting that was prepared arrives at a conversation instead of at an empty page
+   * waiting for the human to retype what the agenda already says.
+   */
   async start(meetingId: string, actor = 'human'): Promise<Meeting> {
-    return this.locks.run(meetingId, async () => {
+    const { meeting, opening } = await this.locks.run(meetingId, async () => {
       const m = this.meeting(meetingId)
       // Starting early is allowed at any point of the preparation window: the round in flight keeps running and posts
       // its revisions into the live meeting, but no further round is armed.
       if (!['ready', 'scheduled', 'preparing', 'live'].includes(m.status)) throw new ProcessError(`meeting ${meetingId} is ${m.status}`, 'BAD_STATE')
       this.disarmPrep(meetingId)
-      if (m.status === 'live' && this.live.has(meetingId)) return m
+      if (m.status === 'live' && this.live.has(meetingId)) return { meeting: m, opening: false }
       await this.ensureAgents(m)
       const baseline = this.store.ledger.sum({ meeting_id: meetingId }).cost_usd
       const live = this.save({ ...m, status: 'live', ...(m.prep ? { prep: { ...m.prep, live_baseline_usd: baseline } } : {}), participants: m.participants.map(p => ({ ...p, agent_session_id: this.live.get(meetingId)!.get(p.actor)!.sessionId })) })
       this.addTurn(live, 'system', 'facilitator', `Meeting is live. Participants: ${live.participants.map(p => `${p.display_name} (@${handle(p)})`).join(', ')}. Address someone with @handle or let the facilitator pick.`, 0)
       this.core.record('meeting/live', actor, { meeting_id: meetingId, sessions: live.participants.map(p => ({ actor: p.actor, session_id: p.agent_session_id })) }, { kind: 'meeting', id: meetingId })
-      return live
+      // A reopened meeting, or one restarted mid-conversation, is continued — not opened again on its agenda.
+      const spoken = this.publicTurns(meetingId).some(t => t.kind !== 'system')
+      return { meeting: live, opening: !spoken && Boolean(live.agenda_md.trim()) }
+    })
+    if (opening) this.openFloor(meeting)
+    return meeting
+  }
+
+  /**
+   * The opening round: the facilitator reads the agenda into the room and the participants answer it the way they
+   * answer the human. It runs in the background — `start` returns the live meeting, the console streams the turns.
+   */
+  private openFloor(m: Meeting): Promise<MeetingTurn[]> {
+    const round = this.currentRound(m.id) + 1
+    const turn = this.addTurn(m, 'question', 'facilitator', `Agenda of this meeting:\n\n${m.agenda_md.trim()}`, round)
+    return this.locks.run(m.id, () => this.round(m.id, turn, round, true)).catch(error => {
+      this.ctx.logger.warn('companai meeting opening round failed: %o', error)
+      const fresh = this.meeting(m.id)
+      if (fresh.status === 'live') this.addTurn(fresh, 'system', 'facilitator', `Opening round failed: ${error instanceof Error ? error.message : String(error)}`, round)
+      return [] as MeetingTurn[]
     })
   }
 
@@ -745,7 +786,8 @@ export class MeetingEngine {
         parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const { job } = self.spawnWorker(m.id, actor, args.task, actor, { prep_round: m.prep?.round ?? 0 })
+          const { job, duplicate } = self.spawnWorker(m.id, actor, args.task, actor, { prep_round: m.prep?.round ?? 0 })
+          if (duplicate) return `this task is already running as job ${job.id}; no second worker was started. Wait for its artefact instead of delegating it again.`
           return `worker started (job ${job.id}); its artefact lands in this meeting and you can read it in your next round`
         },
       })] : []),
@@ -789,7 +831,8 @@ export class MeetingEngine {
         parameters: { task: { type: 'string', required: true, description: 'Precise task including the expected artefact (markdown memo, table, mermaid chart).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const { job } = self.spawnWorker(m.id, actor, args.task, actor)
+          const { job, duplicate } = self.spawnWorker(m.id, actor, args.task, actor)
+          if (duplicate) return `this task is already running as job ${job.id}; no second worker was started. Say so in the room instead of delegating it again.`
           return `worker started (job ${job.id}); its result will appear in the meeting when done`
         },
       }),
@@ -809,7 +852,8 @@ export class MeetingEngine {
           const known = core.store.processes.get(args.process_id)
           if (!known) return `no process "${args.process_id}". Name one of: ${core.store.processes.list().filter(p => p.kind !== 'company').map(p => p.id).join(', ')}`
           if (known.kind === 'company') return `${args.process_id} is a process the company runs on itself; it is not started from a meeting`
-          const c = self.commit(m.id, actor, { kind: 'run', process_id: args.process_id, brief: args.brief, ...(typeof args.budget_cap_usd === 'number' ? { budget_cap_usd: args.budget_cap_usd } : {}), staffing: args.staffing ?? [], rationale: args.rationale ?? '', start: args.start === 'now' ? 'now' : 'at_close' })
+          const { commitment: c, duplicate } = self.commitOnce(m.id, actor, { kind: 'run', process_id: args.process_id, brief: args.brief, ...(typeof args.budget_cap_usd === 'number' ? { budget_cap_usd: args.budget_cap_usd } : {}), staffing: args.staffing ?? [], rationale: args.rationale ?? '', start: args.start === 'now' ? 'now' : 'at_close' })
+          if (duplicate) return `${args.process_id} is already running for this meeting as run ${c.run_id} — it is not started a second time. Say so in the room instead of proposing it again.`
           return c.status === 'started' ? `started: run ${c.run_id}` : c.status === 'failed' ? `could not start it: ${c.error}` : `recorded: closing this meeting starts ${args.process_id}. Call this tool again to correct it.`
         },
       }),
@@ -824,7 +868,8 @@ export class MeetingEngine {
         },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const c = self.commit(m.id, actor, { kind: 'task', to: args.to.replace(/^@/, ''), task: args.task, rationale: args.rationale ?? '', staffing: [], start: args.start === 'now' ? 'now' : 'at_close' })
+          const { commitment: c, duplicate } = self.commitOnce(m.id, actor, { kind: 'task', to: args.to.replace(/^@/, ''), task: args.task, rationale: args.rationale ?? '', staffing: [], start: args.start === 'now' ? 'now' : 'at_close' })
+          if (duplicate) return `${shortName(args.to)} was already asked for exactly this in this meeting (message ${c.message_id}) — they are not asked twice.`
           return c.status === 'started' ? `asked (message ${c.message_id})` : c.status === 'failed' ? `could not ask them: ${c.error}` : `recorded: ${shortName(args.to)} is asked for this when the meeting closes`
         },
       }),
@@ -838,12 +883,39 @@ export class MeetingEngine {
    * `now` is for work the room already knows is needed — it starts while the meeting is still running.
    */
   commit(meetingId: string, by: string, input: Omit<Commitment, 'id' | 'by' | 'at' | 'status'> & { start?: 'now' | 'at_close' }): Commitment {
+    return this.commitOnce(meetingId, by, input).commitment
+  }
+
+  /**
+   * What makes two commitments the same piece of work. A room agrees on something and then two personas both put it
+   * on the record — or one calls the tool twice to correct itself — and the company used to start the process twice.
+   * A run is the process: a meeting that wants the same process for two different things is a meeting that needs two
+   * meetings. A task is the colleague plus what they were asked for.
+   */
+  private commitmentKey(c: { kind: string; process_id?: string | undefined; to?: string | undefined; task?: string | undefined }): string {
+    const norm = (t = '') => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120)
+    return c.kind === 'run' ? `run|${norm(c.process_id)}` : `task|${norm(shortName(c.to ?? ''))}|${norm(c.task)}`
+  }
+
+  /**
+   * Record work this meeting commits the company to, once. A commitment that repeats one already on the record
+   * replaces it while it is still proposed (the tool promises "the last proposal wins") and is refused when that one
+   * is already running — the room hears that it is running rather than starting it a second time.
+   */
+  private commitOnce(meetingId: string, by: string, input: Omit<Commitment, 'id' | 'by' | 'at' | 'status'> & { start?: 'now' | 'at_close' }): { commitment: Commitment; duplicate: boolean } {
     const { start = 'at_close', ...rest } = input
     const m = this.meeting(meetingId)
-    const c: Commitment = { ...rest, id: newId('cmt'), by, at: Date.now(), status: 'proposed', staffing: rest.staffing ?? [], rationale: rest.rationale ?? '' }
-    this.save({ ...m, commitments: [...m.commitments, c] })
-    this.core.record('meeting/committed', by, { meeting_id: m.id, commitment: c, start }, { kind: 'meeting', id: m.id })
-    return start === 'now' ? this.startCommitment(this.meeting(meetingId), c.id) : c
+    const key = this.commitmentKey(rest)
+    // A failed commitment is not a duplicate: the room may try the same thing again.
+    const existing = m.commitments.find(x => x.status !== 'failed' && this.commitmentKey(x) === key)
+    if (existing?.status === 'started') {
+      this.core.record('meeting/commitment-duplicate', by, { meeting_id: m.id, commitment_id: existing.id, kind: existing.kind, key, ...(existing.run_id ? { run_id: existing.run_id } : {}), ...(existing.message_id ? { message_id: existing.message_id } : {}) }, { kind: 'meeting', id: m.id })
+      return { commitment: existing, duplicate: true }
+    }
+    const c: Commitment = { ...rest, id: existing?.id ?? newId('cmt'), by, at: Date.now(), status: 'proposed', staffing: rest.staffing ?? [], rationale: rest.rationale ?? '' }
+    this.save({ ...m, commitments: existing ? m.commitments.map(x => x.id === existing.id ? c : x) : [...m.commitments, c] })
+    this.core.record('meeting/committed', by, { meeting_id: m.id, commitment: c, start, replaced: Boolean(existing) }, { kind: 'meeting', id: m.id })
+    return { commitment: start === 'now' ? this.startCommitment(this.meeting(meetingId), c.id) : c, duplicate: false }
   }
 
   /**
@@ -918,7 +990,7 @@ export class MeetingEngine {
    * worker turn. Separate from the tool so a restart can spawn interrupted workers again with the same task.
    */
   /** Mark a participant as working on this meeting; `writing` replaces `thinking` without restarting the clock. */
-  private mark(meetingId: string, actor: string, state: 'thinking' | 'writing'): void {
+  private mark(meetingId: string, actor: string, state: MeetingWorkState): void {
     const key = `${meetingId}|${actor}`
     const since = this.working.get(key)?.since ?? Date.now()
     this.working.set(key, { meeting_id: meetingId, actor, state, since })
@@ -927,16 +999,25 @@ export class MeetingEngine {
   private unmark(meetingId: string, actor: string): void { this.working.delete(`${meetingId}|${actor}`) }
 
   /** What the room shows while it waits: one row per participant that is thinking or writing. */
-  workingOn(meetingId: string): { actor: string; state: 'thinking' | 'writing'; since: number }[] {
+  workingOn(meetingId: string): { actor: string; state: MeetingWorkState; since: number }[] {
     return [...this.working.values()].filter(w => w.meeting_id === meetingId).map(({ actor, state, since }) => ({ actor, state, since })).sort((a, b) => a.since - b.since)
   }
 
-  spawnWorker(meetingId: string, actor: string, task: string, requestedBy: string, extraRef: Record<string, unknown> = {}): { job: Job; done: Promise<Job> } {
+  spawnWorker(meetingId: string, actor: string, task: string, requestedBy: string, extraRef: Record<string, unknown> = {}): { job: Job; done: Promise<Job>; duplicate?: boolean } {
     const core = this.core
     const engine = this.engine
     const self = this
     const m = this.meeting(meetingId)
     task = task.slice(0, 2000)
+    // The same task, delegated twice — the persona repeats itself, or two colleagues both hand it on — is one worker.
+    // A worker costs minutes and tokens and publishes an artefact; two of them publish the same one twice.
+    const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 200)
+    const running = core.store.jobs.list({ meeting_id: m.id, kind: 'meeting-worker', status: ['queued', 'running'] })
+      .find(j => norm(String((j.ref as { task?: string }).task ?? '')) === norm(task))
+    if (running) {
+      core.record('meeting/worker-duplicate', requestedBy, { meeting_id: m.id, actor, job_id: running.id, task }, { kind: 'meeting', id: m.id })
+      return { job: running, done: Promise.resolve(running), duplicate: true }
+    }
     return core.startJob('meeting-worker', task.slice(0, 80), requestedBy, { meeting_id: m.id, actor, task, ...extraRef }, async job => {
             const a = core.specialists.resolveActor(actor, m.project_id)
             const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
@@ -1011,7 +1092,7 @@ export class MeetingEngine {
     return { turn, round, done }
   }
 
-  private async round(meetingId: string, userTurn: MeetingTurn, round: number): Promise<MeetingTurn[]> {
+  private async round(meetingId: string, userTurn: MeetingTurn, round: number, opening = false): Promise<MeetingTurn[]> {
     const m = this.meeting(meetingId)
     if (m.status !== 'live') return []
     const agents = await this.ensureAgents(m)
@@ -1027,7 +1108,7 @@ export class MeetingEngine {
     // `mayPass` is off here, so every one of these is a turn: only the floor offered to a silent colleague may decline.
     const replies = await mapLimit(speakers, Math.max(1, this.core.config.agents.maxParallel), async part => {
       const recall = await this.turnRecall(m, part, userTurn.text)
-      return await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, [], recall), userTurn.speaker) as MeetingTurn
+      return await this.speak(m, agents, part, round, this.turnPrompt(m, part, userTurn, [], recall, opening), userTurn.speaker) as MeetingTurn
     })
     produced.push(...replies)
     // A dialog, not a single ping: whoever was addressed answers, and if that answer addresses someone else the
@@ -1035,17 +1116,23 @@ export class MeetingEngine {
     if (m.settings.allow_crosstalk) {
       const turnsTaken = new Map<string, number>(speakers.map(p => [p.actor, 1]))
       const addressed = (from: MeetingParticipant, text: string) => floor.nextInCrosstalk(m.participants, from, text, turnsTaken, handle)
-      let from = speakers.find((p, i) => addressed(p, replies[i]!.text))
-      let said = from ? replies[speakers.indexOf(from)]!.text : ''
-      for (let hop = 0; from && hop < floor.CROSSTALK_MAX_HOPS; hop++) {
-        const to = addressed(from, said)
-        if (!to) break
-        const crossRecall = await this.turnRecall(m, to, said)
-        const cross = await this.speak(m, agents, to, round, `${from.display_name} said: "${said}"\nRespond to them directly in one short point. Mention a colleague as @handle only if you genuinely need them; otherwise hand back to the human.${crossRecall ? `\n\nWhat you remember about this (not mentioned before in this meeting):\n${crossRecall}` : ''}`, from.actor, 'crosstalk')
-        produced.push(cross!)
-        turnsTaken.set(to.actor, (turnsTaken.get(to.actor) ?? 0) + 1)
-        from = to
-        said = cross!.text
+      // Every reply that hands to a colleague opens an exchange, not only the first one found. The speakers answer in
+      // parallel, so two of them address two different colleagues in the same round: one question was followed and the
+      // other was dropped on the floor — the colleague named in it never heard that they had been asked anything.
+      // The shared `turnsTaken` still bounds the whole round: two turns per person, whichever exchange asks for them.
+      for (const branch of speakers.flatMap((p, i) => addressed(p, replies[i]!.text) ? [{ from: p, said: replies[i]!.text }] : [])) {
+        let from: MeetingParticipant = branch.from
+        let said = branch.said
+        for (let hop = 0; hop < floor.CROSSTALK_MAX_HOPS; hop++) {
+          const to = addressed(from, said)
+          if (!to) break
+          const crossRecall = await this.turnRecall(m, to, said)
+          const cross = await this.speak(m, agents, to, round, `${from.display_name} said: "${said}"\nRespond to them directly in one short point. Mention a colleague as @handle only if you genuinely need them; otherwise hand back to the human.${crossRecall ? `\n\nWhat you remember about this (not mentioned before in this meeting):\n${crossRecall}` : ''}`, from.actor, 'crosstalk')
+          produced.push(cross!)
+          turnsTaken.set(to.actor, (turnsTaken.get(to.actor) ?? 0) + 1)
+          from = to
+          said = cross!.text
+        }
       }
     }
     // The exchange is over: the colleague who has been silent longest gets the floor, and may decline it. Without this
@@ -1062,6 +1149,7 @@ export class MeetingEngine {
         'facilitator', 'agent', false, true)
       if (space) produced.push(space)
     }
+    this.noteUnanswered(fresh, produced, round)
     if (!floor.roomAsked(produced.map(t => t.text))) {
       const q = await this.facilitatorQuestion(m, userTurn, produced)
       if (q) produced.push(this.addTurn(this.meeting(meetingId), 'question', 'facilitator', q, round, [], undefined, userTurn.speaker))
@@ -1071,6 +1159,30 @@ export class MeetingEngine {
     for (const p of m.participants) this.unmark(m.id, p.actor)
     this.core.emitEphemeral('meeting/round-done', 'facilitator', { meeting_id: m.id, round, turns: produced.map(t => t.id), cost_usd: cost }, { kind: 'meeting', id: m.id })
     return produced
+  }
+
+  /**
+   * Who this round addressed without hearing back. Two kinds: a colleague in the room whose exchange ran out of hops
+   * or turns — they open the next round — and a colleague of the company who is not in this meeting at all, which the
+   * room is told once, because nothing else would ever say so and the question would simply go unanswered.
+   */
+  private noteUnanswered(m: Meeting, produced: readonly MeetingTurn[], round: number): void {
+    const heard = new Set(produced.map(t => t.speaker))
+    const owed = [...new Set(produced.flatMap(t => floor.mentioned(m.participants, t.text, handle)).map(p => p.actor))].filter(a => !heard.has(a))
+    if (owed.length) this.owed.set(m.id, owed)
+    // `@name` that belongs to a role of the company but to nobody in this room. Anything else (an @ in a number, a
+    // file, a handle nobody has) is not a colleague and is not reported.
+    const here = new Set([...m.participants, ...(m.former_participants ?? []), ...m.contributors].flatMap(p => [handle(p).toLowerCase(), p.role.toLowerCase(), p.display_name.toLowerCase()]))
+    const roles = new Map(this.core.specialists.listRoles().map(r => [r.role.toLowerCase(), r]))
+    const noted = this.notedAbsent.get(m.id) ?? new Set<string>()
+    this.notedAbsent.set(m.id, noted)
+    const missing = [...new Set(produced.flatMap(t => [...t.text.matchAll(/@([A-Za-z][\w-]{2,})/g)].map(x => x[1]!.toLowerCase())))]
+      .filter(n => !here.has(n) && roles.has(n) && !noted.has(n))
+    if (!missing.length) return
+    for (const n of missing) noted.add(n)
+    const names = missing.map(n => `${roles.get(n)!.display_name} (@${n})`).join(', ')
+    this.addTurn(m, 'system', 'facilitator', `${names} ${missing.length === 1 ? 'was' : 'were'} addressed but ${missing.length === 1 ? 'is' : 'are'} not in this meeting, so nobody answered. Invite ${missing.length === 1 ? 'them' : 'each of them'} from the people bar, or ask someone here instead.`, round)
+    this.core.record('meeting/addressed-absent', 'facilitator', { meeting_id: m.id, round, roles: missing }, { kind: 'meeting', id: m.id })
   }
 
   private async speak(m: Meeting, agents: Map<string, PersonaAgent>, part: MeetingParticipant, round: number, prompt: string, addressedFrom: string, kind: MeetingTurn['kind'] = 'agent', isPrivate = false, mayPass = false): Promise<MeetingTurn | undefined> {
@@ -1130,7 +1242,7 @@ export class MeetingEngine {
     return text
   }
 
-  private turnPrompt(m: Meeting, part: MeetingParticipant, userTurn: MeetingTurn, produced: MeetingTurn[], recall = ''): string {
+  private turnPrompt(m: Meeting, part: MeetingParticipant, userTurn: MeetingTurn, produced: MeetingTurn[], recall = '', opening = false): string {
     const shared = this.publicTurns(m.id)
     const lastMine = [...shared].reverse().find(t => t.speaker === part.actor && t.kind !== 'worker')
     const since = shared.filter(t => t.seq > (lastMine?.seq ?? 0) && t.seq < userTurn.seq && t.kind !== 'system')
@@ -1140,6 +1252,13 @@ export class MeetingEngine {
     if (since.length) lines.push('Since you last spoke:', ...since.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
     if (produced.length) lines.push('Earlier in this round:', ...produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`), '')
     if (recall) lines.push('What you remember about this (not mentioned before in this meeting):', recall, '')
+    if (opening) {
+      // The opening is where preparation becomes contribution: the Pre-read is in the system prompt, and this turn is
+      // what the room actually hears of it — the one point, not a summary of the document.
+      lines.push('The meeting opens now. The agenda:', '', userTurn.text.replace(/^Agenda of this meeting:\n+/, ''), '',
+        `Open as ${part.display_name}: the ONE point from your pre-read this agenda turns on — a position, a number, a risk — in at most ${m.settings.reply_sentences} sentence(s). Do not summarise your pre-read and do not greet the room. Name a colleague as @handle only if the agenda needs them next.`)
+      return lines.join('\n')
+    }
     lines.push(`${userTurn.speaker === 'human' ? 'The human' : userTurn.speaker} says: "${userTurn.text}"`, '', `Reply as ${part.display_name} — at most ${m.settings.reply_sentences} sentence(s), one point.`)
     return lines.join('\n')
   }
@@ -1149,8 +1268,13 @@ export class MeetingEngine {
   private async pickSpeakers(m: Meeting, userTurn: MeetingTurn, round: number): Promise<MeetingParticipant[]> {
     const max = m.settings.max_speakers_per_turn
     const explicit = floor.mentioned(m.participants, userTurn.text, handle)
-    if (explicit.length) return explicit.slice(0, max)
+    if (explicit.length) { this.owed.delete(m.id); return explicit.slice(0, max) }
     if (m.participants.length === 1) return m.participants
+    // A colleague the last round addressed without hearing back answers first — the facilitator does not get to
+    // forget the question.
+    const owed = (this.owed.get(m.id) ?? []).flatMap(a => m.participants.filter(p => p.actor === a))
+    this.owed.delete(m.id)
+    if (owed.length >= max) return owed.slice(0, max)
     const silence = floor.silence(m.participants, this.publicTurns(m.id), round)
     const recent = this.publicTurns(m.id).slice(-8).map(t => `${this.name(m, t.speaker)}: ${t.text.slice(0, 200)}`).join('\n')
     let picked: MeetingParticipant[] = []
@@ -1171,6 +1295,7 @@ export class MeetingEngine {
       this.roundRobin.set(m.id, idx + 1)
       picked = [m.participants[idx % m.participants.length]!]
     }
+    picked = [...owed, ...picked.filter(p => !owed.some(o => o.actor === p.actor))].slice(0, max)
     return floor.balance(m.participants, picked, silence, max)
   }
 

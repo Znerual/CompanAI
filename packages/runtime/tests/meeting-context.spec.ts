@@ -223,6 +223,57 @@ describe('minutes the minute-taker could not write', () => {
   })
 })
 
+describe('who answers whom', () => {
+  it('follows every exchange a round opens, not only the first one', async () => {
+    // Two speakers answer in parallel and each hands to a different colleague. Only the first hand-over used to be
+    // followed: the second colleague was addressed by name and never heard about it.
+    const { services } = makeServices(async (call) => {
+      const label = String((call.spec as { label?: string }).label ?? '')
+      if (label.includes('/engineering')) return { text: '@software_engineer must land the two PRs first.' }
+      if (label.includes('/scientific')) return { text: '@budget has to confirm the cap before I freeze the protocol.' }
+      return { text: 'Understood, on it.' }
+    }, { json: (system: string) => system.includes('facilitate') ? { speakers: ['engineering:drone-p:default', 'scientific:drone-p:default'] } : {}, text: () => '' })
+    const { meetings } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — what is missing?', participants: ['engineering', 'scientific', 'software_engineer', 'budget'], project_id: 'drone-p', prepare: false })
+    await meetings.start(meeting.id)
+    const said = meetings.say(meeting.id, 'What is missing?')
+    await said.done
+    const cross = meetings.turns(meeting.id).filter(t => t.kind === 'crosstalk' && t.round === said.round)
+    expect(cross.map(t => t.speaker).sort()).toEqual(['budget:drone-p:default', 'software_engineer:drone-p:default'])
+    // …and each crosstalk turn says which colleague it answers, which is what the room shows.
+    expect(cross.map(t => t.addressed_to).sort()).toEqual(['engineering:drone-p:default', 'scientific:drone-p:default'])
+  })
+
+  it('says so when the room addresses a colleague who is not in the meeting', async () => {
+    const { services } = makeServices(async () => ({ text: '@librarian has the licence file; I cannot answer without it.' }),
+      { json: (system: string) => system.includes('facilitate') ? { speakers: ['engineering:drone-p:default'] } : {}, text: () => '' })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — licences', participants: ['engineering'], project_id: 'drone-p', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'Who has the licence?').done
+    const note = meetings.turns(meeting.id).find(t => t.kind === 'system' && t.text.includes('not in this meeting'))
+    expect(note?.text).toContain('@librarian')
+    expect(core.store.audit.list({ type: 'meeting/addressed-absent' })).toHaveLength(1)
+  })
+
+  it('gives the floor first to a colleague the last round addressed without an answer', async () => {
+    // The facilitator always picks engineering, and crosstalk is off — so being named is the only thing that can
+    // bring budget into the conversation.
+    const { services } = makeServices(async (call) => {
+      const label = String((call.spec as { label?: string }).label ?? '')
+      if (label.includes('/engineering')) return { text: '@budget, is the cap confirmed?' }
+      return { text: 'Confirmed: the cap is $1000.' }
+    }, { json: (system: string) => system.includes('facilitate') ? { speakers: ['engineering:drone-p:default'] } : {}, text: () => '' })
+    const { meetings } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'Detection — the cap', participants: ['engineering', 'budget'], project_id: 'drone-p', settings: { max_speakers_per_turn: 1, allow_crosstalk: false }, prepare: false })
+    // The opening round: engineering asks budget, who cannot answer in it.
+    await meetings.start(meeting.id)
+    await new Promise(r => setTimeout(r, 0))
+    const next = await meetings.say(meeting.id, 'And?').done
+    expect(next[0]!.speaker, 'the colleague named in the last round answers first').toBe('budget:drone-p:default')
+  })
+})
+
 describe('a meeting that decides to start something', () => {
   it('starts exactly the run it put on the record when it is closed', async () => {
     const { services } = makeServices(async (call, tools) => {
@@ -249,6 +300,27 @@ describe('a meeting that decides to start something', () => {
     expect(run.state).toBe('waiting_project_start')
     expect(core.store.runs.list({}).some(r => r.process_id === 'project-start' && r.project_id === 'drone-p')).toBe(true)
     expect(meetings.meeting(meeting.id).linked_run_id).toBe(run.id)
+  })
+
+  it('starts it once when two colleagues put the same thing on the record', async () => {
+    const { services } = makeServices(async (call, tools) => {
+      if (tools.has('companai_propose_run')) {
+        // Both personas propose the same process, and one of them proposes it twice: one run, not three.
+        const r1 = await callTool(tools, 'companai_propose_run', { process_id: 'research-to-product', brief: 'Beat the baseline.', start: 'now' })
+        const r2 = await callTool(tools, 'companai_propose_run', { process_id: 'research-to-product', brief: 'Beat the baseline on the fixed split.', start: 'now' })
+        return { text: `${String(r1)} | ${String(r2)}` }
+      }
+      return { text: 'Agreed.' }
+    }, { json: (system: string) => system.includes('facilitate') ? { speakers: ['engineering:drone-p:default', 'scientific:drone-p:default'] } : { summary_md: 'Started.', decisions: [], actions: [], guidelines: [], adaptations: [], ideas: [] } })
+    const { meetings, core } = services
+    const { meeting } = meetings.schedule({ agenda_md: 'New project: drone detection', participants: ['engineering', 'scientific'], project_id: 'drone-p', purpose: 'new_project', prepare: false })
+    await meetings.start(meeting.id)
+    await meetings.say(meeting.id, 'What should we start?').done
+    const commitments = meetings.meeting(meeting.id).commitments
+    expect(commitments).toHaveLength(1)
+    expect(commitments[0]!.status).toBe('started')
+    expect(core.store.runs.list({}).filter(r => r.process_id === 'research-to-product')).toHaveLength(1)
+    expect(core.store.audit.list({ type: 'meeting/commitment-duplicate' }).length).toBeGreaterThan(0)
   })
 
   it('does not start anything when the room put nothing on the record', async () => {

@@ -31,12 +31,23 @@ export interface Attempt {
 export function retryDelayMs(attempt: number): number { return STEP_RETRY_DELAY_MS * attempt }
 
 /**
+ * A request the model could not take because the conversation had grown too long. The prompt itself is not too big —
+ * the turn's own tool calls are — so a fresh agent starts from a short context and gets further. Only worth a retry
+ * when the attempt actually worked the tools; a first request that does not fit would only fail again.
+ */
+export function contextExceeded(message: string): boolean {
+  return /CONTEXT_WINDOW_EXCEEDED|context (window|length) exceeded|maximum context length|prompt is too long|too many tokens/i.test(message)
+}
+
+/**
  * A transient provider failure that produced nothing is tried again with a fresh agent, up to
  * `STEP_TRANSIENT_RETRIES` times. Having published anything ends it: repeating the attempt would duplicate work.
  */
 export function retryAttempt(attempt: Attempt, tries: number, aborted = false): boolean {
   if (aborted || tries > STEP_TRANSIENT_RETRIES) return false
-  return attempt.state === 'failed' && !!attempt.error && transientError(attempt.error) && attempt.artefacts === 0
+  if (attempt.state !== 'failed' || !attempt.error || attempt.artefacts > 0) return false
+  if (contextExceeded(attempt.error)) return attempt.toolCalls > 0
+  return transientError(attempt.error)
 }
 
 /**

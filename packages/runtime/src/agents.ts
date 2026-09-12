@@ -10,11 +10,12 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { DEFAULT_BACKGROUND_FLOOR_MS, Semaphore } from './mutex.ts'
+import type { Reservation } from './allowance.ts'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import { PERSONA_SECTION } from '@deepseek-ai/dsh-system-prompt'
-import { ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext, type ToolGuard } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext, type ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ModelRoute } from './config.ts'
 import type { Priority } from '@companai/domain'
 
@@ -53,6 +54,59 @@ export interface AgentSpec {
   onUsage?: (report: UsageReport) => void
   /** Which work this turn is: `background` yields the Endpoint queue to project work, up to the floor. Default `foreground`. */
   priority?: Priority
+  /**
+   * How many tokens the model behind this route accepts in one request. A tool-using turn resends the whole session
+   * every time, so a long step grows its own request until the Endpoint refuses it — the watchdog below uses this to
+   * close the tools first and ask for the result while there is still room for it.
+   */
+  contextWindow?: number
+  /** Fractions of the context window and of the turn's wall clock at which the tools are closed. */
+  wrapUp?: { contextFraction: number; timeFraction: number }
+  /**
+   * Share of the `Answer ceiling` at which the persona is warned that its next answer may be cut off. A message that
+   * reaches the ceiling is truncated mid-sentence and publishes nothing, so the warning is what turns a lost step into
+   * a shorter answer or a raised ceiling.
+   */
+  answerSoftFraction?: number
+  /** The highest ceiling this persona may raise itself to. Absent (or at/below `maxTokens`) means it may not raise it. */
+  ceilingLimit?: number
+  /** Told when the persona raised its own ceiling, so the caller can make it outlast this agent (the stage keeps it). */
+  onCeilingRaise?: (maxTokens: number, reason: string) => void
+}
+
+/** The tool a persona calls when its answer does not fit the `Answer ceiling`. */
+export const CEILING_TOOL = 'companai_request_answer_ceiling'
+
+/**
+ * What a raise request is granted. Never below what the persona already has, never above the limit the caller set,
+ * and a request beyond that limit is capped rather than refused — the persona then knows the real number it has.
+ */
+export function grantCeiling(requested: number, current: number, limit: number): { granted: number; capped: boolean } {
+  const top = Math.max(current, limit)
+  const wanted = Math.max(current, Math.floor(requested))
+  return { granted: Math.min(wanted, top), capped: wanted > top }
+}
+
+/**
+ * Tools the watchdog never closes. Closing the research tools is the point; closing the two ways a persona hands its
+ * work back would only trade a cancelled step for one that "produced no artefact".
+ */
+const REPORTING_TOOLS = new Set([SUBMIT_TOOL, 'companai_publish_artefact'])
+
+/** What the watchdog tells a persona when it closes the tools mid-turn. */
+export const WRAPUP_CONTEXT = 'Your context is nearly full: the research tools are closed for this turn. Publish what you have with companai_publish_artefact and finish with companai_submit — one more lookup and the request would be refused outright, losing the whole step.'
+export const WRAPUP_TIME = 'The time for this turn is nearly spent: the research tools are closed. Publish what you have with companai_publish_artefact and finish with companai_submit; what you could not verify belongs in the result as an open question, not in another lookup.'
+const DEFAULT_WRAPUP = { contextFraction: 0.75, timeFraction: 0.8 }
+/** Share of the Answer ceiling at which a persona is warned, by default. */
+const DEFAULT_ANSWER_SOFT_FRACTION = 0.9
+
+/**
+ * The request size at which a turn's tools are closed: a share of what is left of the context window once the answer
+ * has its room. Zero means "no ceiling" — an Endpoint that reports no context window is not guessed at.
+ */
+export function wrapUpCeiling(contextWindow: number | undefined, maxTokens: number, fraction: number): number {
+  if (!contextWindow || contextWindow <= maxTokens) return 0
+  return Math.max(1, Math.floor((contextWindow - maxTokens) * fraction))
 }
 
 export interface TurnHooks {
@@ -64,6 +118,12 @@ export interface TurnHooks {
   /** Close every tool for this turn: the model gets this text as the denial and must answer in prose. */
   toolsClosed?: string
 }
+
+/**
+ * The `Allowance` gate a turn passes on its way into an Endpoint: it waits for the Window's rate and concurrency,
+ * charges an estimate, and hands back the reservation the turn settles with what the provider really reported.
+ */
+export interface TurnAdmission { reserve(route: string, estimateTokens: number): Promise<Reservation> }
 
 export interface TurnResult {
   sessionId: string
@@ -100,6 +160,8 @@ export class AgentRunner {
 
   /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
   private readonly pools = new Map<string, Semaphore>()
+  /** The Endpoint Allowances, wired in by the runtime; without one a turn is bounded by the pool alone. */
+  admission?: TurnAdmission
   constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number }) {}
 
   /**
@@ -135,6 +197,22 @@ export class AgentRunner {
     // running on the primary model, and without this line there is no way to tell who changed it.
     ctx.logger.info('companai agent %s → %s/%s (session %s)', spec.label, spec.route.provider, spec.route.model, sessionId.slice(0, 8))
 
+    // Whether the tools are still open this turn, and the request size at which they are taken away. Reset on every
+    // `send`, so a meeting participant's next turn starts with its tools back.
+    const wrap = { ...DEFAULT_WRAPUP, ...(spec.wrapUp ?? {}) }
+    /**
+     * The Answer ceiling this agent writes under. It starts at what the caller staffed it with and the persona may
+     * raise it up to `ceilingLimit` with {@link CEILING_TOOL}; the `agent/request` waterfall below puts the current
+     * value on every request, so a raise reaches the very next answer rather than the next step.
+     */
+    const answer = { ceiling: spec.maxTokens ?? this.defaults.maxTokens, warned: false, raises: 0 }
+    const softFraction = spec.answerSoftFraction ?? DEFAULT_ANSWER_SOFT_FRACTION
+    let live: Agent | undefined
+    const watchdog: { closed?: string; ceiling: number } = {
+      // Room for the answer itself is kept free: a window full of prompt has nowhere to put the reply.
+      ceiling: wrapUpCeiling(spec.contextWindow, spec.maxTokens ?? this.defaults.maxTokens, wrap.contextFraction),
+    }
+
     const handle: AgentHandle = await ctx.agents.create({
       sessionId,
       meta: { cwd: spec.cwd ?? this.defaults.cwd, ...(spec.parentSession ? { parentSession: SessionId(spec.parentSession) } : {}) },
@@ -151,8 +229,34 @@ export class AgentRunner {
         // `toolsClosed` shuts the research tools for a turn, never the reporting channel: a structured agent that
         // cannot call `companai_submit` can only narrate, which is exactly what a timed-out pre-read did — it
         // researched, was asked to wrap up, and had no way to hand the brief back.
-        agentCtx.tools.guard(execution => execution.name === SUBMIT_TOOL ? undefined : hooks.current.toolsClosed)
+        agentCtx.tools.guard(execution => {
+          if (execution.name === SUBMIT_TOOL) return undefined
+          if (watchdog.closed && !hooks.current.toolsClosed) return REPORTING_TOOLS.has(execution.name) ? undefined : watchdog.closed
+          return hooks.current.toolsClosed
+        })
         for (const tool of spec.scopedTools ?? []) agentCtx.tools.register(tool)
+        // Every request carries the ceiling as it stands now, not as the first request logged it.
+        agentCtx.on('agent/request', async (_payload, next) => ({ ...await next(), maxTokens: answer.ceiling }))
+        if (spec.ceilingLimit !== undefined && spec.ceilingLimit > answer.ceiling) agentCtx.tools.register(defineTool({
+          name: CEILING_TOOL,
+          description: `Raise your Answer ceiling — how many tokens ONE answer of yours may be. An answer that reaches the ceiling is cut off mid-sentence and publishes nothing, so ask for more BEFORE you write the long one, and say what you are about to write. The raise applies to your very next answer. You may not go past ${spec.ceilingLimit} tokens; writing in several shorter artefacts is always allowed instead.`,
+          parameters: {
+            max_tokens: { type: 'number', required: true, description: 'The ceiling you need for one answer.' },
+            reason: { type: 'string', required: true, description: 'What you are about to write that does not fit the ceiling you have.' },
+          },
+          output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+          async execute(args) {
+            const { granted, capped } = grantCeiling(Number(args.max_tokens), answer.ceiling, spec.ceilingLimit!)
+            if (granted <= answer.ceiling) return `your Answer ceiling stays ${answer.ceiling} tokens (the most you may have is ${spec.ceilingLimit}). Publish the work in several shorter artefacts instead.`
+            const from = answer.ceiling
+            answer.ceiling = granted
+            answer.warned = false
+            answer.raises++
+            spec.onCeilingRaise?.(granted, String(args.reason ?? ''))
+            spec.onIncident?.({ kind: 'error', detail: `answer ceiling raised ${from} → ${granted}: ${String(args.reason ?? '').slice(0, 200)}`, sessionId })
+            return `Answer ceiling raised from ${from} to ${granted} tokens, from your next answer on${capped ? ` (you asked for more; ${spec.ceilingLimit} is the most you may have)` : ''}.`
+          },
+        }))
         if (spec.outputSchema) capture = attachStructured(agentCtx, spec.outputSchema)
         agentCtx.on('session/event', (_session, event) => {
           const h = hooks.current
@@ -161,6 +265,25 @@ export class AgentRunner {
           else if (event.type === 'tool/call') h.onToolCall?.(event.data.name, event.data.arguments)
           else if (event.type === 'assistant/message' && event.data.usage) {
             spec.onUsage?.({ provider: event.data.message.source.provider, model: event.data.message.source.model, usage: event.data.usage, sessionId })
+            // What the last request actually cost in context: the input plus whatever was read from cache is the whole prompt.
+            const u = event.data.usage as unknown as { inputTokens?: number; input_tokens?: number; cacheReadTokens?: number; cache_read_tokens?: number; outputTokens?: number; output_tokens?: number }
+            const prompt = (u.inputTokens ?? u.input_tokens ?? 0) + (u.cacheReadTokens ?? u.cache_read_tokens ?? 0)
+            const out = (u.outputTokens ?? u.output_tokens ?? 0)
+            // The soft Answer ceiling: this answer came close, so the next one is warned before it is cut off.
+            if (!answer.warned && out >= Math.floor(answer.ceiling * softFraction)) {
+              answer.warned = true
+              const canRaise = spec.ceilingLimit !== undefined && spec.ceilingLimit > answer.ceiling
+              live?.inject(createUserMessage({
+                content: [{ type: 'text', text: `Your last answer used ${out} of the ${answer.ceiling} tokens one answer may be (the Answer ceiling). An answer that reaches it is cut off mid-sentence and publishes nothing. Either finish now — publish what you have in several shorter artefacts — or, if the next answer genuinely needs to be longer, call ${CEILING_TOOL} first with the number you need and why${canRaise ? '' : ' (not available to you here: write it shorter or in parts)'}.` }],
+                source: { kind: 'plugin', plugin: 'companai', form: 'notice', summary: 'answer ceiling nearly reached' },
+              }))
+              spec.onIncident?.({ kind: 'error', detail: `answer ceiling soft limit: ${out}/${answer.ceiling} tokens — persona warned`, sessionId })
+            }
+            if (watchdog.ceiling && prompt >= watchdog.ceiling && !watchdog.closed) {
+              watchdog.closed = WRAPUP_CONTEXT
+              spec.onIncident?.({ kind: 'error', detail: `context watchdog: ${prompt} of ${spec.contextWindow} tokens — tools closed, asked for the result`, sessionId })
+              ctx.logger.info('companai agent %s: context watchdog at %d/%d tokens — tools closed', spec.label, prompt, spec.contextWindow ?? 0)
+            }
           } else if ((event.type as string) === 'llm/retry') {
             const d = event.data as unknown as { retry?: number; maxRetries?: number; failure?: { code?: string; message?: string } }
             spec.onIncident?.({ kind: 'retry', detail: `retry ${d.retry ?? '?'}/${d.maxRetries ?? '?'}: ${d.failure?.code ?? ''} ${d.failure?.message ?? ''}`.trim(), sessionId })
@@ -171,6 +294,7 @@ export class AgentRunner {
       },
     })
     const agent = handle.agent
+    live = agent
     // Nobody sits behind a persona to click "allow": an operation the sandbox would need approval for is rejected at
     // once (the model gets the denial and works within the project folder) instead of waiting for an answer until the
     // step's timeout. Same setting the harness applies to its own delegated subagents.
@@ -181,6 +305,7 @@ export class AgentRunner {
       async send(prompt, turnHooks = {}) {
         hooks.current = turnHooks
         capture?.reset()
+        delete watchdog.closed
         const startSeq = agent.session.seq as number
         const ac = new AbortController()
         const timeoutMs = turnHooks.timeoutMs ?? runner.defaults.stepTimeoutMs
@@ -190,24 +315,44 @@ export class AgentRunner {
         // One slot per Endpoint for the whole turn: many personas at once must not turn into a request storm on a local model.
         const queuedAt = Date.now()
         const release = await runner.pool(spec.route, spec.label).acquire(spec.priority ?? 'foreground')
+        // Then the Endpoint's Allowance: a rate makes this turn wait here, holding its pool slot. The estimate is
+        // deliberately pessimistic (this prompt, plus everything the turn is allowed to write), and is reconciled
+        // below with what the provider reported — under-using a rationed Endpoint is the safe direction of error.
+        const estimate = Math.ceil(prompt.length / 4) + answer.ceiling
+        const reservation = await runner.admission?.reserve(spec.route.provider, estimate)
         const queuedMs = Date.now() - queuedAt
         // The clock starts when the Endpoint admits the turn, not when it joins the queue: a background turn held
         // back by the floor would otherwise spend its whole timeout waiting and be cancelled the moment it got in.
         const timer = setTimeout(() => { ac.abort('timeout'); agent.cancel({ kind: 'hook', reason: `companai timeout after ${timeoutMs}ms` }) }, timeoutMs)
+        // Long before that: close the tools and ask for the result. A step cancelled at its timeout publishes nothing,
+        // however much it found — this is what turns those minutes into an artefact instead of a failed run.
+        const wrapTimer = setTimeout(() => {
+          if (watchdog.closed || turnHooks.toolsClosed) return
+          watchdog.closed = WRAPUP_TIME
+          spec.onIncident?.({ kind: 'error', detail: `time watchdog at ${Math.round(wrap.timeFraction * 100)}% of ${timeoutMs}ms — tools closed, asked for the result`, sessionId })
+          ctx.logger.info('companai agent %s: time watchdog — tools closed with %dms left', spec.label, Math.round(timeoutMs * (1 - wrap.timeFraction)))
+        }, Math.max(1_000, Math.floor(timeoutMs * wrap.timeFraction)))
+        // Set once the turn is over and its real usage is about to be read; while it is false the reservation is
+        // settled at the estimate instead, so a throw on the way in never leaks tokens out of the Window.
+        let finished = false
         try {
           agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
           // Hard bound: cancel at the timeout, then give the loop a grace period to drain; never wait forever on a stuck provider.
           hung = !(await Promise.race([agent.whenIdle().then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), timeoutMs + 30_000))]))
           if (hung) agent.cancel({ kind: 'hook', reason: 'companai hard timeout' })
+          finished = true
         } finally {
+          if (!finished) reservation?.settle(estimate)
           release()
           clearTimeout(timer)
+          clearTimeout(wrapTimer)
           turnHooks.signal?.removeEventListener('abort', onAbort)
           hooks.current = {}
         }
         const endSeq = agent.session.seq as number
         const events = agent.session.snapshotEvents(startSeq as never)
         const result = summarize(events, sessionId, spec.route, startSeq, endSeq)
+        reservation?.settle(result.usage.input_tokens + result.usage.output_tokens)
         result.queuedMs = queuedMs
         if (hung) result.error = `agent hung: no idle after ${timeoutMs + 30_000}ms (cancelled)`
         else if (ac.signal.aborted && !result.error) result.error = `timeout after ${timeoutMs}ms`

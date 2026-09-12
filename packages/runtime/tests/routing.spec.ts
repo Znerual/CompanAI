@@ -96,7 +96,7 @@ describe('resolveModels', () => {
 describe('endpoint policy', () => {
   it('defaults an unwritten endpoint to enabled and metered', () => {
     const c = config({ primary: { provider: 'lmstudio', model: 'gemma' } })
-    expect(endpointPolicy(c, 'whatever')).toEqual({ enabled: true, free: false })
+    expect(endpointPolicy(c, 'whatever')).toEqual({ enabled: true, free: false, schedule: [] })
   })
 
   it('reads the legacy freeProviders list as free: true', () => {
@@ -113,8 +113,8 @@ describe('endpoint policy', () => {
     // The schema materializes `free: false` on every row, so the row must not be able to silence the legacy list:
     // metering hardware that costs nothing would block runs on a budget cap. Removal from `freeProviders` is the
     // way to start metering a route.
-    expect(endpointPolicy(c, 'lmstudio')).toEqual({ enabled: false, free: true })
-    expect(endpointPolicy(c, 'lmstudio-laptop')).toEqual({ enabled: false, free: true, displayName: 'Laptop' })
+    expect(endpointPolicy(c, 'lmstudio')).toEqual({ enabled: false, free: true, schedule: [] })
+    expect(endpointPolicy(c, 'lmstudio-laptop')).toEqual({ enabled: false, free: true, displayName: 'Laptop', schedule: [] })
     expect(endpointPolicy(config({ primary: { provider: 'p', model: 'm' } }, { freeProviders: [], endpoints: { mistral: { free: false } } }), 'mistral').free).toBe(false)
   })
 

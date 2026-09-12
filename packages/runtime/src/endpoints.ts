@@ -11,6 +11,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { endpointPolicy, endpointRoutes, type Config, type EndpointPolicy, type ModelRoute, type ModelTier, type ResolvedModels } from './config.ts'
 import type { BackendDirectory } from './backends.ts'
+import { Allowances, type AllowanceHost, type AllowanceReason, type ScheduleWindow } from './allowance.ts'
 
 /** One Endpoint's health, as this process currently believes it. */
 export interface EndpointHealth {
@@ -25,6 +26,12 @@ export interface EndpointHealth {
   lastError?: string
 }
 
+/**
+ * Why an Endpoint may or may not take a turn now. `down` is broken and gets probed; `exhausted` and `closed` are
+ * an `Allowance` saying "not now" about an Endpoint that works, and are never probed.
+ */
+export type UsableReason = 'ok' | 'disabled' | 'down' | 'exhausted' | 'closed'
+
 /** Why a failure did or did not count against an Endpoint. */
 export type FailureVerdict = 'immediate' | 'counts' | 'ignored'
 
@@ -34,6 +41,8 @@ export interface EndpointHost {
   readonly models: ResolvedModels
   record(type: string, actor: string, payload: Record<string, unknown>): unknown
   readonly logger: Context['logger']
+  /** Input plus output tokens booked to one Endpoint since a moment: what a Window total is measured against. */
+  tokensSince?(route: string, since: number): number
 }
 
 /**
@@ -41,21 +50,38 @@ export interface EndpointHost {
  * a gateway error, a missing credential, an evicted model. A stream idle timeout is deliberately absent — a local
  * 27B model thinks for minutes before its first token, and parking the only local Endpoint over that would be wrong.
  */
-const ENDPOINT_FAILURE = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|connect(ion)? (refused|error)|\b(429|500|502|503|504)\b|bad gateway|service unavailable|gateway timeout|model is unloaded|no models loaded/i
+const ENDPOINT_FAILURE = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|connect(ion)? (refused|error)|\b(429|500|502|503|504)\b|bad gateway|service unavailable|gateway timeout|model is unloaded|no models loaded|failed to load model|engine protocol startup/i
 const MISSING_CREDENTIAL = /MISSING_CREDENTIAL|missing credential|invalid api key|unauthorized|\b401\b|\b403\b/i
+/**
+ * Failures a server reports with a 5xx that are about this one request, not about the Endpoint: a local server
+ * rejecting its own constrained-decoding output ("does not match the expected peg-native format") and a prompt too
+ * long for the model. Counting those parked the only healthy local Endpoint over a request the next one would serve.
+ */
+const REQUEST_FAULT = /peg-native|does not match the expected|CONTEXT_WINDOW_EXCEEDED|context (window|length) exceeded|too many tokens|maximum context length/i
 
 /** How a failure text counts against an Endpoint. */
 export function classifyFailure(error: string | undefined): FailureVerdict {
   if (!error) return 'ignored'
   if (MISSING_CREDENTIAL.test(error)) return 'immediate'
+  if (REQUEST_FAULT.test(error)) return 'ignored'
   return ENDPOINT_FAILURE.test(error) ? 'counts' : 'ignored'
 }
 
 export class Endpoints {
   private readonly state = new Map<string, EndpointHealth>()
   private probing = false
+  /** The Allowances of every Endpoint: which Window is in force and what it still admits. */
+  readonly allowances: Allowances
 
-  constructor(private readonly host: EndpointHost, private readonly backends: BackendDirectory, private readonly now: () => number = Date.now) {}
+  constructor(private readonly host: EndpointHost, private readonly backends: BackendDirectory, private readonly now: () => number = Date.now) {
+    const allowanceHost: AllowanceHost = {
+      schedule: route => this.schedule(route),
+      tokensSince: (route, since) => this.host.tokensSince?.(route, since) ?? 0,
+      record: (type, actor, payload) => this.host.record(type, actor, payload),
+      logger: this.host.logger,
+    }
+    this.allowances = new Allowances(allowanceHost, this.now)
+  }
 
   private get policyConfig(): Pick<Config, 'endpoints' | 'freeProviders'> { return this.host.config }
   private get health(): Config['health'] { return this.host.config.health }
@@ -64,6 +90,8 @@ export class Endpoints {
   policy(route: string): EndpointPolicy { return endpointPolicy(this.policyConfig, route) }
   enabled(route: string): boolean { return this.policy(route).enabled }
   isFree(route: string): boolean { return this.policy(route).free }
+  /** The `Endpoint schedule` of one route; empty means unrestricted. */
+  schedule(route: string): ScheduleWindow[] { return this.policy(route).schedule }
   /**
    * Every Endpoint the console should see: the ones a tier names, the ones policy mentions, and the ones the
    * harness has a provider profile for. The last source matters because a freshly saved endpoint has a profile
@@ -83,8 +111,8 @@ export class Endpoints {
   }
 
   /** Health of every Endpoint, for the console. */
-  list(): (EndpointHealth & { policy: EndpointPolicy })[] {
-    return this.routes().map(route => ({ ...this.entry(route), policy: this.policy(route) }))
+  list(): (EndpointHealth & { policy: EndpointPolicy; allowance: ReturnType<Allowances['status']> })[] {
+    return this.routes().map(route => ({ ...this.entry(route), policy: this.policy(route), allowance: this.allowances.status(route) }))
   }
 
   /**
@@ -95,13 +123,22 @@ export class Endpoints {
    * send one trial at the dead Endpoint rather than all of them. Read-only callers (the console, a display) leave
    * it off and see the same answer without consuming the trial.
    */
-  usable(route: string, opts: { claim?: boolean } = {}): boolean {
-    if (!this.enabled(route)) return false
+  usable(route: string, opts: { claim?: boolean } = {}): boolean { return this.reason(route, opts) === 'ok' }
+
+  /**
+   * Why an Endpoint may or may not take a turn now: disabled by policy, Down, or held by its `Allowance` —
+   * `closed` for a Window that admits nothing, `exhausted` for one whose token total is spent. A rate is not a
+   * reason: reaching it makes a turn wait rather than move, so it never takes an Endpoint out of selection.
+   */
+  reason(route: string, opts: { claim?: boolean } = {}): UsableReason {
+    if (!this.enabled(route)) return 'disabled'
     const e = this.state.get(route)
-    if (!e?.down) return true
-    if (this.now() - e.since < this.health.downCooldownMs) return false
-    if (opts.claim) e.since = this.now()
-    return true
+    if (e?.down) {
+      if (this.now() - e.since < this.health.downCooldownMs) return 'down'
+      if (opts.claim) e.since = this.now()
+    }
+    const allowance: AllowanceReason = this.allowances.check(route)
+    return allowance === 'ok' ? 'ok' : allowance
   }
 
   isDown(route: string): boolean { return this.state.get(route)?.down ?? false }

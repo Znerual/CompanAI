@@ -48,7 +48,14 @@ export class Workspace {
    */
   cwdFor(projectId: string, _actor: string): string {
     const root = this.rootFor(projectId)
-    return existsSync(root) ? root : this.core.paths.workspaceDir
+    // The folder is created rather than fallen back from. With the fallback, the step that sets the project up had no
+    // writable place at all: the harness sandbox bounds writes by the session cwd (`workspaceDir`), while the guard
+    // below bounds them by the project root — two disjoint boundaries, so every write was either refused by the
+    // sandbox or held for management, and the stage could only work through the plugin tools.
+    try { mkdirSync(root, { recursive: true }); return root } catch (error) {
+      this.ctx.logger.warn('companai workspace: cannot create the project folder %s: %s', root, String(error))
+      return this.core.paths.workspaceDir
+    }
   }
   isInside(root: string, target: string): boolean {
     const rel = relative(resolve(root), resolve(target))
@@ -193,7 +200,10 @@ export class Workspace {
       return []
     }
     return exec => {
-      const outside = targets(exec.name, exec.arguments).filter(t => !self.isInside(root, t) && !self.approvedPrefixes(input.project_id).some(p => self.isInside(p, t)))
+      // The cwd the agent was actually given counts as inside, whatever it is. If the project folder could not be
+      // created, cwd is the harness workspace, and holding what the sandbox allows would leave the persona with
+      // nowhere to write — the deadlock this guard is not for.
+      const outside = targets(exec.name, exec.arguments).filter(t => !self.isInside(root, t) && !self.isInside(input.cwd, t) && !self.approvedPrefixes(input.project_id).some(p => self.isInside(p, t)))
       if (!outside.length) return undefined
       const reqs = outside.map(path => self.requestWrite({ project_id: input.project_id, actor: input.actor, tool: exec.name, path, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}) }))
       return `${exec.name} targets a path outside the project folder (${root}${sep}): ${outside.join(', ')}. Held for management approval (${reqs.map(r => r.id).join(', ')}); keep working inside the project and retry later if approved.`

@@ -66,6 +66,19 @@ describe('CompanaiStore', () => {
     s.close()
   })
 
+  it('sums the tokens one endpoint spent since a moment, which is what a window total is measured against', () => {
+    const s = CompanaiStore.memory()
+    const now = Date.now()
+    s.ledger.add({ kind: 'actual', provider: 'lmstudio', model: 'm', input_tokens: 100, output_tokens: 50, cache_read_tokens: 999, cache_write_tokens: 999, cost_usd: 0, ts: now - 3600_000 })
+    s.ledger.add({ kind: 'actual', provider: 'lmstudio', model: 'm', input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0, ts: now })
+    s.ledger.add({ kind: 'actual', provider: 'mistral', model: 'm', input_tokens: 7, output_tokens: 3, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 1, ts: now })
+    // Only this endpoint, only this window, and only the tokens an allowance counts: cache reads and writes are not in it.
+    expect(s.ledger.tokensByProvider('lmstudio', now - 60_000)).toBe(15)
+    expect(s.ledger.tokensByProvider('lmstudio', now - 7200_000)).toBe(165)
+    expect(s.ledger.tokensByProvider('anthropic', 0)).toBe(0)
+    s.close()
+  })
+
   it('sorts numeric index columns numerically (seq 10 after 9) and counts in SQL', () => {
     const s = CompanaiStore.memory()
     const now = Date.now()

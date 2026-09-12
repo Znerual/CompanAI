@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { call, fmtDate, fmtTime } from './api.ts'
 import { State, go, useAction, useAsync } from './App.tsx'
 import { Markdown } from './Markdown.tsx'
@@ -46,18 +46,26 @@ export function GuidelineView({ id, tick }: { id: string; tick: number }) {
 }
 
 /** Project folder: layout check against the guideline, git, tree, held writes. */
-export function WorkspacePanel({ projectId, tick }: { projectId: string; tick: number }) {
+export function WorkspacePanel({ projectId, tick, focusWrite }: { projectId: string; tick: number; focusWrite?: string }) {
   const q = useAsync(() => call<Any>('workspace.check', { project_id: projectId }), [projectId, tick])
   const act = useAction()
+  const ref = useRef<HTMLDetailsElement>(null)
   const w = q.data
+  // Opened from the inbox: the held write is what the human came for, so the panel opens and scrolls to it.
+  useEffect(() => {
+    if (!focusWrite || !w || !ref.current) return
+    ref.current.open = true
+    const row = ref.current.querySelector(`[data-write="${focusWrite}"]`) ?? ref.current
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [focusWrite, w])
   if (q.error) return <div className="error">{q.error}</div>
   if (!w) return null
   const pending = (w.requests as Any[]).filter(r => r.status === 'pending')
-  return <details className="disclosure" open={!w.ok || pending.length > 0}>
+  return <details ref={ref} className="disclosure" open={!w.ok || pending.length > 0 || Boolean(focusWrite)}>
     <summary>Project folder <span className="faint">{w.exists ? (w.ok ? 'layout complete' : `missing ${w.missing.join(', ')}`) : 'not created yet'}{w.git.initialised ? ` · git ${w.git.commits} commit${w.git.commits === 1 ? '' : 's'}${w.git.dirty ? ' · uncommitted changes' : ''}` : ' · no git'}{pending.length ? ` · ${pending.length} write${pending.length > 1 ? 's' : ''} awaiting approval` : ''}</span></summary>
     <div>
       <p className="small muted"><code>{w.root}</code>{w.guideline ? <> · checked against <a href={`#/guideline/${w.guideline.id}`}>{w.guideline.id} v{w.guideline.version}</a></> : null}{w.git.head ? ` · head ${w.git.head}` : ''}{w.git.error ? ` · ${w.git.error}` : ''}</p>
-      {pending.length ? <div style={{ marginBottom: 8 }}>{pending.map(r => <div key={r.id} className="small" style={{ padding: '5px 0', borderBottom: '1px solid var(--rule-2)' }}><b>{r.actor}</b> wants to <code>{r.tool}</code> <code>{r.path}</code>{r.reason ? ` — ${r.reason}` : ''}{r.run_id ? <> · <a href={`#/run/${r.run_id}`}>run</a></> : null}<div className="row" style={{ marginTop: 3 }}><button disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human' }), q.reload)}>Approve</button><button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject</button></div></div>)}</div> : null}
+      {pending.length ? <div style={{ marginBottom: 8 }}>{pending.map(r => <div key={r.id} data-write={r.id} className={`small${r.id === focusWrite ? ' focusrow' : ''}`} style={{ padding: '5px 0', borderBottom: '1px solid var(--rule-2)' }}><b>{r.actor}</b> wants to <code>{r.tool}</code> <code>{r.path}</code>{r.reason ? ` — ${r.reason}` : ''}{r.run_id ? <> · <a href={`#/run/${r.run_id}`}>run</a></> : null}<div className="row" style={{ marginTop: 3 }}><button disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human' }), q.reload)}>Approve</button><button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject</button></div></div>)}</div> : null}
       {act.error ? <div className="error">{act.error}</div> : null}
       <div className="row small" style={{ marginBottom: 6 }}>{!w.ok ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.init', { project_id: projectId }), q.reload)}>Create the required layout now</button> : null}{w.git.dirty ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.commit', { project_id: projectId, message: 'commit from the console' }), q.reload)}>Commit changes</button> : null}</div>
       {w.tree?.length ? <pre className="tree">{(w.tree as Any[]).map(t => `${'  '.repeat(Math.max(0, t.path.replace(/\/$/, '').split('/').length - 1))}${t.path.replace(/^.*\/(?=[^/]+\/?$)/, '')}`).join('\n')}</pre> : null}

@@ -9,13 +9,15 @@ const TIERS = {
   large: { rank: 2, candidates: [{ endpoint: 'mistral', model: 'mistral-medium-latest' }] },
 }
 
-function setup(overrides: Record<string, unknown> = {}, probe: (route: string) => ProbeResult = () => ({ ok: true, ms: 1 })) {
+function setup(overrides: Record<string, unknown> = {}, probe: (route: string) => ProbeResult = () => ({ ok: true, ms: 1 }), start = 1_000_000) {
   const config = Config({ dataDir: '/tmp/companai-endpoints', models: { tiers: TIERS }, freeProviders: ['lmstudio', 'lmstudio-laptop'], ...overrides } as never) as ConfigType
   const events: { type: string; payload: Record<string, unknown> }[] = []
-  let now = 1_000_000
+  let now = start
+  let booked = 0
   const host: EndpointHost = {
     config,
     models: resolveModels(config.models),
+    tokensSince: () => booked,
     record: (type, _actor, payload) => { events.push({ type, payload }); return undefined },
     logger: { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} } as unknown as EndpointHost['logger'],
   }
@@ -27,7 +29,7 @@ function setup(overrides: Record<string, unknown> = {}, probe: (route: string) =
     probe: async route => { probes.push(route); return probe(route) },
   }
   const endpoints = new Endpoints(host, backends, () => now)
-  return { endpoints, events, probes, config, profiles, advance: (ms: number) => { now += ms }, at: () => now }
+  return { endpoints, events, probes, config, profiles, advance: (ms: number) => { now += ms }, at: () => now, book: (tokens: number) => { booked = tokens } }
 }
 
 describe('classifyFailure', () => {
@@ -35,6 +37,8 @@ describe('classifyFailure', () => {
     expect(classifyFailure('connect ECONNREFUSED 192.0.2.10:11242')).toBe('counts')
     expect(classifyFailure('provider returned 503 service unavailable')).toBe('counts')
     expect(classifyFailure('Model is unloaded')).toBe('counts')
+    // LM Studio could not bring the model up: the Endpoint cannot serve this turn, whatever the HTTP status says.
+    expect(classifyFailure('INVALID_REQUEST: 400: {"message":"Failed to load model \\"qwen3.8-27b@q4_k_s\\". Error: Engine protocol startup was aborted."}')).toBe('counts')
   })
 
   it('marks a credential problem immediately', () => {
@@ -45,6 +49,9 @@ describe('classifyFailure', () => {
   it('ignores what says something about one request', () => {
     expect(classifyFailure('stream idle timeout after 180000ms')).toBe('ignored')
     expect(classifyFailure('400 bad request: tool call schema invalid')).toBe('ignored')
+    // A 5xx about this one request, not about the Endpoint: parking the only local Endpoint over it would be wrong.
+    expect(classifyFailure('SERVER: Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format"}')).toBe('ignored')
+    expect(classifyFailure('CONTEXT_WINDOW_EXCEEDED: 400 status code (no body)')).toBe('ignored')
     expect(classifyFailure(undefined)).toBe('ignored')
   })
 })
@@ -246,5 +253,53 @@ describe('the endpoint list', () => {
     profiles['ait-internal'] = { models: [] }
     expect(endpoints.routes()).toContain('ait-internal')
     expect(endpoints.list().find(e => e.route === 'ait-internal')?.policy.enabled).toBe(true)
+  })
+})
+
+/** 2026-09-07 is a Monday; the office window below covers 06:00–19:00 on weekdays. */
+const MONDAY_9AM = new Date(2026, 8, 7, 9, 0, 0, 0).getTime()
+const MONDAY_9PM = new Date(2026, 8, 7, 21, 0, 0, 0).getTime()
+const OFFICE = { days: ['mon', 'tue', 'wed', 'thu', 'fri'], from: '06:00', to: '19:00', total: 100_000, rate: 50_000 }
+
+describe('allowances', () => {
+  it('says why an endpoint is not usable', () => {
+    const { endpoints, book } = setup({ endpoints: { lmstudio: { schedule: [OFFICE] } } }, undefined, MONDAY_9AM)
+    expect(endpoints.reason('lmstudio')).toBe('ok')
+    book(120_000)
+    expect(endpoints.reason('lmstudio')).toBe('exhausted')
+    expect(endpoints.usable('lmstudio')).toBe(false)
+    // Exhausted is not Down: nothing about the endpoint is broken, so nothing was marked.
+    expect(endpoints.isDown('lmstudio')).toBe(false)
+  })
+
+  it('sends the turn to the next candidate when the window total is spent', () => {
+    const { endpoints, book } = setup({ endpoints: { lmstudio: { schedule: [OFFICE] } } }, undefined, MONDAY_9AM)
+    book(120_000)
+    const chain = endpoints.chain({ provider: 'lmstudio', model: 'gemma' }, { tier: 'small' })
+    expect(chain[0]).toEqual({ provider: 'lmstudio-laptop', model: 'gemma' })
+  })
+
+  it('keeps a closed endpoint out for as long as the window holds', () => {
+    const { endpoints } = setup({ endpoints: { lmstudio: { schedule: [{ ...OFFICE, closed: true }] } } }, undefined, MONDAY_9AM)
+    expect(endpoints.reason('lmstudio')).toBe('closed')
+    // The same endpoint outside the window: no rule, no limit.
+    const evening = setup({ endpoints: { lmstudio: { schedule: [{ ...OFFICE, closed: true }] } } }, undefined, MONDAY_9PM)
+    expect(evening.endpoints.reason('lmstudio')).toBe('ok')
+  })
+
+  it('probes an endpoint that is both down and exhausted, so it can come back', async () => {
+    const { endpoints, probes, book } = setup({ endpoints: { mistral: { schedule: [OFFICE] } } }, undefined, MONDAY_9AM)
+    book(120_000)
+    endpoints.markFailure('mistral', '503')
+    endpoints.markFailure('mistral', '503')
+    await endpoints.probeDown()
+    expect(probes).toEqual(['mistral'])
+  })
+
+  it('shows the window and what it has used, for the console', () => {
+    const { endpoints, book } = setup({ endpoints: { lmstudio: { schedule: [{ ...OFFICE, label: 'office hours' }] } } }, undefined, MONDAY_9AM)
+    book(40_000)
+    const row = endpoints.list().find(e => e.route === 'lmstudio')!
+    expect(row.allowance).toMatchObject({ reason: 'ok', window: 'office hours', rate: 50_000, total: 100_000, used: 40_000 })
   })
 })

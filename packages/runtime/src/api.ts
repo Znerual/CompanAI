@@ -175,6 +175,7 @@ export class CompanaiApi {
         route: e.route,
         policy: e.policy,
         health: { down: e.down, since: e.since, failures: e.failures, last_error: e.lastError ?? null },
+        allowance: e.allowance,
         profile: profiles[e.route] ?? null,
         credential: profiles[e.route]?.apiKeyEnv ? await core.backends.credentialState(profiles[e.route]!.apiKeyEnv!) : null,
       })))
@@ -511,7 +512,7 @@ function refOf(p: Params): { kind: string; id: string } | undefined {
 
 /** Tasks that need the human: derived from live state, never stored. */
 export function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
-  const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string }[] = []
+  const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string }[] = []
   for (const p of decisions.pending()) {
     const run = core.store.runs.get(p.run_id)
     items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id} · ${gateHeadline(p as never)}`, ...(run?.project_id ? { project_id: run.project_id } : {}), ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1 })
@@ -529,7 +530,8 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     else if (m.status === 'live') { const last = meetings.turns(m.id).slice(-1)[0]; if (last && last.kind !== 'user') items.push({ id: `reply:${m.id}`, kind: 'meeting', title: `Your turn in “${m.title}”`, detail: `${m.participants.find(p => p.actor === last.speaker)?.display_name ?? last.speaker}: ${last.text.slice(0, 140)}`, ref_kind: 'meeting', ref_id: m.id, created_at: last.created_at, priority: 1, ...(m.project_id ? { project_id: m.project_id } : {}) }) }
     else if (m.status === 'scheduled' && m.scheduled_at && m.scheduled_at < Date.now() + 3600_000) items.push({ id: `upcoming:${m.id}`, kind: 'meeting', title: `Upcoming: “${m.title}”`, detail: new Date(m.scheduled_at).toLocaleString(), ref_kind: 'meeting', ref_id: m.id, created_at: m.created_at, due_at: m.scheduled_at, priority: 3, ...(m.project_id ? { project_id: m.project_id } : {}) })
   }
-  for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id })
+  // `focus_id` is what the console opens on the project page: the held write itself, with its Approve/Reject buttons.
+  for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id, focus_id: w.id })
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.error !== 'interrupted by restart' && !(j.ref.run_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)

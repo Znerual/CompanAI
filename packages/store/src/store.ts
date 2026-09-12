@@ -404,6 +404,14 @@ export class CompanaiStore {
       const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind = 'actual' THEN cost_usd ELSE 0 END), 0) AS cost_usd, COUNT(*) AS entries, COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens, COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`).get(...params) as { cost_usd: number; entries: number; input_tokens: number; output_tokens: number }
       return row
     },
+    /**
+     * Input plus output tokens booked to one Endpoint at or after `since`. This is what an `Allowance`'s Window
+     * total is measured against, so it is deliberately read from the ledger rather than counted in memory: the
+     * number then survives a restart, as the tokens it counts do.
+     */
+    tokensByProvider: (provider: string, since: number): number => (this.db.prepare(
+      "SELECT COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) + COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS t FROM ledger WHERE kind = 'actual' AND provider = ? AND ts >= ?",
+    ).get(provider, since) as { t: number }).t,
     total: (): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual'").get() as { c: number }).c,
     sumActor: (actor: string): number => (this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM ledger WHERE kind = 'actual' AND json_extract(data, '$.actor') = ?").get(actor) as { c: number }).c,
     /** Spend per project (actual entries), for the projects overview; `null` project = unbooked. */

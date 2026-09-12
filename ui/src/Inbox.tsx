@@ -1,7 +1,7 @@
 import { call } from './api.ts'
 import { go, useAsync } from './App.tsx'
 
-type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string }
+type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string }
 
 export function Inbox({ tick, full }: { tick: number; full: boolean }) {
   const q = useAsync(() => call<Task[]>('inbox.list'), [tick])
@@ -19,6 +19,8 @@ export function Inbox({ tick, full }: { tick: number; full: boolean }) {
     else if (t.ref_kind === 'run') go(`run/${t.ref_id}`)
     else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
     else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)
+    // A held write is decided on the project page: open it with that request in view, not with the page's top.
+    else if (t.kind === 'write' && t.focus_id) go(`project/${t.ref_id}`, { write: t.focus_id })
     else if (t.ref_kind === 'project') go(`project/${t.ref_id}`)
     else go('audit')
   }

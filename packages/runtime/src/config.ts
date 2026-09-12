@@ -1,6 +1,7 @@
 /** Plugin configuration (schemastery — validated by the Loader from the patch row). */
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_BACKGROUND_FLOOR_MS } from './mutex.ts'
+import type { ScheduleWindow } from './allowance.ts'
 
 export interface ModelRoute { provider: string; model: string }
 /** One place a Tier may run: an Endpoint (by route key) and the model that Endpoint serves. */
@@ -11,7 +12,7 @@ export interface Candidate { endpoint: string; model: string }
  */
 export interface ModelTier extends ModelRoute { name: string; rank: number; description?: string; candidates: ModelRoute[] }
 /** What CompanAI knows about an Endpoint beyond the harness's own provider profile. */
-export interface EndpointPolicy { enabled: boolean; free: boolean; displayName?: string }
+export interface EndpointPolicy { enabled: boolean; free: boolean; displayName?: string; schedule: ScheduleWindow[] }
 /** One Tier as it is written in the config: the dict form keys it by name, the legacy array form carries `name`. */
 export interface TierConfig { name?: string; rank?: number; description?: string; candidates?: Candidate[]; provider?: string; model?: string }
 export type EmbeddingMode = 'local' | 'openai-compatible' | 'lexical'
@@ -44,8 +45,11 @@ export interface Config {
      */
     tiers: Record<string, TierConfig> | TierConfig[]
   }
-  /** Per-Endpoint policy, keyed by the harness provider route. Absent key = enabled, not free. */
-  endpoints: Record<string, { enabled: boolean; free: boolean; displayName: string }>
+  /**
+   * Per-Endpoint policy, keyed by the harness provider route. Absent key = enabled, not free, unrestricted.
+   * `schedule` is the `Endpoint schedule`: an ordered list of `Windows`, first match wins, empty = no limits.
+   */
+  endpoints: Record<string, { enabled: boolean; free: boolean; displayName: string; schedule: ScheduleWindow[] }>
   /** When an Endpoint counts as Down, and what brings it back. */
   health: {
     /** Qualifying failures in a row before an Endpoint is Down (a missing credential marks it at once). */
@@ -105,6 +109,7 @@ export interface Config {
   secretaryReviews: boolean
   agents: {
     maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number; maxTokensFree: number
+    wrapUpContextFraction: number; wrapUpTimeFraction: number; answerSoftFraction: number; answerCeilingRaiseMax: number
     /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
     maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
     /** A spawned worker's wall clock. Longer than a step: it browses, downloads and reads before it can answer. */
@@ -145,6 +150,23 @@ const tier = z.object({
   model: z.string().default(''),
 })
 
+/** One `Window` of an `Endpoint schedule`. Times are local `HH:MM`; `to` at or before `from` runs past midnight. */
+const scheduleWindow = z.object({
+  /** Days the Window opens on; empty is every day. */
+  days: z.array(z.union(['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const)).default([]),
+  from: z.string().default('00:00'),
+  to: z.string().default('24:00'),
+  /** The Endpoint is not used while this Window is in force. */
+  closed: z.boolean().default(false),
+  /** Tokens per minute; 0 is unlimited. Reaching it makes a turn wait. */
+  rate: z.number().min(0).default(0),
+  /** Tokens for one occurrence of the Window; 0 is unlimited. Spending it makes the Endpoint Exhausted. */
+  total: z.number().min(0).default(0),
+  /** Turns at once while the Window holds; 0 leaves the Endpoint pool width in charge. */
+  concurrency: z.number().min(0).default(0),
+  label: z.string().default(''),
+})
+
 export const Config: z<Config> = z.object({
   dataDir: z.string().required(),
   processesDir: z.string().default('processes'),
@@ -163,7 +185,12 @@ export const Config: z<Config> = z.object({
     // is not); the array form is the shape the patch rows used before and is migrated by `resolveModels`.
     tiers: z.union([z.dict(tier), z.array(tier)]).default({} as never),
   }).default({} as never),
-  endpoints: z.dict(z.object({ enabled: z.boolean().default(true), free: z.boolean().default(false), displayName: z.string().default('') })).default({} as never),
+  endpoints: z.dict(z.object({
+    enabled: z.boolean().default(true),
+    free: z.boolean().default(false),
+    displayName: z.string().default(''),
+    schedule: z.array(scheduleWindow).default([]),
+  })).default({} as never),
   health: z.object({
     failureThreshold: z.number().default(2),
     successThreshold: z.number().default(1),
@@ -217,7 +244,22 @@ export const Config: z<Config> = z.object({
     maxTokensCeiling: z.number().default(65_536),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3) }).default({} as never),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
+    /**
+     * When a turn's tools are closed and the persona is asked for its result: at this share of the model's context
+     * window, and at this share of the turn's wall clock. Both exist because a runaway step used to end as a refused
+     * request or a cancelled turn, publishing nothing at all.
+     */
+    wrapUpContextFraction: z.number().min(0.1).max(0.99).default(0.75),
+    wrapUpTimeFraction: z.number().min(0.1).max(0.99).default(0.8),
+    /**
+     * The soft `Answer ceiling`: at this share of it a persona is told that its next answer may be cut off, and how
+     * to ask for a higher one. `answerCeilingRaiseMax` is how many times the staffed ceiling it may raise itself to —
+     * 1 takes the tool away.
+     */
+    answerSoftFraction: z.number().min(0.1).max(0.99).default(0.9),
+    answerCeilingRaiseMax: z.number().min(1).default(4),
+  }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
   gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),
   defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']),
@@ -300,7 +342,16 @@ export function endpointPolicy(config: Pick<Config, 'endpoints' | 'freeProviders
   // make any row at all silence the legacy list and start metering local tokens — which blocks runs on a budget
   // cap for hardware that costs nothing. To stop treating a route as free, take it out of `freeProviders`.
   const free = (row?.free ?? false) || config.freeProviders.includes(route)
-  return { enabled: row?.enabled ?? true, free, ...(row?.displayName ? { displayName: row.displayName } : {}) }
+  return { enabled: row?.enabled ?? true, free, ...(row?.displayName ? { displayName: row.displayName } : {}), schedule: endpointSchedule(row?.schedule) }
+}
+
+/**
+ * A schedule as the Allowances read it. A closed Window carrying limits is a contradiction — "do not use this
+ * Endpoint" and "use it this hard" — and the closed half wins, because that is the half somebody made a promise
+ * about; the numbers are dropped so the console cannot show a rate on a Window that admits nothing.
+ */
+export function endpointSchedule(schedule: ScheduleWindow[] | undefined): ScheduleWindow[] {
+  return (schedule ?? []).map(w => (w.closed ? { ...w, rate: 0, total: 0, concurrency: 0 } : w))
 }
 
 /** Every Endpoint route CompanAI knows about: the ones a Tier names, plus the ones a policy row names. */

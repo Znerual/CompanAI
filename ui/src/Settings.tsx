@@ -5,10 +5,13 @@ import { useAction, useAsync } from './App.tsx'
 type Any = Record<string, any>
 
 interface NamespaceView { ns: string; schema: unknown; value: Any; base: Any | null; user: Any | null; applies: 'live' | 'restart'; revision: number }
+/** One `Window` of an endpoint schedule, as the settings tree stores it. */
+interface ScheduleWindow { days: string[]; from: string; to: string; closed: boolean; rate: number; total: number; concurrency: number; label: string }
 interface EndpointRow {
   route: string
-  policy: { enabled: boolean; free: boolean; displayName?: string }
+  policy: { enabled: boolean; free: boolean; displayName?: string; schedule?: ScheduleWindow[] }
   health: { down: boolean; since: number; failures: number; last_error: string | null }
+  allowance: { reason: 'ok' | 'exhausted' | 'closed'; window?: string; rate: number; total: number; used: number }
   profile: { displayName?: string; api?: string; baseURL?: string; apiKeyEnv?: string; models: { id: string; name?: string; contextWindow?: number; maxTokens?: number }[]; streamIdleTimeoutMs?: number } | null
   credential: { ref: string; configured: boolean; writable: boolean; source?: string } | null
 }
@@ -27,6 +30,19 @@ interface SettingsView {
 const COMPANAI = 'companai'
 /** An endpoint route is its identity in the settings tree, so the console holds it to the same shape the API does. */
 const ROUTE_SLUG = /^[a-z][a-z0-9-]*$/
+const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const
+const emptyWindow = (): ScheduleWindow => ({ days: [], from: '06:00', to: '19:00', closed: false, rate: 0, total: 0, concurrency: 0, label: '' })
+const fmtTokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
+/** What the schedule is doing to this endpoint right now, in one clause. */
+function allowanceLine(a: EndpointRow['allowance']): string {
+  if (!a?.window) return ''
+  const where = a.window
+  if (a.reason === 'closed') return ` · closed (${where})`
+  const parts = [where]
+  if (a.rate) parts.push(`${fmtTokens(a.rate)} tokens/min`)
+  if (a.total) parts.push(`${fmtTokens(a.used)} of ${fmtTokens(a.total)} used${a.reason === 'exhausted' ? ' — exhausted' : ''}`)
+  return ` · ${parts.join(', ')}`
+}
 const slugify = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').replace(/^[^a-z]+/, '') || 'endpoint'
 
 const LLM = 'llm-pi-ai'
@@ -97,7 +113,7 @@ function EndpointsSection({ view, llm, companai, reload }: { view: SettingsView;
           <div className="t"><span className={`dot ${e.health.down ? '' : 'on'}`} title={e.health.down ? `down since ${new Date(e.health.since).toLocaleString()}: ${e.health.last_error ?? 'unknown'}` : 'up'} />
             {e.policy.displayName || e.profile?.displayName || e.route} <span className="faint">{e.route}</span></div>
           <div className="d">{e.profile?.baseURL ?? 'no provider profile'} · {e.profile?.models.length ?? 0} model{e.profile?.models.length === 1 ? '' : 's'}
-            {e.policy.free ? ' · free' : ' · metered'}{e.policy.enabled ? '' : ' · disabled'}
+            {e.policy.free ? ' · free' : ' · metered'}{e.policy.enabled ? '' : ' · disabled'}{allowanceLine(e.allowance)}
             {e.credential ? ` · ${e.credential.ref}: ${e.credential.configured ? `set (${e.credential.source ?? 'unknown source'})` : 'not set'}${e.credential.writable ? '' : ', read-only here'}` : ''}
             {e.health.failures ? ` · ${e.health.failures} failure${e.health.failures === 1 ? '' : 's'} since the last success` : ''}</div>
         </div>
@@ -120,6 +136,7 @@ function EndpointEditor({ view, llm, row, reload, onSaved }: { view: SettingsVie
     streamIdleTimeoutMs: String(p?.streamIdleTimeoutMs ?? ''), models: (p?.models ?? []).map(m => ({ ...m })),
   })
   const [free, setFree] = useState(row?.policy.free ?? false)
+  const [schedule, setSchedule] = useState<ScheduleWindow[]>((row?.policy.schedule ?? []).map(w => ({ ...emptyWindow(), ...w })))
   const [key, setKey] = useState('')
   type Discovered = { id: string; name?: string; contextWindow?: number; maxTokens?: number }
   const [discovered, setDiscovered] = useState<Discovered[] | null>(null)
@@ -135,8 +152,9 @@ function EndpointEditor({ view, llm, row, reload, onSaved }: { view: SettingsVie
         models: form.models.filter(m => m.id),
       },
     })
-    if (free !== (row?.policy.free ?? false)) {
-      await call('settings.mutate', { ns: COMPANAI, revision: companai?.revision, ops: [{ op: 'set', path: ['endpoints', route], value: { ...(row?.policy ?? { enabled: true }), free } }] })
+    const scheduleChanged = JSON.stringify(schedule) !== JSON.stringify(row?.policy.schedule ?? [])
+    if (free !== (row?.policy.free ?? false) || scheduleChanged) {
+      await call('settings.mutate', { ns: COMPANAI, revision: companai?.revision, ops: [{ op: 'set', path: ['endpoints', route], value: { ...(row?.policy ?? { enabled: true }), free, schedule } }] })
     }
     if (key) await call('credentials.set', { ref: form.apiKeyEnv, value: key })
   }, () => { setKey(''); onSaved(route); reload() })
@@ -172,6 +190,7 @@ function EndpointEditor({ view, llm, row, reload, onSaved }: { view: SettingsVie
     {row?.credential && !row.credential.writable ? <p className="small error">An exported environment variable supplies {row.credential.ref}; a key typed here would never be the one a request reads. Unset it in the shell first.</p> : null}
     <label>Stream idle timeout in ms (empty = the harness default)<input value={form.streamIdleTimeoutMs} onChange={e => setForm({ ...form, streamIdleTimeoutMs: e.target.value })} placeholder="180000" /></label>
     <label className="row"><input type="checkbox" checked={free} onChange={e => setFree(e.target.checked)} /> Tokens cost nothing here (local hardware): no metering, full context width</label>
+    <ScheduleSection schedule={schedule} setSchedule={setSchedule} />
     <div className="section">
       <div className="row between"><b className="small">Models</b><div className="row"><button className="quiet" disabled={act.busy || !form.baseURL} onClick={discover}>Ask the endpoint for its models</button><button className="quiet" onClick={() => setForm({ ...form, models: [...form.models, { id: '' }] })}>Add a model</button></div></div>
       {discovered ? <p className="small muted">The endpoint serves: {discovered.map(m => <a key={m.id} onClick={() => setForm({ ...form, models: [...form.models, { ...m }] })} style={{ marginRight: 8 }} title={m.contextWindow ? `context ${m.contextWindow}${m.maxTokens ? `, max out ${m.maxTokens}` : ''}` : 'no context window reported'}>{m.id}{m.contextWindow ? ` (${m.contextWindow})` : ''}</a>)} — click one to add it, with whatever context window and output cap it reported.
@@ -192,6 +211,47 @@ function EndpointEditor({ view, llm, row, reload, onSaved }: { view: SettingsVie
       {row ? <button className="quiet" disabled={act.busy || !view.available} onClick={() => act.run(() => call('endpoints.delete', { route: row.route, revision: llm?.revision }), reload)}>Delete</button> : null}
       {row?.credential?.configured && row.credential.writable ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('credentials.unset', { ref: row.credential!.ref }), reload)}>Clear the stored key</button> : null}
     </div>
+  </div>
+}
+
+/**
+ * The endpoint schedule: an ordered list of windows, first match wins. A time no window covers is unrestricted,
+ * so a schedule says what is limited rather than what is allowed.
+ */
+function ScheduleSection({ schedule, setSchedule }: { schedule: ScheduleWindow[]; setSchedule: (s: ScheduleWindow[]) => void }) {
+  const patch = (i: number, w: Partial<ScheduleWindow>) => setSchedule(schedule.map((x, j) => (i === j ? { ...x, ...w } : x)))
+  const move = (i: number, by: number) => {
+    const to = i + by
+    if (to < 0 || to >= schedule.length) return
+    const next = [...schedule]
+    next.splice(to, 0, ...next.splice(i, 1))
+    setSchedule(next)
+  }
+  return <div className="section">
+    <div className="row between"><b className="small">Schedule</b><button className="quiet" onClick={() => setSchedule([...schedule, emptyWindow()])}>Add a window</button></div>
+    <p className="small muted">Windows are tried in order and the first one matching the current time holds; a time no window covers has no limits. A window whose end is at or before its start runs past midnight, and belongs to the day it opened. Reaching the rate makes a turn wait here; spending the total sends the turn to the next candidate of its tier, and a closed window does the same for as long as it lasts.</p>
+    {schedule.map((w, i) => <div key={i} className="form" style={{ marginTop: 8 }}>
+      <div className="row">
+        {WEEKDAYS.map(d => <label key={d} className="row small" style={{ marginRight: 8 }}>
+          <input type="checkbox" checked={w.days.includes(d)} onChange={e => patch(i, { days: e.target.checked ? [...w.days, d] : w.days.filter(x => x !== d) })} /> {d}
+        </label>)}
+        <span className="faint small">{w.days.length ? '' : 'every day'}</span>
+      </div>
+      <div className="setmodel">
+        <input value={w.from} placeholder="from 06:00" onChange={e => patch(i, { from: e.target.value })} />
+        <input value={w.to} placeholder="to 19:00" onChange={e => patch(i, { to: e.target.value })} />
+        <input value={w.label} placeholder="label" onChange={e => patch(i, { label: e.target.value })} />
+        <button className="quiet" onClick={() => move(i, -1)} disabled={i === 0}>Up</button>
+        <button className="quiet" onClick={() => setSchedule(schedule.filter((_, j) => j !== i))}>Remove</button>
+      </div>
+      <label className="row"><input type="checkbox" checked={w.closed} onChange={e => patch(i, { closed: e.target.checked })} /> Closed: do not use this endpoint while the window holds</label>
+      {w.closed ? null : <div className="setmodel">
+        <input value={w.rate || ''} placeholder="tokens / minute" onChange={e => patch(i, { rate: Number(e.target.value) || 0 })} />
+        <input value={w.total || ''} placeholder="tokens in the window" onChange={e => patch(i, { total: Number(e.target.value) || 0 })} />
+        <input value={w.concurrency || ''} placeholder="turns at once" onChange={e => patch(i, { concurrency: Number(e.target.value) || 0 })} />
+        <span className="faint small">empty = no limit</span>
+      </div>}
+    </div>)}
   </div>
 }
 

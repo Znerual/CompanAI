@@ -46,6 +46,22 @@ _Avoid_: Retry, fallback, degrade
 A cheap call to a Down Endpoint's model list, made to find out whether it has come back. Probes go only to Endpoints believed Down.
 _Avoid_: Health check, ping, heartbeat
 
+**Endpoint schedule**:
+When an `Endpoint` may be used and how hard, as an ordered list of `Windows`. An Endpoint with no schedule is unrestricted, which is what every Endpoint is until someone writes one.
+_Avoid_: Rate limit, quota, plan
+
+**Window**:
+One rule in an `Endpoint schedule`: the days and the time range it covers, and the `Allowance` that applies while it is in force. The first Window matching the current time wins, and a Window may run past midnight. A Window is decided when a turn is admitted: a turn already running keeps the Window that let it in, and its tokens are booked there.
+_Avoid_: Slot, period, shift
+
+**Allowance**:
+What a `Window` permits: a token rate per minute, a token total for this occurrence of the Window, and how many turns may run at once — or that the Endpoint is closed for the Window's duration. Reaching the rate makes a turn wait; spending the total, or a closed Window, makes a turn move to the next `Candidate`. An Allowance is not `Spend`: a `Free Endpoint` costs nothing and is exactly the kind that needs one, because what an Allowance rations is contended hardware rather than money.
+_Avoid_: Quota, budget, cap
+
+**Exhausted**:
+An `Endpoint` that has spent its `Window`'s token total, or whose Window is closed. Unlike `Down` it is working normally, so it is never probed and it recovers on the clock rather than on a successful call.
+_Avoid_: Throttled, blocked, capped
+
 ## Metering
 
 **Usage**:
@@ -57,8 +73,16 @@ The list-price cost of `Usage`. A `Free Endpoint` produces Usage and no Spend, s
 _Avoid_: Cost, budget, burn
 
 **Answer ceiling**:
-How many tokens one turn may write. A turn that reaches it is cut off mid-sentence and publishes nothing, so the ceiling — not the `Spend` cap — is what a long write-up runs into. It is set per stage: the run's own override, else the stage definition, else the company default for the `Endpoint` that answers (a `Free Endpoint` gets the wide one).
+How many tokens one turn may write. A turn that reaches it is cut off mid-sentence and publishes nothing, so the ceiling — not the `Spend` cap — is what a long write-up runs into. It is set per stage: the run's own override, else the stage definition, else the company default for the `Endpoint` that answers (a `Free Endpoint` gets the wide one), and never more than the model can write in one answer. A persona that comes within reach of it is told so before the next answer, and may `Raise` it once it knows the work needs it.
 _Avoid_: Max tokens, context limit, output cap
+
+**Raise**:
+A persona lifting its own `Answer ceiling`, up to a bounded multiple of what it was staffed with and never past what its model can write. The new ceiling applies from its very next answer and belongs to the stage, so a retry or a continuation writes under it too. A persona that may not raise any further writes its work in several shorter artefacts instead.
+_Avoid_: Bump, extend, override
+
+**Wrap-up**:
+What a turn is told when its tools are closed early — the context is nearly full, or the wall clock nearly spent. The research tools go; publishing and reporting stay. It is why a long step ends in an artefact with open questions rather than in a refused request or a cancelled turn.
+_Avoid_: Cutoff, deadline, abort
 
 **Bucket**:
 One slice of the time axis Usage is summed over — an hour, a day or a week — aligned to the reader's own calendar, not to UTC.
@@ -79,6 +103,10 @@ _Avoid_: Brief, briefing, position paper
 **Revision**:
 One in-place rewrite of a `Pre-read`. The whole text is replaced, never patched, and what the previous version said is in the events. A Pre-read's revision number says how often preparation actually changed its mind.
 _Avoid_: Version, update, draft
+
+**Opening**:
+The first round of a live meeting, run on the agenda itself: the facilitator puts the agenda to the room the moment the meeting starts, and the participants answer it with the one point their `Pre-read` turns on. It happens once per conversation — a meeting that is restarted or reopened is continued, not opened again.
+_Avoid_: Kickoff, intro round, first message
 
 **Preparation window**:
 The time between scheduling a meeting and its start, minus the margin the last revisions and the deck need. A meeting with no date has no window: it prepares once, now.
@@ -115,7 +143,7 @@ How long a turn queued behind other work of the same persona before it could sta
 _Avoid_: Lock time, delay, latency
 
 **Endpoint queue**:
-How long a turn waited for its `Endpoint` to admit it, once its persona was free. Two machines are two queues, because they are two Endpoints.
+How long a turn waited for its `Endpoint` to admit it, once its persona was free. Two machines are two queues, because they are two Endpoints. A turn held back by an `Allowance` is waiting in this queue too — there is one queue per Endpoint, whatever the reason for the wait.
 _Avoid_: Backlog, pool wait, throttle
 
 **Priority**:

@@ -631,7 +631,15 @@ export class ProcessEngine {
     const maxTokens = this.stageMaxTokens(run, stage, route)
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}),
+        // A ceiling the persona raised belongs to the stage, not to this one agent: a retry, a continuation and the
+        // next step of the stage write under the number the work turned out to need, and the console shows it as the
+        // run's own override.
+        onCeilingRaise: (next, reason) => {
+          this.setStageMaxTokens(run.id, stage.id, next, actor.actor)
+          this.core.record('budget/answer-ceiling-raised', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, from: maxTokens, to: next, reason: reason.slice(0, 400) }, { kind: 'run', id: run.id })
+        },
+      },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
       {
         timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}),
