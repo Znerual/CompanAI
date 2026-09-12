@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { call, fmtTime } from './api.ts'
-import { State, useAction, useAsync } from './App.tsx'
+import { State, useAction, useAsync, usePersisted } from './App.tsx'
 
 type Any = Record<string, any>
 type Channel = { id: string; name: string; kind: string; members: string[]; purpose?: string; cross_project?: boolean }
@@ -18,6 +18,8 @@ export function Collaboration({ projectId, tick }: { projectId: string; tick: nu
   const [selected, setSelected] = useState<string | null>(null)
   const [draft, setDraft] = useState<{ to: string; text: string } | null>(null)
   const [edit, setEdit] = useState<string | null>(null)
+  // The message log is the longest thing on the project page, so it folds away and stays folded.
+  const [msgsOpen, setMsgsOpen] = usePersisted('collab.messages.open', true)
   const d = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!d) return null
@@ -49,8 +51,12 @@ export function Collaboration({ projectId, tick }: { projectId: string; tick: nu
         </div> : null}
         {act.error ? <div className="error">{act.error}</div> : null}
         {changeRuns.length ? <details className="disclosure" open={pending.length > 0} style={{ marginTop: 10 }}><summary>Project start and topology changes ({changeRuns.length})</summary><div className="rows">{changeRuns.map(r => <div key={r.id} className="rowitem" onClick={() => { location.hash = `#/run/${r.id}` }}><div><div className="t">{r.process_id} <State v={r.state} /></div><div className="d">{name(r.initiator ?? 'system')} · {fmtTime(r.created_at)}{r.run_context?.request?.rationale ? ` — ${r.run_context.request.rationale}` : ''}{r.waiting_proposal_id ? ' · at the gate (you may decide it)' : ''}{r.last_error ? ` — ${r.last_error}` : ''}</div></div></div>)}</div></details> : null}
-        <h4 style={{ margin: '12px 0 4px' }}>Messages {channel ? <span className="faint">in {(t.channels as Channel[]).find(c => c.id === channel)?.name} · <a onClick={() => { setChannel(null); setSelected(null) }}>all</a></span> : null}</h4>
+        <details className="disclosure" open={msgsOpen} onToggle={e => setMsgsOpen((e.currentTarget as HTMLDetailsElement).open)} style={{ marginTop: 10 }}>
+        <summary>Messages ({list.length}) {channel ? <span className="faint">in {(t.channels as Channel[]).find(c => c.id === channel)?.name} · <a onClick={ev => { ev.preventDefault(); ev.stopPropagation(); setChannel(null); setSelected(null) }}>all</a></span> : null}</summary>
+        <div>
         {list.length ? <div className="msgs">{list.map(m => <div key={m.id} className="msg"><div className="who">{m.in_reply_to ? <span className="faint" title={`in reply to ${m.in_reply_to}`}>↩ </span> : null}{name(m.from)}{m.to ? <span className="faint"> → {name(m.to)}</span> : null}<div className="faint">{fmtTime(m.created_at)} · {m.kind}{!channel ? ` · ${(t.channels as Channel[]).find(c => c.id === m.channel_id)?.name ?? m.channel_id}` : ''}</div></div><div className="text wrap">{m.text}{m.artefact_ids?.length ? <div className="small muted">Artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer">{a}</a></span>)}</div> : null}{m.run_id ? <div className="small faint">in <a href={`#/run/${m.run_id}`}>{m.run_id}</a>{m.stage_id ? ` / ${m.stage_id}` : ''} · seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</div> : null}</div></div>)}</div> : <p className="small muted">No messages yet. Agents message each other from inside their steps; every message and delivery is audited.</p>}
+        </div>
+        </details>
       </>}
     </div>
   </details>

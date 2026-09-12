@@ -112,6 +112,14 @@ export function App() {
   )
 }
 
+/** A toggle that survives a reload, per browser (never read back by the server). */
+export function usePersisted<T>(key: string, initial: T): [T, (next: T) => void] {
+  const [value, setValue] = useState<T>(() => {
+    try { const raw = localStorage.getItem(key); return raw === null ? initial : JSON.parse(raw) as T } catch { return initial }
+  })
+  return [value, (next: T) => { setValue(next); try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* private window */ } }]
+}
+
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): { data: T | undefined; error: string; reload: () => void; loading: boolean } {
   const [data, setData] = useState<T>()
   const [error, setError] = useState('')

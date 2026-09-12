@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { call, elapsed, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
-import { State, go, projectColor, useAction, useAsync, type EventSink, type Route } from './App.tsx'
+import { State, go, projectColor, useAction, useAsync, usePersisted, type EventSink, type Route } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
@@ -602,14 +602,6 @@ type LlmKind = (typeof LLM_KINDS)[number]
 const KIND_LABEL: Record<LlmKind, string> = { request: 'request', prompt: 'prompt', reasoning: 'reasoning', answer: 'answer', tool_call: 'tool call', tool_result: 'tool result', usage: 'usage', approval: 'approval', error: 'error' }
 /** Reuse the transcript's role styling: the kinds are ours, the look is the gate inspector's. */
 const KIND_CLASS: Record<LlmKind, string> = { request: 'system', prompt: 'user', reasoning: 'reasoning', answer: 'assistant', tool_call: 'tool-call', tool_result: 'tool-result', usage: 'usage', approval: 'approval', error: 'error' }
-
-/** A toggle that survives a reload, per browser (never read back by the server). */
-function usePersisted<T>(key: string, initial: T): [T, (next: T) => void] {
-  const [value, setValue] = useState<T>(() => {
-    try { const raw = localStorage.getItem(key); return raw === null ? initial : JSON.parse(raw) as T } catch { return initial }
-  })
-  return [value, (next: T) => { setValue(next); try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* private window */ } }]
-}
 
 function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   const audit = useAsync(() => call<Any[]>('audit.list', { limit: 400, desc: true }), [tick])
