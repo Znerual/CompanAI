@@ -250,17 +250,26 @@ export class Scheduler {
     return [...chain, ...replies].map(x => `- ${x.id} [${x.kind}] ${shortName(x.from)}${x.to ? ` → ${shortName(x.to)}` : ''}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
   }
 
-  /** Step tool: wait (bounded) for a reply to a message you sent. */
+  /**
+   * Step tool: wait for a reply to a message you sent. The wait ends on a state rather than on a clock — the
+   * colleague answered, declined or deferred (all three are messages in the thread), the colleague is busy in a
+   * step of their own, or their reply attempt ended without producing one. `timeout_seconds` still bounds it for a
+   * persona that would rather not wait.
+   */
   awaitReplyTool(): ToolDefinition {
     const store = this.store
     const self = this
     return defineTool({
       name: 'companai_await_reply',
-      description: 'Wait for a colleague\'s answer to a message you sent (they are scheduled to answer, decline or defer). Returns at once if the colleague is busy in a step of their own: then continue with other work and read the answer in your next task. Bounded otherwise.',
-      parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 300' } },
+      description: 'Wait for a colleague\'s answer to a message you sent (they are scheduled to answer, decline or defer). Returns at once if the colleague is busy in a step of their own: then continue with other work and read the answer in your next task. Otherwise it waits until they have answered, unless you pass timeout_seconds.',
+      parameters: { message_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'give up after this long; omit to wait until they have answered' } },
       output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
       async execute(args) {
-        const deadline = Date.now() + Math.min(900, Math.max(5, args.timeout_seconds ?? 300)) * 1000
+        const bound = args.timeout_seconds !== undefined && args.timeout_seconds > 0
+        const deadline = bound ? Date.now() + Math.min(3600, Math.max(5, args.timeout_seconds!)) * 1000 : undefined
+        // An unbounded wait needs something other than a clock to end on when nobody is coming: a message nobody was
+        // scheduled to answer would otherwise hold the step forever, and a step has no wall clock any more.
+        const unscheduledGrace = Date.now() + 60_000
         for (;;) {
           const m = store.messages.get(args.message_id)
           if (!m) return `message ${args.message_id} not found`
@@ -268,10 +277,18 @@ export class Scheduler {
           if (replies.length) return replies.map(x => `- ${x.id} [${x.kind}] ${x.from}: ${x.text}${x.artefact_ids.length ? ` [artefacts: ${x.artefact_ids.join(', ')}]` : ''}`).join('\n')
           const busy = m.to ? self.busyInStep(m.to) : undefined
           if (busy) return `${shortName(m.to!)} is busy (${busy.label}, since ${Math.round((Date.now() - busy.since) / 60_000)} min) and will answer ${m.id} after that task. Do not wait: continue with other work; the answer arrives in your messages.`
-          if (Date.now() > deadline) return `no answer yet to ${m.id}; continue and check your messages in your next task`
+          const job = self.replyJobFor(m.id)
+          if (job && (job.status === 'done' || job.status === 'failed')) return `${shortName(m.to ?? 'your colleague')} produced no answer to ${m.id} (their reply ${job.status === 'failed' ? `failed: ${job.error ?? 'unknown error'}` : 'ended without one'}); continue with what you have.`
+          if (!job && Date.now() > unscheduledGrace) return `nobody is scheduled to answer ${m.id}; continue and check your messages in your next task`
+          if (deadline !== undefined && Date.now() > deadline) return `no answer yet to ${m.id}; continue and check your messages in your next task`
           await new Promise(r => setTimeout(r, 1500))
         }
       },
     })
+  }
+
+  /** The reply job for one message, if the scheduler made one. */
+  private replyJobFor(messageId: string): Job | undefined {
+    return this.store.jobs.list({ kind: 'message-reply' }, { orderBy: 'created_at DESC' }).find(j => j.ref.message_id === messageId)
   }
 }

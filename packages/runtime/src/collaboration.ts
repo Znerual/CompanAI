@@ -285,12 +285,17 @@ export class Collaboration {
     ]
   }
 
+  /**
+   * Wait for a worker to end. `timeoutMs` 0 waits for as long as the work takes: a worker turn ends in `done` or
+   * `failed` either way — the provider's stream dies if nothing comes — so the wait has a state to end on and does
+   * not need a clock of its own.
+   */
   async awaitWorker(jobId: string, timeoutMs: number): Promise<Job> {
-    const deadline = Date.now() + timeoutMs
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : undefined
     for (;;) {
       const j = this.store.jobs.require(jobId)
       if (j.status === 'done' || j.status === 'failed') return j
-      if (Date.now() > deadline) return j
+      if (deadline !== undefined && Date.now() > deadline) return j
       await new Promise(r => setTimeout(r, 1000))
     }
   }

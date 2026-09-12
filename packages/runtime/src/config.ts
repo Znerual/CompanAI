@@ -108,7 +108,12 @@ export interface Config {
   /** The secretary joins every project-process jury to check templates and guidelines. */
   secretaryReviews: boolean
   agents: {
-    /** `stepTimeoutMs` is the wall clock for an agent turn that asks for no other; 0 means the turn runs until it is done. */
+    /**
+     * Wall clocks for agent turns, in ms. 0 — the default for every one of them — means the turn runs until it is
+     * done: a juror, a persona answering a colleague, a meeting turn and a spawned worker are all work, and work cut
+     * off mid-thought publishes nothing. What bounds them instead is the context watchdog, the answer ceiling, the
+     * Endpoint's Allowance and the Endpoint's own stream idle timeout.
+     */
     maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number; maxTokensFree: number
     wrapUpContextFraction: number; wrapUpTimeFraction: number; answerSoftFraction: number; answerCeilingRaiseMax: number
     /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
@@ -231,7 +236,7 @@ export const Config: z<Config> = z.object({
     prepWrapupTimeoutMs: z.number().default(300_000),
   }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
-  collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().default(300_000) }).default({} as never),
+  collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().min(0).default(0) }).default({} as never),
   autonomy: z.boolean().default(true),
   autonomyPolicy: z.object({
     tickSeconds: z.number().default(120),
@@ -245,7 +250,7 @@ export const Config: z<Config> = z.object({
     maxTokensCeiling: z.number().default(262_144),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(16_384), maxTokensFree: z.number().default(262_144), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), maxTokens: z.number().default(16_384), maxTokensFree: z.number().default(262_144), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
     /**
      * When a turn's tools are closed and the persona is asked for its result: at this share of the model's context
      * window, and at this share of the turn's wall clock. Both exist because a runaway step used to end as a refused

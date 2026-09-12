@@ -95,6 +95,15 @@ describe('the turn watchdog', () => {
   })
 })
 
+describe('a jury that is still voting', () => {
+  it('is presumed in flight for its own clock, or for an hour when it has none', async () => {
+    const { juryInflightWindowMs, JURY_INFLIGHT_MS } = await import('../src/decisions.ts')
+    expect(juryInflightWindowMs(600_000)).toBe(660_000)
+    // With no clock on a juror, the guard cannot be derived from one: a second jury must not be fired over the first.
+    expect(juryInflightWindowMs(0)).toBe(JURY_INFLIGHT_MS)
+  })
+})
+
 describe('the answer ceiling a route will accept', () => {
   it('holds a ceiling to what the model writes in one answer', () => {
     // The console doubled a stage to 2M on a model that writes 32k: every turn came back 400, which reads exactly

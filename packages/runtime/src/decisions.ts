@@ -19,6 +19,18 @@ const ASK_MAX_CHARS = 400
 export const MAX_JURY_RETRIES = 3
 export const JURY_RETRY_BACKOFF_MS = 60_000
 
+/**
+ * How long a jury is presumed to be still voting, so a later tick does not fire a second one. It used to be the
+ * jury's own timeout plus a minute; a jury has no timeout any more, so an hour stands in — long enough for a local
+ * model to work through a gate, short enough that a jury lost to a crash is re-fired the same afternoon.
+ */
+export const JURY_INFLIGHT_MS = 3_600_000
+
+/** The in-flight window for a jury: its wall clock plus a minute, or {@link JURY_INFLIGHT_MS} when it has none. */
+export function juryInflightWindowMs(juryTimeoutMs: number): number {
+  return juryTimeoutMs > 0 ? juryTimeoutMs + 60_000 : JURY_INFLIGHT_MS
+}
+
 export class DecisionChain {
   engine!: ProcessEngine
 
@@ -156,7 +168,7 @@ export class DecisionChain {
     const gate = p.payload.gate as { decided_by?: string } | undefined
     if (gate?.decided_by !== 'jury') return false
     const inflight = p.payload.jury_inflight
-    if (typeof inflight === 'number' && now - inflight < this.core.config.agents.juryTimeoutMs + 60_000) return false
+    if (typeof inflight === 'number' && now - inflight < juryInflightWindowMs(this.core.config.agents.juryTimeoutMs)) return false
     const failures = Number(p.payload.jury_failures ?? 0)
     if (failures > MAX_JURY_RETRIES) return false
     const crashed = p.jury.votes.some(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed:'))

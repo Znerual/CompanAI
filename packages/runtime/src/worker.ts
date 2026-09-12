@@ -30,7 +30,8 @@ export const WORKER_SCHEMA = {
 
 /** The one sentence that tells a worker what its budget buys. Kept in one place so the prose cannot drift from the config. */
 export function budgetLine(budgetMs: number): string {
-  return `You have about ${Math.round(budgetMs / 60_000)} minutes. Publish what you have as you go with companai_publish_artefact — a worker that runs out of time contributes only what it has already published — then call companai_submit with a short summary (and artefact ids if you published any).`
+  const clock = budgetMs > 0 ? `You have about ${Math.round(budgetMs / 60_000)} minutes.` : 'Take the time the work needs; a colleague is waiting for the result, so do not wander.'
+  return `${clock} Publish what you have as you go with companai_publish_artefact — a worker that stops early contributes only what it has already published — then call companai_submit with a short summary (and artefact ids if you published any).`
 }
 
 export interface WorkerResult extends Record<string, unknown> {

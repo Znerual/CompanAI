@@ -25,7 +25,7 @@ import { type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import { hasCompanyRole, type CompanyRole, type ProcessRun, type Project, type Proposal, type Stage } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
-import type { DecisionChain } from './decisions.ts'
+import { juryInflightWindowMs, type DecisionChain } from './decisions.ts'
 import * as runctx from './runcontext.ts'
 
 /** Company work that says nothing about whether the project itself is making progress. */
@@ -146,7 +146,7 @@ export class Autonomy {
   /** A pending gate whose grace has passed and whose jury could not settle it. */
   private stale(p: Proposal, now: number): boolean {
     if (p.status !== 'pending') return false
-    if (typeof p.payload.jury_inflight === 'number' && now - p.payload.jury_inflight < this.core.config.agents.juryTimeoutMs + 60_000) return false
+    if (typeof p.payload.jury_inflight === 'number' && now - p.payload.jury_inflight < juryInflightWindowMs(this.core.config.agents.juryTimeoutMs)) return false
     const retryAt = p.payload.jury_retry_at
     if (typeof retryAt === 'number' && retryAt > now) return false
     return now - p.updated_at >= this.cfg.gateGraceMs

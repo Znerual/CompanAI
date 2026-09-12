@@ -799,10 +799,10 @@ export class ProcessEngine {
       defineTool({
         name: 'companai_await_worker',
         description: 'Wait for a worker you spawned and get its summary and artefact ids.',
-        parameters: { job_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'default 300' } },
+        parameters: { job_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'give up after this long; omit to wait until the worker is done' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const j = await collab.awaitWorker(args.job_id, (args.timeout_seconds ?? 300) * 1000)
+          const j = await collab.awaitWorker(args.job_id, Math.max(0, args.timeout_seconds ?? 0) * 1000)
           if (j.status === 'done') return `worker ${j.id} done.\nSummary: ${String(j.result?.summary ?? '')}\nArtefacts: ${((j.result?.artefact_ids as string[] | undefined) ?? []).join(', ') || 'none'}`
           if (j.status === 'failed') return `worker ${j.id} failed: ${j.error ?? 'unknown error'}`
           return `worker ${j.id} still ${j.status}; wait again or continue without it`
@@ -1287,7 +1287,7 @@ function groupSteps(steps: Step[]): Step[][] {
 
 function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
-  if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer in time: take your recommended answer and record the assumption in your artefact.`, '')
+  if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer (they declined, or nobody was scheduled): take your recommended answer and record the assumption in your artefact.`, '')
   if (continuation) lines.push(`## Continuation ${continuation.n} of ${step.max_continuations}: the work is not finished`, `A check after your previous attempt found: ${continuation.reason}`, 'Continue exactly there. Do not repeat what is done; publish a short artefact for this part when you finish.', '')
   if (step.description) lines.push(step.description, '')
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
