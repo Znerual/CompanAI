@@ -16,7 +16,7 @@ import type { OpenQuestion } from './runcontext.ts'
 // -- runs ---------------------------------------------------------------------------------------
 
 /** Run states in which the company is still working on it — nothing for the human to do, and nothing finished. */
-const ACTIVE_STATES: readonly string[] = ['running', 'executing', 'waiting_gate', 'waiting_project_start']
+const ACTIVE_STATES: readonly string[] = ['running', 'executing', 'waiting_gate', 'waiting_requirements', 'waiting_project_start']
 
 /**
  * The run a housekeeping run works for: reflections carry `source.run_id`, question triage and process or

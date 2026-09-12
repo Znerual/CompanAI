@@ -202,6 +202,30 @@ describe('process engine end-to-end (scripted agents)', () => {
     expect(p2!.status).toBe('pending')
   })
 
+  it('parks a run on a manual gate requirement instead of failing it, and moves on when it is ticked', async () => {
+    // project-initiation asks its steps for specific artefact kinds; publish whichever the step's prompt names.
+    const kindly: Script = async (call, tools) => {
+      const wanted = /MUST publish artefact kind\(s\): ([\w, ]+)\./.exec(call.prompt)?.[1]?.split(',')[0]?.trim()
+      if (wanted && call.spec.label.includes('/discovery/') && tools.has('companai_publish_artefact')) {
+        const r = await callTool(tools, 'companai_publish_artefact', { kind: wanted, title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\n| a | b |\n|---|---|\n| 1 | 2 |` }) as { artefact_id: string }
+        return { structured: { summary: `Did ${call.spec.label}`, artefact_ids: [r.artefact_id], open_questions: [] } }
+      }
+      return cooperative(call, tools)
+    }
+    const { services } = makeServices(kindly)
+    const { engine } = services
+    const run = await projectReady(services, engine.createRun({ process_id: 'project-initiation', initiator: 'human', project_id: 'drone' }).id)
+    await engine.executeStageNow(run.id)
+    // `strategy-fit` is a manual requirement: only a human ticks it, so the gate cannot be proposed yet.
+    await expect(engine.proposeGate(run.id)).rejects.toThrow(/strategy-fit/)
+    const stage = engine.currentStage(engine.run(run.id))!
+    expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'strategy-fit')!.satisfied).toBe(false)
+    engine.tickRequirement(run.id, 'strategy-fit', 'manual', 'human')
+    expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'strategy-fit')!.satisfied).toBe(true)
+    const p = await engine.proposeGate(run.id)
+    expect(p!.status).toBe('pending')
+  })
+
   it('fails a step that publishes nothing, steer unblocks, interrupt/resume, budget block', async () => {
     const lazy: Script = async () => ({ text: 'I did some thinking but published nothing.' })
     const { services } = makeServices(lazy)

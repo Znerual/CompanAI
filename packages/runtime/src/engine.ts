@@ -205,10 +205,14 @@ export class ProcessEngine {
       if (run.state === 'running' && run.current_stage_id) this.autoExecute(runId)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      this.core.record('process/auto-advance-failed', 'system', { run_id: runId, error: message }, { kind: 'run', id: runId })
-      // Without this the run sat in `running` with a finished stage and nothing to retry it; failed + reason puts it in the inbox.
+      // A gate held up by a requirement only a human can tick is not a failure: the stage did its work, and the run
+      // moves the moment the box is ticked. Marking it `failed` put "Retry the stage or stop" in the inbox for a run
+      // whose only problem was that nobody had confirmed anything yet.
+      const blocked = error instanceof ProcessError && error.code === 'REQUIREMENTS_BLOCKED'
+      this.core.record('process/auto-advance-failed', 'system', { run_id: runId, error: message, waiting: blocked }, { kind: 'run', id: runId })
+      // Without this the run sat in `running` with a finished stage and nothing to retry it; a state + reason puts it in the inbox.
       const run = this.store.runs.get(runId)
-      if (run && run.state === 'running' && !run.waiting_proposal_id) this.save({ ...run, state: 'failed', last_error: `could not propose the gate: ${message}` })
+      if (run && run.state === 'running' && !run.waiting_proposal_id) this.save({ ...run, state: blocked ? 'waiting_requirements' : 'failed', last_error: blocked ? message : `could not propose the gate: ${message}` })
     }
   }
 
@@ -1037,6 +1041,18 @@ export class ProcessEngine {
     const key = `${kind}_done`
     const run = runctx.patch(this.store, runId, c => ({ [key]: { ...((c[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } }))
     this.core.record('process/requirement-ticked', actor, { run_id: runId, requirement_id: reqId, kind, done }, { kind: 'run', id: runId })
+    // A run parked on this requirement moves on by itself once nothing blocking is open: the human ticked the box,
+    // which is the whole of what the run was waiting for, and asking them to press resume as well is asking twice.
+    if (done && run.state === 'waiting_requirements' && run.current_stage_id) {
+      const proc = this.process(run.process_id, run.process_version)
+      const stage = getStage(proc, run.current_stage_id)
+      if (!this.evaluateRequirements(stage, run).some(r => r.blocking && !r.satisfied)) {
+        const running = this.save({ ...run, state: 'running', last_error: undefined as never })
+        this.core.record('process/resumed', actor, { run_id: runId, from: 'waiting_requirements', reason: `requirement ${reqId} ticked` }, { kind: 'run', id: runId })
+        void this.proposeGate(runId, { proposer: running.initiator ?? 'system' }).catch(error => this.ctx.logger.warn('companai: gate proposal after a ticked requirement failed: %o', error))
+        return running
+      }
+    }
     return run
   }
 
@@ -1173,7 +1189,7 @@ export class ProcessEngine {
   }
   resume(runId: string, actor = 'human'): ProcessRun {
     const run = this.run(runId)
-    if (run.state !== 'interrupted' && run.state !== 'failed' && run.state !== 'blocked_budget') throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
+    if (!['interrupted', 'failed', 'blocked_budget', 'waiting_requirements'].includes(run.state)) throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
     const pending = run.run_context.pending_effect as { effect: string; stage_id: string; decided_by: string } | undefined
     if (pending) {
       const fx = this.effects.get(pending.effect)

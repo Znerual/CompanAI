@@ -193,7 +193,7 @@ function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[];
 }
 function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
   const act = useAction()
-  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'failed' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.abort_on_match ? ', aborts on match' : ''}) {r.evidence}</span>{['checklist', 'manual', 'web_search'].includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>Mark done</button> : null}</div>)}</div>
+  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'blocked' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.abort_on_match ? ', aborts on match' : ''}) {r.evidence}</span>{['checklist', 'manual', 'web_search'].includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>Mark done</button> : null}</div>)}</div>
 }
 
 type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }

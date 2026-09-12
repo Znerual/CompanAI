@@ -219,6 +219,7 @@ export class Autonomy {
   private unstickRuns(project: Project): AutonomyAction[] {
     const out: AutonomyAction[] = []
     for (const run of this.store.runs.list({ project_id: project.id })) {
+      // `waiting_requirements` is deliberately absent: only a human ticks a manual requirement, so there is nothing here to unstick.
       if (run.state === 'failed' || run.state === 'interrupted') {
         // A turn cut off at the answer ceiling fails the same way however often it is resumed: the stage needs more
         // room, not another attempt. One doubling, bounded, then the ordinary resume path.

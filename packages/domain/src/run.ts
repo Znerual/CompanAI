@@ -10,7 +10,12 @@ import { z } from 'zod'
 export const Priority = z.enum(['foreground', 'background'])
 export type Priority = z.infer<typeof Priority>
 
-export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
+/**
+ * `waiting_requirements` is the stage that did its work and cannot propose its gate yet, because a requirement
+ * somebody has to tick by hand is still open. It is not `failed`: nothing broke, and the run continues the moment
+ * the requirement is met.
+ */
+export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'waiting_requirements', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
 
 /** One question a persona could not answer for itself, carried in the run context until someone answers it. */
