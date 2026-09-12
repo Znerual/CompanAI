@@ -147,10 +147,11 @@ export class CompanaiApi {
       const parents: typeof msg[] = []
       for (let cur = msg.in_reply_to ? core.store.messages.get(msg.in_reply_to) : undefined, n = 0; cur && n < 10; n++) { parents.unshift(cur); cur = cur.in_reply_to ? core.store.messages.get(cur.in_reply_to) : undefined }
       const replies = core.store.messages.list({ in_reply_to: msg.id }, { orderBy: 'created_at ASC' })
-      const topology = core.collaboration.ensureTopology(msg.project_id)
+      // `topology`, not `ensureTopology`: this op is polled, and a read must not mint a default topology as a side effect.
+      const topology = core.collaboration.topology(msg.project_id)
       const channel = topology?.channels.find(c => c.id === msg.channel_id)
       const name = (actor: string) => actor === 'human' ? 'the human' : core.specialists.getInstance(actor)?.display_name ?? actor
-      const people = [...new Set([msg.from, ...(msg.to ? [msg.to] : []), ...parents.flatMap(m => [m.from, ...(m.to ? [m.to] : [])]), ...replies.flatMap(m => [m.from, ...(m.to ? [m.to] : [])])])]
+      const people = [...new Set([msg.from, ...(msg.to ? [msg.to] : []), ...parents.flatMap(m => [m.from, ...(m.to ? [m.to] : [])]), ...replies.flatMap(m => [m.from, ...(m.to ? [m.to] : [])]), ...(channel?.members ?? [])])]
       return {
         message: msg, parents, replies,
         project_id: msg.project_id, project_name: core.store.projects.get(msg.project_id)?.display_name ?? msg.project_id,
@@ -158,9 +159,14 @@ export class CompanaiApi {
         names: Object.fromEntries(people.map(a => [a, name(a)])),
         artefacts: msg.artefact_ids.map(id => core.store.artefacts.get(id)).filter(Boolean).map(a => ({ id: a!.id, title: a!.title, kind: a!.kind })),
         // A reply the company failed to write is why this page is usually opened: say so here rather than only in the inbox.
-        failures: core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 200 }).filter(j => j.ref.message_id === msg.id).map(j => ({ id: j.id, title: j.title, error: j.error ?? '', at: j.updated_at })),
-        // What the scheduler owes: a request or a handoff to a persona is answered, an `info` is not.
-        awaits_reply: Boolean(msg.to) && msg.to !== 'human' && ['request', 'handoff'].includes(msg.kind) && replies.length === 0,
+        // Scoped to the project rather than to the newest failures, so an old failure is still named on its own message.
+        failures: core.store.jobs.list({ status: 'failed', project_id: msg.project_id }, { orderBy: 'created_at DESC' }).filter(j => j.ref.message_id === msg.id).map(j => ({ id: j.id, title: j.title, error: j.error ?? '', at: j.updated_at })),
+        // Whether anybody is actually going to answer, in the scheduler's own terms: it answers a `request` or a `handoff`
+        // addressed to a persona, and only with auto-reply on. A reply that already failed is not scheduled again.
+        awaits_reply: core.scheduler.needsReply(msg) && replies.length === 0 && core.config.collaboration.autoReply,
+        // Whether the human may write here at all: a reply is routed through a channel both actors are in, and the human is
+        // not in every channel. Saying so here keeps the console from offering a button that can only fail.
+        human_can_reach: msg.from === 'human' || core.collaboration.contacts(msg.project_id, 'human').some(c => c.actor === msg.from),
       }
     })
     o('collab.request_change', p => core.collaboration.requestChange({ project_id: s(p.project_id, 'project_id'), requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), channels: p.channels as never }))
@@ -586,21 +592,23 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id, focus_id: w.id })
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
-  const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.error !== 'interrupted by restart' && !(j.ref.run_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)
-  // Where a failure sends the human: the run at the step that failed when a step worker died, at its stage when a whole
-  // stage execution did, the meeting when the job was a meeting's,
-  // the message when a reply to it was never written, the project when the job had none of those, and only house machinery
-  // with no project of its own (a reindex) is left to the audit log.
+  // A reply the company owed is judged on its own message, not on the run the message was sent from: that run moving on
+  // says nothing about whether the colleague was ever answered.
+  const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.error !== 'interrupted by restart' && !(j.ref.run_id && !j.ref.message_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)
+  // Where a failure sends the human: the message when a reply to it was never written, the run at the step that failed when
+  // a step worker died, at its stage when a whole stage execution did, the meeting when the job was a meeting's, the project
+  // when the job had none of those, and only house machinery with no project of its own (a reindex) is left to the audit log.
   for (const j of failedJobs) {
     const str = (v: unknown) => typeof v === 'string' && v ? v : undefined
     const runId = str(j.ref.run_id), meetingId = str(j.ref.meeting_id), messageId = str(j.ref.message_id), projectId = str(j.ref.project_id)
     const stageId = runId ? str(j.ref.stage_id) : undefined, stepId = runId ? str(j.ref.step_id) : undefined
     items.push({
       id: `job:${j.id}`, kind: 'error', title: `Failed: ${j.title}`, detail: j.error ?? '',
-      ref_kind: runId ? 'run' : meetingId ? 'meeting' : messageId ? 'message' : projectId ? 'project' : 'job',
-      ref_id: runId ?? meetingId ?? messageId ?? projectId ?? j.id,
+      // A message wins over the run it was sent from: the thing that failed is the reply, and the reply lives on the message.
+      ref_kind: messageId ? 'message' : runId ? 'run' : meetingId ? 'meeting' : projectId ? 'project' : 'job',
+      ref_id: messageId ?? runId ?? meetingId ?? projectId ?? j.id,
       created_at: j.updated_at, priority: 4,
-      ...(projectId ? { project_id: projectId } : {}), ...(stageId ? { stage_id: stageId } : {}), ...(stepId ? { step_id: stepId } : {}),
+      ...(projectId ? { project_id: projectId } : {}), ...(messageId ? {} : { ...(stageId ? { stage_id: stageId } : {}), ...(stepId ? { step_id: stepId } : {}) }),
     })
   }
   for (const it of items) {

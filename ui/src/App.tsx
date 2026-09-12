@@ -22,7 +22,9 @@ function parentRoute(r: Route): string {
   // A gate belongs to its run: Back from `run/<id>/gate/<stage>` is the run, not the inbox two levels up.
   if (top === 'run' && id && sub) return `run/${id}`
   switch (top) {
-    case 'run': case 'proposal': case 'artefact': case 'write': case 'message': return ''
+    // A message belongs to its project, and the link that opened it says which one; without that, the inbox it came from.
+    case 'message': return r.query.project ? `project/${r.query.project}` : ''
+    case 'run': case 'proposal': case 'artefact': case 'write': return ''
     case 'project': return 'projects'
     case 'meeting': return 'meetings'
     case 'persona': case 'role': return 'people'
@@ -45,7 +47,7 @@ const TABS = [
 /** Which tab a page belongs under, for the highlight in the top bar. Every page renders in the full window. */
 const TAB_OF: Record<string, string> = {
   projects: 'projects', project: 'projects', run: 'projects', proposal: 'projects', artefact: 'projects', write: 'projects',
-  message: 'communication',
+  message: 'projects',
   processes: 'processes', process: 'processes', people: 'people', persona: 'people', role: 'people',
   meetings: 'meetings', meeting: 'meetings', communication: 'communication', guidelines: 'guidelines', guideline: 'guidelines',
   templates: 'templates', template: 'templates', usage: 'usage', scheduling: 'scheduling', audit: 'audit', library: 'library', settings: 'settings',

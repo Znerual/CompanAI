@@ -19,7 +19,7 @@ export function MessagePage({ id, tick }: { id: string; tick: number }) {
   const m = d.message as Any
   const name = (actor: string) => (d.names as Record<string, string>)[actor] ?? actor
   const line = (x: Any, here: boolean) => <div key={x.id} className={`msg${here ? ' here' : ''}`}>
-    <div className="who">{here ? null : <a onClick={() => go(`message/${x.id}`)}>{name(x.from)}</a>}{here ? name(x.from) : null}{x.to ? <span className="faint"> → {name(x.to)}</span> : null}
+    <div className="who">{here ? null : <a onClick={() => go(`message/${x.id}`, { project: d.project_id })}>{name(x.from)}</a>}{here ? name(x.from) : null}{x.to ? <span className="faint"> → {name(x.to)}</span> : null}
       <div className="faint">{fmtTime(x.created_at)} · {x.kind}</div></div>
     <div className="text wrap">{x.text}</div>
   </div>
@@ -36,12 +36,19 @@ export function MessagePage({ id, tick }: { id: string; tick: number }) {
     </div>
     {(d.artefacts as Any[]).length ? <p className="small">Artefacts: {(d.artefacts as Any[]).map((a, i) => <span key={a.id}>{i ? ', ' : ''}<a href={`#/artefact/${a.id}`}>{a.title}</a> <span className="faint">({a.kind})</span></span>)}</p> : null}
     <p className="small faint">Seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</p>
+    {/* Answering here ends the exchange: the answer is threaded onto this message, and a message with a reply is one the
+        scheduler no longer owes anybody. That is the point when the company's own reply failed — but say it plainly. */}
     <div className="row" style={{ marginTop: 10 }}>
-      <button className="quiet" onClick={() => setReply(reply === null ? '' : null)}>{reply === null ? 'Reply as the human' : 'Cancel'}</button>
+      {d.human_can_reach ? <button className="quiet" onClick={() => setReply(reply === null ? '' : null)}>{reply === null ? 'Answer this yourself' : 'Cancel'}</button>
+        : <span className="small muted">You share no channel with {name(m.from)}, so you cannot answer here. Change the project's topology to open one.</span>}
     </div>
-    {reply !== null ? <div className="row" style={{ marginTop: 6 }}>
-      <input placeholder="Your reply (it goes to the same channel)" value={reply} onChange={e => setReply(e.target.value)} style={{ flex: 1 }} />
-      <button className="primary" disabled={act.busy || !reply.trim()} onClick={() => act.run(() => call('collab.send', { project_id: d.project_id, channel_id: m.channel_id, ...(m.from === 'human' ? {} : { to: m.from }), text: reply, kind: 'answer', in_reply_to: m.id, ...(m.run_id ? { run_id: m.run_id } : {}) }), () => { setReply(null); q.reload() })}>Send</button>
+    {reply !== null ? <div style={{ marginTop: 6 }}>
+      <p className="small muted">Your answer is threaded onto this message. The company then owes no further reply to it{d.awaits_reply ? `, so ${name(m.to)} will not be asked again` : ''}.</p>
+      <div className="row">
+        {/* No `channel_id`: the server routes to a channel both actors share, which is not always the one this message used. */}
+        <input placeholder="Your answer" value={reply} onChange={e => setReply(e.target.value)} style={{ flex: 1 }} />
+        <button className="primary" disabled={act.busy || !reply.trim()} onClick={() => act.run(() => call('collab.send', { project_id: d.project_id, ...(m.from === 'human' ? {} : { to: m.from }), text: reply, kind: 'answer', in_reply_to: m.id, ...(m.run_id ? { run_id: m.run_id } : {}) }), () => { setReply(null); q.reload() })}>Send</button>
+      </div>
     </div> : null}
     {act.error ? <div className="error">{act.error}</div> : null}
   </div>
@@ -96,7 +103,7 @@ export function Collaboration({ projectId, tick }: { projectId: string; tick: nu
         <details className="disclosure" open={msgsOpen} onToggle={e => setMsgsOpen((e.currentTarget as HTMLDetailsElement).open)} style={{ marginTop: 10 }}>
         <summary>Messages ({list.length}) {channel ? <span className="faint">in {(t.channels as Channel[]).find(c => c.id === channel)?.name} · <a onClick={ev => { ev.preventDefault(); ev.stopPropagation(); setChannel(null); setSelected(null) }}>all</a></span> : null}</summary>
         <div>
-        {list.length ? <div className="msgs">{list.map(m => <div key={m.id} className="msg"><div className="who">{m.in_reply_to ? <span className="faint" title={`in reply to ${m.in_reply_to}`}>↩ </span> : null}{name(m.from)}{m.to ? <span className="faint"> → {name(m.to)}</span> : null}<div className="faint">{fmtTime(m.created_at)} · {m.kind}{!channel ? ` · ${(t.channels as Channel[]).find(c => c.id === m.channel_id)?.name ?? m.channel_id}` : ''} · <a onClick={() => go(`message/${m.id}`)}>open</a></div></div><div className="text wrap">{m.text}{m.artefact_ids?.length ? <div className="small muted">Artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer">{a}</a></span>)}</div> : null}{m.run_id ? <div className="small faint">in <a href={`#/run/${m.run_id}`}>{m.run_id}</a>{m.stage_id ? ` / ${m.stage_id}` : ''} · seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</div> : null}</div></div>)}</div> : <p className="small muted">No messages yet. Agents message each other from inside their steps; every message and delivery is audited.</p>}
+        {list.length ? <div className="msgs">{list.map(m => <div key={m.id} className="msg"><div className="who">{m.in_reply_to ? <span className="faint" title={`in reply to ${m.in_reply_to}`}>↩ </span> : null}{name(m.from)}{m.to ? <span className="faint"> → {name(m.to)}</span> : null}<div className="faint">{fmtTime(m.created_at)} · {m.kind}{!channel ? ` · ${(t.channels as Channel[]).find(c => c.id === m.channel_id)?.name ?? m.channel_id}` : ''} · <a onClick={() => go(`message/${m.id}`, { project: projectId })}>open</a></div></div><div className="text wrap">{m.text}{m.artefact_ids?.length ? <div className="small muted">Artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer">{a}</a></span>)}</div> : null}{m.run_id ? <div className="small faint">in <a href={`#/run/${m.run_id}`}>{m.run_id}</a>{m.stage_id ? ` / ${m.stage_id}` : ''} · seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</div> : null}</div></div>)}</div> : <p className="small muted">No messages yet. Agents message each other from inside their steps; every message and delivery is audited.</p>}
         </div>
         </details>
       </>}

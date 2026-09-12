@@ -54,6 +54,23 @@ describe('where a failed job sends the human', () => {
     expect(items().find(i => i.id === 'job:job_reply_msg')).toMatchObject({ ref_kind: 'message', ref_id: 'msg_1', project_id: 'proj_b' })
   })
 
+  it('sends a failed reply to its message even when the message came from a run', () => {
+    const { core, items } = setup()
+    putRun(core, { id: 'run_msg', project_id: 'proj_b' })
+    failedJob(core, 'job_reply_run', { run_id: 'run_msg', project_id: 'proj_b', message_id: 'msg_2', actor: 'scientific:proj_b:default' })
+    expect(items().find(i => i.id === 'job:job_reply_run')).toMatchObject({ ref_kind: 'message', ref_id: 'msg_2' })
+  })
+
+  it('keeps a failed reply in the inbox after its run moved on, because the colleague is still unanswered', () => {
+    const { core, items } = setup()
+    putRun(core, { id: 'run_done', project_id: 'proj_b', state: 'completed' })
+    failedJob(core, 'job_reply_done', { run_id: 'run_done', project_id: 'proj_b', message_id: 'msg_3' })
+    failedJob(core, 'job_stage_done', { run_id: 'run_done', stage_id: 'discover' })
+    const list = items()
+    expect(list.some(i => i.id === 'job:job_reply_done')).toBe(true)
+    expect(list.some(i => i.id === 'job:job_stage_done')).toBe(false)
+  })
+
   it('leaves house machinery with neither run nor project to the audit log', () => {
     const { core, items } = setup()
     failedJob(core, 'job_reindex', { from: 1, to: 2 })
