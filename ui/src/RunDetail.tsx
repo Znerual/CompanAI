@@ -77,6 +77,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>
         <p className="muted">{selStage.metadata.description} <span className="faint">— {summary}</span></p>
         <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
+        <TokenBudget runId={id} stageId={selection.id} tokens={view.tokens} reload={d.reload} />
         {(((run.run_context.gate_feedback as Any) ?? {})[selection.id] as Any[] | undefined)?.length ? <details className="disclosure"><summary>Gate feedback being worked in <span className="faint">{(run.run_context.gate_feedback as Any)[selection.id].length} rework{(run.run_context.gate_feedback as Any)[selection.id].length > 1 ? 's' : ''} · latest first</span></summary><div className="small"><Decisions decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id && ['blocked', 'rejected'].includes(x.outcome))} proposals={proposals} /></div></details> : null}
         <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
         <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts versions={view.versions} byId={byId} /></div></details>
@@ -111,6 +112,42 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
 }
 
 
+/**
+ * What this stage's turns may write, and how close they came. The bar is the longest answer any turn produced
+ * against the ceiling — the number that decides whether the next one is cut off mid-sentence — and the buttons
+ * change the ceiling for this run without touching the process definition.
+ */
+function TokenBudget({ runId, stageId, tokens, reload }: { runId: string; stageId: string; tokens?: Any; reload: () => void }) {
+  const act = useAction()
+  if (!tokens?.max_tokens) return null
+  const limit: number = tokens.max_tokens
+  const peak: number = tokens.peak_output_tokens ?? 0
+  const pct = Math.min(100, Math.round((peak / limit) * 100))
+  const hit = Boolean(tokens.truncated)
+  const colour = hit ? 'var(--bad, #c2410c)' : pct >= 80 ? 'var(--warn, #b7791f)' : 'var(--ok, #2f7d4f)'
+  const set = (v: number | null) => act.run(() => call('runs.set_stage_tokens', { id: runId, stage_id: stageId, max_tokens: v }), reload)
+  return <div className="small" style={{ margin: '6px 0 10px' }}>
+    <div className="row between" style={{ alignItems: 'baseline' }}>
+      <span>
+        Answer limit <b>{limit.toLocaleString()}</b> tokens
+        <span className="faint"> · {tokens.source === 'run' ? 'set for this run' : tokens.source === 'process' ? 'from the process' : 'company default'}</span>
+        {peak ? <> · longest answer so far <b>{peak.toLocaleString()}</b> ({pct}%)</> : <> · nothing written yet</>}
+        {tokens.total_tokens ? <span className="faint"> · {tokens.total_tokens.toLocaleString()} tokens in and out</span> : null}
+      </span>
+      <span className="row">
+        <button className="quiet" disabled={act.busy} title="Halve what a turn of this stage may write" onClick={() => set(Math.max(256, Math.round(limit / 2)))}>−</button>
+        <button className="quiet" disabled={act.busy} title="Double what a turn of this stage may write" onClick={() => set(limit * 2)}>+</button>
+        {tokens.source === 'run' ? <button className="quiet" disabled={act.busy} title="Back to what the process (or the company) says" onClick={() => set(null)}>reset</button> : null}
+      </span>
+    </div>
+    <div style={{ height: 6, background: 'var(--rule-2)', borderRadius: 3, overflow: 'hidden', marginTop: 4 }}>
+      <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: colour }} />
+    </div>
+    {hit ? <div className="error" style={{ marginTop: 4 }}>A turn ran into this limit and was cut off before it could publish. Raise it and run the stage again.</div> : null}
+    {act.error ? <div className="error">{act.error}</div> : null}
+  </div>
+}
+
 /** Deliverables of one stage: the grouping into versions is the company's (`by_stage[...].versions`), not ours. */
 export function Artefacts({ versions: groups, byId }: { versions: { title_key: string; current: string; superseded: string[] }[]; byId: Map<string, Any> }) {
   const [open, setOpen] = useState<string>('')
@@ -137,7 +174,7 @@ function LazyArtefactBody({ id, open }: { id: string; open: boolean }) {
 function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[]; artefacts: Any[]; decisions: Any[]; focusStep?: string }) {
   if (!stepRuns.length) return <div className="muted small">This stage has not been executed yet.</div>
   return <div>
-    <table><tbody>{[...stepRuns].reverse().map(s => { const produced = artefacts.filter(a => s.artefact_ids.includes(a.id)); const hit = focusStep === s.step_id; return <tr key={s.id} style={hit ? { background: 'var(--accent-soft)' } : undefined}><td style={{ width: 130 }}>{s.step_id}<br /><State v={s.state} /></td><td style={{ width: 200 }} className="muted"><a href={`#/persona/${s.actor}`}>{s.actor}</a><br />{s.agent_session_id ? <a href={`/?session=${s.agent_session_id}`} target="_blank" rel="noreferrer">session {short(s.agent_session_id)}</a> : null}<br />{fmtUsd(s.cost_usd)}{s.waited_ms !== undefined || s.queued_ms !== undefined ? <><br />waited {fmtWait(s.waited_ms)} · queued {fmtWait(s.queued_ms)}</> : null}</td><td>{s.error ? <div className="error">{s.error}</div> : null}<div className="wrap">{s.summary}</div>{produced.length ? <div className="small muted" style={{ marginTop: 4 }}>Produced: {produced.map((a, i) => <span key={a.id}>{i ? '; ' : ''}<a href={`#/artefact/${a.id}`}>{a.title}</a></span>)}</div> : null}</td></tr> })}</tbody></table>
+    <table><tbody>{[...stepRuns].reverse().map(s => { const produced = artefacts.filter(a => s.artefact_ids.includes(a.id)); const hit = focusStep === s.step_id; return <tr key={s.id} style={hit ? { background: 'var(--accent-soft)' } : undefined}><td style={{ width: 130 }}>{s.step_id}<br /><State v={s.state} /></td><td style={{ width: 200 }} className="muted"><a href={`#/persona/${s.actor}`}>{s.actor}</a><br />{s.agent_session_id ? <a href={`/?session=${s.agent_session_id}`} target="_blank" rel="noreferrer">session {short(s.agent_session_id)}</a> : null}<br />{fmtUsd(s.cost_usd)}{s.max_tokens ? <><br />{s.output_tokens.toLocaleString()} / {s.max_tokens.toLocaleString()} tokens{s.truncated ? <span className="error"> · cut off</span> : null}</> : null}{s.waited_ms !== undefined || s.queued_ms !== undefined ? <><br />waited {fmtWait(s.waited_ms)} · queued {fmtWait(s.queued_ms)}</> : null}</td><td>{s.error ? <div className="error">{s.error}</div> : null}<div className="wrap">{s.summary}</div>{produced.length ? <div className="small muted" style={{ marginTop: 4 }}>Produced: {produced.map((a, i) => <span key={a.id}>{i ? '; ' : ''}<a href={`#/artefact/${a.id}`}>{a.title}</a></span>)}</div> : null}</td></tr> })}</tbody></table>
     {decisions.length ? <p className="small muted" style={{ marginTop: 8 }}>Led to: {decisions.map(x => `${x.outcome.replace('_', ' ')} by ${x.decided_by} (${x.reason})`).join('; ')}</p> : <p className="small faint" style={{ marginTop: 8 }}>No gate decision on this stage yet.</p>}
   </div>
 }

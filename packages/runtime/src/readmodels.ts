@@ -136,6 +136,12 @@ export interface StageView {
   proposal_id?: string
   /** Plain words for where this stage stands. */
   summary: string
+  /**
+   * What this stage's turns are allowed to write, and how close they came. `max_tokens` is the ceiling that applied
+   * (run override, stage definition, or the company default); `peak_output_tokens` is the longest answer any turn in
+   * the stage produced; `truncated` says a turn actually ran into the ceiling and was cut off mid-answer.
+   */
+  tokens: { max_tokens: number | null; peak_output_tokens: number; total_tokens: number; truncated: boolean; source: 'run' | 'process' | 'default' }
 }
 
 export function stageViews(input: {
@@ -145,6 +151,8 @@ export function stageViews(input: {
   stageRuns: readonly StageRun[]
   stepRuns: readonly StepRun[]
   proposals: readonly Proposal[]
+  /** stage id → the ceiling that would apply to its next turn, and where that number comes from. */
+  tokenLimits?: Record<string, { max_tokens: number; source: 'run' | 'process' | 'default' }>
 }): Record<string, StageView> {
   const out: Record<string, StageView> = {}
   for (const stageId of input.stageIds) {
@@ -158,9 +166,19 @@ export function stageViews(input: {
       step_run_ids: input.stepRuns.filter(sr => runsOfStage.has(sr.stage_run_id)).map(sr => sr.id),
       ...(proposal ? { proposal_id: proposal.id } : {}),
       summary: stageSummary(input.run, stageId, artefacts.length),
+      tokens: stageTokens(input.stepRuns.filter(sr => runsOfStage.has(sr.stage_run_id)), input.tokenLimits?.[stageId]),
     }
   }
   return out
+}
+
+/** How close this stage's turns came to the answer ceiling, and whether one hit it. */
+export function stageTokens(steps: readonly StepRun[], limit?: { max_tokens: number; source: 'run' | 'process' | 'default' }): StageView['tokens'] {
+  const peak = steps.reduce((m, st) => Math.max(m, st.output_tokens), 0)
+  const total = steps.reduce((m, st) => m + st.input_tokens + st.output_tokens, 0)
+  // A step written before the ceiling was recorded still knows the one it ran under; the live limit wins for the bar.
+  const applied = limit?.max_tokens ?? steps.map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0] ?? 0
+  return { max_tokens: applied || null, peak_output_tokens: peak, total_tokens: total, truncated: steps.some(st => st.truncated), source: limit?.source ?? 'default' }
 }
 
 /** Where a stage stands, in the words the console shows. */

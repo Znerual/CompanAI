@@ -17,6 +17,7 @@ import type { DecisionChain } from './decisions.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 import * as read from './readmodels.ts'
 import * as runctx from './runcontext.ts'
+import type { ModelRoute } from './config.ts'
 import * as policy from './steppolicy.ts'
 import type { OpenQuestion } from './runcontext.ts'
 
@@ -603,7 +604,7 @@ export class ProcessEngine {
 
   /** One attempt: this persona, this prompt, one agent turn, whatever it published. */
   private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }, waitedMs = 0): Promise<StepRun> {
-    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, waited_ms: waitedMs, started_at: Date.now() }
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, waited_ms: waitedMs, max_tokens: this.stageMaxTokens(run, stage, this.core.specialists.routeFor(actor, this.core.route())), started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
@@ -627,9 +628,10 @@ export class ProcessEngine {
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
     const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined)
     const route = this.core.specialists.routeFor(actor, this.core.route())
+    const maxTokens = this.stageMaxTokens(run, stage, route)
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}) },
       prompt, { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, step_run_id: stepRun.id, actor: actor.actor },
       { timeoutMs: step.timeout_seconds * 1000, ...(signal ? { signal } : {}), onText: delta => this.core.emitEphemeral('process/step-delta', actor.actor, { run_id: run.id, step_id: step.id, delta }, { kind: 'run', id: run.id }) },
     )
@@ -645,7 +647,7 @@ export class ProcessEngine {
     }
     const done: StepRun = {
       ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length, tools_used: result.toolCalls.reduce<Record<string, number>>((acc, c) => { acc[c.name] = (acc[c.name] ?? 0) + 1; return acc }, {}),
-      agent_session_id: result.sessionId, ended_at: Date.now(), ...(result.queuedMs !== undefined ? { queued_ms: result.queuedMs } : {}), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
+      agent_session_id: result.sessionId, ended_at: Date.now(), max_tokens: maxTokens, ...(result.turnEnd === 'max-tokens' ? { truncated: true } : {}), ...(result.queuedMs !== undefined ? { queued_ms: result.queuedMs } : {}), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
     }
     this.store.stepRuns.put(done)
     if (actor.instance && !run.participants.includes(actor.actor)) this.store.runs.update(run.id, r => ({ ...r, participants: [...r.participants, actor.actor] }))
@@ -1170,6 +1172,38 @@ export class ProcessEngine {
   }
 
   /**
+   * The answer ceiling for a stage's turns: what this run was given, else what the stage definition asks for, else
+   * the company default for the Endpoint that answers. It is the limit a long write-up runs into.
+   */
+  stageMaxTokens(run: ProcessRun, stage: Stage, route: ModelRoute): number {
+    const perRun = (run.run_context.stage_max_tokens ?? {})[stage.id]
+    return perRun ?? stage.max_tokens ?? this.core.maxTokensFor(route)
+  }
+
+  /** The ceiling that would apply to each stage's next turn, and where that number comes from. */
+  stageTokenLimits(run: ProcessRun, proc: Process): Record<string, { max_tokens: number; source: 'run' | 'process' | 'default' }> {
+    const perRun = run.run_context.stage_max_tokens ?? {}
+    const route = this.core.route()
+    return Object.fromEntries(proc.stages.map(st => {
+      const source = perRun[st.id] !== undefined ? 'run' as const : st.max_tokens !== undefined ? 'process' as const : 'default' as const
+      return [st.id, { max_tokens: perRun[st.id] ?? st.max_tokens ?? this.core.maxTokensFor(route), source }]
+    }))
+  }
+
+  /** Give one stage of this run a different ceiling (or drop the override with `undefined`). */
+  setStageMaxTokens(runId: string, stageId: string, maxTokens: number | undefined, actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    const proc = this.process(run.process_id, run.process_version)
+    getStage(proc, stageId)
+    const current = { ...(run.run_context.stage_max_tokens ?? {}) }
+    if (maxTokens === undefined) delete current[stageId]
+    else current[stageId] = Math.max(256, Math.round(maxTokens))
+    const updated = runctx.patch(this.store, runId, { stage_max_tokens: Object.keys(current).length ? current : undefined })
+    this.core.record('budget/stage-tokens-set', actor, { run_id: runId, stage_id: stageId, max_tokens: maxTokens ?? null }, { kind: 'run', id: runId })
+    return updated
+  }
+
+  /**
    * Override the Priority this run's process implies, or drop the override (`undefined`) and go back to it. The
    * one case that needs this: a company process the human wants now, ahead of the project work it would yield to.
    */
@@ -1199,7 +1233,7 @@ export class ProcessEngine {
       // Derived here rather than in the browser: one answer per question, one current version per deliverable,
       // one account of where each stage stands.
       questions: read.questionBuckets(questions),
-      by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals }),
+      by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, tokenLimits: this.stageTokenLimits(run, proc) }),
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
       jobs: this.store.jobs.list({ kind: 'stage-execution', run_id: runId }, { orderBy: 'created_at DESC' }),
     }

@@ -36,7 +36,7 @@ export interface AutonomyAction {
   project_id?: string
   run_id?: string
   proposal_id?: string
-  action: 'gate-decided' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered'
+  action: 'gate-decided' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered' | 'tokens-raised'
   detail: string
 }
 
@@ -220,6 +220,10 @@ export class Autonomy {
     const out: AutonomyAction[] = []
     for (const run of this.store.runs.list({ project_id: project.id })) {
       if (run.state === 'failed' || run.state === 'interrupted') {
+        // A turn cut off at the answer ceiling fails the same way however often it is resumed: the stage needs more
+        // room, not another attempt. One doubling, bounded, then the ordinary resume path.
+        const raised = this.raiseStageTokens(run)
+        if (raised) { out.push({ project_id: project.id, run_id: run.id, action: 'tokens-raised', detail: raised }); continue }
         const tries = Number(run.run_context.autonomy_resumes ?? 0)
         if (tries >= this.cfg.maxRunResumes) continue
         runctx.patch(this.store, run.id, { autonomy_resumes: tries + 1 })
@@ -248,6 +252,28 @@ export class Autonomy {
       }
     }
     return out
+  }
+
+  /**
+   * The run died because a turn hit the answer ceiling. Resuming into the same wall produces the same cut-off answer,
+   * so the stage gets one doubling first — capped, counted, and only for the stage that actually ran into it.
+   */
+  private raiseStageTokens(run: ProcessRun): string | undefined {
+    const stage = run.current_stage_id
+    if (!stage || !/max-?tokens/i.test(run.last_error ?? '')) return undefined
+    const truncated = this.store.stepRuns.list({ run_id: run.id }).some(st => st.truncated)
+    if (!truncated) return undefined
+    const raises = Number(run.run_context.autonomy_token_raises ?? 0)
+    if (raises >= this.cfg.maxTokenRaises) return undefined
+    const proc = this.store.processes.get(run.process_id, run.process_version)
+    const current = this.store.stepRuns.list({ run_id: run.id }).filter(st => st.truncated).map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0]
+      ?? proc?.stages.find(x => x.id === stage)?.max_tokens ?? this.core.config.agents.maxTokens
+    const next = Math.min(current * 2, this.cfg.maxTokensCeiling)
+    if (next <= current) return undefined
+    runctx.patch(this.store, run.id, { autonomy_token_raises: raises + 1 })
+    this.engine.setStageMaxTokens(run.id, stage, next, 'policy:autonomy')
+    this.engine.resume(run.id, 'policy:autonomy')
+    return `stage ${stage}: ${current} → ${next} tokens (raise ${raises + 1}/${this.cfg.maxTokenRaises}), then resumed`
   }
 
   // -- questions nobody is coming to answer ----------------------------------------------------

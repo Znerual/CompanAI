@@ -76,6 +76,7 @@ export class CompanaiApi {
       if (v && !v.success) throw new ProcessError(`priority must be foreground or background, not "${raw}"`, 'BAD_REQUEST')
       return engine.setPriority(s(p.id, 'id'), v?.data, opt(p.actor) ?? 'human')
     })
+    o('runs.set_stage_tokens', p => engine.setStageMaxTokens(s(p.id, 'id'), s(p.stage_id, 'stage_id'), p.max_tokens === null ? undefined : num(p.max_tokens), opt(p.actor) ?? 'human'))
     o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? 'human'))
     o('proposals.pending', () => decisions.pending().map(p => viewProposal(core, p)))
     o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))

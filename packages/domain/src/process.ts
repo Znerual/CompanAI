@@ -112,6 +112,12 @@ export const Stage = z.object({
   steps: z.array(Step).default([]),
   /** Named side effect the engine runs when this stage's gate is approved (e.g. `apply_topology`, `promote_memories`). */
   on_approve: z.string().optional(),
+  /**
+   * How long an answer this stage's turns may be, in tokens. The ceiling that bites on a long write-up: a turn that
+   * reaches it is cut off mid-sentence and publishes nothing. Unset = the company default for the Endpoint that answers
+   * (a `Free Endpoint` gets the wide one). A run may raise or lower it for itself without touching the definition.
+   */
+  max_tokens: z.number().int().min(256).optional(),
   /** Guideline ids injected into every step prompt of this stage (in addition to those that apply by role/process). */
   guidelines: z.array(z.string()).default([]),
   /** Named tool sets the engine hands to this stage's steps, in addition to the process-level ones (e.g. `memory_review`). */

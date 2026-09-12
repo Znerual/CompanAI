@@ -96,6 +96,9 @@ export interface Config {
     maxRunsPerDay: number
     /** After management says "nothing sensible to start", how long before the project is asked again. */
     nextStepBackoffMs: number
+    /** How often a stage whose turn was cut off at the answer ceiling may have that ceiling doubled, and how far it may go. */
+    maxTokenRaises: number
+    maxTokensCeiling: number
   }
   /** How often a blocked gate may send a stage back for rework before the run stops for the human. */
   /** The secretary joins every project-process jury to check templates and guidelines. */
@@ -210,6 +213,8 @@ export const Config: z<Config> = z.object({
     capStepUsd: z.number().default(5),
     maxRunsPerDay: z.number().default(8),
     nextStepBackoffMs: z.number().default(900_000),
+    maxTokenRaises: z.number().default(2),
+    maxTokensCeiling: z.number().default(65_536),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().default(600_000), juryTimeoutMs: z.number().default(600_000), askTimeoutMs: z.number().default(120_000), replyTimeoutMs: z.number().default(240_000), maxTokens: z.number().default(8192), maxTokensFree: z.number().default(131_072), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().default(1_200_000), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3) }).default({} as never),

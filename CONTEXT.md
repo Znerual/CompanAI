@@ -56,6 +56,10 @@ _Avoid_: Consumption, traffic, load
 The list-price cost of `Usage`. A `Free Endpoint` produces Usage and no Spend, so Spend answers what the month costs and Usage answers what the company actually asked models to do.
 _Avoid_: Cost, budget, burn
 
+**Answer ceiling**:
+How many tokens one turn may write. A turn that reaches it is cut off mid-sentence and publishes nothing, so the ceiling — not the `Spend` cap — is what a long write-up runs into. It is set per stage: the run's own override, else the stage definition, else the company default for the `Endpoint` that answers (a `Free Endpoint` gets the wide one).
+_Avoid_: Max tokens, context limit, output cap
+
 **Bucket**:
 One slice of the time axis Usage is summed over — an hour, a day or a week — aligned to the reader's own calendar, not to UTC.
 _Avoid_: Interval, window, period

@@ -72,6 +72,8 @@ export interface RunContext {
   base_version?: string | number | null
   /** `for_each: participants` fans a stage out over these actors. */
   participants?: string[]
+  /** stage id → the answer ceiling this run gives that stage, in tokens. Overrides the stage definition for this run only. */
+  stage_max_tokens?: Record<string, number> | undefined
   /** Human override of the Priority this run's process implies (a company process that must run now); `undefined` clears it. */
   priority?: Priority | undefined
 
@@ -173,6 +175,9 @@ export const StepRun = z.object({
   tools_used: z.record(z.string(), z.number()).default({}),
   summary: z.string().optional(),
   error: z.string().optional(),
+  /** The answer ceiling this step ran under, in tokens, and whether the turn actually hit it (cut off mid-answer). */
+  max_tokens: z.number().optional(),
+  truncated: z.boolean().optional(),
   /** Turn wait: how long this step queued behind other work of the same persona before it could start. Absent on steps written before it was measured. */
   waited_ms: z.number().optional(),
   /** Endpoint queue: how long the Endpoint made this step's turn wait once the persona was free. */

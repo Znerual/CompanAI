@@ -354,3 +354,42 @@ describe('what happened in a project', () => {
     expect(gate.actor, 'the gate was decided by the company, not a human').not.toContain('human')
   })
 })
+
+describe('a stage that ran into the answer ceiling', () => {
+  it('gets more room instead of being resumed into the same wall', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxTokenRaises: 1 } })
+    const { engine, autonomy, core, decisions } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => ['waiting_gate', 'failed'].includes(engine.run(run.id).state), 'the stage to finish')
+    // The turn was cut off at the ceiling: the run failed and the step says so. (Its gate is out of the way first,
+    // so this is about the failed run and nothing else.)
+    for (const p of decisions.pending()) decisions.withdraw(p.id, 'human', 'not what this test is about')
+    const stage = engine.run(run.id).current_stage_id!
+    const step = core.store.stepRuns.list({ run_id: run.id })[0]!
+    core.store.stepRuns.put({ ...step, state: 'failed', truncated: true, max_tokens: 8192, output_tokens: 8266, error: 'max-tokens reached' })
+    core.store.runs.put({ ...engine.run(run.id), state: 'failed', last_error: 'review: max-tokens reached', waiting_proposal_id: undefined as never })
+
+    const acted = await autonomy.tick()
+    expect(acted.map(a => a.action)).toContain('tokens-raised')
+    expect(engine.run(run.id).run_context.stage_max_tokens?.[stage]).toBe(16384)
+    expect(engine.run(run.id).run_context.autonomy_resumes, 'a raise is not one of the plain resumes').toBeUndefined()
+
+    // The ceiling on the raises holds.
+    core.store.runs.put({ ...engine.run(run.id), state: 'failed', last_error: 'review: max-tokens reached' })
+    expect((await autonomy.tick()).filter(a => a.action === 'tokens-raised')).toHaveLength(0)
+  })
+
+  it('sets and clears a stage ceiling for one run only', async () => {
+    const { services } = autonomous(works)
+    const { engine } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    engine.setStageMaxTokens(run.id, 'ideation', 32_000, 'human')
+    expect(engine.run(run.id).run_context.stage_max_tokens).toEqual({ ideation: 32000 })
+    expect(engine.runDetail(run.id).by_stage.ideation!.tokens).toMatchObject({ max_tokens: 32000, source: 'run' })
+    engine.setStageMaxTokens(run.id, 'ideation', undefined, 'human')
+    expect(engine.run(run.id).run_context.stage_max_tokens).toBeUndefined()
+    expect(engine.runDetail(run.id).by_stage.ideation!.tokens.source).toBe('default')
+  })
+})

@@ -119,3 +119,25 @@ describe('read models', () => {
     })
   })
 })
+
+describe('the answer ceiling of a stage', () => {
+  const step = (over: Record<string, unknown> = {}) => ({
+    id: 'stp_1', stage_run_id: 'stg_1', run_id: 'run_1', step_id: 'review', actor: 'engineering:p:default', state: 'done',
+    artefact_ids: [], cost_usd: 0, input_tokens: 1000, output_tokens: 500, tool_calls: 0, tools_used: {}, started_at: 1, ...over,
+  }) as never
+
+  it('measures the longest answer against the ceiling that applies now', () => {
+    const t = read.stageTokens([step({ output_tokens: 500, max_tokens: 8192 }), step({ output_tokens: 3000, max_tokens: 8192 })], { max_tokens: 16384, source: 'run' })
+    expect(t).toMatchObject({ max_tokens: 16384, peak_output_tokens: 3000, truncated: false, source: 'run' })
+    expect(t.total_tokens, 'in and out, over every turn of the stage').toBe(5500)
+  })
+
+  it('says when a turn was cut off at the ceiling', () => {
+    expect(read.stageTokens([step({ output_tokens: 8266, max_tokens: 8192, truncated: true, state: 'failed' })]).truncated).toBe(true)
+  })
+
+  it('falls back to the ceiling the steps ran under when none is passed', () => {
+    expect(read.stageTokens([step({ max_tokens: 8192 })]).max_tokens).toBe(8192)
+    expect(read.stageTokens([]).max_tokens, 'a stage that never ran has nothing to show').toBeNull()
+  })
+})
