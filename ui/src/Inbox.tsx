@@ -18,6 +18,7 @@ export function Inbox({ tick }: { tick: number }) {
     else if (t.ref_kind === 'run') go(`run/${t.ref_id}`, { ...(t.step_id ? { step: t.step_id } : {}), ...(t.stage_id ? { stage: t.stage_id } : {}) })
     else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
     else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)
+    else if (t.ref_kind === 'message') go(`message/${t.ref_id}`)
     // A held write is its own decision: the path, the reason and the run that asked, on a page about nothing else.
     else if (t.kind === 'write' && t.focus_id) go(`write/${t.focus_id}`)
     else if (t.ref_kind === 'project') go(`project/${t.ref_id}`)

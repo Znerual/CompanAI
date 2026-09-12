@@ -1,9 +1,51 @@
 import { useState } from 'react'
 import { call, fmtTime } from './api.ts'
-import { State, useAction, useAsync, usePersisted } from './App.tsx'
+import { State, go, useAction, useAsync, usePersisted } from './App.tsx'
 
 type Any = Record<string, any>
 type Channel = { id: string; name: string; kind: string; members: string[]; purpose?: string; cross_project?: boolean }
+
+/**
+ * One message, the thread it sits in, and what the company still owes on it. A reply the company failed to write is an
+ * inbox item, and this is where that item lands: the text, who it was for, the artefacts it carried, the failure itself.
+ */
+export function MessagePage({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('collab.message', { id }), [id, tick])
+  const act = useAction()
+  const [reply, setReply] = useState<string | null>(null)
+  const d = q.data
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!d) return <div className="muted">Reading the message…</div>
+  const m = d.message as Any
+  const name = (actor: string) => (d.names as Record<string, string>)[actor] ?? actor
+  const line = (x: Any, here: boolean) => <div key={x.id} className={`msg${here ? ' here' : ''}`}>
+    <div className="who">{here ? null : <a onClick={() => go(`message/${x.id}`)}>{name(x.from)}</a>}{here ? name(x.from) : null}{x.to ? <span className="faint"> → {name(x.to)}</span> : null}
+      <div className="faint">{fmtTime(x.created_at)} · {x.kind}</div></div>
+    <div className="text wrap">{x.text}</div>
+  </div>
+  return <div>
+    <div className="crumbs"><span><a href="#/">Inbox</a></span><span><a href={`#/project/${d.project_id}`}>{d.project_name}</a></span><span>{d.channel ? d.channel.name : 'message'}</span></div>
+    <h2>{name(m.from)} {m.to ? <span className="faint">→ {name(m.to)}</span> : <span className="faint">to the channel</span>}</h2>
+    <p className="small muted">{fmtTime(m.created_at)} · {m.kind}{d.channel ? ` · ${d.channel.name} (${d.channel.kind}): ${(d.channel.members as string[]).map(name).join(', ')}` : ''}{m.run_id ? <> · from <a href={`#/run/${m.run_id}`}>the run</a>{m.stage_id ? ` / ${m.stage_id}` : ''}</> : null}</p>
+    {(d.failures as Any[]).length ? <div className="error" style={{ margin: '8px 0' }}>{(d.failures as Any[]).map(f => <div key={f.id}>The company failed to answer this: {f.error || f.title}</div>)}</div> : null}
+    {d.awaits_reply ? <p className="small muted">{name(m.to)} still owes an answer. A persona answers a bounded number of messages per gap; until then this one is parked.</p> : null}
+    <div className="msgs thread">
+      {(d.parents as Any[]).map(x => line(x, false))}
+      {line(m, true)}
+      {(d.replies as Any[]).map(x => line(x, false))}
+    </div>
+    {(d.artefacts as Any[]).length ? <p className="small">Artefacts: {(d.artefacts as Any[]).map((a, i) => <span key={a.id}>{i ? ', ' : ''}<a href={`#/artefact/${a.id}`}>{a.title}</a> <span className="faint">({a.kind})</span></span>)}</p> : null}
+    <p className="small faint">Seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</p>
+    <div className="row" style={{ marginTop: 10 }}>
+      <button className="quiet" onClick={() => setReply(reply === null ? '' : null)}>{reply === null ? 'Reply as the human' : 'Cancel'}</button>
+    </div>
+    {reply !== null ? <div className="row" style={{ marginTop: 6 }}>
+      <input placeholder="Your reply (it goes to the same channel)" value={reply} onChange={e => setReply(e.target.value)} style={{ flex: 1 }} />
+      <button className="primary" disabled={act.busy || !reply.trim()} onClick={() => act.run(() => call('collab.send', { project_id: d.project_id, channel_id: m.channel_id, ...(m.from === 'human' ? {} : { to: m.from }), text: reply, kind: 'answer', in_reply_to: m.id, ...(m.run_id ? { run_id: m.run_id } : {}) }), () => { setReply(null); q.reload() })}>Send</button>
+    </div> : null}
+    {act.error ? <div className="error">{act.error}</div> : null}
+  </div>
+}
 
 /**
  * Collaboration panel of a project: who may talk to whom (topology graph + channel list), what was said (messages),
@@ -54,7 +96,7 @@ export function Collaboration({ projectId, tick }: { projectId: string; tick: nu
         <details className="disclosure" open={msgsOpen} onToggle={e => setMsgsOpen((e.currentTarget as HTMLDetailsElement).open)} style={{ marginTop: 10 }}>
         <summary>Messages ({list.length}) {channel ? <span className="faint">in {(t.channels as Channel[]).find(c => c.id === channel)?.name} · <a onClick={ev => { ev.preventDefault(); ev.stopPropagation(); setChannel(null); setSelected(null) }}>all</a></span> : null}</summary>
         <div>
-        {list.length ? <div className="msgs">{list.map(m => <div key={m.id} className="msg"><div className="who">{m.in_reply_to ? <span className="faint" title={`in reply to ${m.in_reply_to}`}>↩ </span> : null}{name(m.from)}{m.to ? <span className="faint"> → {name(m.to)}</span> : null}<div className="faint">{fmtTime(m.created_at)} · {m.kind}{!channel ? ` · ${(t.channels as Channel[]).find(c => c.id === m.channel_id)?.name ?? m.channel_id}` : ''}</div></div><div className="text wrap">{m.text}{m.artefact_ids?.length ? <div className="small muted">Artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer">{a}</a></span>)}</div> : null}{m.run_id ? <div className="small faint">in <a href={`#/run/${m.run_id}`}>{m.run_id}</a>{m.stage_id ? ` / ${m.stage_id}` : ''} · seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</div> : null}</div></div>)}</div> : <p className="small muted">No messages yet. Agents message each other from inside their steps; every message and delivery is audited.</p>}
+        {list.length ? <div className="msgs">{list.map(m => <div key={m.id} className="msg"><div className="who">{m.in_reply_to ? <span className="faint" title={`in reply to ${m.in_reply_to}`}>↩ </span> : null}{name(m.from)}{m.to ? <span className="faint"> → {name(m.to)}</span> : null}<div className="faint">{fmtTime(m.created_at)} · {m.kind}{!channel ? ` · ${(t.channels as Channel[]).find(c => c.id === m.channel_id)?.name ?? m.channel_id}` : ''} · <a onClick={() => go(`message/${m.id}`)}>open</a></div></div><div className="text wrap">{m.text}{m.artefact_ids?.length ? <div className="small muted">Artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer">{a}</a></span>)}</div> : null}{m.run_id ? <div className="small faint">in <a href={`#/run/${m.run_id}`}>{m.run_id}</a>{m.stage_id ? ` / ${m.stage_id}` : ''} · seen by {m.read_by.filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'}</div> : null}</div></div>)}</div> : <p className="small muted">No messages yet. Agents message each other from inside their steps; every message and delivery is audited.</p>}
         </div>
         </details>
       </>}

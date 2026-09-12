@@ -139,7 +139,30 @@ export class CompanaiApi {
     o('collab.start_project', p => engine.ensureProjectStart(s(p.project_id, 'project_id')))
     o('collab.set', p => core.collaboration.set(s(p.project_id, 'project_id'), p.channels as never, opt(p.actor) ?? 'human', opt(p.rationale) ?? 'set by the human'))
     o('collab.messages', p => core.collaboration.messages(s(p.project_id, 'project_id'), { ...(opt(p.channel_id) ? { channel_id: opt(p.channel_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}) }))
-    o('collab.send', p => core.collaboration.send({ project_id: s(p.project_id, 'project_id'), from: opt(p.from) ?? 'human', text: s(p.text, 'text'), kind: (opt(p.kind) as never) ?? 'info', ...(opt(p.to) ? { to: opt(p.to)! } : {}), ...(opt(p.channel_id) ? { channel_id: opt(p.channel_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }))
+    o('collab.send', p => core.collaboration.send({ project_id: s(p.project_id, 'project_id'), from: opt(p.from) ?? 'human', text: s(p.text, 'text'), kind: (opt(p.kind) as never) ?? 'info', ...(opt(p.to) ? { to: opt(p.to)! } : {}), ...(opt(p.channel_id) ? { channel_id: opt(p.channel_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.in_reply_to) ? { in_reply_to: opt(p.in_reply_to)! } : {}) }))
+    // One message with the thread it sits in: what a page about a single message needs, without reading a project's whole log.
+    o('collab.message', p => {
+      const msg = core.store.messages.get(s(p.id, 'id'))
+      if (!msg) throw new ProcessError(`message ${p.id} not found`, 'NOT_FOUND')
+      const parents: typeof msg[] = []
+      for (let cur = msg.in_reply_to ? core.store.messages.get(msg.in_reply_to) : undefined, n = 0; cur && n < 10; n++) { parents.unshift(cur); cur = cur.in_reply_to ? core.store.messages.get(cur.in_reply_to) : undefined }
+      const replies = core.store.messages.list({ in_reply_to: msg.id }, { orderBy: 'created_at ASC' })
+      const topology = core.collaboration.ensureTopology(msg.project_id)
+      const channel = topology?.channels.find(c => c.id === msg.channel_id)
+      const name = (actor: string) => actor === 'human' ? 'the human' : core.specialists.getInstance(actor)?.display_name ?? actor
+      const people = [...new Set([msg.from, ...(msg.to ? [msg.to] : []), ...parents.flatMap(m => [m.from, ...(m.to ? [m.to] : [])]), ...replies.flatMap(m => [m.from, ...(m.to ? [m.to] : [])])])]
+      return {
+        message: msg, parents, replies,
+        project_id: msg.project_id, project_name: core.store.projects.get(msg.project_id)?.display_name ?? msg.project_id,
+        channel: channel ? { id: channel.id, name: channel.name, kind: channel.kind, members: channel.members } : null,
+        names: Object.fromEntries(people.map(a => [a, name(a)])),
+        artefacts: msg.artefact_ids.map(id => core.store.artefacts.get(id)).filter(Boolean).map(a => ({ id: a!.id, title: a!.title, kind: a!.kind })),
+        // A reply the company failed to write is why this page is usually opened: say so here rather than only in the inbox.
+        failures: core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 200 }).filter(j => j.ref.message_id === msg.id).map(j => ({ id: j.id, title: j.title, error: j.error ?? '', at: j.updated_at })),
+        // What the scheduler owes: a request or a handoff to a persona is answered, an `info` is not.
+        awaits_reply: Boolean(msg.to) && msg.to !== 'human' && ['request', 'handoff'].includes(msg.kind) && replies.length === 0,
+      }
+    })
     o('collab.request_change', p => core.collaboration.requestChange({ project_id: s(p.project_id, 'project_id'), requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), channels: p.channels as never }))
     o('collab.messages_all', p => { const stage = opt(p.stage_id); const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 500 }).reverse(); return stage ? list.filter(m => m.stage_id === stage) : list })
     o('collab.topologies_all', () => { for (const pr of core.store.projects.list()) core.collaboration.ensureTopology(pr.id); return core.store.topologies.list({ active: 1 }) })
@@ -507,7 +530,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -565,16 +588,17 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.error !== 'interrupted by restart' && !(j.ref.run_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)
   // Where a failure sends the human: the run at the step that failed when a step worker died, at its stage when a whole
-  // stage execution did, the meeting when the job was a meeting's, and the project when the job had no run at all. Only
-  // house machinery with no project of its own (a reindex) is left to the audit log.
+  // stage execution did, the meeting when the job was a meeting's,
+  // the message when a reply to it was never written, the project when the job had none of those, and only house machinery
+  // with no project of its own (a reindex) is left to the audit log.
   for (const j of failedJobs) {
     const str = (v: unknown) => typeof v === 'string' && v ? v : undefined
-    const runId = str(j.ref.run_id), meetingId = str(j.ref.meeting_id), projectId = str(j.ref.project_id)
+    const runId = str(j.ref.run_id), meetingId = str(j.ref.meeting_id), messageId = str(j.ref.message_id), projectId = str(j.ref.project_id)
     const stageId = runId ? str(j.ref.stage_id) : undefined, stepId = runId ? str(j.ref.step_id) : undefined
     items.push({
       id: `job:${j.id}`, kind: 'error', title: `Failed: ${j.title}`, detail: j.error ?? '',
-      ref_kind: runId ? 'run' : meetingId ? 'meeting' : projectId ? 'project' : 'job',
-      ref_id: runId ?? meetingId ?? projectId ?? j.id,
+      ref_kind: runId ? 'run' : meetingId ? 'meeting' : messageId ? 'message' : projectId ? 'project' : 'job',
+      ref_id: runId ?? meetingId ?? messageId ?? projectId ?? j.id,
       created_at: j.updated_at, priority: 4,
       ...(projectId ? { project_id: projectId } : {}), ...(stageId ? { stage_id: stageId } : {}), ...(stepId ? { step_id: stepId } : {}),
     })

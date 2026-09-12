@@ -48,6 +48,12 @@ describe('where a failed job sends the human', () => {
     expect(items().find(i => i.id === 'job:job_autonomy')).toMatchObject({ ref_kind: 'project', ref_id: 'proj_a', project_id: 'proj_a' })
   })
 
+  it('sends a failed reply to the message it was owed on, not to the project', () => {
+    const { core, items } = setup()
+    failedJob(core, 'job_reply_msg', { project_id: 'proj_b', message_id: 'msg_1', actor: 'scientific:proj_b:default' })
+    expect(items().find(i => i.id === 'job:job_reply_msg')).toMatchObject({ ref_kind: 'message', ref_id: 'msg_1', project_id: 'proj_b' })
+  })
+
   it('leaves house machinery with neither run nor project to the audit log', () => {
     const { core, items } = setup()
     failedJob(core, 'job_reindex', { from: 1, to: 2 })
@@ -58,7 +64,7 @@ describe('where a failed job sends the human', () => {
 
   it('reads a run id that is present but empty as no run at all', () => {
     const { core, items } = setup()
-    failedJob(core, 'job_reply', { run_id: null, project_id: 'proj_b', message_id: 'msg_1' })
+    failedJob(core, 'job_reply', { run_id: null, project_id: 'proj_b' })
     expect(items().find(i => i.id === 'job:job_reply')).toMatchObject({ ref_kind: 'project', ref_id: 'proj_b' })
   })
 })

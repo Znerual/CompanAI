@@ -5,7 +5,7 @@ import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { GateDetail } from './GateDetail.tsx'
-import { Collaboration, Memories } from './Collaboration.tsx'
+import { Collaboration, Memories, MessagePage } from './Collaboration.tsx'
 import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, WorkspacePanel, WriteRequestPage } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
@@ -35,6 +35,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} {...(route.query.write ? { focusWrite: route.query.write } : {})} />
   if (top === 'write' && id) return <WriteRequestPage id={id} tick={tick} />
+  if (top === 'message' && id) return <MessagePage id={id} tick={tick} />
   if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.proposal ? { proposalId: route.query.proposal } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
