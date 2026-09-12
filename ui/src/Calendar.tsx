@@ -1,13 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { call } from './api.ts'
-import { go, projectColor, useAsync, type Route } from './App.tsx'
+import { go, projectColor, useAsync } from './App.tsx'
 
 type Any = Record<string, any>
 interface Timeline { from: number; to: number; now: number; projects: Any[]; lanes: Any[]; meetings: Any[] }
 const DAY = 86400_000
 
-/** Calendar: one group per project, one thin line per run coloured by project, gates as squares (green/amber/red), meetings as circles, housekeeping runs as ticks under their parent. */
-export function Calendar({ tick, route }: { tick: number; route: Route }) {
+export interface CalendarScope { project_id?: string; run_id?: string }
+/**
+ * Calendar: one group per project, one thin line per run coloured by project, gates as squares (green/amber/red), meetings as
+ * circles, housekeeping runs as ticks under their parent. With a `scope` it draws one project or one run instead of the
+ * company, and fits its window around what that entity actually did rather than around today.
+ */
+export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; scope?: CalendarScope; heading?: string | null }) {
   const [spanEdit, setSpanEdit] = useState<string | null>(null)
   // Window in ms; zoom keeps the point under the cursor fixed, pan moves the window.
   const [win, setWin] = useState<{ from: number; to: number }>(() => { const f = startOfDay(Date.now()) - 9 * DAY; return { from: f, to: f + 14 * DAY } })
@@ -19,8 +24,8 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   // Fetch for a debounced copy of the window so dragging and wheel zooming do not fire a request per frame.
   const [qwin, setQwin] = useState(win)
   useEffect(() => { const h = setTimeout(() => setQwin(win), 120); return () => clearTimeout(h) }, [win.from, win.to])
-  const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to }), [tick, qwin.from, qwin.to])
-  // Drag to pan. A pointer that moves more than a few pixels becomes a drag and swallows the click that would otherwise schedule a meeting.
+  const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to, ...(scope?.project_id ? { project_id: scope.project_id } : {}), ...(scope?.run_id ? { run_id: scope.run_id } : {}) }), [tick, qwin.from, qwin.to, scope?.project_id, scope?.run_id])
+  // Drag to pan. A pointer that moves more than a few pixels becomes a drag and swallows the click that would otherwise open a mark.
   const svgRef = useRef<SVGSVGElement>(null)
   const drag = useRef<{ x0: number; from: number; to: number; moved: boolean } | null>(null)
   const [dragging, setDragging] = useState(false)
@@ -35,9 +40,11 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   }
   const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => { const g = drag.current; drag.current = null; if (g?.moved) { setDragging(false); setTimeout(() => { suppressClick.current = false }, 0); suppressClick.current = true }; e.currentTarget.releasePointerCapture?.(e.pointerId) }
   const suppressClick = useRef(false)
-  // Wheel zooms around the cursor; a horizontal wheel or shift + wheel pans. React registers wheel listeners as passive, so attach natively to be able to prevent page scroll.
+  // Wheel zooms around the cursor; a horizontal wheel or shift + wheel pans. React registers wheel listeners as passive, so
+  // attach natively to be able to prevent page scroll. A scoped calendar sits inside a scrolling page and takes no wheel at
+  // all: swallowing the page's scroll to zoom a strip the reader is scrolling past is worse than having no wheel zoom.
   useEffect(() => {
-    const el = svgRef.current; if (!el) return
+    const el = svgRef.current; if (!el || scope) return
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()
       const rect = el.getBoundingClientRect()
@@ -47,15 +54,26 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [])
+  }, [scope])
   const d = q.data
-  const focusProject = route.path[0] === 'project' ? route.path[1] : undefined
+  // A scoped calendar fits itself around its entity once, then leaves the window to the reader: a run that ran last month
+  // would otherwise open on an empty fortnight around today.
+  const fitted = useRef('')
+  useEffect(() => {
+    const key = `${scope?.project_id ?? ''}|${scope?.run_id ?? ''}`
+    if (!scope || !d || fitted.current === key) return
+    const marks = [...d.lanes.flatMap(l => [l.start as number, (l.end ?? d.now) as number, ...(l.housekeeping ?? []).map((h: Any) => h.at as number)]), ...d.meetings.map(m => m.at as number)]
+    if (!marks.length) return
+    fitted.current = key
+    const lo = Math.min(...marks), hi = Math.max(...marks)
+    const pad = Math.max(3600_000, (hi - lo) * 0.12)
+    setWin({ from: lo - pad, to: hi + pad })
+  }, [d, scope?.project_id, scope?.run_id])
   const W = 900, LX = 160, H0 = 46, LH = 44, PAD = 12
-  const lanes = (d?.lanes ?? []).filter(l => !focusProject || l.project_id === focusProject)
+  const lanes = d?.lanes ?? []
   const meetingsByLane = new Map<string, Any[]>()
   const loose: Any[] = []
   for (const m of d?.meetings ?? []) {
-    if (focusProject && m.project_id !== focusProject) continue
     // `lane_run_id` comes with the meeting; a lane filtered out of this view leaves the meeting loose.
     const lane = lanes.find(l => l.run_id === m.lane_run_id)
     if (lane) meetingsByLane.set(lane.run_id, [...(meetingsByLane.get(lane.run_id) ?? []), m]); else loose.push(m)
@@ -75,7 +93,6 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   if (loose.length) { rows.push({ kind: 'meetings', y: cursor + LH / 2 }); cursor += LH }
   const height = cursor + PAD
   const x = (t: number) => LX + ((t - from) / (to - from)) * (W - LX - 10)
-  const timeAt = (e: React.MouseEvent<SVGElement>): number => { const svg = e.currentTarget.ownerSVGElement ?? (e.currentTarget as unknown as SVGSVGElement); const r = svg.getBoundingClientRect(); const px = (e.clientX - r.left) / r.width * W; return from + Math.max(0, Math.min(1, (px - LX) / (W - LX - 10))) * (to - from) }
   const clampX = (t: number) => Math.max(LX, Math.min(W - 10, x(t)))
   const step = days > 120 ? 30 * DAY : days > 45 ? 7 * DAY : days > 3 ? DAY : days > 0.5 ? 6 * 3600_000 : 3600_000
   const ticks: number[] = []
@@ -88,9 +105,9 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
   const axis = ticks.map((t, i) => ({ t, val: fmtVal(t), ctx: i === 0 || ctxKey(t) !== ctxKey(ticks[i - 1]) ? fmtCtx(t) : null }))
   const projectName = (id: string | null) => d?.projects.find(p => p.id === id)?.display_name ?? id ?? 'no project'
   return (
-    <div className="cal">
+    <div className={`cal${scope ? ' scoped' : ''}`}>
       <div className="row between" style={{ marginBottom: 6 }}>
-        <div className="row"><h2>Calendar</h2>{focusProject ? <span className="small muted">project {projectName(focusProject)} · <a href="#/">all</a></span> : null}</div>
+        <div className="row">{heading ? <h2>{heading}</h2> : null}</div>
         <div className="toolbar">
           <button className="quiet" onClick={() => { const f = startOfDay(Date.now()) - (to - from) * 0.65; setWin({ from: f, to: f + (to - from) }) }}>Today</button>
           <span className="sep" />
@@ -98,7 +115,7 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           <input className="spaninput" aria-label="Visible range in days" value={spanEdit ?? fmtSpan(days)} onFocus={() => setSpanEdit(fmtSpan(days))} onChange={e => setSpanEdit(e.target.value)} onBlur={() => { const v = parseFloat(spanEdit ?? ''); if (v > 0) setSpan(Math.min(365, Math.max(0.25, v)) * DAY); setSpanEdit(null) }} onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur() }} /><span className="small muted">days</span>
           <button className="iconbtn" onClick={() => zoom(0.5)} title="Zoom in (or wheel over the calendar)">+</button>
           <span className="sep" />
-          <button onClick={() => go('meeting/new', { at: String(Date.now()) })}>Schedule a meeting</button>
+          <button onClick={() => go('meeting/new', { at: String(Date.now()), ...(scope?.project_id ? { project: scope.project_id } : {}), ...(scope?.run_id ? { run: scope.run_id } : {}) })}>Schedule a meeting</button>
         </div>
       </div>
       <div className="calwrap">
@@ -114,25 +131,23 @@ export function Calendar({ tick, route }: { tick: number; route: Route }) {
           const l = r.lane
           const color = projectColor(l.project_id)
           const end = l.end ?? d!.now
-          const active = l.run_id === route.path[1] || (route.path[0] === 'run' && route.path[1] === l.run_id)
           const groupTop = r.y - SUB / 2 - (r.group.lanes.length > 1 ? 0 : (LH - SUB) / 2)
           return (
             <g key={l.run_id}>
               {r.first ? <GroupLabel name={projectName(l.project_id)} runs={r.group.lanes.length} color={color} y={groupTop} height={Math.max(LH, r.group.lanes.length * SUB + 8)} width={LX - 16} /> : null}
               <text className="lanelabel p" x={Math.min(clampX(l.start) + 2, W - 120)} y={y - 7} style={{ fontSize: 10, pointerEvents: 'none' }}>{l.process_id}{l.housekeeping?.length ? ` · ${l.housekeeping.length} housekeeping` : ''}</text>
-              <rect className="hit" x={LX} y={y - SUB / 2} width={W - LX - 10} height={SUB} onClick={e => go('meeting/new', { project: l.project_id ?? undefined, run: l.run_id, at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting for this run</title></rect>
-              <line className={`run ${active ? '' : route.path[0] === 'run' ? 'dim' : ''}`} x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
+              <line className="run" x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
               {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
               {(l.housekeeping ?? []).map((h: Any) => <g key={h.run_id} className={`housekeeping ${h.state}`} onClick={() => go(`run/${h.run_id}`)} style={{ cursor: 'pointer' }}><line x1={clampX(h.at)} y1={y + 5} x2={clampX(h.at)} y2={y + 10} stroke={color} strokeWidth={h.state === 'failed' ? 2.5 : 1.5} opacity={h.state === 'completed' ? 0.45 : 0.9} /><title>{h.process_id} · {h.state} (housekeeping of {l.process_id})</title></g>)}
               {(meetingsByLane.get(l.run_id) ?? []).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={color} />)}
             </g>
           )
         })}
-        {rows.length === 0 ? <><rect className="hit" x={LX} y={H0 - 6} width={W - LX - 10} height={LH} onClick={e => go('meeting/new', { at: String(Math.max(Date.now(), timeAt(e))) })}><title>Click to schedule a meeting at this time</title></rect><text x={LX} y={H0 + 16} className="lanelabel" style={{ fill: 'var(--ink-3)', pointerEvents: 'none' }}>No runs in this window. Start one from Projects, or click here to schedule a meeting.</text></> : null}
+        {rows.length === 0 ? <text x={LX} y={H0 + 16} className="lanelabel" style={{ fill: 'var(--ink-3)', pointerEvents: 'none' }}>{scope ? 'Nothing here yet.' : 'No runs in this window. Start one from Projects, or schedule a meeting with the button above.'}</text> : null}
       </svg>
       <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
       </div>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping run (reflection, question triage) of the run above it</span><span>line colour = project · one group per project · click a row to schedule a meeting at that time · drag to move · wheel to zoom</span></div>
+      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping run (reflection, question triage) of the run above it</span><span>line colour = project · one group per project · click a run, gate or meeting to open it · drag to move{scope ? '' : ' · wheel to zoom'}</span></div>
     </div>
   )
 }

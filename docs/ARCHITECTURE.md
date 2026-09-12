@@ -115,6 +115,13 @@ signed cookie (`requestRejection`); the SPA index goes through `authorizeIndex` 
 `CompanaiApi` (`state`, `processes.*`, `runs.*`, `proposals.*`, `decisions.*`, `artefacts.*`, `knowledge.*`,
 `projects.*`, `roles.*`, `personas.*`, `meetings.*`, `deltas.*`, `jobs.*`, `audit.*`, `budget.*`).
 
+The console is a hash-routed SPA with no store: the hash is the navigation state, everything else is local `useState` plus a
+`tick` that a coalesced SSE stream bumps. Home (`#/`) is two panes, the `Inbox` and the calendar, split by one draggable
+splitter; every other route is a page in the full window. Clicking an inbox row or a calendar mark opens the thing itself —
+a run at the step that failed, a meeting room, a held write on its own page — and `‹ Back` walks the route hierarchy rather
+than the browser history. `timeline.list` takes an optional `project_id` or `run_id`, which is how the run page and the
+project page draw their own axis instead of borrowing the home calendar. See `docs/adr/0008-drill-down-is-a-page-not-a-pane.md`.
+
 ## 10. Concurrency & scale
 
 - All run mutations serialize per run (`KeyedMutex`); different runs proceed in parallel; step fan-out is bounded by `agents.maxParallel`.

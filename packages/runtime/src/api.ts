@@ -158,6 +158,13 @@ export class CompanaiApi {
     o('workspace.check', p => ({ ...core.workspace.check(s(p.project_id, 'project_id')), tree: core.workspace.tree(s(p.project_id, 'project_id')), requests: core.workspace.requests(s(p.project_id, 'project_id')) }))
     o('workspace.init', p => core.workspace.init(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human'))
     o('workspace.commit', p => core.workspace.commit(s(p.project_id, 'project_id'), opt(p.message) ?? 'manual commit from the console', opt(p.actor) ?? 'human'))
+    // One held write, with the project folder it wants to leave and the run that asked: what the decision needs, on its own page.
+    o('workspace.request', p => {
+      const rec = core.store.writeRequests.get(s(p.id, 'id'))
+      if (!rec) throw new ProcessError(`write request ${p.id} not found`, 'NOT_FOUND')
+      const project = core.store.projects.get(rec.project_id)
+      return { ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root }
+    })
     o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
     o('memory.list', p => core.memory.list({ ...(opt(p.owner) ? { owner: opt(p.owner)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(opt(p.status) ? { status: opt(p.status) as never } : {}), ...(opt(p.created_by) ? { created_by: opt(p.created_by)! } : {}) }, num(p.limit) ?? 200))
     o('memory.cohort', p => core.memory.cohortMemories(s(p.project_id, 'project_id')))
@@ -299,7 +306,7 @@ export class CompanaiApi {
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
     o('inbox.list', () => inbox(core, engine, decisions, meetings))
-    o('timeline.list', p => timeline(core, num(p.from), num(p.to)))
+    o('timeline.list', p => timeline(core, num(p.from), num(p.to), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }))
     o('projects.overview', p => {
       const id = s(p.id, 'id')
       const runs = engine.listRuns({ project_id: id })
@@ -500,7 +507,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.check|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -525,7 +532,7 @@ function openRequirements(engine: ProcessEngine, run: ProcessRun): RequirementEv
 }
 
 export function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
-  const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string }[] = []
+  const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string }[] = []
   for (const p of decisions.pending()) {
     const run = core.store.runs.get(p.run_id)
     items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id} · ${gateHeadline(p as never)}`, ...(run?.project_id ? { project_id: run.project_id } : {}), ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1 })
@@ -557,7 +564,21 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.error !== 'interrupted by restart' && !(j.ref.run_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)
-  for (const j of failedJobs) items.push({ id: `job:${j.id}`, kind: 'error', title: `Failed: ${j.title}`, detail: j.error ?? '', ref_kind: (j.ref.run_id ? 'run' : j.ref.meeting_id ? 'meeting' : 'job'), ref_id: String(j.ref.run_id ?? j.ref.meeting_id ?? j.id), created_at: j.updated_at, priority: 4 })
+  // Where a failure sends the human: the run at the step that failed when a step worker died, at its stage when a whole
+  // stage execution did, the meeting when the job was a meeting's, and the project when the job had no run at all. Only
+  // house machinery with no project of its own (a reindex) is left to the audit log.
+  for (const j of failedJobs) {
+    const str = (v: unknown) => typeof v === 'string' && v ? v : undefined
+    const runId = str(j.ref.run_id), meetingId = str(j.ref.meeting_id), projectId = str(j.ref.project_id)
+    const stageId = runId ? str(j.ref.stage_id) : undefined, stepId = runId ? str(j.ref.step_id) : undefined
+    items.push({
+      id: `job:${j.id}`, kind: 'error', title: `Failed: ${j.title}`, detail: j.error ?? '',
+      ref_kind: runId ? 'run' : meetingId ? 'meeting' : projectId ? 'project' : 'job',
+      ref_id: runId ?? meetingId ?? projectId ?? j.id,
+      created_at: j.updated_at, priority: 4,
+      ...(projectId ? { project_id: projectId } : {}), ...(stageId ? { stage_id: stageId } : {}), ...(stepId ? { step_id: stepId } : {}),
+    })
+  }
   for (const it of items) {
     const runId = it.ref_kind === 'run' ? it.ref_id : it.ref_kind === 'proposal' ? core.store.proposals.get(it.ref_id)?.run_id : undefined
     const run = runId ? core.store.runs.get(runId) : undefined
@@ -569,23 +590,39 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   return items.sort((a, b) => a.priority - b.priority || (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.created_at - a.created_at)
 }
 
-/** Calendar data: one lane per run (coloured by project in the UI), gate points, meeting points. */
-
-export function timeline(core: Companai, from?: number, to?: number) {
+/**
+ * Calendar data: one lane per run (coloured by project in the UI), gate points, meeting points. A scope narrows it to one
+ * project or one run, and then the window no longer hides anything: a page about a run shows that run's whole life, however
+ * long ago it ran, and fits its own axis around what comes back.
+ */
+export function timeline(core: Companai, from?: number, to?: number, scope?: { project_id?: string; run_id?: string }) {
   const lo = from ?? Date.now() - 14 * 86400_000
   const hi = to ?? Date.now() + 14 * 86400_000
+  const scoped = Boolean(scope?.project_id || scope?.run_id)
   const all = core.store.runs.list({}, { orderBy: 'created_at ASC' })
   const byId = new Map(all.map(r => [r.id, r]))
-  const runs = all.filter(r => r.created_at <= hi && (r.state !== 'completed' || r.updated_at >= lo))
-  const proposals = core.store.proposals.list({}, { orderBy: 'created_at ASC', limit: 2000 })
-  const stageRuns = core.store.stageRuns.list({}, { orderBy: 'created_at ASC', limit: 5000 })
+  // A run's scope keeps the run itself and, when it is housekeeping, the run it hangs off — the lane it is drawn on.
+  const rootOf = (r: ProcessRun) => { const parent = read.parentRunId(r); return parent && byId.has(parent) ? parent : r.id }
+  const runOf = (id: string) => byId.get(id)
+  const scopeRoot = scope?.run_id ? (run => run ? rootOf(run) : scope.run_id)(runOf(scope.run_id)) : undefined
+  const runs = all
+    .filter(r => scoped || (r.created_at <= hi && (r.state !== 'completed' || r.updated_at >= lo)))
+    .filter(r => !scope?.project_id || r.project_id === scope.project_id)
+    .filter(r => !scopeRoot || rootOf(r) === scopeRoot)
+  // Unscoped, the head slice bounds what the company-wide calendar reads. Scoped, the slice would be the wrong end of the
+  // table — a recent run's gates sit past the oldest 2000 — so the rows are read per run instead.
+  const proposals = scoped ? runs.flatMap(r => core.store.proposals.list({ run_id: r.id }, { orderBy: 'created_at ASC' })) : core.store.proposals.list({}, { orderBy: 'created_at ASC', limit: 2000 })
+  const stageRuns = scoped ? runs.flatMap(r => core.store.stageRuns.list({ run_id: r.id }, { orderBy: 'created_at ASC' })) : core.store.stageRuns.list({}, { orderBy: 'created_at ASC', limit: 5000 })
   const ended = (r: ProcessRun) => r.state === 'completed' || r.state === 'aborted' ? r.updated_at : null
   // Housekeeping (reflection, question triage, process/guideline changes) hangs off the run it was spawned by.
   const housekeeping = new Map<string, { run_id: string; process_id: string; state: string; at: number; end: number | null }[]>()
   const primary: ProcessRun[] = []
+  // The parent must be one of the runs drawn here, not merely one that exists: a reflection whose parent fell outside the
+  // window or the scope gets its own lane, rather than being hung on a lane that is not there and drawn nowhere.
+  const drawn = new Set(runs.map(r => r.id))
   for (const r of runs) {
     const parent = read.parentRunId(r)
-    if (parent && byId.has(parent)) { const list = housekeeping.get(parent) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at, end: ended(r) }); housekeeping.set(parent, list) }
+    if (parent && drawn.has(parent)) { const list = housekeeping.get(parent) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at, end: ended(r) }); housekeeping.set(parent, list) }
     else primary.push(r)
   }
   const lanes = primary.map(r => ({
@@ -598,7 +635,10 @@ export function timeline(core: Companai, from?: number, to?: number) {
   // project, else it floats on its own row.
   const laneOf = (m: { linked_run_id?: string | undefined; project_id?: string | undefined }) =>
     lanes.find(l => l.run_id === m.linked_run_id)?.run_id ?? (m.project_id ? lanes.find(l => l.project_id === m.project_id)?.run_id : undefined) ?? null
-  const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' }).filter(m => (m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi)
+  const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' })
+    .filter(m => scoped || ((m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi))
+    .filter(m => !scope?.project_id || m.project_id === scope.project_id)
+    .filter(m => !scopeRoot || (m.linked_run_id ? (run => run ? rootOf(run) === scopeRoot : m.linked_run_id === scopeRoot)(runOf(m.linked_run_id)) : false))
     .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null, lane_run_id: laneOf(m) }))
   return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }
 }

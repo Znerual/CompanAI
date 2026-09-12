@@ -5,6 +5,7 @@ import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { Diff } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
+import { Calendar } from './Calendar.tsx'
 
 type Any = Record<string, any>
 
@@ -17,6 +18,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
   const [live, setLive] = useState<string[]>([])
   const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null)
   const [steer, setSteer] = useState('')
+  const [timeline, setTimeline] = useState(false)
   const act = useAction()
   useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null) }, [id, gateStage, focusStage])
   useEffect(() => {
@@ -69,9 +71,13 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
         <button className="quiet" title={run.run_context?.priority ? 'Back to the Priority this process implies' : 'Run this ahead of the project work it would otherwise yield to'} onClick={() => act.run(() => call('runs.set_priority', { id, ...(run.run_context?.priority ? {} : { priority: 'foreground' }) }), refresh)}>{run.run_context?.priority ? 'Drop the priority override' : 'Run in the foreground'}</button>
         <button className="quiet" onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
+        <button className="quiet" title="Every model call this run made, as the harness logged it" onClick={() => go('audit', { run: id })}>LLM traffic</button>
         {['completed', 'aborted', 'failed', 'interrupted', 'blocked_budget'].includes(run.state) ? <button className="quiet" title="Deletes the run, its stages, its proposals and its artefacts; it leaves the inbox and the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the run ${id} (${run.process_id}) for good? Its stages, proposals and artefacts go with it. What it cost stays counted.`)) act.run(() => call('runs.remove', { id, confirm: id }), () => { location.hash = '#/runs' }) }}>Remove run</button> : null}
         <input style={{ flex: 1, minWidth: 200 }} placeholder="Steer the agents (Enter to send)" value={steer} onChange={e => setSteer(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && steer) act.run(() => call('runs.steer', { id, instruction: steer }), () => { setSteer(''); refresh() }) }} />
       </div>
+      {/* This run's own axis: its stages, gates, meetings and housekeeping over time, without the rest of the company on it.
+          It is mounted only once opened — a closed disclosure still renders its children, and this one would poll. */}
+      <details className="disclosure" onToggle={e => setTimeline(e.currentTarget.open)}><summary>This run over time <span className="faint">gates, meetings and housekeeping runs on one axis</span></summary>{timeline ? <Calendar tick={tick} scope={{ run_id: id }} heading={null} /> : null}</details>
       <details className="disclosure intervene"><summary>Intervene manually <span className="faint">(the exception: the process runs on its own)</span></summary><div className="row">
         <button disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>Execute the stage now</button>
         <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose the gate now</button>

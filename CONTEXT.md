@@ -150,6 +150,20 @@ _Avoid_: Guest, observer, advisor
 What bounds a `Preparation window`: the window itself, a `Spend` ceiling per meeting, and a ceiling on turns. A `Free Endpoint` produces no Spend, so on a local company the turn ceiling is the bound that bites. An exhausted budget stops the next round and keeps everything already prepared; it never fails a meeting.
 _Avoid_: Cap, quota, limit
 
+## Collaboration
+
+**Topology**:
+Who may write to whom on a project: the set of `Channels` and the actors in them. A persona reaches a colleague only through a Channel they share; there is no direct line outside one.
+_Avoid_: Org chart, network, graph, routing table
+
+**Channel**:
+One named place inside a `Topology` where a fixed set of actors talk. A `Message` always belongs to exactly one Channel, whether it is addressed to everybody there or to one colleague.
+_Avoid_: Room, thread, group, chat
+
+**Message**:
+One thing an actor says to a `Channel`: information, a finding, a request, an answer, or a handoff. A request or a handoff addressed to a persona is one the persona owes a reply to; an answer carries the message it replies to. The human writes and reads Messages like any other actor.
+_Avoid_: Note, comment, post, chat line, notification
+
 ## Scheduling
 
 **Busy**:
@@ -173,12 +187,16 @@ How long a background turn may be held back before it is admitted ahead of foreg
 _Avoid_: Timeout, starvation guard, ageing
 
 **Drain cap**:
-How many messages a persona inside a stage may answer in one `Gap`. What it holds back is parked: scheduled again at the next Gap, or when the stage ends. Nothing is dropped, and the messages are in the step's inbox meanwhile.
+How many messages a persona inside a stage may answer in one `Gap`. What it holds back is parked: scheduled again at the next Gap, or when the stage ends. Nothing is dropped: the held-back messages are parked messages until then.
 _Avoid_: Throttle, rate limit, quota
 
 **Gap**:
-The pause between two groups of steps, where a persona in a stage answers its colleagues. A persona answers a bounded number of messages per Gap; the rest wait for the next one and are in its step's inbox either way.
+The pause between two groups of steps, where a persona in a stage answers its colleagues. A persona answers a bounded number of messages per Gap; the rest wait for the next one and are parked messages either way.
 _Avoid_: Slot, window, break
+
+**Parked message**:
+A message to a persona that its `Drain cap` held back, waiting for the next `Gap` or for the stage to end. It belongs to the step, and no human ever reads it: the human's `Inbox` is a different thing.
+_Avoid_: Step inbox, queued message, backlog
 
 ## Autonomy
 
@@ -197,3 +215,9 @@ _Avoid_: Override, veto, tie-breaker
 **Unstick**:
 What the company does to its own runs rather than waiting: a failed run is resumed, a run that spent its cap gets one raise. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
 _Avoid_: Retry, heal, recover
+
+## The console
+
+**Inbox**:
+The human's single list of what needs a person: gates to decide, requirements to supply, meetings ready or live, questions asked, writes and model requests to approve, runs that fell over. It is derived from live state and holds nothing of its own — an entry is there exactly as long as the thing behind it still needs the human. A `Parked message` is not an Inbox entry: it belongs to a step and no human reads it.
+_Avoid_: Notifications, alerts, task list, todo, feed

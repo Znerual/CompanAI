@@ -6,7 +6,7 @@ import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Collaboration, Memories } from './Collaboration.tsx'
-import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, WorkspacePanel } from './Guidelines.tsx'
+import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, WorkspacePanel, WriteRequestPage } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
 import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
@@ -14,6 +14,7 @@ import { Settings } from './Settings.tsx'
 import { Usage } from './Usage.tsx'
 import { Scheduling } from './Scheduling.tsx'
 import { AutonomyBar, GoalPanel } from './Autonomy.tsx'
+import { Calendar } from './Calendar.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -21,7 +22,7 @@ interface P { route: Route; tick: number; onEvent: EventSink }
 /** Operational panel: one level at a time, breadcrumbs to go back up. */
 export function Ops({ route, tick, onEvent }: P) {
   const [top, id, sub, subId] = route.path
-  if (!top || top === 'projects') return <Projects tick={tick} />
+  if (top === 'projects') return <Projects tick={tick} />
   if (top === 'people') return <People tick={tick} />
   if (top === 'library') return <Library tick={tick} />
   if (top === 'processes') return <ProcessLibrary tick={tick} />
@@ -29,10 +30,11 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'usage') return <Usage tick={tick} />
   if (top === 'scheduling') return <Scheduling tick={tick} />
-  if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} />
+  if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} {...(route.query.write ? { focusWrite: route.query.write } : {})} />
+  if (top === 'write' && id) return <WriteRequestPage id={id} tick={tick} />
   if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.proposal ? { proposalId: route.query.proposal } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
@@ -45,7 +47,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'template' && id) return <TemplateView id={id} tick={tick} {...(route.query.project ? { projectId: route.query.project } : {})} {...(route.query.version ? { version: route.query.version } : {})} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
-  return <div className="empty">Nothing here. <a href="#/">Back to projects</a></div>
+  return <div className="empty">Nothing here. <a href="#/">Back to the inbox</a></div>
 }
 
 /** What happened in this project, newest first: who did what, each row a click into the work itself. */
@@ -76,7 +78,7 @@ function ProjectActivity({ id, tick }: { id: string; tick: number }) {
 function Crumbs({ runId, tick, extra }: { runId?: string; tick: number; extra?: { label: string }[] }) {
   const run = useAsync(() => runId ? call<Any>('runs.get', { id: runId }) : Promise.resolve(undefined), [runId, tick])
   const r = run.data?.run
-  return <div className="crumbs"><span><a href="#/">Projects</a></span>{r?.project_id ? <span><a href={`#/project/${r.project_id}`}>{r.project_id}</a></span> : null}{r ? <span><a href={`#/run/${r.id}`}>{run.data?.process.display_name}</a></span> : null}{extra?.map((e, i) => <span key={i}>{e.label}</span>)}</div>
+  return <div className="crumbs"><span><a href="#/projects">Projects</a></span>{r?.project_id ? <span><a href={`#/project/${r.project_id}`}>{r.project_id}</a></span> : null}{r ? <span><a href={`#/run/${r.id}`}>{run.data?.process.display_name}</a></span> : null}{extra?.map((e, i) => <span key={i}>{e.label}</span>)}</div>
 }
 
 // ---- home: projects -------------------------------------------------------------------
@@ -132,6 +134,8 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
   const q = useAsync(() => isOrphans ? call<Any[]>('runs.list').then(rs => ({ project: { id: '-', display_name: 'Runs without a project' }, runs: rs.filter((r: Any) => !r.project_id), personas: [], meetings: [], pending: [], artefacts: [], spent_usd: 0 })) : call<Any>('projects.overview', { id }), [id, tick])
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
   const [showStart, setShowStart] = useState(false)
+  // A closed disclosure still renders its children, and a mounted calendar polls: mount it with the disclosure.
+  const [timeline, setTimeline] = useState(true)
   const d = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!d) return <div className="muted">Loading…</div>
@@ -139,7 +143,7 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
   const past = d.runs.filter((r: Any) => r.finished)
   const isLeit = d.project.kind === 'leit'
   return <div>
-    <div className="crumbs"><span><a href="#/">Projects</a></span><span>{d.project.display_name}</span></div>
+    <div className="crumbs"><span><a href="#/projects">Projects</a></span><span>{d.project.display_name}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title"><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}{isLeit ? <span className="state" style={{ marginLeft: 8 }}>Leitprojekt</span> : null}</div><div className="meta">{d.project.description ? `${d.project.description} · ` : ''}{d.runs.length} run{d.runs.length === 1 ? '' : 's'} · {d.personas.length} personas · spent {fmtUsd(d.spent_usd)}</div></div><div className="toolbar">{isLeit ? <button onClick={() => setShowStart(s => !s)}>{showStart ? 'Cancel' : 'Start a process'}</button> : null}<button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></div></div>
     {isOrphans ? null : <GoalPanel project={d.project} reload={q.reload} />}
     {isLeit ? <LeitPanel project={d.project} overview={d} reload={q.reload} /> : null}
@@ -147,6 +151,9 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
     {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}
     <h3>Processes in progress <span className="faint">each runs on its own; open one to steer, interrupt or decide</span></h3>
     <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.topic ? ` · ${String(r.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
+    {/* The project's own axis. The calendar used to stand beside every page and dim what was not this project; a project
+        that draws its own time is the same view without the coupling. */}
+    <details className="disclosure" open onToggle={e => setTimeline(e.currentTarget.open)}><summary>This project over time <span className="faint">runs, gates and meetings on one axis</span></summary>{timeline ? <Calendar tick={tick} scope={{ project_id: id }} heading={null} /> : null}</details>
     <ProjectActivity id={id} tick={tick} />
     {past.length ? <details className="disclosure"><summary>Completed processes ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
@@ -603,12 +610,17 @@ const KIND_LABEL: Record<LlmKind, string> = { request: 'request', prompt: 'promp
 /** Reuse the transcript's role styling: the kinds are ours, the look is the gate inspector's. */
 const KIND_CLASS: Record<LlmKind, string> = { request: 'system', prompt: 'user', reasoning: 'reasoning', answer: 'assistant', tool_call: 'tool-call', tool_result: 'tool-result', usage: 'usage', approval: 'approval', error: 'error' }
 
-function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
+function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; runId?: string }) {
   const audit = useAsync(() => call<Any[]>('audit.list', { limit: 400, desc: true }), [tick])
-  const llm = useAsync(() => call<Any[]>('llm.sessions', { limit: 200 }), [tick])
+  // `llm.sessions` filters by run on the server. A link from a failed run arrives with one, and then the page is that
+  // run's traffic rather than the whole company's with a hint to type the id into the box.
+  const llm = useAsync(() => call<Any[]>('llm.sessions', { limit: 200, ...(runId ? { run_id: runId } : {}) }), [tick, runId])
   const budget = useAsync(() => call<Any>('budget.summary'), [tick])
   const [verify, setVerify] = useState<{ audit?: Any; decisions?: Any }>({})
-  const [filter, setFilter] = useState('')
+  // Audit events are not filtered on the server, so a run arriving in the URL seeds the free-text box as well — and
+  // leaving that run has to clear it again, since the route changes without this page being mounted anew.
+  const [filter, setFilter] = useState(runId ?? '')
+  useEffect(() => setFilter(runId ?? ''), [runId])
   const [showAudit, setShowAudit] = usePersisted('audit.show.events', true)
   const [showLlm, setShowLlm] = usePersisted('audit.show.llm', true)
   const [kinds, setKinds] = usePersisted<LlmKind[]>('audit.kinds', [...LLM_KINDS])
@@ -624,7 +636,7 @@ function Audit({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   ].sort((a, b) => b.at - a.at)
   const toggleKind = (k: LlmKind) => setKinds(kinds.includes(k) ? kinds.filter(x => x !== k) : [...LLM_KINDS].filter(x => x === k || kinds.includes(x)))
   return <div>
-    <div className="row between"><h2>Audit</h2><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
+    <div className="row between"><h2>Audit{runId ? <span className="small muted" style={{ fontWeight: 400, marginLeft: 8 }}>LLM traffic of <a href={`#/run/${runId}`}>{runId}</a> · <a href="#/audit">the whole company</a></span> : null}</h2><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
     {verify.audit ? <p className={`small ${verify.audit.ok && verify.decisions?.ok ? 'muted' : 'error'}`}>Audit chain: {verify.audit.ok ? `${verify.audit.count} events intact` : verify.audit.error} · head {short(verify.audit.head, 16)}. Decision chain: {verify.decisions?.ok ? `${verify.decisions.count} records intact` : verify.decisions?.error}.</p> : null}
     {budget.data ? <p className="small muted">Spent {fmtUsd(budget.data.total_usd)} in total · default run cap {fmtUsd(budget.data.default_run_cap_usd)} · providers {Object.entries(budget.data.providers as Record<string, Any>).map(([k, v]) => `${k} ${v.healthy ? 'healthy' : 'unhealthy'}`).join(', ')} · {liveN} live events this session</p> : null}
     <div className="chips" style={{ margin: '8px 0 4px' }}>
@@ -857,7 +869,7 @@ function ArtefactView({ id, tick }: { id: string; tick: number }) {
   const a = q.data
   if (!a) return <div className="muted">Loading…</div>
   return <div>
-    <div className="crumbs">{a.project_id ? <span><a href={`#/project/${a.project_id}`}>{a.project_id}</a></span> : <span><a href="#/">Projects</a></span>}{a.run_id ? <span><a href={`#/run/${a.run_id}?stage=${a.stage_id}${a.step_id ? `&step=${a.step_id}` : ''}`}>{a.process_id} / {a.stage_id}{a.step_id ? ` / ${a.step_id}` : ''}</a></span> : a.meeting_id ? <span><a href={`#/meeting/${a.meeting_id}`}>meeting</a></span> : null}<span>{a.title}</span></div>
+    <div className="crumbs">{a.project_id ? <span><a href={`#/project/${a.project_id}`}>{a.project_id}</a></span> : <span><a href="#/projects">Projects</a></span>}{a.run_id ? <span><a href={`#/run/${a.run_id}?stage=${a.stage_id}${a.step_id ? `&step=${a.step_id}` : ''}`}>{a.process_id} / {a.stage_id}{a.step_id ? ` / ${a.step_id}` : ''}</a></span> : a.meeting_id ? <span><a href={`#/meeting/${a.meeting_id}`}>meeting</a></span> : null}<span>{a.title}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{a.title}</div><div className="meta">{a.kind} · by <a href={a.created_by.includes(':') ? `#/persona/${a.created_by}` : `#/role/${a.created_by}`}>{a.created_by}</a> · {fmtDate(a.created_at)}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">agent session</a></> : null}{a.cost_usd !== undefined ? ` · ${fmtUsd(a.cost_usd)}` : ''}</div></div><span className="mono faint">{a.content_hash}</span></div>
     <ArtefactBody kind={a.kind} content={a.content} />
     <details className="disclosure" style={{ marginTop: 12 }}><summary>Provenance</summary><div className="facts"><dl>

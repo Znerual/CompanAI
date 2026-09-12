@@ -16,11 +16,13 @@ function parseHash(): Route {
   const seg = (x: string) => { try { return decodeURIComponent(x) } catch { return x } }
   return { path: (p ?? '').split('/').filter(Boolean).map(seg), query: Object.fromEntries(new URLSearchParams(q ?? '').entries()) }
 }
-/** Where Back leads when the tab has no history: the list the page belongs to. */
+/** Where Back leads: one level up the route, and the inbox for the pages the inbox opens. */
 function parentRoute(r: Route): string {
-  const [top, id] = r.path
+  const [top, id, sub] = r.path
+  // A gate belongs to its run: Back from `run/<id>/gate/<stage>` is the run, not the inbox two levels up.
+  if (top === 'run' && id && sub) return `run/${id}`
   switch (top) {
-    case 'run': case 'proposal': case 'artefact': return ''
+    case 'run': case 'proposal': case 'artefact': case 'write': return ''
     case 'project': return 'projects'
     case 'meeting': return 'meetings'
     case 'persona': case 'role': return 'people'
@@ -40,13 +42,13 @@ const TABS = [
   { id: 'home', label: 'Home' }, { id: 'projects', label: 'Projects' }, { id: 'processes', label: 'Processes' }, { id: 'people', label: 'People' },
   { id: 'meetings', label: 'Meetings' }, { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'guidelines', label: 'Guidelines' }, { id: 'templates', label: 'Templates' }, { id: 'usage', label: 'Usage' }, { id: 'scheduling', label: 'Scheduling' }, { id: 'audit', label: 'Audit' }, { id: 'settings', label: 'Settings' },
 ]
-/** Routes that open the full-window view (tab roots and the pages that belong to exactly one tab). */
+/** Which tab a page belongs under, for the highlight in the top bar. Every page renders in the full window. */
 const TAB_OF: Record<string, string> = {
-  projects: 'projects', processes: 'processes', process: 'processes', people: 'people', persona: 'people', role: 'people',
+  projects: 'projects', project: 'projects', run: 'projects', proposal: 'projects', artefact: 'projects', write: 'projects',
+  processes: 'processes', process: 'processes', people: 'people', persona: 'people', role: 'people',
   meetings: 'meetings', meeting: 'meetings', communication: 'communication', guidelines: 'guidelines', guideline: 'guidelines',
   templates: 'templates', template: 'templates', usage: 'usage', scheduling: 'scheduling', audit: 'audit', library: 'library', settings: 'settings',
 }
-const FULL_ROOTS = new Set(Object.keys(TAB_OF))
 
 export function App() {
   const [route, setRoute] = useState(parseHash())
@@ -54,11 +56,11 @@ export function App() {
   const [state, setState] = useState<Record<string, unknown> | null>(null)
   const [tick, setTick] = useState(0)
   const handlers = useRef(new Set<(e: CompanaiEvent) => void>())
-  // Back: the browser history when this tab has one, else the parent view of the current page (a page opened in a new tab or
-  // reached by reload has no in-app history; history.back() would then do nothing or leave the console).
-  const depth = useRef(0)
-  useEffect(() => { const f = () => { depth.current++; setRoute(parseHash()) }; window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
-  const back = () => { if (depth.current > 0) { depth.current = Math.max(0, depth.current - 2); history.back() } else go(parentRoute(route)) }
+  // Back walks the route hierarchy — gate to run to home, artefact to home, project to the projects list — rather than the
+  // browser history: one of the routes it would walk through is a redirect (`proposal` replaces itself with its gate), and a
+  // page opened in a new tab or reached by reload has no in-app history to walk at all.
+  useEffect(() => { const f = () => setRoute(parseHash()); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
+  const back = () => go(parentRoute(route))
   // Durable events coalesce into one refetch per 400 ms window: a burst of agent messages must not become a burst of
   // requests from every mounted view. Reconnecting also refetches once, since the replay may have carried changes.
   useEffect(() => {
@@ -72,13 +74,10 @@ export function App() {
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
   const layout = useLayout()
   const top = route.path[0] ?? ''
-  // Home is the two-pane console (inbox, work, calendar). A tab opens its area in the full window; a detail page
-  // (project, run, proposal, artefact) keeps the mode it was opened from, so the inbox drill-down stays at home and a
-  // project opened from the Projects tab stays full-window.
-  const full = useRef(false)
-  if (top === '') full.current = false
-  else if (FULL_ROOTS.has(top)) full.current = true
-  const tab = TAB_OF[top] ?? (full.current ? 'projects' : 'home')
+  // Home is the inbox and the calendar, and nothing else. Everything else is a page in the full window: clicking an inbox
+  // row or a calendar mark opens the thing itself, not a letterboxed copy of it in a third of the screen.
+  const full = top !== ''
+  const tab = TAB_OF[top] ?? (full ? 'projects' : 'home')
   const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
     <div className="shell">
@@ -92,21 +91,13 @@ export function App() {
           <a href="/">Harness chat</a>
         </div>
       </header>
-      {full.current ? <div className="focus"><div className="ops focusops">
+      {full ? <div className="focus"><div className="ops focusops">
         <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={back} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
         <Ops route={route} tick={tick} onEvent={onEvent} />
       </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
-        {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show inbox and projects"><span>Inbox · Projects</span></div>
-          : <section className="left" ref={layout.leftRef} style={{ gridTemplateRows: layout.inboxCollapsed ? '30px 1fr' : layout.opsCollapsed ? '1fr 30px' : `${layout.inboxPx}px 6px 1fr` }}>
-            {layout.inboxCollapsed ? <div className="hstrip" onClick={layout.expandInbox}>Inbox</div> : <Inbox tick={tick} full={layout.opsCollapsed} />}
-            {!layout.inboxCollapsed && !layout.opsCollapsed ? <div className="hsplit" onMouseDown={layout.startInboxDrag} role="separator" aria-orientation="horizontal" aria-label="Resize inbox" /> : null}
-            {layout.opsCollapsed ? <div className="hstrip" onClick={layout.expandOps}>Projects and work</div> : <div className="ops">
-              <button className="backbtn" onClick={back} title="Back" style={{ marginBottom: 6 }}>‹ Back</button>
-              <Ops route={route} tick={tick} onEvent={onEvent} />
-            </div>}
-          </section>}
+        {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show the inbox"><span>Inbox</span></div> : <Inbox tick={tick} />}
         {!layout.leftCollapsed && !layout.calCollapsed ? <div className="vsplit" onMouseDown={layout.startLeftDrag} role="separator" aria-orientation="vertical" aria-label="Resize panes" /> : null}
-        {layout.calCollapsed ? <div className="strip" onClick={layout.expandCal} title="Show the calendar"><span>Calendar</span></div> : <section className="right"><Calendar tick={tick} route={route} /></section>}
+        {layout.calCollapsed ? <div className="strip" onClick={layout.expandCal} title="Show the calendar"><span>Calendar</span></div> : <section className="right"><Calendar tick={tick} /></section>}
       </div>}
     </div>
   )

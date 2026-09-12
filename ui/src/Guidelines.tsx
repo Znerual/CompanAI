@@ -70,6 +70,38 @@ export function WorkspacePanel({ projectId, tick, focusWrite }: { projectId: str
 }
 
 
+
+/**
+ * One held write, on a page about nothing else. A write outside the project folder is a decision the human makes on the
+ * path, the reason and the run that asked for it — not something to find in a folded panel on a page about the project.
+ */
+export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('workspace.request', { id }), [id, tick])
+  const act = useAction()
+  const r = q.data
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!r) return <div className="muted">Reading the request…</div>
+  const decided = r.status !== 'pending'
+  return <div>
+    <div className="crumbs"><a href="#/">Inbox</a> › <a href={`#/project/${r.project_id}`}>{r.project_name}</a> › write outside the folder</div>
+    <h2>{r.actor} wants to <code>{r.tool}</code> outside the project folder</h2>
+    <p className="small muted">Asked {fmtDate(r.created_at)}{r.run_id ? <> · from <a href={`#/run/${r.run_id}`}>the run</a></> : null} · the project folder is <code>{r.root}</code>, and this path is outside it.</p>
+    <table className="kv"><tbody>
+      <tr><th>Path</th><td><code>{r.path}</code></td></tr>
+      <tr><th>Tool</th><td><code>{r.tool}</code></td></tr>
+      <tr><th>Who asks</th><td>{r.actor}</td></tr>
+      <tr><th>Why</th><td>{r.reason || <span className="faint">no reason given</span>}</td></tr>
+      <tr><th>Status</th><td><State v={r.status} />{decided ? ` · ${r.decided_by}: ${r.decision_reason}` : ''}</td></tr>
+    </tbody></table>
+    {decided ? null : <div className="row" style={{ marginTop: 12 }}>
+      <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human' }), q.reload)}>Approve this write</button>
+      <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject it</button>
+    </div>}
+    {act.error ? <div className="error">{act.error}</div> : null}
+    {decided ? <p className="small muted" style={{ marginTop: 12 }}>Nothing is left to decide here. <a onClick={() => go('')}>Back to the inbox</a>.</p> : null}
+  </div>
+}
+
 /** Templates: company-wide set with project adaptations; the secretary owns them. */
 export function TemplateLibrary({ tick, projectId }: { tick: number; projectId?: string }) {
   const q = useAsync(() => call<Any[]>('templates.list', projectId ? { project_id: projectId } : {}), [tick, projectId])
