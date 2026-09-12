@@ -109,6 +109,25 @@ export function wrapUpCeiling(contextWindow: number | undefined, maxTokens: numb
   return Math.max(1, Math.floor((contextWindow - maxTokens) * fraction))
 }
 
+/** The smallest `Answer ceiling` worth asking for: below this a turn cannot finish a sentence, let alone an artefact. */
+export const MIN_ANSWER_CEILING = 256
+
+/**
+ * An `Answer ceiling` the Endpoint will actually accept: never more than the model can write in one answer, and
+ * never more than the whole context window when the Endpoint reports no output maximum of its own.
+ *
+ * A ceiling above either number is not a generous ceiling, it is a rejected request: the server answers 400 and the
+ * turn publishes nothing, and a ceiling at or above the context window also switches off the wrap-up watchdog
+ * ({@link wrapUpCeiling} has no room left to compute), so the conversation grows until the context is exceeded.
+ * That is the failure this clamp exists to prevent — raising a stage past the model's maximum used to make every
+ * turn of that stage fail, which reads exactly like a ceiling that is too low.
+ */
+export function clampCeiling(wanted: number, model?: { maxTokens?: number; contextWindow?: number }): number {
+  const hard = model?.maxTokens ?? model?.contextWindow
+  const capped = hard !== undefined ? Math.min(wanted, hard) : wanted
+  return Math.max(MIN_ANSWER_CEILING, Math.round(capped))
+}
+
 export interface TurnHooks {
   onText?: (delta: string) => void
   onToolCall?: (name: string, args: string) => void

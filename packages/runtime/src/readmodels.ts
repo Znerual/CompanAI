@@ -141,7 +141,7 @@ export interface StageView {
    * (run override, stage definition, or the company default); `peak_output_tokens` is the longest answer any turn in
    * the stage produced; `truncated` says a turn actually ran into the ceiling and was cut off mid-answer.
    */
-  tokens: { max_tokens: number | null; peak_output_tokens: number; total_tokens: number; truncated: boolean; source: 'run' | 'process' | 'default' }
+  tokens: { max_tokens: number | null; peak_output_tokens: number; total_tokens: number; truncated: boolean; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }
 }
 
 export function stageViews(input: {
@@ -152,7 +152,7 @@ export function stageViews(input: {
   stepRuns: readonly StepRun[]
   proposals: readonly Proposal[]
   /** stage id → the ceiling that would apply to its next turn, and where that number comes from. */
-  tokenLimits?: Record<string, { max_tokens: number; source: 'run' | 'process' | 'default' }>
+  tokenLimits?: Record<string, { max_tokens: number; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }>
 }): Record<string, StageView> {
   const out: Record<string, StageView> = {}
   for (const stageId of input.stageIds) {
@@ -173,12 +173,17 @@ export function stageViews(input: {
 }
 
 /** How close this stage's turns came to the answer ceiling, and whether one hit it. */
-export function stageTokens(steps: readonly StepRun[], limit?: { max_tokens: number; source: 'run' | 'process' | 'default' }): StageView['tokens'] {
+export function stageTokens(steps: readonly StepRun[], limit?: { max_tokens: number; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }): StageView['tokens'] {
   const peak = steps.reduce((m, st) => Math.max(m, st.output_tokens), 0)
   const total = steps.reduce((m, st) => m + st.input_tokens + st.output_tokens, 0)
   // A step written before the ceiling was recorded still knows the one it ran under; the live limit wins for the bar.
   const applied = limit?.max_tokens ?? steps.map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0] ?? 0
-  return { max_tokens: applied || null, peak_output_tokens: peak, total_tokens: total, truncated: steps.some(st => st.truncated), source: limit?.source ?? 'default' }
+  return {
+    max_tokens: applied || null, peak_output_tokens: peak, total_tokens: total, truncated: steps.some(st => st.truncated), source: limit?.source ?? 'default',
+    // What the model will take, and what was asked for when that was more: the console explains the difference
+    // rather than showing a ceiling no request ever carries.
+    ...(limit?.cap !== undefined ? { cap: limit.cap } : {}), ...(limit?.asked !== undefined ? { asked: limit.asked } : {}),
+  }
 }
 
 /** Where a stage stands, in the words the console shows. */

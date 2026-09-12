@@ -136,6 +136,13 @@ describe('the answer ceiling of a stage', () => {
     expect(read.stageTokens([step({ output_tokens: 8266, max_tokens: 8192, truncated: true, state: 'failed' })]).truncated).toBe(true)
   })
 
+  it('carries what the model will take, and what was asked for when that was more', () => {
+    const t = read.stageTokens([step({ output_tokens: 500, max_tokens: 32_768 })], { max_tokens: 32_768, source: 'run', cap: 32_768, asked: 2_097_152 })
+    expect(t).toMatchObject({ max_tokens: 32_768, cap: 32_768, asked: 2_097_152 })
+    // Nothing to explain when the ceiling asked for is one the model takes.
+    expect(read.stageTokens([step({})], { max_tokens: 8192, source: 'process', cap: 32_768 })).not.toHaveProperty('asked')
+  })
+
   it('falls back to the ceiling the steps ran under when none is passed', () => {
     expect(read.stageTokens([step({ max_tokens: 8192 })]).max_tokens).toBe(8192)
     expect(read.stageTokens([]).max_tokens, 'a stage that never ran has nothing to show').toBeNull()

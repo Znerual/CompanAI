@@ -10,12 +10,12 @@
         # Local 27B models pause for minutes while they think before the first token; 45 s killed jurors mid-thought.
         streamIdleTimeoutMs: 180000
         models:
-          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
-          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
+          - { id: qwen3.8-27b@q4_k_s, name: Qwen 3.8 27B (q4, fast), contextWindow: 131072, maxTokens: 32768, input: [text, image] }
+          - { id: qwen3.8-27b@q6_k_xl, name: Qwen 3.8 27B (q6), contextWindow: 131072, maxTokens: 32768, input: [text, image] }
           # gpt-oss-20b was the small tier until 2026-09-07: LM Studio rejected its tool calls with 500 "peg-native format" on 10
           # of ~30 tool-heavy turns and 19 more failed otherwise; every persona on it (management, budget, chairman) stalled.
-          - { id: gemma-4-26b-a4b-it, name: Gemma 4 26B MoE (4B active, fast), contextWindow: 131072, maxTokens: 16384, input: [text, image] }
-          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 16384, input: [text, image] }
+          - { id: gemma-4-26b-a4b-it, name: Gemma 4 26B MoE (4B active, fast), contextWindow: 131072, maxTokens: 32768, input: [text, image] }
+          - { id: gemma-4-31b-it, name: Gemma 4 31B, contextWindow: 131072, maxTokens: 32768, input: [text, image] }
 
       # Mistral La Plateforme (EU-hosted, OpenAI-compatible chat completions). Serves Mistral's own models including
       # Mistral Medium (`mistral-medium-latest`), which is the large tier. Needs MISTRAL_API_KEY.

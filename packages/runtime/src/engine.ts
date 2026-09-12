@@ -1200,16 +1200,23 @@ export class ProcessEngine {
    */
   stageMaxTokens(run: ProcessRun, stage: Stage, route: ModelRoute): number {
     const perRun = (run.run_context.stage_max_tokens ?? {})[stage.id]
-    return perRun ?? stage.max_tokens ?? this.core.maxTokensFor(route)
+    // Held to what the Endpoint will accept: a stage raised past the model's own maximum used to fail every turn
+    // with a 400 rather than write longer answers.
+    return this.core.clampCeiling(route, perRun ?? stage.max_tokens ?? this.core.maxTokensFor(route))
   }
 
   /** The ceiling that would apply to each stage's next turn, and where that number comes from. */
-  stageTokenLimits(run: ProcessRun, proc: Process): Record<string, { max_tokens: number; source: 'run' | 'process' | 'default' }> {
+  stageTokenLimits(run: ProcessRun, proc: Process): Record<string, { max_tokens: number; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }> {
     const perRun = run.run_context.stage_max_tokens ?? {}
     const route = this.core.route()
+    const cap = this.core.ceilingCapFor(route)
     return Object.fromEntries(proc.stages.map(st => {
       const source = perRun[st.id] !== undefined ? 'run' as const : st.max_tokens !== undefined ? 'process' as const : 'default' as const
-      return [st.id, { max_tokens: perRun[st.id] ?? st.max_tokens ?? this.core.maxTokensFor(route), source }]
+      const asked = perRun[st.id] ?? st.max_tokens ?? this.core.maxTokensFor(route)
+      const max_tokens = this.core.clampCeiling(route, asked)
+      // `asked` is only interesting when the model would not take it: the console says so instead of showing a
+      // number that never reaches a request.
+      return [st.id, { max_tokens, source, ...(cap !== undefined ? { cap } : {}), ...(asked > max_tokens ? { asked } : {}) }]
     }))
   }
 
@@ -1222,7 +1229,8 @@ export class ProcessEngine {
     if (maxTokens === undefined) delete current[stageId]
     else current[stageId] = Math.max(256, Math.round(maxTokens))
     const updated = runctx.patch(this.store, runId, { stage_max_tokens: Object.keys(current).length ? current : undefined })
-    this.core.record('budget/stage-tokens-set', actor, { run_id: runId, stage_id: stageId, max_tokens: maxTokens ?? null }, { kind: 'run', id: runId })
+    const effective = maxTokens === undefined ? null : this.core.clampCeiling(this.core.route(), current[stageId]!)
+    this.core.record('budget/stage-tokens-set', actor, { run_id: runId, stage_id: stageId, max_tokens: maxTokens ?? null, effective }, { kind: 'run', id: runId })
     return updated
   }
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as policy from '../src/steppolicy.ts'
-import { grantCeiling, wrapUpCeiling } from '../src/agents.ts'
+import { clampCeiling, grantCeiling, wrapUpCeiling } from '../src/agents.ts'
 
 const failed = (error: string, over: Partial<policy.Attempt> = {}): policy.Attempt => ({ state: 'failed', error, artefacts: 0, toolCalls: 0, ...over })
 const done = (over: Partial<policy.Attempt> = {}): policy.Attempt => ({ state: 'done', artefacts: 1, toolCalls: 3, ...over })
@@ -92,6 +92,26 @@ describe('the turn watchdog', () => {
     expect(wrapUpCeiling(131_072, 131_072, 0.75), 'no room for an answer: no ceiling to enforce').toBe(0)
     expect(wrapUpCeiling(undefined, 8_192, 0.75), 'an Endpoint that reports no window is not guessed at').toBe(0)
     expect(wrapUpCeiling(0, 8_192, 0.8)).toBe(0)
+  })
+})
+
+describe('the answer ceiling a route will accept', () => {
+  it('holds a ceiling to what the model writes in one answer', () => {
+    // The console doubled a stage to 2M on a model that writes 32k: every turn came back 400, which reads exactly
+    // like a ceiling that is too low. It is held at the model's own maximum instead.
+    expect(clampCeiling(2_097_152, { maxTokens: 32_768, contextWindow: 262_144 })).toBe(32_768)
+    expect(clampCeiling(8_192, { maxTokens: 32_768, contextWindow: 262_144 })).toBe(8_192)
+  })
+
+  it('falls back to the context window, and leaves an unknown model alone', () => {
+    expect(clampCeiling(300_000, { contextWindow: 131_072 })).toBe(131_072)
+    expect(clampCeiling(300_000, {})).toBe(300_000)
+    expect(clampCeiling(300_000)).toBe(300_000)
+  })
+
+  it('never goes below what a turn needs to finish a sentence', () => {
+    expect(clampCeiling(0, { maxTokens: 32_768 })).toBe(256)
+    expect(clampCeiling(-5)).toBe(256)
   })
 })
 

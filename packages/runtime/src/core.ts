@@ -9,7 +9,7 @@ import {
   ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
   runPriority, type Artefact, type ArtefactKind, type ParticipantSnapshot, type Priority, type ProcessRun, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
 import { CompanaiStore, type Job } from '@companai/store'
-import { AgentRunner, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
+import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
 import { Backends } from './backends.ts'
 import { Endpoints } from './endpoints.ts'
@@ -351,8 +351,22 @@ export class Companai extends Service {
    */
   maxTokensFor(route: ModelRoute): number {
     const configured = this.isFree(route.provider) ? this.config.agents.maxTokensFree : this.config.agents.maxTokens
-    const model = this.backends.profile(route.provider)?.models.find(m => m.id === route.model)?.maxTokens
-    return model !== undefined ? Math.min(configured, model) : configured
+    return this.clampCeiling(route, configured)
+  }
+  /** The model behind a route, as its Endpoint describes it. */
+  private modelProfile(route: ModelRoute): { maxTokens?: number; contextWindow?: number } | undefined {
+    return this.backends.profile(route.provider)?.models.find(m => m.id === route.model)
+  }
+  /**
+   * An `Answer ceiling` this route will accept. Everything that sets a ceiling goes through here — the company
+   * default, a stage definition, a run override typed in the console, an autonomy raise — because a number above
+   * what the model can write is a 400 from the Endpoint, not a wider answer.
+   */
+  clampCeiling(route: ModelRoute, wanted: number): number { return clampCeiling(wanted, this.modelProfile(route)) }
+  /** What the model can write in one answer, where its Endpoint says so: the bound every ceiling is held to. */
+  ceilingCapFor(route: ModelRoute): number | undefined {
+    const model = this.modelProfile(route)
+    return model?.maxTokens ?? model?.contextWindow
   }
   /**
    * How wide the model behind a route is, as its Endpoint reported it. Unknown is not guessed: without a number the
@@ -365,10 +379,8 @@ export class Companai extends Service {
    * own maximum cannot raise anything, and is told to write in parts instead.
    */
   ceilingLimitFor(route: ModelRoute, staffed: number): number {
-    const model = this.backends.profile(route.provider)?.models.find(m => m.id === route.model)?.maxTokens
-    const wanted = staffed * this.config.agents.answerCeilingRaiseMax
     // What the model itself can write is the real bound; without a reported number, the multiple is.
-    return Math.max(staffed, model !== undefined ? Math.min(wanted, model) : wanted)
+    return Math.max(staffed, this.clampCeiling(route, staffed * this.config.agents.answerCeilingRaiseMax))
   }
 
   /** When a turn's tools are closed and the result is asked for. */

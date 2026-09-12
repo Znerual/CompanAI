@@ -268,7 +268,8 @@ export class Autonomy {
     const proc = this.store.processes.get(run.process_id, run.process_version)
     const current = this.store.stepRuns.list({ run_id: run.id }).filter(st => st.truncated).map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0]
       ?? proc?.stages.find(x => x.id === stage)?.max_tokens ?? this.core.config.agents.maxTokens
-    const next = Math.min(current * 2, this.cfg.maxTokensCeiling)
+    // Never past what the model can write: a doubling the Endpoint rejects would fail the stage instead of freeing it.
+    const next = this.core.clampCeiling(this.core.route(), Math.min(current * 2, this.cfg.maxTokensCeiling))
     if (next <= current) return undefined
     runctx.patch(this.store, run.id, { autonomy_token_raises: raises + 1 })
     this.engine.setStageMaxTokens(run.id, stage, next, 'policy:autonomy')

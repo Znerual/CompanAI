@@ -133,24 +133,30 @@ function TokenBudget({ runId, stageId, tokens, reload }: { runId: string; stageI
   const hit = Boolean(tokens.truncated)
   const colour = hit ? 'var(--bad, #c2410c)' : pct >= 80 ? 'var(--warn, #b7791f)' : 'var(--ok, #2f7d4f)'
   const set = (v: number | null) => act.run(() => call('runs.set_stage_tokens', { id: runId, stage_id: stageId, max_tokens: v }), reload)
+  // What the model behind this stage can write in one answer. Asking for more is a rejected request, not a longer
+  // answer, so the raise stops here and says why.
+  const cap: number | undefined = tokens.cap
+  const asked: number | undefined = tokens.asked
+  const atCap = cap !== undefined && limit >= cap
   return <div className="small" style={{ margin: '6px 0 10px' }}>
     <div className="row between" style={{ alignItems: 'baseline' }}>
       <span>
         Answer limit <b>{limit.toLocaleString()}</b> tokens
-        <span className="faint"> · {tokens.source === 'run' ? 'set for this run' : tokens.source === 'process' ? 'from the process' : 'company default'}</span>
+        <span className="faint"> · {tokens.source === 'run' ? 'set for this run' : tokens.source === 'process' ? 'from the process' : 'company default'}{atCap ? ' · the model\u2019s own maximum' : ''}</span>
         {peak ? <> · longest answer so far <b>{peak.toLocaleString()}</b> ({pct}%)</> : <> · nothing written yet</>}
         {tokens.total_tokens ? <span className="faint"> · {tokens.total_tokens.toLocaleString()} tokens in and out</span> : null}
       </span>
       <span className="row">
         <button className="quiet" disabled={act.busy} title="Halve what a turn of this stage may write" onClick={() => set(Math.max(256, Math.round(limit / 2)))}>−</button>
-        <button className="quiet" disabled={act.busy} title="Double what a turn of this stage may write" onClick={() => set(limit * 2)}>+</button>
+        <button className="quiet" disabled={act.busy || atCap} title={atCap ? `The model writes at most ${cap!.toLocaleString()} tokens in one answer; more is a rejected request, not a longer answer.` : 'Double what a turn of this stage may write'} onClick={() => set(cap !== undefined ? Math.min(limit * 2, cap) : limit * 2)}>+</button>
         {tokens.source === 'run' ? <button className="quiet" disabled={act.busy} title="Back to what the process (or the company) says" onClick={() => set(null)}>reset</button> : null}
       </span>
     </div>
     <div style={{ height: 6, background: 'var(--rule-2)', borderRadius: 3, overflow: 'hidden', marginTop: 4 }}>
       <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: colour }} />
     </div>
-    {hit ? <div className="error" style={{ marginTop: 4 }}>A turn ran into this limit and was cut off before it could publish. Raise it and run the stage again.</div> : null}
+    {asked !== undefined ? <div className="small muted" style={{ marginTop: 4 }}>Set to {asked.toLocaleString()}, held at {limit.toLocaleString()}: that is what this model writes in one answer. A higher number is refused by the endpoint, so every turn of the stage would fail instead of writing more.</div> : null}
+    {hit ? <div className="error" style={{ marginTop: 4 }}>A turn ran into this limit and was cut off before it could publish. {atCap ? 'It is already at the model\u2019s maximum, so the work has to come out in parts \u2014 or on a wider model.' : 'Raise it and run the stage again.'}</div> : null}
     {act.error ? <div className="error">{act.error}</div> : null}
   </div>
 }
