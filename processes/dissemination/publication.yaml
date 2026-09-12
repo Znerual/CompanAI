@@ -18,18 +18,19 @@ stages:
       description: Check patentability and IPR constraints, verify novelty against the literature, and shortlist venues with deadlines.
       purpose: Avoid the two expensive mistakes — publishing something we should have protected, or claiming novelty that does not exist.
       comments: |
-        The IPR memo needs an explicit clearance from legal (manual requirement). If the novelty review finds
-        substantially the same result already published, the gate aborts the publication.
+        Legal's clearance is a fact from outside the company: somebody hands it over as a document, and the gate is not
+        proposed until they have. If the novelty review finds substantially the same result already published, reject
+        the gate — abandoning the publication is a decision with reasons, not an automatic rule.
       key_questions:
         - Is anything in the results patentable or covered by a partner agreement?
-        - Has substantially the same result been published?
+        - Has substantially the same result been published? If so, abandon the publication here.
         - Which venue fits the contribution, and when is its deadline?
       expected_artefacts:
         - "markdown: IPR and clearance memo"
         - "table: Related work and novelty assessment"
         - "table: Venue shortlist with deadlines"
       checklist:
-        - Legal clearance recorded
+        - Legal's clearance is in the run as a document, not as a sentence in a memo
         - Each related work rated overlap low / medium / high
       budget_hint: moderate — web research
     gate:
@@ -40,14 +41,18 @@ stages:
       escalation: escalate
       requires:
         - id: legal-clearance
-          kind: manual
-          description: Legal has cleared the results for publication
+          kind: artefact
+          artefact_type: legal-clearance
+          human_supplied: true
+          description: Legal has cleared the results for publication — the clearance itself, handed over by a person
+          scope: run
           blocking: true
-        - id: novelty-conflict
-          kind: manual
-          description: The novelty review found substantially the same result already published — publication is abandoned
-          blocking: false
-          abort_on_match: true
+        - id: novelty-assessment
+          kind: artefact
+          artefact_type: novelty-assessment
+          description: The novelty review, so the jury can judge whether substantially the same result is already published
+          scope: run
+          blocking: true
     steps:
       - id: ipr
         name: IPR and clearance memo
@@ -59,6 +64,7 @@ stages:
         agent_role: scientific
         parallel_group: checks
         expected_artefact_kinds: [table]
+        expected_artefact_types: [novelty-assessment]
       - id: venue
         name: Venue shortlist
         agent_role: scientific

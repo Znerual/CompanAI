@@ -18,7 +18,7 @@ import { LLM_NS } from './backends.ts'
 import { BOOT_ONLY_FIELDS, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
 import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
 import type { DecisionChain } from './decisions.ts'
-import { ProcessError, type ProcessEngine } from './engine.ts'
+import { ProcessError, type ProcessEngine, type RequirementEvaluation } from './engine.ts'
 import * as read from './readmodels.ts'
 import * as runctx from './runcontext.ts'
 import type { MeetingEngine } from './meetings.ts'
@@ -66,7 +66,7 @@ export class CompanaiApi {
     o('runs.steer', p => engine.steer(s(p.id, 'id'), s(p.instruction, 'instruction'), opt(p.actor) ?? 'human'))
     o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? 'human'))
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? 'human'))
-    o('runs.tick_requirement', p => engine.tickRequirement(s(p.id, 'id'), s(p.requirement_id, 'requirement_id'), (opt(p.kind) ?? 'checklist') as never, opt(p.actor) ?? 'human', p.done !== false))
+    o('runs.supply_artefact', p => engine.supplyArtefact(s(p.id, 'id'), { artefact_type: s(p.artefact_type, 'artefact_type'), title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! as never } : {}), ...(opt(p.actor) ? { actor: opt(p.actor)! } : {}) }))
     // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
     // back as `confirm`, as with a project: the rows go for good, and only the audit, the decisions and the ledger stay.
     o('runs.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the run id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeRun(id, 'human', opt(p.reason) ?? '') })
@@ -515,12 +515,12 @@ function refOf(p: Params): { kind: string; id: string } | undefined {
 
 /** Tasks that need the human: derived from live state, never stored. */
 /** The blocking requirements of a run's current stage that are still open, in the words the process wrote. */
-function openRequirements(engine: ProcessEngine, run: ProcessRun): { id: string; description: string; kind: string }[] {
+function openRequirements(engine: ProcessEngine, run: ProcessRun): RequirementEvaluation[] {
   try {
     const proc = engine.process(run.process_id, run.process_version)
     const stage = proc.stages.find(s => s.id === run.current_stage_id)
     if (!stage) return []
-    return engine.evaluateRequirements(stage, run).filter(r => r.blocking && !r.satisfied).map(r => ({ id: r.id, description: r.description, kind: r.kind }))
+    return engine.evaluateRequirements(stage, run).filter(r => r.blocking && !r.satisfied)
   } catch { return [] }
 }
 
@@ -534,11 +534,13 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     // A failed reflection or question triage is housekeeping of another run: audited, visible in that run, not a task for the human.
     if (read.parentRunId(r) && (r.state === 'failed' || r.state === 'interrupted')) continue
     if (r.state === 'waiting_requirements') {
-      // The requirement's own words, not the engine's sentence about it: the human is being asked to confirm
-      // something specific, and "could not propose the gate: Gate discovery blocked — unsatisfied requirement(s)…"
-      // is a description of the machinery rather than of what they have to do.
+      // A document from outside the company is a task for a person. Evidence the company owes itself is one the
+      // supervisor normally fixes by reworking the stage — but only in a project it drives, so with autonomy off or
+      // no goal set, nobody would ever hear about it. It is named either way, in the words that fit who must act.
       const open = openRequirements(engine, r)
-      items.push({ id: `requirement:${r.id}`, kind: 'requirement', title: open.length === 1 ? `Confirm: ${open[0]!.description}` : `Confirm ${open.length} things before the ${r.current_stage_id} gate`, detail: `${r.process_id} · the stage is done and waits only for you${open.length > 1 ? `: ${open.map(o => o.description).join('; ')}` : ''}`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+      const supply = open.filter(o => o.human_supplied)
+      if (supply.length) items.push({ id: `requirement:${r.id}`, kind: 'requirement', title: supply.length === 1 ? `Supply: ${supply[0]!.description}` : `Supply ${supply.length} documents before the ${r.current_stage_id} gate`, detail: `${r.process_id} · the stage is done; only you can hand this to the company${supply.length > 1 ? `: ${supply.map(o => o.description).join('; ')}` : ''}`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+      else if (open.length) items.push({ id: `requirement:${r.id}`, kind: 'steer', title: `Rerun the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: `${r.process_id} · the stage finished without the evidence its gate needs: ${open.map(o => o.description).join('; ')}`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
     }
     else if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.state === 'interrupted' ? `interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}` : r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
     else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id)) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })

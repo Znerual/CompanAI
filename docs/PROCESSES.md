@@ -72,17 +72,19 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
     sla_seconds: 3600         # after this, escalation fires
     escalation: escalate      # escalate|auto_approve|auto_reject
     jury: []                  # specialist roles/personas to consult in parallel at this gate (Q7: static per gate)
-    require_artefact: true    # if true, gate rejects if no artefact attached
+    require_artefact: true    # if true, the gate needs at least one artefact the company produced in this stage
+    decided_by: jury          # jury (default) | human — human = the decision cannot be undone; see ADR 0007
     confidence_threshold: 0.85
-    requires:                 # Q3: multiple blocking requirements (AND); advisory vs blocking; abort_on_match
+    requires:                 # Q3: multiple blocking requirements (AND); advisory vs blocking
       - id: prior-evidence-spec
-        kind: artefact        # artefact|knowledge|web_search|checklist|manual
+        kind: artefact        # artefact|knowledge|workspace|git|file|templates — all machine-checked
         description: "Evidence spec artefact from research-to-product/validation must exist"
         blocking: true        # gate stays closed until satisfied
-        abort_on_match: false # if true, a match aborts the process (e.g. existing IP → abort)
         process_id: research-to-product  # omit = current process; cross_project for cross-process edge
         stage_id: validation
-        artefact_kind: markdown
+        artefact_kind: markdown   # the format it is written in
+        artefact_type: evidence-spec  # what it is; a step must declare it in expected_artefact_types
+        human_supplied: false # true = a fact from outside the company, handed over by a person
         scope: project        # project (default: same project cohort) | run | global
         query: "qwen benchmark"  # for kind: knowledge
         min_hits: 1
@@ -96,7 +98,8 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
       uses: "tool:paper_search"   # hint shown to the agent (which approach/tool to prefer)
       agent_role: scientific       # which specialist executes (resolved to the project's persona instance)
       allowed_tools: [web_search]  # extra harness tools for this step (on top of the role's allowlist)
-      expected_artefact_kinds: [markdown, table]   # step fails unless it publishes these kinds
+      expected_artefact_kinds: [markdown, table]   # formats: the step fails unless it publishes these
+      expected_artefact_types: [evidence-spec]     # what it publishes, so a gate can require it by name
       parallel_group: research     # steps sharing a group run concurrently; others run in order
       timeout_seconds: 600
 ```
@@ -113,7 +116,15 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
 
 ### Gate requirements (`requires[]` — Q3)
 
-All `requires[]` are ANDed. `blocking: true` → gate stays closed (`REQUIREMENTS_BLOCKED` error naming the missing ids). `blocking: false` → advisory (flagged in management card but doesn't block). `abort_on_match: true` → a match **aborts** (run `aborted` + `DecisionRecord aborted`). Kinds: `artefact` (check artefact lookup by process/stage/kind within scope — supports `cross_project` for rare cross-process edges), `knowledge` (vector search hits ≥ `min_hits` — secondary, primary is explicit `artefact` link), `web_search` (stub, future `ctx.web`), `checklist`/`manual` (`run_context.checklist_done[id]` / `manual_done` / `web_search_done`). Cross-process edges via `process_id`/`cross_project` are rare (most processes isolated sequential pipelines, Q3); a gate may have multiple requirements (e.g. `prior-evidence-spec` blocking + `prior-knowledge-search` advisory, as in `qwen-eval-followup.yaml:25`). Inspect in the run view (requirements tab) or `runs.get` → `requirements`; tick checklist/manual items with `runs.tick_requirement`.
+All `requires[]` are ANDed. A requirement is a fact the company checks for itself — never a person's word (ADR 0007). `blocking: true` → gate stays closed (`REQUIREMENTS_BLOCKED` error naming the missing ids); the run parks in `waiting_requirements` and autonomy reworks the stage, bounded. `blocking: false` → advisory (flagged in the management card but doesn't block).
+
+Kinds: `artefact` (artefact lookup by process/stage/format within scope — `cross_project` for rare cross-process edges), `knowledge` (vector search hits ≥ `min_hits`), `workspace`, `git`, `file`, `templates`. An artefact requirement names what it needs by `artefact_type` (what the artefact *is*, e.g. `legal-clearance`), not only `artefact_kind` (the format it is written in); a step declares what it publishes in `expected_artefact_types`, and a requirement naming a type no step publishes fails to load unless it is `human_supplied`.
+
+`human_supplied: true` marks the one fact the company cannot produce — a legal clearance, a signed form. A person hands it over as an artefact (`runs.supply_artefact`, or the Supply control in the run view); the run resumes by itself once nothing blocking is open. The wait is bounded: with nobody there when the grace passes, autonomy interrupts the run with a reason rather than parking it forever.
+
+Cross-process edges via `process_id`/`cross_project` are rare (most processes are isolated sequential pipelines, Q3); a gate may have multiple requirements (e.g. `prior-evidence-spec` blocking + `prior-knowledge-search` advisory, as in `qwen-eval-followup.yaml:25`). Inspect in the run view (requirements tab) or `runs.get` → `requirements`.
+
+Definitions written before ADR 0007 still load: `manual` and `checklist` requirements are dropped on read with a `process/definition-warning`, and `web_search` becomes `artefact`.
 
 ### Hierarchical propagation
 

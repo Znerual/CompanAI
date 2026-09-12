@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
-  ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
+  ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
   renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, type Companai } from './core.ts'
@@ -53,7 +53,7 @@ const STEP_RESULT_SCHEMA: ObjectJsonSchema = {
   },
 } as unknown as ObjectJsonSchema
 
-export interface RequirementEvaluation { id: string; kind: string; description: string; blocking: boolean; abort_on_match: boolean; satisfied: boolean; evidence: string }
+export interface RequirementEvaluation { id: string; kind: string; description: string; blocking: boolean; human_supplied: boolean; artefact_type?: string; satisfied: boolean; evidence: string }
 
 export type ToolSetFactory = (ctx: { run: ProcessRun; proc: Process; stage: Stage; step: Step; actor: string; stepRun?: StepRun; onPublished?: (artefactId: string) => void }) => ToolDefinition[]
 /** After a step's agent returns: a sentence naming work the tool set can see is still undone, or undefined when the step is complete. */
@@ -93,7 +93,11 @@ export class ProcessEngine {
       const f = relative(dir, path)
       try {
         const yaml = readFileSync(path, 'utf8')
-        const proc = parseProcessYaml(yaml)
+        const warnings: string[] = []
+        const proc = parseProcessYaml(yaml, { onWarning: w => warnings.push(w) })
+        // A definition written before ADR 0007 loads, minus the requirements that waited for a person. Saying so once
+        // per load is how the author learns their gate changed shape; silence would look like the file was accepted as written.
+        for (const w of warnings) this.core.record('process/definition-warning', 'system', { process_id: proc.id, version: proc.version, path, warning: w }, { kind: 'process', id: proc.id })
         // Folder on disk doubles as the library folder unless the YAML names one.
         if (!proc.category) { const folder = relative(dir, dirname(path)).split('\\').join('/'); if (folder && folder !== '.') proc.category = folder }
         const existing = this.store.processes.get(proc.id, proc.version)
@@ -113,10 +117,12 @@ export class ProcessEngine {
   }
 
   registerProcess(yaml: string, source: string, actor: string): Process {
-    const proc = parseProcessYaml(yaml)
+    const warnings: string[] = []
+    const proc = parseProcessYaml(yaml, { onWarning: w => warnings.push(w) })
     const current = this.store.processes.get(proc.id)
     if (current && current.version === proc.version && JSON.stringify(current) !== JSON.stringify(proc)) throw new ProcessError(`Process ${proc.id} v${proc.version} already exists with different content — bump the version`, 'VERSION_CONFLICT')
     this.store.processes.put(proc, source, yaml)
+    for (const w of warnings) this.core.record('process/definition-warning', actor, { process_id: proc.id, version: proc.version, source, warning: w }, { kind: 'process', id: proc.id })
     this.core.record('process/definition-registered', actor, { process_id: proc.id, version: proc.version, source }, { kind: 'process', id: proc.id })
     return proc
   }
@@ -205,9 +211,9 @@ export class ProcessEngine {
       if (run.state === 'running' && run.current_stage_id) this.autoExecute(runId)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      // A gate held up by a requirement only a human can tick is not a failure: the stage did its work, and the run
-      // moves the moment the box is ticked. Marking it `failed` put "Retry the stage or stop" in the inbox for a run
-      // whose only problem was that nobody had confirmed anything yet.
+      // A gate held up by an unsatisfied requirement is not a failure: the stage did its work and the evidence is
+      // missing, which the company fixes by reworking the stage (or, for a document only a person can supply, by
+      // asking for it). Marking it `failed` put "Retry the stage or stop" in the inbox for a run that needs neither.
       const blocked = error instanceof ProcessError && error.code === 'REQUIREMENTS_BLOCKED'
       this.core.record('process/auto-advance-failed', 'system', { run_id: runId, error: message, waiting: blocked }, { kind: 'run', id: runId })
       // Without this the run sat in `running` with a finished stage and nothing to retry it; a state + reason puts it in the inbox.
@@ -500,7 +506,7 @@ export class ProcessEngine {
       const dearest = routes.sort((a, b) => this.core.tokenPrice(b) - this.core.tokenPrice(a))[0] ?? this.core.route()
       this.core.preflight(run.id, dearest, Math.max(1, stage.steps.length), promptChars, stage.id)
 
-      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], agent_role: stage.owner } as Step]
+      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
       // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
       const participants = (run.run_context.participants as string[] | undefined) ?? []
       const steps = declared.flatMap(st => st.for_each === 'participants'
@@ -673,6 +679,12 @@ export class ProcessEngine {
       const missing = step.expected_artefact_kinds.filter(k => !kinds.has(k as ArtefactKind))
       if (missing.length) error = `missing expected artefact kinds: ${missing.join(', ')}`
     }
+    // The format is not the thing: a step that owes a feasibility memo has not delivered it by publishing some markdown.
+    if (step.expected_artefact_types.length && !error) {
+      const types = new Set(artefactIds.map(id => this.store.artefacts.require(id).artefact_type).filter(Boolean))
+      const missing = step.expected_artefact_types.filter(t => !types.has(t))
+      if (missing.length) error = `missing expected artefact types: ${missing.join(', ')}`
+    }
     const done: StepRun = {
       ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length, tools_used: result.toolCalls.reduce<Record<string, number>>((acc, c) => { acc[c.name] = (acc[c.name] ?? 0) + 1; return acc }, {}),
       agent_session_id: result.sessionId, ended_at: Date.now(), max_tokens: maxTokens, ...(result.turnEnd === 'max-tokens' ? { truncated: true } : {}), ...(result.queuedMs !== undefined ? { queued_ms: result.queuedMs } : {}), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
@@ -703,7 +715,7 @@ export class ProcessEngine {
     const step: Step = {
       id: work.id, name: work.task, inputs: [], outputs: [],
       timeout_seconds: Math.round((work.budgetMs ?? this.core.config.agents.workerTimeoutMs) / 1000),
-      retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [],
+      retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [],
     }
     return this.stepTools(run, proc, stage, step, actor, published)
   }
@@ -730,7 +742,8 @@ export class ProcessEngine {
         name: 'companai_publish_artefact',
         description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
         parameters: {
-          kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true, description: 'Artefact kind.' },
+          kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true, description: 'Format the artefact is written in.' },
+          artefact_type: { type: 'string', description: 'What this artefact is, e.g. "feasibility-memo" — use the type your step was asked to publish.' },
           title: { type: 'string', required: true, description: 'Short human title, e.g. "Problem canvas".' },
           content: { type: 'string', required: true, description: 'Full content. Markdown for reports; a markdown table for kind=table; mermaid source for kind=mermaid.' },
           lineage: { type: 'array', items: { type: 'string' }, description: 'Ids of artefacts this one builds on.' },
@@ -741,7 +754,12 @@ export class ProcessEngine {
         async execute(args, exec) {
           const tpl = args.template_id && args.template_id !== 'none' ? core.templates.current(args.template_id, run.project_id) : undefined
           const tags = [...(tpl ? [`template:${tpl.template_id}@${tpl.version}${tpl.scope === 'project' ? `@${tpl.project_id}` : ''}`] : args.template_id === 'none' ? ['template:none'] : []), ...(args.deviation ? [`deviation:${String(args.deviation).slice(0, 200)}`] : [])]
-          const art = core.publishArtefact({ tags, process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
+          // A step that owes exactly one type gets it for free on its first publish: the declaration is in its prompt,
+          // and a forgotten field should not fail the step. Only the first — a step that owes one memo and also
+          // publishes its working tables must not have three artefacts claiming to be the memo.
+          const claimed = step.expected_artefact_types.length === 1 && !published.some(id => core.store.artefacts.get(id)?.artefact_type === step.expected_artefact_types[0])
+          const artefactType = args.artefact_type ?? (claimed ? step.expected_artefact_types[0] : undefined)
+          const art = core.publishArtefact({ tags, process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(artefactType ? { artefact_type: artefactType } : {}), ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           published.push(art.id)
           return { artefact_id: art.id, hash: art.content_hash }
         },
@@ -882,16 +900,20 @@ export class ProcessEngine {
   }
 
   private evaluateRequirement(req: GateRequirement, run: ProcessRun): RequirementEvaluation {
-    const base = { id: req.id, kind: req.kind, description: req.description, blocking: req.blocking, abort_on_match: req.abort_on_match }
+    const base = { id: req.id, kind: req.kind, description: req.description, blocking: req.blocking, human_supplied: req.human_supplied, ...(req.artefact_type ? { artefact_type: req.artefact_type } : {}) }
     try {
       switch (req.kind) {
         case 'artefact': {
           const filter: Record<string, string | undefined> = { process_id: req.process_id ?? run.process_id, stage_id: req.stage_id, kind: req.artefact_kind }
           if (req.scope === 'run') filter.run_id = run.id
           else if (req.scope === 'project' && run.project_id) filter.project_id = run.project_id
+          if (req.artefact_type) filter.artefact_type = req.artefact_type
           let arts = this.store.artefacts.list(filter)
-          if (req.cross_project) arts = arts.concat(this.store.artefacts.list({ process_id: req.cross_project, ...(req.stage_id ? { stage_id: req.stage_id } : {}) }))
-          return { ...base, satisfied: arts.length >= Math.max(1, req.min_hits), evidence: arts.length ? `found ${arts.length}: ${arts.slice(0, 3).map(a => `${a.title} (${a.id})`).join(', ')}` : 'no matching artefact' }
+          if (req.cross_project) arts = arts.concat(this.store.artefacts.list({ process_id: req.cross_project, ...(req.stage_id ? { stage_id: req.stage_id } : {}), ...(req.artefact_type ? { artefact_type: req.artefact_type } : {}) }))
+          // A human_supplied requirement is a fact from outside the company: only a document a person handed in answers it.
+          if (req.human_supplied) arts = arts.filter(a => isHumanActor(a.created_by))
+          const missing = req.human_supplied ? `nobody has supplied ${req.artefact_type ?? 'the document'} yet` : 'no matching artefact'
+          return { ...base, satisfied: arts.length >= Math.max(1, req.min_hits), evidence: arts.length ? `found ${arts.length}: ${arts.slice(0, 3).map(a => `${a.title} (${a.id})`).join(', ')}` : missing }
         }
         case 'knowledge': {
           if (!req.query) return { ...base, satisfied: false, evidence: 'no query configured' }
@@ -899,9 +921,6 @@ export class ProcessEngine {
           const hits = this.store.knowledge.search(lexicalQuery(req.query), { ...(run.project_id ? { project_id: run.project_id } : {}) }, Math.max(req.min_hits, 3)).filter(h => h.score >= 0.15)
           return { ...base, satisfied: hits.length >= req.min_hits, evidence: hits.length ? hits.map(h => `${h.item.title} (${h.score.toFixed(2)})`).join(', ') : 'no relevant knowledge' }
         }
-        case 'checklist': return { ...base, satisfied: Boolean((run.run_context.checklist_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'run_context.checklist_done' }
-        case 'manual': return { ...base, satisfied: Boolean((run.run_context.manual_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'run_context.manual_done' }
-        case 'web_search': return { ...base, satisfied: Boolean((run.run_context.web_search_done as Record<string, boolean> | undefined)?.[req.id]), evidence: 'web search results are recorded by a step; tick via run_context.web_search_done' }
         case 'workspace': {
           const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
           if (!projectId) return { ...base, satisfied: false, evidence: 'run has no project' }
@@ -1037,23 +1056,36 @@ export class ProcessEngine {
     this.core.record('process/question-forward-returned', actor, { run_id: run.id, question_id: q.id, action, reason: reason ?? null }, { kind: 'run', id: run.id })
   }
 
-  tickRequirement(runId: string, reqId: string, kind: 'checklist' | 'manual' | 'web_search', actor: string, done = true): ProcessRun {
-    const key = `${kind}_done`
-    const run = runctx.patch(this.store, runId, c => ({ [key]: { ...((c[key] as Record<string, boolean> | undefined) ?? {}), [reqId]: done } }))
-    this.core.record('process/requirement-ticked', actor, { run_id: runId, requirement_id: reqId, kind, done }, { kind: 'run', id: runId })
-    // A run parked on this requirement moves on by itself once nothing blocking is open: the human ticked the box,
-    // which is the whole of what the run was waiting for, and asking them to press resume as well is asking twice.
-    if (done && run.state === 'waiting_requirements' && run.current_stage_id) {
-      const proc = this.process(run.process_id, run.process_version)
-      const stage = getStage(proc, run.current_stage_id)
-      if (!this.evaluateRequirements(stage, run).some(r => r.blocking && !r.satisfied)) {
-        const running = this.save({ ...run, state: 'running', last_error: undefined as never })
-        this.core.record('process/resumed', actor, { run_id: runId, from: 'waiting_requirements', reason: `requirement ${reqId} ticked` }, { kind: 'run', id: runId })
-        void this.proposeGate(runId, { proposer: running.initiator ?? 'system' }).catch(error => this.ctx.logger.warn('companai: gate proposal after a ticked requirement failed: %o', error))
-        return running
+  /**
+   * A person hands the company a fact it cannot observe for itself — a legal clearance, a signed form. It enters as an
+   * artefact like every other finding, with its author and its timestamp, rather than as a boolean nobody can audit
+   * (ADR 0007). A run parked on that document moves on by itself once nothing blocking is open: asking the person to
+   * press resume as well is asking twice.
+   */
+  supplyArtefact(runId: string, input: { artefact_type: string; title: string; content: string; kind?: ArtefactKind; actor?: string }): { artefact: Artefact; run: ProcessRun } {
+    const run = this.run(runId)
+    const actor = input.actor ?? 'human'
+    if (!isHumanActor(actor)) throw new ProcessError(`${actor} is a persona; only a person supplies an artefact the company cannot produce`, 'NOT_ALLOWED')
+    const proc = this.process(run.process_id, run.process_version)
+    const stage = run.current_stage_id ? getStage(proc, run.current_stage_id) : proc.stages[0]!
+    const artefact = this.core.publishArtefact({
+      process_id: proc.id, process_version: proc.version, stage_id: stage.id, run_id: run.id, kind: input.kind ?? 'markdown',
+      artefact_type: input.artefact_type, title: input.title, content: input.content, created_by: actor, participants: [], lineage: [],
+      tags: ['human-supplied'], ...(run.project_id ? { project_id: run.project_id } : {}),
+    })
+    // The document may arrive long after the company stopped waiting for it, so `interrupted` counts too: the reason it
+    // was interrupted is exactly what just turned up.
+    if (['waiting_requirements', 'interrupted'].includes(run.state) && run.current_stage_id) {
+      const fresh = this.run(runId)
+      if (!this.evaluateRequirements(stage, fresh).some(r => r.blocking && !r.satisfied)) {
+        const { autonomy_stopped: _supplied, interrupt_reason: _was, ...ctx } = fresh.run_context
+        const running = this.save({ ...fresh, state: 'running', last_error: undefined as never, run_context: ctx })
+        this.core.record('process/resumed', actor, { run_id: runId, from: fresh.state, reason: `${input.artefact_type} supplied` }, { kind: 'run', id: runId })
+        void this.proposeGate(runId, { proposer: running.initiator ?? 'system' }).catch(error => this.ctx.logger.warn('companai: gate proposal after a supplied artefact failed: %o', error))
+        return { artefact, run: running }
       }
     }
-    return run
+    return { artefact, run: this.run(runId) }
   }
 
   /** Assemble the gate proposal for the current stage. Returns the proposal (pending or auto-approved). */
@@ -1071,15 +1103,9 @@ export class ProcessEngine {
         this.advance(run, proc, stage, 'no gate', stageArtefacts)
         return undefined
       }
-      if (stage.gate.require_artefact && stageArtefacts.length === 0) throw new ProcessError(`Gate on stage ${stage.id} requires at least one artefact — execute the stage first`, 'NO_ARTEFACT')
+      // "Did this stage do its work" is not answered by a document a person handed in, so the check counts what the company produced.
+      if (stage.gate.require_artefact && !stageArtefacts.some(a => !isHumanActor(a.created_by))) throw new ProcessError(`Gate on stage ${stage.id} requires at least one artefact — execute the stage first`, 'NO_ARTEFACT')
       const evaluated = this.evaluateRequirements(stage, run)
-      const aborts = evaluated.filter(e => e.abort_on_match && e.satisfied)
-      if (aborts.length) {
-        this.save({ ...run, state: 'aborted', last_error: `abort condition matched: ${aborts.map(a => a.id).join(', ')}` })
-        this.store.decisions.append({ proposal_id: 'none', run_id: run.id, process_id: proc.id, stage_id: stage.id, outcome: 'aborted', decided_by: 'policy', reason: `requirement(s) matched abort condition: ${aborts.map(a => `${a.id} (${a.evidence})`).join('; ')}`, delta: [] })
-        this.core.record('process/aborted', 'policy', { run_id: run.id, stage_id: stage.id, requirements: aborts }, { kind: 'run', id: run.id })
-        throw new ProcessError(`Process aborted at ${stage.id}: ${aborts.map(a => a.description).join('; ')}`, 'ABORTED')
-      }
       const blocking = evaluated.filter(e => e.blocking && !e.satisfied)
       if (blocking.length) throw new ProcessError(`Gate ${stage.id} blocked — unsatisfied requirement(s): ${blocking.map(b => `${b.id}: ${b.description} [${b.evidence}]`).join('; ')}`, 'REQUIREMENTS_BLOCKED')
       const stageRuns = this.store.stageRuns.list({ run_id: run.id, stage_id: stage.id })
@@ -1173,7 +1199,8 @@ export class ProcessEngine {
     let run = this.run(runId)
     const steers = [...(run.run_context.steers ?? []), { at: Date.now(), by: actor, text: instruction }]
     const unblock = STEERABLE_STATES.has(run.state)
-    run = this.save({ ...run, run_context: { ...run.run_context, steers }, ...(unblock ? { state: 'running', last_error: undefined as never } : {}) })
+    const { autonomy_stopped: _steered, ...ctx } = run.run_context
+    run = this.save({ ...run, run_context: { ...(unblock ? ctx : run.run_context), steers }, ...(unblock ? { state: 'running', last_error: undefined as never } : {}) })
     this.core.record('process/steered', actor, { run_id: runId, instruction, unblocked: unblock, state: run.state }, { kind: 'run', id: runId })
     if (unblock && this.autonomous(this.process(run.process_id, run.process_version))) setTimeout(() => this.autoExecute(runId), 0)
     return run
@@ -1197,7 +1224,9 @@ export class ProcessEngine {
       fx(run, pending.decided_by)
       this.core.record('process/effect-applied', actor, { run_id: runId, stage_id: pending.stage_id, effect: pending.effect, retried: true }, { kind: 'run', id: runId })
     }
-    const { pending_effect: _dropped, ...ctx } = run.run_context
+    // Someone (or the supervisor) is putting this run back to work, so the company's "I have given up on it" flag goes:
+    // keeping it would leave the run outside every recovery path for the rest of its life.
+    const { pending_effect: _dropped, autonomy_stopped: _resumed, ...ctx } = run.run_context
     const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: ctx })
     this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
     // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.
@@ -1332,6 +1361,7 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   lines.push('## Deliverables',
     `Expected artefacts for this stage: ${stage.metadata.expected_artefacts.join('; ') || 'at least one markdown report'}.`,
     step.expected_artefact_kinds.length ? `This step MUST publish artefact kind(s): ${step.expected_artefact_kinds.join(', ')}.` : 'Publish at least one artefact.',
+    ...(step.expected_artefact_types.length ? [`Set artefact_type on what you publish: ${step.expected_artefact_types.join(', ')}. The kind is the format; the type is what the artefact is.`] : []),
     'Checklist to satisfy before finishing:', ...stage.metadata.checklist.map(c => `- ${c}`),
     '', 'Work step by step. Do the work yourself; spawn a worker (`companai_spawn_worker`) only for a narrow sub-task that would flood your context. Share findings colleagues need with `companai_send_message`. Publish every deliverable with `companai_publish_artefact`, then finish by calling `companai_submit` with a summary and the artefact ids.')
   return lines.join('\n')

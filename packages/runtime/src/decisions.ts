@@ -48,7 +48,8 @@ export class DecisionChain {
       confidence: input.confidence, risk: input.risk, payload: input.payload, prompt_hash: proposalPromptHash(input.payload, input.confidence, input.risk),
       sla_seconds: gate.sla_seconds, escalation: gate.escalation, escalated_level: 0, deadline_at: now + gate.sla_seconds * 1000, created_at: now, updated_at: now,
     }
-    const route = evaluatePolicy(proposal, DEFAULT_POLICY)
+    // A gate whose effects cannot be undone is never approved by policy — not on confidence, not on the clock (ADR 0007).
+    const route = gate.decided_by === 'human' ? { action: 'needs_review' as const, reason: 'the decision cannot be undone: only a person may take it' } : evaluatePolicy(proposal, DEFAULT_POLICY)
     if (route.action === 'auto_approve') {
       proposal = this.store.proposals.put({ ...proposal, status: 'auto_approved' })
       this.core.record('decision/proposed', input.proposer, { proposal_id: proposal.id, run_id: run.id, stage_id: stage.id, gate: gate.type, auto: true, reason: route.reason }, { kind: 'proposal', id: proposal.id })
@@ -73,7 +74,10 @@ export class DecisionChain {
       if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is already ${p.status}`, 'ALREADY_DECIDED')
       if (violatesAuthorReviewer(p.proposer, decidedBy)) throw new ProcessError(`Author≠Reviewer: ${decidedBy} cannot decide a proposal made by ${p.proposer}`, 'AUTHOR_IS_REVIEWER')
       const gate = p.payload.gate as Stage['gate']
-      if (!isAuthorizedDecider(decidedBy, gate, this.authority())) throw new ProcessError(`${decidedBy} is not authorized to decide a ${gate.type} gate (reviewers: ${gate.reviewers.join(', ') || 'ladder only'})`, 'NOT_AUTHORIZED')
+      // Closing an unrecoverable gate on the safe side is not an act of authority: the policy may block a gate nobody
+      // came to decide, and may never approve one. Everything else goes through the gate's own ladder (ADR 0007).
+      const safeSideBlock = decidedBy === 'policy:autonomy' && outcome === 'blocked' && gate.decided_by === 'human'
+      if (!safeSideBlock && !isAuthorizedDecider(decidedBy, gate, this.authority())) throw new ProcessError(`${decidedBy} is not authorized to decide a ${gate.type} gate (reviewers: ${gate.reviewers.join(', ') || 'ladder only'})`, 'NOT_AUTHORIZED')
       let delta: DecisionRecord['delta'] = []
       if (outcome === 'amended') {
         if (!amendedPayload) throw new ProcessError('amended outcome requires amended_payload', 'BAD_REQUEST')
@@ -290,7 +294,14 @@ export class DecisionChain {
       await this.engine.withRun(p.run_id, async () => {
         const fresh = this.proposal(p.id)
         if (fresh.status !== 'pending' || fresh.deadline_at > now) return
-        if (fresh.escalation === 'auto_approve') { this.settle(fresh, 'auto_approved', 'policy:sla', `SLA ${fresh.sla_seconds}s expired → auto approve`); actions.push({ proposal_id: p.id, action: 'auto_approved' }) }
+        const undoable = (fresh.payload.gate as Stage['gate'] | undefined)?.decided_by !== 'human'
+        if (fresh.escalation === 'auto_approve' && !undoable) {
+          // `escalation: auto_approve` on a gate only a person may decide is a contradiction in the definition. The
+          // safe reading wins: the clock may close the gate, never approve it in a person's name.
+          this.settle(fresh, 'blocked', 'policy:sla', `SLA ${fresh.sla_seconds}s expired and this decision cannot be undone: blocked rather than approved`)
+          actions.push({ proposal_id: p.id, action: 'blocked' })
+        }
+        else if (fresh.escalation === 'auto_approve') { this.settle(fresh, 'auto_approved', 'policy:sla', `SLA ${fresh.sla_seconds}s expired → auto approve`); actions.push({ proposal_id: p.id, action: 'auto_approved' }) }
         else if (fresh.escalation === 'auto_reject') { this.settle(fresh, 'auto_rejected', 'policy:sla', `SLA ${fresh.sla_seconds}s expired → auto reject`); actions.push({ proposal_id: p.id, action: 'auto_rejected' }) }
         else {
           const level = fresh.escalated_level + 1

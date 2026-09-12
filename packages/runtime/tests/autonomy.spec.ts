@@ -84,6 +84,37 @@ describe('gates nobody decided', () => {
   })
 })
 
+describe('a gate whose effects cannot be undone', () => {
+  it('is blocked by the grace rather than approved on the company\'s word', async () => {
+    let chairmanAsked = false
+    const { services } = autonomous(async (call, tools) => {
+      if (call.spec.label.startsWith('chairman/')) { chairmanAsked = true; return { structured: { outcome: 'approved', reason: 'looks fine to me' } } }
+      if (call.spec.label.startsWith('jury/')) return abstains
+      return works(call, tools)
+    })
+    const { engine, autonomy, core } = services
+    withGoal(services, 'auto-p', 'Submit the paper.')
+    core.store.processes.put(parseProcess({
+      id: 'irreversible', version: '1.0.0', display_name: 'Send it out', kind: 'project',
+      stages: [{
+        id: 'send', display_name: 'Send', owner: 'scientific', metadata: { description: 'Send the manuscript to the journal.' },
+        gate: { type: 'management', reviewers: ['management'], decided_by: 'human', require_artefact: true }, steps: [],
+      }],
+    }))
+    const run = engine.createRun({ process_id: 'irreversible', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => core.store.proposals.list({ run_id: run.id }).length > 0, 'the gate to be proposed')
+
+    const acted = await autonomy.tick()
+    expect(chairmanAsked, 'the company never decides a gate it may not decide').toBe(false)
+    expect(acted.find(a => a.action === 'gate-blocked')?.detail).toMatch(/cannot be undone/)
+    const decision = core.store.decisions.list({ run_id: run.id })[0]!
+    expect(decision).toMatchObject({ outcome: 'blocked', decided_by: 'policy:autonomy' })
+    // A block normally means rework, but reworking would meet the same rule again: the run stops and says why.
+    expect(engine.run(run.id).state).toBe('interrupted')
+    expect((await autonomy.tick()).filter(a => a.run_id === run.id)).toHaveLength(0)
+  })
+})
+
 describe('runs that fell over', () => {
   it('resumes a failed run, bounded by the ceiling', async () => {
     const { services } = autonomous(async () => ({ text: 'I thought about it and published nothing.' }), { autonomyPolicy: { maxRunResumes: 2, gateGraceMs: 0 } })
@@ -114,6 +145,62 @@ describe('runs that fell over', () => {
     core.store.runs.put({ ...engine.run(run.id), state: 'blocked_budget' })
     const again = await autonomy.tick()
     expect(again.find(a => a.action === 'stopped')?.detail).toContain('cap raises')
+  })
+})
+
+describe('a stage that cannot propose its gate', () => {
+  /** A one-stage process whose gate needs one artefact; which kind decides who is expected to produce it. */
+  function withRequirement(services: CompanaiServices, requires: Record<string, unknown>[]) {
+    services.core.store.processes.put(parseProcess({
+      id: 'needs-evidence', version: '1.0.0', display_name: 'Needs evidence', kind: 'project',
+      stages: [{
+        id: 'work', display_name: 'Work', owner: 'engineering', metadata: { description: 'Do the work.' },
+        gate: { type: 'management', reviewers: ['management'], requires },
+        steps: [{ id: 'do', name: 'Do the work', agent_role: 'engineering', expected_artefact_types: ['cost-memo'] }],
+      }],
+    }))
+  }
+
+  it('reworks the stage when the missing evidence is the company\'s own to produce', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { maxRunResumes: 1, gateGraceMs: 0 } })
+    const { engine, autonomy, core } = services
+    withGoal(services, 'auto-p', 'Publish the number.')
+    // The stage owes two cost memos and published one: evidence the company can still produce by working again.
+    withRequirement(services, [{ id: 'the-memo', kind: 'artefact', artefact_type: 'cost-memo', min_hits: 2, description: 'Both cost memos exist', scope: 'run' }])
+    const run = engine.createRun({ process_id: 'needs-evidence', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => engine.run(run.id).state === 'waiting_requirements', `the gate to be held up (${engine.run(run.id).state})`)
+
+    const acted = await autonomy.tick()
+    expect(acted.find(a => a.action === 'run-resumed')?.detail).toContain('the-memo')
+    expect(engine.run(run.id).run_context.autonomy_requirement_reworks).toMatchObject({ stage_id: 'work', count: 1 })
+    // The allowance belongs to the stage that spent it: another stage's reworks do not count against this one.
+    core.store.runs.put({ ...engine.run(run.id), state: 'waiting_requirements', run_context: { ...engine.run(run.id).run_context, autonomy_requirement_reworks: { stage_id: 'some-other-stage', count: 9 } } })
+    expect((await autonomy.tick()).find(a => a.action === 'run-resumed')).toBeDefined()
+    // Rework is bounded like a resume: past the ceiling the company stops and says why.
+    core.store.runs.put({ ...engine.run(run.id), state: 'waiting_requirements', run_context: { ...engine.run(run.id).run_context, autonomy_requirement_reworks: { stage_id: 'work', count: 1 } } })
+    expect((await autonomy.tick()).find(a => a.action === 'stopped')?.detail).toMatch(/reworked 1 times/)
+  })
+
+  it('waits the grace for a document only a person can supply, then stops instead of parking forever', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0 } })
+    const { engine, autonomy } = services
+    withGoal(services, 'auto-p', 'Publish the paper.')
+    withRequirement(services, [{ id: 'legal-clearance', kind: 'artefact', artefact_type: 'legal-clearance', human_supplied: true, description: 'Legal has cleared it', scope: 'run' }])
+    const run = engine.createRun({ process_id: 'needs-evidence', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => engine.run(run.id).state === 'waiting_requirements', `the gate to wait for the person (${engine.run(run.id).state})`)
+
+    const acted = await autonomy.tick()
+    // No rework: no amount of agent work produces a legal clearance.
+    expect(acted.find(a => a.action === 'run-resumed')).toBeUndefined()
+    expect(acted.find(a => a.action === 'stopped')?.detail).toMatch(/for a person to supply/)
+    expect(engine.run(run.id).state).toBe('interrupted')
+    expect(engine.run(run.id).run_context.interrupt_reason).toMatch(/only a person can/)
+    // And the company leaves it alone from then on, rather than resuming it as a fallen-over run.
+    expect((await autonomy.tick()).filter(a => a.run_id === run.id)).toHaveLength(0)
+    // The document turning up late still moves the run: that is what it was interrupted for.
+    engine.supplyArtefact(run.id, { artefact_type: 'legal-clearance', title: 'Legal clearance', content: 'Cleared, late.' })
+    expect(engine.run(run.id).state).not.toBe('interrupted')
+    expect(engine.run(run.id).run_context.autonomy_stopped).toBeUndefined()
   })
 })
 

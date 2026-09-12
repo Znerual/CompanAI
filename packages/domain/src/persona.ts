@@ -93,6 +93,11 @@ export function personaId(role: string, projectId: string, characterId: string):
   return `${role}:${projectId}:${characterId}`
 }
 
+/** Whether an actor reference is a person rather than a persona: `human`, or `human:alice`. */
+export function isHumanActor(ref: string): boolean {
+  return parseActorRef(ref).kind === 'human'
+}
+
 export function parseActorRef(ref: string): { role: string; project_id?: string; character_id?: string; kind: 'human' | 'role' | 'instance' } {
   const parts = ref.split(':')
   if (parts[0] === 'human') return { role: 'human', kind: 'human', ...(parts[1] ? { character_id: parts[1] } : {}) }

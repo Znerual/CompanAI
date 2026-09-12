@@ -32,6 +32,8 @@ export const Artefact = z.object({
   meeting_id: z.string().optional(),
   project_id: z.string().optional(),
   kind: ArtefactKind,
+  /** What this artefact *is* (`legal-clearance`, `feasibility-memo`), as opposed to `kind`, which is the format it is written in. */
+  artefact_type: z.string().optional(),
   title: z.string(),
   content: z.string(),
   content_hash: z.string(),

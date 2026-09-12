@@ -202,11 +202,11 @@ describe('process engine end-to-end (scripted agents)', () => {
     expect(p2!.status).toBe('pending')
   })
 
-  it('parks a run on a manual gate requirement instead of failing it, and moves on when it is ticked', async () => {
-    // project-initiation asks its steps for specific artefact kinds; publish whichever the step's prompt names.
+  it('parks a stage on a document only a person can supply, and moves on when they hand it over', async () => {
+    // The publication process asks its steps for specific artefact kinds; publish whichever the step's prompt names.
     const kindly: Script = async (call, tools) => {
       const wanted = /MUST publish artefact kind\(s\): ([\w, ]+)\./.exec(call.prompt)?.[1]?.split(',')[0]?.trim()
-      if (wanted && call.spec.label.includes('/discovery/') && tools.has('companai_publish_artefact')) {
+      if (wanted && call.spec.label.includes('/clearance/') && tools.has('companai_publish_artefact')) {
         const r = await callTool(tools, 'companai_publish_artefact', { kind: wanted, title: `Report for ${call.spec.label.split('/').pop()}`, content: `# Report\n\n| a | b |\n|---|---|\n| 1 | 2 |` }) as { artefact_id: string }
         return { structured: { summary: `Did ${call.spec.label}`, artefact_ids: [r.artefact_id], open_questions: [] } }
       }
@@ -214,23 +214,35 @@ describe('process engine end-to-end (scripted agents)', () => {
     }
     const { services } = makeServices(kindly)
     const { engine, core } = services
-    const run = await projectReady(services, engine.createRun({ process_id: 'project-initiation', initiator: 'human', project_id: 'drone' }).id)
+    const run = await projectReady(services, engine.createRun({ process_id: 'publication', initiator: 'human', project_id: 'drone' }).id)
     await engine.executeStageNow(run.id)
-    // `strategy-fit` is a manual requirement: only a human ticks it, so the gate cannot be proposed yet.
-    await expect(engine.proposeGate(run.id)).rejects.toThrow(/strategy-fit/)
+    // The company produced the novelty assessment itself; legal's clearance comes from outside it, so the gate waits.
+    await expect(engine.proposeGate(run.id)).rejects.toThrow(/legal-clearance/)
     const stage = engine.currentStage(engine.run(run.id))!
-    expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'strategy-fit')!.satisfied).toBe(false)
-    // Parked on the human, the inbox asks for the confirmation in the requirement's own words — not for a retry.
+    const evaluated = engine.evaluateRequirements(stage, engine.run(run.id))
+    expect(evaluated.find(r => r.id === 'novelty-assessment')!.satisfied).toBe(true)
+    expect(evaluated.find(r => r.id === 'legal-clearance')).toMatchObject({ satisfied: false, human_supplied: true })
+    // Parked on the person, the inbox asks for the document in the requirement's own words — not for a retry.
     core.store.runs.put({ ...engine.run(run.id), state: 'waiting_requirements', updated_at: Date.now() })
     const parked = inbox(core, engine, services.decisions, services.meetings).find(i => i.ref_id === run.id)!
     expect(parked.kind).toBe('requirement')
-    expect(parked.title).toMatch(/Confirm: Management confirms the idea aligns/)
-    expect(parked.detail).toMatch(/waits only for you/)
-    core.store.runs.put({ ...engine.run(run.id), state: 'running', updated_at: Date.now() })
-    engine.tickRequirement(run.id, 'strategy-fit', 'manual', 'human')
-    expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'strategy-fit')!.satisfied).toBe(true)
-    const p = await engine.proposeGate(run.id)
-    expect(p!.status).toBe('pending')
+    expect(parked.title).toMatch(/Supply: Legal has cleared/)
+    expect(parked.detail).toMatch(/only you can hand this to the company/)
+    const { artefact } = engine.supplyArtefact(run.id, { artefact_type: 'legal-clearance', title: 'Legal clearance', content: 'Cleared by legal on 12 Sep 2026; no partner agreement applies.' })
+    expect(artefact.created_by).toBe('human')
+    expect(engine.evaluateRequirements(stage, engine.run(run.id)).find(r => r.id === 'legal-clearance')!.satisfied).toBe(true)
+    await until(() => engine.run(run.id).state !== 'waiting_requirements', 'the supplied document resumes the run')
+    const p = core.store.proposals.list({ run_id: run.id })[0]!
+    expect(p.status).toBe('pending')
+  })
+
+  it('never lets a person\'s document count as the stage doing its work', async () => {
+    const { services } = makeServices(cooperative)
+    const { engine } = services
+    const run = await projectReady(services, engine.createRun({ process_id: 'publication', initiator: 'human', project_id: 'drone' }).id)
+    engine.supplyArtefact(run.id, { artefact_type: 'legal-clearance', title: 'Legal clearance', content: 'Cleared.' })
+    // `require_artefact` asks whether the company did the work, which a handed-in document does not answer.
+    await expect(engine.proposeGate(run.id)).rejects.toThrow(/requires at least one artefact/)
   })
 
   it('fails a step that publishes nothing, steer unblocks, interrupt/resume, budget block', async () => {
@@ -269,6 +281,19 @@ describe('process engine end-to-end (scripted agents)', () => {
     const a2 = await decisions.tick(future)
     expect(a2).toEqual([{ proposal_id: p.id, action: 'auto_approved' }])
     expect(engine.run(run.id).current_stage_id).toBe('validation')
+  })
+
+  it('never lets the clock approve a decision that cannot be undone', async () => {
+    const { services } = makeServices(cooperative)
+    const { engine, decisions, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    await engine.executeStageNow(run.id)
+    const p = (await engine.proposeGate(run.id))!
+    // `escalation: auto_approve` on a gate only a person may decide is a contradiction; the safe reading wins.
+    const gate = { ...(p.payload.gate as Record<string, unknown>), decided_by: 'human' }
+    core.store.proposals.put({ ...decisions.proposal(p.id), escalation: 'auto_approve', payload: { ...p.payload, gate }, deadline_at: Date.now() - 1 })
+    expect(await decisions.tick(Date.now())).toEqual([{ proposal_id: p.id, action: 'blocked' }])
+    expect(core.store.decisions.list({ run_id: run.id })[0]).toMatchObject({ outcome: 'blocked', decided_by: 'policy:sla' })
   })
 })
 

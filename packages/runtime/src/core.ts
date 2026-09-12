@@ -415,7 +415,7 @@ export class Companai extends Service {
    * in the `artefact/revised` events rather than in a dozen near-identical artefacts.
    */
   publishArtefact(input: {
-    process_id: string; stage_id: string; kind: ArtefactKind; title: string; content: string; created_by: string
+    process_id: string; stage_id: string; kind: ArtefactKind; title: string; content: string; created_by: string; artefact_type?: string
     process_version?: string; step_id?: string; run_id?: string; meeting_id?: string; project_id?: string; agent_session_id?: string
     participants?: ParticipantSnapshot[]; lineage?: string[]; cost_usd?: number; tags?: string[]; revise?: string
   }): Artefact {
@@ -433,6 +433,7 @@ export class Companai extends Service {
       ...(input.process_version ? { process_version: input.process_version } : {}), ...(input.step_id ? { step_id: input.step_id } : {}),
       ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.meeting_id ? { meeting_id: input.meeting_id } : {}), ...(input.project_id ? { project_id: input.project_id } : {}),
       ...(input.agent_session_id ? { agent_session_id: input.agent_session_id } : {}), ...(input.cost_usd !== undefined ? { cost_usd: input.cost_usd } : {}),
+      ...(input.artefact_type ? { artefact_type: input.artefact_type } : {}),
     }
     this.store.artefacts.put(art)
     // Mirror into the project folder (Results/artefacts) so the long-term storage carries every outcome.

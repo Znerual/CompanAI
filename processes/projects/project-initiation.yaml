@@ -27,6 +27,7 @@ stages:
         - Does anyone pay for the outcome, and how large is that market?
         - What does the state of the art already deliver, and where exactly is the gap?
         - Can we do this with the people and infrastructure we have?
+        - Does the idea align with the institute's strategy (guidelines/mission.md)?
       expected_artefacts:
         - "markdown: Research feasibility memo"
         - "markdown: Business case memo"
@@ -46,11 +47,6 @@ stages:
       jury: [scientific, business, budget]
       sla_seconds: 172800
       escalation: escalate
-      requires:
-        - id: strategy-fit
-          kind: manual
-          description: Management confirms the idea aligns with the institute's strategy (guidelines/mission.md)
-          blocking: true
     steps:
       - id: research-feasibility
         name: Research feasibility memo

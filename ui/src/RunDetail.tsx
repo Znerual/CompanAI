@@ -61,7 +61,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
       {/* A run parked on a requirement explains itself in the block below; its `last_error` is the machinery talking. */}
       {run.last_error && run.state !== 'waiting_requirements' ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
-      {requirements.length ? <WaitingOnYou reqs={requirements} runId={id} onTick={refresh} /> : null}
+      {requirements.length ? <WaitingOnEvidence reqs={requirements} runId={id} onSupplied={refresh} /> : null}
       <div className="toolbar" style={{ margin: '4px 0 10px' }}>
         {activeJob ? <span className="state running">agents working</span> : run.state === 'running' ? <span className="state running">runs on its own</span> : <State v={run.state} />}
         <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
@@ -91,7 +91,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
         <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts versions={view.versions} byId={byId} /></div></details>
         <details className="disclosure" open={Boolean(focusStep)}><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} artefacts={stageArtefacts} decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id)} {...(focusStep ? { focusStep } : {})} /></div></details>
-        {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} runId={id} onTick={refresh} /></div></details> : null}
+        {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} /></div></details> : null}
         {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
         {(questions.open.length || questions.forwarded.length || questions.triage.length || questions.done.length) ? <Questions run={run} buckets={questions} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
         {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
@@ -193,35 +193,45 @@ function Steps({ stepRuns, artefacts, decisions, focusStep }: { stepRuns: Any[];
     {decisions.length ? <p className="small muted" style={{ marginTop: 8 }}>Led to: {decisions.map(x => `${x.outcome.replace('_', ' ')} by ${x.decided_by} (${x.reason})`).join('; ')}</p> : <p className="small faint" style={{ marginTop: 8 }}>No gate decision on this stage yet.</p>}
   </div>
 }
-/** Requirements a person ticks; everything else the company satisfies from its own record. */
-const HUMAN_KINDS = ['checklist', 'manual', 'web_search']
-
 /**
- * What the run is waiting for from the human, said once and at the top. A stage that has done its work and cannot
- * propose its gate used to show a red error sentence about "unsatisfied requirement(s)" and hide the tick behind a
- * closed disclosure, which reads as a failure and gives no instruction.
+ * What the run is missing, said once and at the top. Evidence the company owes itself is not a task for the reader —
+ * that stage reworks on its own; a document that must come from outside the company is, and it is handed over here.
  */
-function WaitingOnYou({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
-  const act = useAction()
+function WaitingOnEvidence({ reqs, runId, onSupplied }: { reqs: Any[]; runId: string; onSupplied: () => void }) {
   const open = reqs.filter(r => !r.satisfied && r.blocking)
-  const yours = open.filter(r => HUMAN_KINDS.includes(r.kind))
-  const theirs = open.filter(r => !HUMAN_KINDS.includes(r.kind))
+  const yours = open.filter(r => r.human_supplied)
+  const theirs = open.filter(r => !r.human_supplied)
   if (!open.length) return null
   return <div className="waiting">
-    <div className="t">{yours.length ? `Waiting for you: ${yours.length === 1 ? 'one confirmation' : `${yours.length} confirmations`}` : 'Waiting for evidence the company has not produced yet'}</div>
-    <p className="small muted" style={{ margin: '2px 0 8px' }}>The stage is finished. Its gate is not proposed — and nobody is asked to decide it — until this is settled.{yours.length ? ' Nobody else can do it: a manual requirement is a person\u2019s word, which is why the process asks for one.' : ''}</p>
-    {yours.map(r => <div key={r.id} className="row between ask">
-      <span>{r.description} <span className="faint">({r.kind})</span></span>
-      <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>{r.kind === 'manual' ? 'I confirm' : 'Mark done'}</button>
-    </div>)}
+    <div className="t">{yours.length ? `Waiting for you: ${yours.length === 1 ? 'one document' : `${yours.length} documents`}` : 'Waiting for evidence the company has not produced yet'}</div>
+    <p className="small muted" style={{ margin: '2px 0 8px' }}>The stage is finished. Its gate is not proposed until the evidence is in.{yours.length ? ' This part cannot come from inside the company: hand it over and the run goes on by itself.' : ' The company owes itself this evidence: the stage reworks by itself where autonomy drives the project, and otherwise it is yours to rerun or stop.'}</p>
+    {yours.map(r => <SupplyArtefact key={r.id} req={r} runId={runId} onSupplied={onSupplied} />)}
     {theirs.map(r => <div key={r.id} className="small ask"><State v="pending" /> {r.description} <span className="faint">— the company satisfies this itself ({r.kind}): {r.evidence}</span></div>)}
-    {act.error ? <div className="error">{act.error}</div> : null}
   </div>
 }
 
-function Requirements({ reqs, runId, onTick }: { reqs: Any[]; runId: string; onTick: () => void }) {
+/** One document a person hands the company: it enters as an artefact, with their name and the date on it. */
+function SupplyArtefact({ req, runId, onSupplied }: { req: Any; runId: string; onSupplied: () => void }) {
   const act = useAction()
-  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'blocked' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.blocking ? '' : ', not blocking'}{r.abort_on_match ? ', aborts on match' : ''}) {HUMAN_KINDS.includes(r.kind) ? (r.satisfied ? 'ticked by a person' : 'only a person can tick this') : r.evidence}</span>{HUMAN_KINDS.includes(r.kind) && !r.satisfied ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('runs.tick_requirement', { id: runId, requirement_id: r.id, kind: r.kind }), onTick)}>{r.kind === 'manual' ? 'I confirm' : 'Mark done'}</button> : null}</div>)}</div>
+  const [title, setTitle] = useState('')
+  const [content, setContent] = useState('')
+  const [open, setOpen] = useState(false)
+  return <div className="ask">
+    <div className="row between"><span>{req.description} <span className="faint">({req.artefact_type ?? req.kind})</span></span>{open ? null : <button className="primary" onClick={() => setOpen(true)}>Supply it</button>}</div>
+    {open ? <div style={{ marginTop: 6 }}>
+      <input placeholder="Title, e.g. “Legal clearance, 12 Sep 2026”" value={title} onChange={e => setTitle(e.currentTarget.value)} style={{ width: '100%', marginBottom: 4 }} />
+      <textarea placeholder="What was cleared, by whom, and on what terms." value={content} onChange={e => setContent(e.currentTarget.value)} rows={5} style={{ width: '100%' }} />
+      <div className="row" style={{ marginTop: 4 }}>
+        <button className="primary" disabled={act.busy || !title.trim() || !content.trim()} onClick={() => act.run(() => call('runs.supply_artefact', { id: runId, artefact_type: req.artefact_type ?? req.id, title, content }), () => { setOpen(false); setTitle(''); setContent(''); onSupplied() })}>Hand it over</button>
+        <button className="quiet" disabled={act.busy} onClick={() => setOpen(false)}>Cancel</button>
+      </div>
+      {act.error ? <div className="error">{act.error}</div> : null}
+    </div> : null}
+  </div>
+}
+
+function Requirements({ reqs }: { reqs: Any[] }) {
+  return <div>{reqs.map(r => <div key={r.id} className="small" style={{ marginBottom: 6 }}><State v={r.satisfied ? 'approved' : r.blocking ? 'blocked' : 'pending'} /> {r.description} <span className="faint">({r.kind}{r.artefact_type ? ` <${r.artefact_type}>` : ''}{r.blocking ? '' : ', not blocking'}{r.human_supplied ? ', supplied by a person' : ''}) {r.evidence}</span></div>)}</div>
 }
 
 type OpenQ = { id: string; text: string; stage_id: string; step_id: string; actor: string; asked_at: number; answer?: string; answered_by?: string; answered_at?: number; escalated_at?: number; escalation_reason?: string; forwarded_to?: string; forwarded_at?: number; forward_message_id?: string; forward_note?: string; forward_declined?: string }

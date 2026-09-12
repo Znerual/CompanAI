@@ -12,7 +12,12 @@ export type GateType = z.infer<typeof GateType>
 export const Escalation = z.enum(['escalate', 'auto_approve', 'auto_reject'])
 export type Escalation = z.infer<typeof Escalation>
 
-export const RequirementKind = z.enum(['artefact', 'knowledge', 'web_search', 'checklist', 'manual', 'workspace', 'git', 'file', 'templates'])
+/**
+ * What a gate may require before it is proposed. Every kind here is a fact the company verifies for itself; a person's
+ * word is not one of them (ADR 0007) — what a person *knows* enters as an artefact they supply, what a person *thinks*
+ * is decided at the gate.
+ */
+export const RequirementKind = z.enum(['artefact', 'knowledge', 'workspace', 'git', 'file', 'templates'])
 export type RequirementKind = z.infer<typeof RequirementKind>
 
 export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general', 'secretary', 'librarian', 'software_engineer'] as const
@@ -29,15 +34,18 @@ export const GateRequirement = z.object({
   kind: RequirementKind,
   description: z.string().min(1),
   blocking: z.boolean().default(true),
-  abort_on_match: z.boolean().default(false),
   process_id: kebab.optional(),
   stage_id: kebab.optional(),
+  /** Format the artefact must be written in (`markdown`, `image`). Says nothing about what the artefact is. */
   artefact_kind: z.string().optional(),
+  /** What the artefact must be (`legal-clearance`). Some step must declare it in `expected_artefact_types`, or the requirement must be `human_supplied`. */
+  artefact_type: z.string().optional(),
+  /** The artefact comes from a person, because the fact originates outside the company (a legal clearance). No step produces it. */
+  human_supplied: z.boolean().default(false),
   query: z.string().optional(),
   min_hits: z.number().int().min(0).default(1),
   /** Cross-process edge: artefacts from another process satisfy this requirement. */
   cross_project: kebab.optional(),
-  allow_human_override: z.boolean().default(true),
   /** Scope of artefact lookup: `project` (default — same project cohort), `run` (this run only), `global`. */
   scope: z.enum(['project', 'run', 'global']).default('project'),
   /** `file` requirement: project-relative paths that must exist. `workspace`: the guideline id that defines the layout (default project-folder-structure). */
@@ -55,7 +63,13 @@ export const StageGate = z.object({
   require_artefact: z.boolean().default(true),
   confidence_threshold: z.number().min(0).max(1).default(0.85),
   requires: z.array(GateRequirement).default([]),
-  /** `jury` (default): the reviewers vote as a jury and settle the gate themselves when unanimous; disagreement goes to the human. `human`: always waits for the human. */
+  /**
+   * `jury` (default): the reviewers vote as a jury and settle the gate themselves when unanimous; a gate they leave open
+   * is decided by the `final_authority` once the grace has passed. `human`: the decision cannot be undone, so the company
+   * may never take it — when the grace passes with nobody there the gate is decided on the safe side (blocked) rather
+   * than approved or left hanging. Independent of `risk`, which says how senior the decider must be, not whether the
+   * company may decide at all.
+   */
   decided_by: z.enum(['human', 'jury']).default('jury'),
 })
 export type StageGate = z.infer<typeof StageGate>
@@ -102,8 +116,10 @@ export const Step = z.object({
    */
   max_continuations: z.number().int().min(0).default(3),
   allowed_tools: z.array(z.string()).default([]),
-  /** Artefact kinds this step must publish; empty = at least one artefact of any kind. */
+  /** Artefact formats this step must publish; empty = at least one artefact of any format. */
   expected_artefact_kinds: z.array(z.string()).default([]),
+  /** What this step publishes (`feasibility-memo`), so a gate can require it by name. Independent of the format. */
+  expected_artefact_types: z.array(z.string()).default([]),
   /** Steps sharing a `parallel_group` run concurrently; others run in order. */
   parallel_group: z.string().optional(),
   /** `participants`: one instance of this step per actor in `run_context.participants`, run in parallel. */
@@ -185,6 +201,19 @@ export const Process = z.object({
 }).superRefine((proc, ctx) => {
   const ids = proc.stages.map(s => s.id)
   if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', message: `duplicate stage ids: ${ids.join(', ')}` })
+  // A requirement that names an artefact type nothing produces can never be satisfied. Catching it here costs a failed
+  // load; catching it at runtime costs a stage that reworks against a condition no rework can meet.
+  const produced = new Set(proc.stages.flatMap(st => st.steps.flatMap(step => step.expected_artefact_types)))
+  for (const stage of proc.stages) {
+    for (const req of stage.gate.requires) {
+      // A person hands over a document, which only an artefact requirement can be satisfied by. Anywhere else the flag
+      // would put a task in the inbox that nothing they do could ever complete.
+      if (req.human_supplied && req.kind !== 'artefact') ctx.addIssue({ code: 'custom', message: `requirement ${stage.id}.${req.id} is human_supplied but of kind ${req.kind} — only an artefact requirement can be satisfied by a document a person hands over` })
+      // A requirement pointing at another process is satisfied by that process's steps, which this definition cannot see.
+      if (!req.artefact_type || req.human_supplied || req.process_id || req.cross_project || produced.has(req.artefact_type)) continue
+      ctx.addIssue({ code: 'custom', message: `requirement ${stage.id}.${req.id} needs artefact type "${req.artefact_type}", which no step publishes — declare it in a step's expected_artefact_types, or mark the requirement human_supplied` })
+    }
+  }
 })
 export type Process = z.infer<typeof Process>
 
@@ -195,8 +224,42 @@ export class ProcessValidationError extends Error {
   }
 }
 
-export function parseProcess(data: unknown): Process {
-  const result = Process.safeParse(data)
+/**
+ * Definitions written before ADR 0007 wait for a person at the gate: `manual` and `checklist` requirements are a
+ * person's word, which is no longer a requirement at all, and `web_search` was always company evidence. They are
+ * migrated on read rather than by a store migration — a stored row that fails to parse takes its whole process out of
+ * the library, with no way back from inside the app.
+ */
+export function migrateLegacyRequirements(data: unknown, warn: (message: string) => void = () => {}): unknown {
+  const proc = data as { id?: unknown; stages?: unknown }
+  if (!proc || typeof proc !== 'object' || !Array.isArray(proc.stages)) return data
+  const procId = typeof proc.id === 'string' ? proc.id : 'process'
+  for (const stage of proc.stages as { id?: unknown; gate?: { requires?: unknown } }[]) {
+    const requires = stage?.gate?.requires
+    if (!Array.isArray(requires)) continue
+    const stageId = typeof stage.id === 'string' ? stage.id : 'stage'
+    const kept: unknown[] = []
+    for (const raw of requires) {
+      const req = raw as { id?: unknown; kind?: unknown }
+      const reqId = typeof req?.id === 'string' ? req.id : '?'
+      if (req?.kind === 'manual' || req?.kind === 'checklist') {
+        warn(`${procId}/${stageId}: dropped requirement ${reqId} (${String(req.kind)}) — a person's word is not a requirement; it is decided at the gate or supplied as an artefact (ADR 0007)`)
+        continue
+      }
+      if (req?.kind === 'web_search') {
+        warn(`${procId}/${stageId}: requirement ${reqId} changed from web_search to artefact — the search results are the evidence, not the click`)
+        kept.push({ ...(raw as object), kind: 'artefact' })
+        continue
+      }
+      kept.push(raw)
+    }
+    stage.gate!.requires = kept
+  }
+  return data
+}
+
+export function parseProcess(data: unknown, opts: { onWarning?: (message: string) => void } = {}): Process {
+  const result = Process.safeParse(migrateLegacyRequirements(data, opts.onWarning))
   if (!result.success) {
     const lines = result.error.issues.map(i => `  - ${i.path.join('.') || '<root>'}: ${i.message}`)
     throw new ProcessValidationError(`Invalid process definition:\n${lines.join('\n')}`, result.error.issues)
@@ -204,8 +267,8 @@ export function parseProcess(data: unknown): Process {
   return result.data
 }
 
-export function parseProcessYaml(text: string): Process {
-  return parseProcess(YAML.parse(text))
+export function parseProcessYaml(text: string, opts: { onWarning?: (message: string) => void } = {}): Process {
+  return parseProcess(YAML.parse(text), opts)
 }
 
 export function serializeProcessYaml(proc: Process): string {
@@ -250,6 +313,7 @@ export function renderManagementCard(stage: Stage): string {
     `# Stage: ${stage.display_name} (\`${stage.id}\`)`,
     `**Owner:** \`${stage.owner}\`  |  **Gate:** \`${g.type}\`  |  **SLA:** ${g.sla_seconds}s → \`${g.escalation}\``,
     `**Reviewers:** ${g.reviewers.length ? g.reviewers.join(', ') : '— (auto/jury)'}  |  **Jury:** ${g.jury.length ? g.jury.join(', ') : '—'}`,
+    ...(g.decided_by === 'human' ? ['', '**This decision cannot be undone, so only a person may take it.** With nobody there when the grace passes, the gate is blocked rather than approved.'] : []),
     '',
     `**Description:** ${md.description}`,
   ]
@@ -276,8 +340,9 @@ export function renderManagementCard(stage: Stage): string {
     lines.push('', '**Gate requirements (all must be satisfied before the gate can open):**')
     for (const r of g.requires) {
       const flag = r.blocking ? 'blocking' : 'advisory'
-      const abort = r.abort_on_match ? ', aborts the run if matched' : ''
-      lines.push(`- \`${r.id}\` [${r.kind}] — ${r.description} (${flag}${abort})`)
+      const supply = r.human_supplied ? ', supplied by a person' : ''
+      const type = r.artefact_type ? ` <${r.artefact_type}>` : ''
+      lines.push(`- \`${r.id}\` [${r.kind}${type}] — ${r.description} (${flag}${supply})`)
     }
   }
   return lines.join('\n')

@@ -11,9 +11,10 @@ export const Priority = z.enum(['foreground', 'background'])
 export type Priority = z.infer<typeof Priority>
 
 /**
- * `waiting_requirements` is the stage that did its work and cannot propose its gate yet, because a requirement
- * somebody has to tick by hand is still open. It is not `failed`: nothing broke, and the run continues the moment
- * the requirement is met.
+ * `waiting_requirements` is the stage that did its work and cannot propose its gate yet, because a blocking
+ * requirement is still open: evidence the company owes itself (it reworks) or a document only a person can hand over
+ * (it is asked for, and the wait is bounded). It is not `failed`: nothing broke, and the run continues the moment the
+ * requirement is met.
  */
 export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'waiting_requirements', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
@@ -103,10 +104,12 @@ export interface RunContext {
   steers?: Steer[]
   /** This run waits for an idle company instead of starting on creation. */
   deferred?: boolean
-  /** requirement id → ticked, per requirement kind. */
+  /** Dead since ADR 0007: requirement id → ticked. Kept so runs written before it still parse; nothing reads them. */
   checklist_done?: Record<string, boolean>
   manual_done?: Record<string, boolean>
   web_search_done?: Record<string, boolean>
+  /** How often autonomy has reworked the stage named here, because it could not satisfy its own requirements; capped. */
+  autonomy_requirement_reworks?: { stage_id: string; count: number }
   /** An approved gate's effect that failed; the run is failed until it is dealt with. */
   pending_effect?: PendingEffect
   /** Why a run was interrupted, so the console can say so and a resume can undo it. */

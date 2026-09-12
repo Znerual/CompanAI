@@ -62,6 +62,24 @@ _Avoid_: Quota, budget, cap
 An `Endpoint` that has spent its `Window`'s token total, or whose Window is closed. Unlike `Down` it is working normally, so it is never probed and it recovers on the clock rather than on a successful call.
 _Avoid_: Throttled, blocked, capped
 
+## Gates
+
+**Gate**:
+The point where a stage's work is judged and the run is told to go on, rework or stop. A Gate holds two separate things: what must be true before it can be proposed (`Requirement`), and who judges the evidence once it is (a jury, a `Final authority`, or a person). Nothing about a Gate makes a run wait on a person except `decided_by: human`.
+_Avoid_: Approval step, checkpoint, sign-off
+
+**Requirement**:
+A fact about the world that the company can verify for itself before a Gate is proposed — an artefact exists, knowledge is retrievable, a workspace is laid out, a repository has commits. A Requirement is never a judgement and never a person's word: what a person thinks belongs to the Gate decision, and what a person knows enters as an `Artefact` they supply. An unsatisfied Requirement means the company has not produced its own evidence yet, so the stage reworks; it never parks the run waiting for someone.
+_Avoid_: Precondition, checklist item, sign-off, manual check
+
+**Artefact type**:
+What an artefact *is* — a legal clearance, a feasibility memo — as opposed to the format it is written in. A `Requirement` names the type it needs and a step declares the types it publishes, so a process that asks for something nothing produces fails when it loads rather than stalling a run later.
+_Avoid_: Artefact kind, category, tag
+
+**Unrecoverable gate**:
+A Gate whose outcome cannot be undone, marked `decided_by: human`. It is the one place the company may not decide in a person's absence: when the `Grace` passes with nobody there it is decided on the safe side — blocked, recorded as decided by policy — rather than approved or left open. Says nothing about seniority, which is what `risk` says.
+_Avoid_: Critical gate, high-risk gate, blocking gate
+
 ## Metering
 
 **Usage**:

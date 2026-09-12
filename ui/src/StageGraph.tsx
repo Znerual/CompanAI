@@ -36,7 +36,7 @@ export function StageGraph({ process, run, proposals = [], selected, onSelect }:
                   <line className={`edge ${st === 'done' ? 'done' : ''}`} x1={x + W} y1={cy} x2={gx - G / 2} y2={cy} />
                   <path d={`M ${gx} ${cy - G / 2} L ${gx + G / 2} ${cy} L ${gx} ${cy + G / 2} L ${gx - G / 2} ${cy} Z`} />
                   <text x={gx} y={cy + G / 2 + 14} textAnchor="middle">{s.gate.type.replace('_', ' ')}{p && p.status === 'pending' ? ' · waiting' : gs === 'approved' && p ? ' · approved' : gs === 'rejected' ? ' · rejected' : gs === 'blocked' ? ` · blocked, rework ${proposals.filter(x => x.stage_id === s.id && x.status === 'blocked').length}` : ''}</text>
-                  {s.gate.requires.length ? <text x={gx} y={cy + G / 2 + 27} textAnchor="middle" style={{ fontSize: 10 }}>{s.gate.requires.filter((r: Any) => r.blocking).length} required{s.gate.requires.some((r: Any) => r.abort_on_match) ? ' · abort rule' : ''}</text> : null}
+                  {s.gate.requires.length ? <text x={gx} y={cy + G / 2 + 27} textAnchor="middle" style={{ fontSize: 10 }}>{s.gate.requires.filter((r: Any) => r.blocking).length} required{s.gate.requires.some((r: Any) => r.human_supplied) ? ' · one from you' : ''}</text> : null}
                   {!isLast ? <line className={`edge ${gs === 'approved' ? 'done' : ''}`} x1={gx + G / 2} y1={cy} x2={x + W + GAP} y2={cy} /> : <line className={`edge ${gs === 'approved' ? 'done' : ''}`} x1={gx + G / 2} y1={cy} x2={gx + G / 2 + 12} y2={cy} />}
                 </g>
               ) : (!isLast ? <line className={`edge ${st === 'done' ? 'done' : ''}`} x1={x + W} y1={cy} x2={x + W + GAP} y2={cy} /> : null)}

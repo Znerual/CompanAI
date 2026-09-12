@@ -146,3 +146,52 @@ describe('a guideline in a prompt', () => {
     expect(text.match(/Artefact standards/g), 'named once, not three times').toHaveLength(1)
   })
 })
+
+describe('a gate that waits for a person', () => {
+  const base = (requires: unknown[], steps: unknown[] = [{ id: 'work', name: 'Work', agent_role: 'scientific' }]) => ({
+    id: 'old', display_name: 'Old',
+    stages: [{ id: 's1', display_name: 'S1', owner: 'scientific', metadata: { description: 'd' }, gate: { type: 'management', requires }, steps }],
+  })
+
+  it('drops a requirement that was only a person\'s word, and says so', () => {
+    const warnings: string[] = []
+    const proc = parseProcess(base([
+      { id: 'strategy-fit', kind: 'manual', description: 'Management confirms the fit' },
+      { id: 'box', kind: 'checklist', description: 'Ticked' },
+      { id: 'memo', kind: 'artefact', description: 'A memo exists' },
+    ]), { onWarning: w => warnings.push(w) })
+    expect(proc.stages[0]!.gate.requires.map(r => r.id)).toEqual(['memo'])
+    expect(warnings).toHaveLength(2)
+    expect(warnings[0]).toMatch(/strategy-fit.*person's word/)
+  })
+
+  it('keeps a web search as the evidence it always was', () => {
+    const proc = parseProcess(base([{ id: 'searched', kind: 'web_search', description: 'The literature was searched' }]))
+    expect(proc.stages[0]!.gate.requires[0]).toMatchObject({ id: 'searched', kind: 'artefact' })
+  })
+
+  it('refuses to load a requirement for an artefact type nothing produces', () => {
+    expect(() => parseProcess(base([{ id: 'x', kind: 'artefact', artefact_type: 'legal-clearance', description: 'Cleared' }])))
+      .toThrow(ProcessValidationError)
+  })
+
+  it('accepts that type when a step publishes it, or when a person supplies it', () => {
+    const produced = parseProcess(base(
+      [{ id: 'x', kind: 'artefact', artefact_type: 'novelty-assessment', description: 'Assessed' }],
+      [{ id: 'work', name: 'Work', agent_role: 'scientific', expected_artefact_types: ['novelty-assessment'] }],
+    ))
+    expect(produced.stages[0]!.gate.requires[0]!.artefact_type).toBe('novelty-assessment')
+    const supplied = parseProcess(base([{ id: 'x', kind: 'artefact', artefact_type: 'legal-clearance', human_supplied: true, description: 'Cleared' }]))
+    expect(supplied.stages[0]!.gate.requires[0]!.human_supplied).toBe(true)
+  })
+
+  it('refuses a document requirement that no document could ever satisfy', () => {
+    expect(() => parseProcess(base([{ id: 'x', kind: 'knowledge', human_supplied: true, query: 'clearance', description: 'Cleared' }])))
+      .toThrow(/only an artefact requirement can be satisfied by a document/)
+  })
+
+  it('tells the reader of the card that the company may not decide an unrecoverable gate', () => {
+    const proc = parseProcess({ ...base([]), stages: [{ ...base([]).stages[0], gate: { type: 'chairman', decided_by: 'human', requires: [] } }] })
+    expect(renderManagementCard(proc.stages[0]!)).toMatch(/cannot be undone, so only a person may take it/)
+  })
+})

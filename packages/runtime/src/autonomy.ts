@@ -4,9 +4,14 @@
  * Three things stall a company that has no human in it, and this supervisor answers each on a tick:
  *
  * - **A gate nobody may decide.** A jury that is not unanimous, a jury whose author is its only reviewer, or a gate
- *   written `decided_by: human` stays pending and the SLA ladder only doubles the deadline. After the grace period
- *   the chairman — the role that carries `final_authority` — reads the management card, the jury's votes and the
- *   artefacts, and decides. A block is not a stop: the stage reworks with the feedback and proposes again.
+ *   stays pending and the SLA ladder only doubles the deadline. After the grace period the chairman — the role that
+ *   carries `final_authority` — reads the management card, the jury's votes and the artefacts, and decides. A block is
+ *   not a stop: the stage reworks with the feedback and proposes again. The exception is a gate written
+ *   `decided_by: human`, whose effects cannot be undone: the company may not take that decision, so the grace blocks it
+ *   rather than approving it.
+ * - **A stage that cannot propose its gate.** A blocking requirement it has not satisfied means the company owes itself
+ *   evidence, so the stage reworks, bounded like a resume. The one requirement rework cannot fix is a document only a
+ *   person can hand over: that waits for the grace and is then interrupted with a reason, never parked forever.
  * - **A run that fell over.** `failed` is resumed and `blocked_budget` gets one cap raise at a time, both bounded and
  *   both recorded, so a crash loop costs a few attempts rather than a night of tokens.
  * - **A question waiting for a human who is not coming.** Triage marks what it cannot answer inside the company and
@@ -36,7 +41,7 @@ export interface AutonomyAction {
   project_id?: string
   run_id?: string
   proposal_id?: string
-  action: 'gate-decided' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered' | 'tokens-raised'
+  action: 'gate-decided' | 'gate-blocked' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered' | 'tokens-raised'
   detail: string
 }
 
@@ -159,9 +164,29 @@ export class Autonomy {
       if (!this.stale(p, now)) continue
       const run = this.store.runs.get(p.run_id)
       if (!run?.project_id || !driven.has(run.project_id)) continue
+      const gate = p.payload.gate as Stage['gate'] | undefined
+      if (gate?.decided_by === 'human') { try { out.push(await this.blockUndecidable(p)) } catch (error) { this.ctx.logger.warn('companai autonomy could not close gate %s: %o', p.id, error) } continue }
       try { out.push(await this.chairmanDecides(p)) } catch (error) { this.ctx.logger.warn('companai autonomy could not decide gate %s: %o', p.id, error) }
     }
     return out
+  }
+
+  /**
+   * A gate whose effects cannot be undone (`decided_by: human`): the company may not take that decision in a person's
+   * absence, and leaving it open forever is the stall this supervisor exists to end. So the grace closes it on the safe
+   * side — blocked, by policy, saying why. A person who comes back reads the reason and proposes the stage again
+   * (ADR 0007).
+   */
+  private async blockUndecidable(p: Proposal): Promise<AutonomyAction> {
+    const run = this.store.runs.require(p.run_id)
+    const reason = `nobody confirmed a decision that cannot be undone: this gate waits for a person, and none came within ${Math.round(this.cfg.gateGraceMs / 60_000)} min. Blocked rather than approved on the company's word.`
+    await this.decisions.decide(p.id, 'blocked', 'policy:autonomy', reason)
+    // A block is normally an instruction to rework, but reworking cannot help here: the next proposal waits for the
+    // same person and is blocked by the same rule. So the run stops and says why, instead of spending a stage of
+    // agent work per grace period until the budget ends it.
+    runctx.patch(this.store, run.id, { autonomy_stopped: true })
+    try { this.engine.interrupt(run.id, reason, 'policy:autonomy') } catch (error) { this.ctx.logger.warn('companai autonomy could not stop %s after blocking its gate: %o', run.id, error) }
+    return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-blocked', detail: reason.slice(0, 160) }
   }
 
   /**
@@ -219,7 +244,13 @@ export class Autonomy {
   private unstickRuns(project: Project): AutonomyAction[] {
     const out: AutonomyAction[] = []
     for (const run of this.store.runs.list({ project_id: project.id })) {
-      // `waiting_requirements` is deliberately absent: only a human ticks a manual requirement, so there is nothing here to unstick.
+      // A run the company has already given up on is left alone: it carries its reason and a task for the human.
+      if (run.run_context.autonomy_stopped) continue
+      if (run.state === 'waiting_requirements') {
+        const stopped = this.unstickRequirements(run)
+        if (stopped) out.push(stopped)
+        continue
+      }
       if (run.state === 'failed' || run.state === 'interrupted') {
         // A turn cut off at the answer ceiling fails the same way however often it is resumed: the stage needs more
         // room, not another attempt. One doubling, bounded, then the ordinary resume path.
@@ -253,6 +284,50 @@ export class Autonomy {
       }
     }
     return out
+  }
+
+  /**
+   * A stage that did its work and still cannot propose its gate is missing evidence. Which kind decides what to do:
+   * evidence the company produces itself means the stage did not finish its job, so it reworks, bounded like any other
+   * resume; evidence only a person can hand over (a legal clearance) is not something rework can fix, so the run waits
+   * for the grace and is then interrupted with a reason rather than parked forever (ADR 0007).
+   */
+  private unstickRequirements(run: ProcessRun): AutonomyAction | undefined {
+    const project = run.project_id ?? ''
+    let open: { id: string; description: string; human_supplied: boolean }[]
+    try {
+      const proc = this.engine.process(run.process_id, run.process_version)
+      const stage = proc.stages.find(st => st.id === run.current_stage_id)
+      if (!stage) return undefined
+      const evaluated = this.engine.evaluateRequirements(stage, run)
+      const bySupply = new Map(stage.gate.requires.map(r => [r.id, r.human_supplied]))
+      open = evaluated.filter(e => e.blocking && !e.satisfied).map(e => ({ id: e.id, description: e.description, human_supplied: bySupply.get(e.id) ?? false }))
+    } catch { return undefined }
+    if (!open.length) {
+      try {
+        this.engine.resume(run.id, 'policy:autonomy')
+        return { project_id: project, run_id: run.id, action: 'run-resumed', detail: 'every requirement is satisfied; the gate can be proposed' }
+      } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error); return undefined }
+    }
+    if (open.every(r => r.human_supplied)) {
+      if (Date.now() - run.updated_at < this.cfg.gateGraceMs) return undefined
+      runctx.patch(this.store, run.id, { autonomy_stopped: true })
+      const what = open.map(r => r.description).join('; ')
+      this.engine.interrupt(run.id, `nobody supplied what only a person can: ${what}`, 'policy:autonomy')
+      return { project_id: project, run_id: run.id, action: 'stopped', detail: `waited ${Math.round(this.cfg.gateGraceMs / 60_000)} min for a person to supply: ${what.slice(0, 160)}` }
+    }
+    // Counted per stage: a run that needed two reworks at stage 1 must not arrive at stage 5 with its allowance spent.
+    const counted = run.run_context.autonomy_requirement_reworks as { stage_id: string; count: number } | undefined
+    const tries = counted && counted.stage_id === run.current_stage_id ? counted.count : 0
+    if (tries >= this.cfg.maxRunResumes) {
+      runctx.patch(this.store, run.id, { autonomy_stopped: true })
+      return { project_id: project, run_id: run.id, action: 'stopped', detail: `${run.current_stage_id} reworked ${tries} times and still misses: ${open.map(r => r.id).join(', ')}` }
+    }
+    runctx.patch(this.store, run.id, { autonomy_requirement_reworks: { stage_id: run.current_stage_id!, count: tries + 1 } })
+    try {
+      this.engine.resume(run.id, 'policy:autonomy')
+      return { project_id: project, run_id: run.id, action: 'run-resumed', detail: `rework ${tries + 1}/${this.cfg.maxRunResumes}: the company has not produced ${open.map(r => r.id).join(', ')}` }
+    } catch (error) { this.ctx.logger.warn('companai autonomy could not rework %s: %o', run.id, error); return undefined }
   }
 
   /**
