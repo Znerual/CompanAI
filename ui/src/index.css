@@ -235,6 +235,9 @@ table.kv tr + tr th, table.kv tr + tr td { border-top: 1px solid var(--rule-2); 
 .iconbtn { width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center; font-size: 16px; line-height: 1; }
 .pane-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .calwrap { display: grid; grid-template-columns: 28px 1fr 28px; gap: 6px; align-items: stretch; }
+/* A calendar inside a page keeps the width its viewBox was drawn for: stretched to a full page, every label scales up with it. */
+.cal.scoped .calwrap { max-width: 980px; }
+.cal.scoped .legend { max-width: 980px; }
 .calwrap .iconbtn { align-self: center; height: 60px; border-color: transparent; color: var(--ink-3); }
 .calwrap .iconbtn:hover { color: var(--ink); border-color: var(--rule); }
 .spaninput { width: 56px; text-align: right; padding: 3px 6px; }
