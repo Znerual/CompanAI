@@ -129,7 +129,11 @@ export interface Config {
   gates: Record<string, { jury: string[]; deciders: string[]; risk: string }>
   /** Jury roster when a gate names none. */
   defaultJury: string[]
-  /** Which role the console human speaks as when a call needs a role (deciding a gate, asking the jury). */
+  /**
+   * Which role the company speaks as when a call needs one and no actor is named — asking the jury, an agent tool
+   * that decides on the company's behalf. Not the console human: a human decides as `human`, which no
+   * author≠reviewer rule can refuse and which the audit records as a person rather than as a role.
+   */
   roles: { humanDecidesAs: string; defaultAddressee: string; staffer: string }
   /** After a restart, re-fire pending jury decisions and re-execute autonomous runs the restart interrupted. `COMPANAI_RESUME_ON_RESTART=0` overrides (dev restarts). */
   resumeOnRestart: boolean

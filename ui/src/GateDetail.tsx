@@ -14,7 +14,9 @@ type Any = Record<string, any>
 export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; reload: () => void; onDecided?: (runId: string) => void }) {
   const act = useAction()
   const [reason, setReason] = useState('')
-  const [by, setBy] = useState('chairman')
+  // You are the human, not one of the company's roles. Deciding as `chairman` was the default and it collides with
+  // the company itself: when the chairman persona proposed the gate, author≠reviewer refuses your own click.
+  const [by, setBy] = useState('human:you')
   const [q, setQ] = useState('')
   const [to, setTo] = useState('management')
   const [answers, setAnswers] = useState<{ q: string; to: string; a: string; job?: string }[]>([])
@@ -62,7 +64,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
         </div>
       </div>
       {pending ? <div className="decide">
-        <div className="row"><input style={{ flex: 1 }} placeholder="Your reason, one line (recorded in the audit chain)" value={reason} onChange={e => setReason(e.target.value)} />{votes.some(v => !v.crashed && v.vote !== 'approve') ? <a className="small" onClick={prefill} title="Use what the jury asked for">use the jury's fix</a> : null}<select style={{ width: 120 }} value={by} onChange={e => setBy(e.target.value)} title="Decide as">{['chairman', 'management', 'budget', 'scientific', 'engineering', 'business', 'human:you'].map(r => <option key={r}>{r}</option>)}</select></div>
+        <div className="row"><input style={{ flex: 1 }} placeholder="Your reason, one line (recorded in the audit chain)" value={reason} onChange={e => setReason(e.target.value)} />{votes.some(v => !v.crashed && v.vote !== 'approve') ? <a className="small" onClick={prefill} title="Use what the jury asked for">use the jury's fix</a> : null}<select style={{ width: 120 }} value={by} onChange={e => setBy(e.target.value)} title="Decide as">{['human:you', 'chairman', 'management', 'budget', 'scientific', 'engineering', 'business'].map(r => <option key={r}>{r}</option>)}</select></div>
         <div className="row" style={{ marginTop: 8 }}>
           <button className="primary" disabled={act.busy || !reason} onClick={() => act.run(() => call('proposals.decide', { id: p.id, outcome: 'approved', decided_by: by, reason }), () => { reload(); onDecided?.(p.run_id) })}>Approve</button>
           <button disabled={act.busy} title="Not yet: the stage is reworked with your feedback and proposed again. With an empty reason the jury's fix is used." onClick={() => { const r = reason || (fixes.length ? fixes.join(' ') : ''); if (!r) { prefill(); return } act.run(() => call('proposals.decide', { id: p.id, outcome: 'blocked', decided_by: by, reason: r }), reload) }}>Block — rework with feedback</button>

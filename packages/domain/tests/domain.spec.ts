@@ -77,6 +77,11 @@ describe('decision policy + jury', () => {
     expect(isAuthorizedDecider('budget', { type: 'budget_check', reviewers: ['budget'] })).toBe(true)
     expect(isAuthorizedDecider('engineering', { type: 'budget_check', reviewers: ['budget'] })).toBe(false)
     expect(isAuthorizedDecider('human:alice', { type: 'chairman', reviewers: [] })).toBe(true)
+    // The console human is not one of the company's roles: the chairman persona may propose a gate and the human
+    // still decides it, which is the whole point of there being a human.
+    expect(violatesAuthorReviewer('chairman:company:default', 'human')).toBe(false)
+    expect(violatesAuthorReviewer('chairman:company:default', 'human:you')).toBe(false)
+    expect(violatesAuthorReviewer('chairman:company:default', 'chairman')).toBe(true)
   })
   it('computes deltas and abstracts', () => {
     const d = deltaDiff({ a: 1, b: 2 }, { a: 1, b: 3, c: 4 })
