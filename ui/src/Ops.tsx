@@ -1,15 +1,15 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { call, elapsed, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
-import { State, go, projectColor, useAction, useAsync, usePersisted, type EventSink, type Route } from './App.tsx'
+import { State, SubNav, go, projectColor, useAction, useAsync, usePersisted, type EventSink, type Route } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Collaboration, Memories, MessagePage } from './Collaboration.tsx'
-import { GuidelineLibrary, GuidelineView, TemplateLibrary, TemplateView, WorkspacePanel, WriteRequestPage } from './Guidelines.tsx'
+import { GuidelineList, GuidelineView, TemplateList, TemplateView, WorkspacePanel, WriteRequestPage } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
-import { LeitPanel, Library, NewLeitprojekt } from './Library.tsx'
+import { Index, LeitPanel, NewLeitprojekt } from './Index.tsx'
 import { Settings } from './Settings.tsx'
 import { Usage } from './Usage.tsx'
 import { Scheduling } from './Scheduling.tsx'
@@ -24,13 +24,12 @@ export function Ops({ route, tick, onEvent }: P) {
   const [top, id, sub, subId] = route.path
   if (top === 'projects') return <Projects tick={tick} />
   if (top === 'people') return <People tick={tick} />
-  if (top === 'library') return <Library tick={tick} />
-  if (top === 'processes') return <ProcessLibrary tick={tick} />
+  if (top === 'index') return <Index tick={tick} />
+  if (top === 'library') return <LibraryTab page={id ?? 'processes'} tick={tick} {...(sub ? { hash: sub } : {})} />
   if (top === 'process' && id) return <ProcessDefinition id={id} tick={tick} stage={sub === 'stage' || sub === 'gate' ? { kind: sub, id: subId! } : undefined} {...(route.query.v ? { version: route.query.v } : {})} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'usage') return <Usage tick={tick} />
-  if (top === 'scheduling') return <Scheduling tick={tick} />
-  if (top === 'audit') return <Audit tick={tick} onEvent={onEvent} {...(route.query.run ? { runId: route.query.run } : {})} />
+  if (top === 'audit') return <AuditTab page={id ?? 'log'} tick={tick} onEvent={onEvent} {...(route.query.run ? { runId: route.query.run } : {})} />
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} {...(route.query.write ? { focusWrite: route.query.write } : {})} />
@@ -41,14 +40,37 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />
   if (top === 'artefact' && id) return <ArtefactView id={id} tick={tick} />
-  if (top === 'guidelines' && id) return <GuidelinesView hash={id} tick={tick} />
-  if (top === 'guidelines') return <GuidelineLibrary tick={tick} />
-  if (top === 'templates') return <TemplateLibrary tick={tick} />
   if (top === 'guideline' && id) return <GuidelineView id={id} tick={tick} />
   if (top === 'template' && id) return <TemplateView id={id} tick={tick} {...(route.query.project ? { projectId: route.query.project } : {})} {...(route.query.version ? { version: route.query.version } : {})} />
   if (top === 'meeting' && id === 'new') return <ScheduleMeeting query={route.query} />
   if (top === 'meeting' && id) return <MeetingRoom id={id} tick={tick} onEvent={onEvent} />
   return <div className="empty">Nothing here. <a href="#/">Back to the inbox</a></div>
+}
+
+const LIBRARY_PAGES = [{ id: 'processes', label: 'Processes' }, { id: 'guidelines', label: 'Guidelines' }, { id: 'templates', label: 'Templates' }]
+/**
+ * What the company wrote down for itself: the processes it runs, the doctrine it runs them by, the shape of what they
+ * produce. `library/guidelines/<hash>` is one version of the guidelines as a whole, which is why the hash hangs off the
+ * page that lists them rather than off a single guideline.
+ */
+function LibraryTab({ page, hash, tick }: { page: string; hash?: string; tick: number }) {
+  return <div>
+    <h2>Library</h2>
+    <SubNav tab="library" pages={LIBRARY_PAGES} active={page} />
+    {page === 'guidelines' ? (hash ? <GuidelinesView hash={hash} tick={tick} /> : <GuidelineList tick={tick} />)
+      : page === 'templates' ? <TemplateList tick={tick} />
+      : <ProcessList tick={tick} />}
+  </div>
+}
+
+const AUDIT_PAGES = [{ id: 'log', label: 'Log' }, { id: 'scheduling', label: 'Scheduling' }]
+/** What the company did, and what it is doing: the hash-chained log, and the turns being waited on right now. */
+function AuditTab({ page, tick, onEvent, runId }: { page: string; tick: number; onEvent: EventSink; runId?: string }) {
+  return <div>
+    <h2>Audit</h2>
+    <SubNav tab="audit" pages={AUDIT_PAGES} active={page} />
+    {page === 'scheduling' ? <Scheduling tick={tick} /> : <Audit tick={tick} onEvent={onEvent} {...(runId ? { runId } : {})} />}
+  </div>
 }
 
 /** What happened in this project, newest first: who did what, each row a click into the work itself. */
@@ -109,7 +131,7 @@ function Projects({ tick }: { tick: number }) {
       {orphanRuns.length ? <div className="rowitem" onClick={() => go('project/-')}><div><div className="t"><span className="swatch" style={{ background: projectColor(null) }} />Runs without a project</div><div className="d">{orphanRuns.length} run{orphanRuns.length === 1 ? '' : 's'}</div></div></div> : null}
       {list.length === 0 && !orphanRuns.length ? <div className="empty">No projects yet. Start a process with a project name, or plan one in a meeting.</div> : null}
     </div>
-    <p className="small muted" style={{ marginTop: 16 }}>{processes.data?.length ?? 0} process definitions in the <a href="#/processes">process library</a>.</p>
+    <p className="small muted" style={{ marginTop: 16 }}>{processes.data?.length ?? 0} process definitions under <a href="#/library/processes">Processes</a>.</p>
   </div>
 }
 
@@ -159,7 +181,7 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
     {past.length ? <details className="disclosure"><summary>Completed processes ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
     {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} {...(focusWrite ? { focusWrite } : {})} /> : null}
-    {!isOrphans ? <TemplateLibrary tick={tick} projectId={id} /> : null}
+    {!isOrphans ? <TemplateList tick={tick} projectId={id} /> : null}
     {!isOrphans && !isLeit ? <Collaboration projectId={id} tick={tick} /> : null}
     {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
     {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
@@ -220,7 +242,7 @@ function Persona({ id, tick }: { id: string; tick: number }) {
   const tierIdx = (tiers as Any[]).findIndex((t: Any) => t.name === p.tier)
   return <div>
     <div className="crumbs"><span><a href="#/people">People</a></span><span>{p.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{p.display_name}</div><div className="meta">Role <a href={`#/role/${p.role}`} title="What this role is, its tools and shared system prompt">{p.role}</a> · project <a href={`#/project/${p.project_id}`}>{p.project_id}</a> · seniority {p.seniority} · <a href="#prompt" onClick={e => { e.preventDefault(); setShowPrompt(x => !x) }} title="This persona's own system prompt">persona {p.id}</a> v{p.persona_version} · <a href={`#/guidelines/${p.guideline_hash}`} title="The company guidelines this persona was created with">guidelines {p.guideline_hash}</a>{p.model ? ` · ${p.provider}/${p.model}` : ''}</div></div><span className="small muted">spent {fmtUsd(spent_usd)}</span></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{p.display_name}</div><div className="meta">Role <a href={`#/role/${p.role}`} title="What this role is, its tools and shared system prompt">{p.role}</a> · project <a href={`#/project/${p.project_id}`}>{p.project_id}</a> · seniority {p.seniority} · <a href="#prompt" onClick={e => { e.preventDefault(); setShowPrompt(x => !x) }} title="This persona's own system prompt">persona {p.id}</a> v{p.persona_version} · <a href={`#/library/guidelines/${p.guideline_hash}`} title="The company guidelines this persona was created with">guidelines {p.guideline_hash}</a>{p.model ? ` · ${p.provider}/${p.model}` : ''}</div></div><span className="small muted">spent {fmtUsd(spent_usd)}</span></div>
     {showPrompt ? <PersonaPrompt id={id} /> : null}
     <p className="small muted">{artefacts.length} artefacts · {steps.length} steps · {votes.length} votes · {turns.length} meeting turns · {p.memory_count} memories</p>
     <div className="section" style={{ paddingTop: 6 }}>
@@ -637,7 +659,7 @@ function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; run
   ].sort((a, b) => b.at - a.at)
   const toggleKind = (k: LlmKind) => setKinds(kinds.includes(k) ? kinds.filter(x => x !== k) : [...LLM_KINDS].filter(x => x === k || kinds.includes(x)))
   return <div>
-    <div className="row between"><h2>Audit{runId ? <span className="small muted" style={{ fontWeight: 400, marginLeft: 8 }}>LLM traffic of <a href={`#/run/${runId}`}>{runId}</a> · <a href="#/audit">the whole company</a></span> : null}</h2><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
+    <div className="row between"><span className="small muted">{runId ? <>LLM traffic of <a href={`#/run/${runId}`}>{runId}</a> · <a href="#/audit">the whole company</a></> : null}</span><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
     {verify.audit ? <p className={`small ${verify.audit.ok && verify.decisions?.ok ? 'muted' : 'error'}`}>Audit chain: {verify.audit.ok ? `${verify.audit.count} events intact` : verify.audit.error} · head {short(verify.audit.head, 16)}. Decision chain: {verify.decisions?.ok ? `${verify.decisions.count} records intact` : verify.decisions?.error}.</p> : null}
     {budget.data ? <p className="small muted">Spent {fmtUsd(budget.data.total_usd)} in total · default run cap {fmtUsd(budget.data.default_run_cap_usd)} · providers {Object.entries(budget.data.providers as Record<string, Any>).map(([k, v]) => `${k} ${v.healthy ? 'healthy' : 'unhealthy'}`).join(', ')} · {liveN} live events this session</p> : null}
     <div className="chips" style={{ margin: '8px 0 4px' }}>
@@ -729,7 +751,7 @@ function buildTree(processes: Any[]): Folder {
   return root
 }
 
-function ProcessLibrary({ tick }: { tick: number }) {
+function ProcessList({ tick }: { tick: number }) {
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
   const [filter, setFilter] = useState('')
   const [open, setOpen] = useState<Record<string, boolean>>({})
@@ -746,7 +768,7 @@ function ProcessLibrary({ tick }: { tick: number }) {
     </div>
   )
   return <div>
-    <div className="row between"><h2>Process library</h2><button onClick={() => go('meeting/new', { purpose: 'process_change' })}>Propose a process change in a meeting</button></div>
+    <div className="row end"><button onClick={() => go('meeting/new', { purpose: 'process_change' })}>Propose a process change in a meeting</button></div>
     <p className="small muted">Folders mirror <code>processes/</code> on disk (or the <code>category</code> field). Click a process to see its stages, gates and requirements.</p>
     <div className="filter"><input placeholder="Filter processes" value={filter} onChange={e => setFilter(e.target.value)} /></div>
     {renderFolder(tree, 0)}
@@ -786,7 +808,7 @@ function ProcessDefinition({ id, tick, stage, version, runId }: { id: string; ti
   const s: Any = p.stages.find((x: Any) => x.id === selection.id) ?? p.stages[0]
   const active = (runs.data ?? []).filter(r => !r.finished)
   return <div>
-    <div className="crumbs"><span><a href="#/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
+    <div className="crumbs"><span><a href="#/library/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.human_start === false ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id, p.trigger)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
     <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}{(p.tool_sets?.length || p.stages.some((st: Any) => st.tool_sets?.length)) ? ` · tool sets ${[...new Set([...(p.tool_sets ?? []), ...p.stages.flatMap((st: Any) => st.tool_sets ?? [])])].join(', ')}` : ''}</span></div>
     <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}${runId ? `&run=${runId}` : ''}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
@@ -840,7 +862,7 @@ function RoleView({ role, tick }: { role: string; tick: number }) {
   if (!r) return <div className="muted">Loading…</div>
   return <div>
     <div className="crumbs"><span><a href="#/people">People</a></span><span>Role {r.role}</span></div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{r.display_name}</div><div className="meta">role <code>{r.role}</code> · file specialists_configs/{r.role}.md · guidelines <a href={`#/guidelines/${r.guideline_hash}`}>{r.guideline_hash}</a></div></div></div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{r.display_name}</div><div className="meta">role <code>{r.role}</code> · file specialists_configs/{r.role}.md · guidelines <a href={`#/library/guidelines/${r.guideline_hash}`}>{r.guideline_hash}</a></div></div></div>
     <h3>Harness tools this role may use</h3>
     <p>{r.tools.length ? r.tools.map((t: string) => <span key={t} className="state" style={{ marginRight: 6 }}>{t}</span>) : <span className="muted">none — only the CompanAI tools (publish artefact, read artefact, search knowledge, remember, request model change)</span>}</p>
     {r.provider ? <p className="small muted">Preferred route: {r.provider}/{r.model}</p> : null}
@@ -857,7 +879,7 @@ function GuidelinesView({ hash, tick }: { hash?: string; tick: number }) {
   if (!g) return <div className="muted">Loading…</div>
   return <div>
     <div className="crumbs"><span><a href="#/people">People</a></span><span>Guidelines {g.hash}</span></div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">Company guidelines</div><div className="meta">version {g.hash} · {g.files.length} files{g.captured_at ? ` · captured ${fmtDate(g.captured_at)}` : ''}</div></div>{g.current ? <span className="state approved">current</span> : <span className="state pending">superseded — current is <a href={`#/guidelines/${g.current_hash}`}>{g.current_hash}</a></span>}</div>
+    <div className="header" style={{ marginBottom: 8 }}><div><div className="title">Company guidelines</div><div className="meta">version {g.hash} · {g.files.length} files{g.captured_at ? ` · captured ${fmtDate(g.captured_at)}` : ''}</div></div>{g.current ? <span className="state approved">current</span> : <span className="state pending">superseded — current is <a href={`#/library/guidelines/${g.current_hash}`}>{g.current_hash}</a></span>}</div>
     <p className="small muted">The hash identifies the exact set of files below as injected into every specialist's system prompt at that time. A persona created under an older hash keeps that reference until it is recreated; the running prompt always uses the current files.</p>
     {g.files.map((f: Any) => <details key={f.name} className="disclosure" open={g.files.length <= 3}><summary>{f.name} <span className="faint">{f.hash}</span></summary><div><Markdown text={f.text} /></div></details>)}
   </div>
@@ -878,7 +900,7 @@ function ArtefactView({ id, tick }: { id: string; tick: number }) {
       <dt>Process</dt><dd>{a.process_id}{a.process_version ? <> <a href={`#/process/${a.process_id}?v=${a.process_version}`}>v{a.process_version}</a></> : null} · stage {a.stage_id}{a.step_id ? ` · step ${a.step_id}` : ''}</dd>
       {a.run_id ? <><dt>Run</dt><dd><a href={`#/run/${a.run_id}`}>{a.run_id}</a></dd></> : null}
       {a.meeting_id ? <><dt>Meeting</dt><dd><a href={`#/meeting/${a.meeting_id}`}>{a.meeting_id}</a></dd></> : null}
-      <dt>Participants</dt><dd>{a.participants.length ? a.participants.map((p: Any) => <div key={p.instance_id}><a href={`#/persona/${p.instance_id}`}>{p.display_name ?? p.instance_id}</a> <span className="faint">{p.role}{p.persona_version ? ` · persona v${p.persona_version}` : ''}{p.guideline_hash ? <> · <a href={`#/guidelines/${p.guideline_hash}`}>guidelines {p.guideline_hash}</a></> : null}{p.model ? ` · ${p.provider ?? ''}/${p.model}` : ''}</span></div>) : '—'}</dd>
+      <dt>Participants</dt><dd>{a.participants.length ? a.participants.map((p: Any) => <div key={p.instance_id}><a href={`#/persona/${p.instance_id}`}>{p.display_name ?? p.instance_id}</a> <span className="faint">{p.role}{p.persona_version ? ` · persona v${p.persona_version}` : ''}{p.guideline_hash ? <> · <a href={`#/library/guidelines/${p.guideline_hash}`}>guidelines {p.guideline_hash}</a></> : null}{p.model ? ` · ${p.provider ?? ''}/${p.model}` : ''}</span></div>) : '—'}</dd>
       <dt>Lineage</dt><dd>{a.lineage.length ? a.lineage.map((l: string) => <a key={l} href={`#/artefact/${l}`} style={{ marginRight: 8 }}>{l}</a>) : 'root'}</dd>
       <dt>File</dt><dd className="mono">{a.file_path ?? '—'}</dd>
     </dl></div></details>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLayout } from './layout.ts'
-import { call, subscribe, type CompanaiEvent } from './api.ts'
+import { subscribe, type CompanaiEvent } from './api.ts'
 import { Inbox } from './Inbox.tsx'
 import { Calendar } from './Calendar.tsx'
 import { Ops } from './Ops.tsx'
@@ -28,9 +28,10 @@ function parentRoute(r: Route): string {
     case 'project': return 'projects'
     case 'meeting': return 'meetings'
     case 'persona': case 'role': return 'people'
-    case 'process': return 'processes'
-    case 'guideline': return 'guidelines'
-    case 'template': return 'templates'
+    // A definition belongs to the Library page that lists it, so Back lands with the right page selected.
+    case 'process': return 'library/processes'
+    case 'guideline': return 'library/guidelines'
+    case 'template': return 'library/templates'
     default: return id ? top ?? '' : ''
   }
 }
@@ -41,22 +42,23 @@ export function go(path: string, query: Record<string, string | undefined> = {})
 }
 
 const TABS = [
-  { id: 'home', label: 'Home' }, { id: 'projects', label: 'Projects' }, { id: 'processes', label: 'Processes' }, { id: 'people', label: 'People' },
-  { id: 'meetings', label: 'Meetings' }, { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'guidelines', label: 'Guidelines' }, { id: 'templates', label: 'Templates' }, { id: 'usage', label: 'Usage' }, { id: 'scheduling', label: 'Scheduling' }, { id: 'audit', label: 'Audit' }, { id: 'settings', label: 'Settings' },
+  { id: 'home', label: 'Home' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }, { id: 'meetings', label: 'Meetings' },
+  { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'index', label: 'Index' }, { id: 'usage', label: 'Usage' }, { id: 'audit', label: 'Audit' }, { id: 'settings', label: 'Settings' },
 ]
 /** Which tab a page belongs under, for the highlight in the top bar. Every page renders in the full window. */
 const TAB_OF: Record<string, string> = {
   projects: 'projects', project: 'projects', run: 'projects', proposal: 'projects', artefact: 'projects', write: 'projects',
   message: 'projects',
-  processes: 'processes', process: 'processes', people: 'people', persona: 'people', role: 'people',
-  meetings: 'meetings', meeting: 'meetings', communication: 'communication', guidelines: 'guidelines', guideline: 'guidelines',
-  templates: 'templates', template: 'templates', usage: 'usage', scheduling: 'scheduling', audit: 'audit', library: 'library', settings: 'settings',
+  people: 'people', persona: 'people', role: 'people',
+  meetings: 'meetings', meeting: 'meetings', communication: 'communication',
+  // Processes, guidelines and templates are pages of the Library tab; the things they hold belong to it too.
+  library: 'library', process: 'library', guideline: 'library', template: 'library',
+  index: 'index', usage: 'usage', audit: 'audit', settings: 'settings',
 }
 
 export function App() {
   const [route, setRoute] = useState(parseHash())
   const [connected, setConnected] = useState(false)
-  const [state, setState] = useState<Record<string, unknown> | null>(null)
   const [tick, setTick] = useState(0)
   const handlers = useRef(new Set<(e: CompanaiEvent) => void>())
   // Back walks the route hierarchy — gate to run to home, artefact to home, project to the projects list — rather than the
@@ -73,7 +75,6 @@ export function App() {
     const off = subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral) bump() }, v => { setConnected(v); if (v && !was) bump(); was = v })
     return () => { off(); if (timer) clearTimeout(timer) }
   }, [])
-  useEffect(() => { call<Record<string, unknown>>('state').then(setState).catch(() => setState(null)) }, [tick])
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])
   const layout = useLayout()
   const top = route.path[0] ?? ''
@@ -81,7 +82,6 @@ export function App() {
   // row or a calendar mark opens the thing itself, not a letterboxed copy of it in a third of the screen.
   const full = top !== ''
   const tab = TAB_OF[top] ?? (full ? 'projects' : 'home')
-  const models = state?.models as { primary: { provider: string; model: string } } | undefined
   return (
     <div className="shell">
       <header className="topbar">
@@ -89,8 +89,6 @@ export function App() {
         {TABS.map(t => <a key={t.id} href={`#/${t.id === 'home' ? '' : t.id}`} className={tab === t.id ? 'active' : ''}>{t.label}</a>)}
         <div className="right">
           <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
-          {state ? <span>spent ${Number(state.spent_usd ?? 0).toFixed(2)}</span> : null}
-          {models ? <span title="Default route; personas run on their own tier">{(state?.models as { tiers?: { name: string }[] })?.tiers?.map(t => t.name).join(' · ') ?? `${models.primary.provider}/${models.primary.model}`}</span> : null}
           <a href="/">Harness chat</a>
         </div>
       </header>
@@ -130,6 +128,11 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): { data: T | 
 }
 
 export function State({ v }: { v: string }) { return <span className={`state ${v}`}>{v.replace(/_/g, ' ')}</span> }
+
+/** The pages of one tab: where you are and the way to the others. The page is part of the address, so it can be linked. */
+export function SubNav({ tab, pages, active }: { tab: string; pages: { id: string; label: string }[]; active: string }) {
+  return <nav className="subnav">{pages.map(p => <a key={p.id} href={`#/${tab}/${p.id}`} className={p.id === active ? 'active' : ''}>{p.label}</a>)}</nav>
+}
 
 export function useAction(): { run: (fn: () => Promise<unknown>, after?: () => void) => Promise<void>; busy: boolean; error: string; clear: () => void } {
   const [busy, setBusy] = useState(false)

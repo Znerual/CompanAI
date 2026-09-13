@@ -216,8 +216,30 @@ _Avoid_: Override, veto, tie-breaker
 What the company does to its own runs rather than waiting: a failed run is resumed, a run that spent its cap gets one raise. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
 _Avoid_: Retry, heal, recover
 
+## Library
+
+**Index**:
+The catalogue of what the company already has — code, publications, datasets, documents, notes — surveyed from the roots a Leitprojekt names and searchable by text and by meaning. It records where a thing is and what it is about; it never holds the thing itself.
+_Avoid_: Library, catalogue as a console name, knowledge base
+
+**Guideline**:
+One versioned document of doctrine. It reaches a prompt when it applies to the role, process and stage at hand, or when a process references it.
+_Avoid_: Policy, rule, standard
+
+**Guidelines version**:
+The hash of all active `Guideline`s taken together, at one moment. A persona is created against one and carries its hash for life, which is what makes it possible to ask later what a persona was told. A Guidelines version is not a `Guideline`: it names the whole body of doctrine, never one document in it.
+_Avoid_: Guideline version, doctrine snapshot
+
 ## The console
 
 **Inbox**:
 The human's single list of what needs a person: gates to decide, requirements to supply, meetings ready or live, questions asked, writes and model requests to approve, runs that fell over. It is derived from live state and holds nothing of its own — an entry is there exactly as long as the thing behind it still needs the human. A `Parked message` is not an Inbox entry: it belongs to a step and no human reads it.
 _Avoid_: Notifications, alerts, task list, todo, feed
+
+**Tab**:
+One destination in the top bar. A tab that holds more than one list holds them as `Page`s, never as more tabs.
+_Avoid_: Section, view, screen
+
+**Page**:
+One list or view inside a `Tab`, named in the tab's own strip and addressable on its own (`library/guidelines`, `audit/scheduling`). Library has Processes, Guidelines and Templates; Audit has Log and Scheduling.
+_Avoid_: Sub-tab, pane, panel

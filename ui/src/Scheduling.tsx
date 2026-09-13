@@ -20,7 +20,6 @@ export function Scheduling({ tick }: { tick: number }) {
   if (!d) return <div className="empty">{load.error ? String(load.error) : 'Reading the schedule…'}</div>
   const parked = Object.entries(d.parked)
   return <div className="panel">
-    <h2>Scheduling</h2>
     <p className="muted small">One persona does one thing at a time. Project work is foreground; what the company runs on itself is background and yields, until it has waited {fmtWait(d.floor_ms)}. A persona inside a stage answers at most {d.drain_per_gap} message{d.drain_per_gap === 1 ? '' : 's'} per gap between step groups.</p>
 
     <h3>Endpoints</h3>

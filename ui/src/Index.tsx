@@ -6,8 +6,8 @@ type Any = Record<string, any>
 const KINDS = ['repo', 'publication', 'dataset', 'document', 'note', 'other'] as const
 const KIND_LABEL: Record<string, string> = { repo: 'Code repositories', publication: 'Publications', dataset: 'Datasets', document: 'Documents', note: 'Notes', other: 'Other' }
 
-/** The company library: what Leitprojekte catalogued, searchable by text and meaning. */
-export function Library({ tick, projectId }: { tick: number; projectId?: string }) {
+/** The Index: what Leitprojekte catalogued, searchable by text and meaning. */
+export function Index({ tick, projectId }: { tick: number; projectId?: string }) {
   const [q, setQ] = useState('')
   const [kind, setKind] = useState('')
   const [query, setQuery] = useState('')
@@ -17,10 +17,10 @@ export function Library({ tick, projectId }: { tick: number; projectId?: string 
   const results = useAsync(() => query ? call<Any[]>('catalogue.search', { query, top_k: 40, ...params }).then(hits => ({ total: hits.length, entries: hits.map(h => ({ ...h.entry, _via: h.via })) })) : call<Any>('catalogue.list', { ...params, limit: 50, offset: page * 50 }), [query, kind, page, projectId, tick])
   const total = stats.data?.total ?? 0
   return <div>
-    {!projectId ? <div className="row between"><h2>Library</h2><span className="small muted">{total ? `${total} entries, ${stats.data?.annotated ?? 0} annotated` : ''}</span></div> : null}
+    {!projectId ? <div className="row between"><h2>Index</h2><span className="small muted">{total ? `${total} entries, ${stats.data?.annotated ?? 0} annotated` : ''}</span></div> : null}
     {!total && stats.data ? <div className="empty">The catalogue is empty. Create a Leitprojekt with roots to survey and start the process “Index the company's knowledge”.</div> : null}
     <div className="row" style={{ marginBottom: 8 }}>
-      <input style={{ flex: 1 }} placeholder="Search the library: topic, method, dataset, venue, file name" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { setQuery(q.trim()); setPage(0) } }} />
+      <input style={{ flex: 1 }} placeholder="Search the Index: topic, method, dataset, venue, file name" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { setQuery(q.trim()); setPage(0) } }} />
       <button className="primary" onClick={() => { setQuery(q.trim()); setPage(0) }}>Search</button>
       {query ? <button className="quiet" onClick={() => { setQ(''); setQuery(''); setPage(0) }}>Clear</button> : null}
     </div>
@@ -76,7 +76,7 @@ export function LeitPanel({ project, overview, reload }: { project: Any; overvie
       {c.mission ? <div>{c.mission}</div> : <div className="muted">No mission yet.</div>}
       {c.standing_questions?.length ? <ul style={{ margin: '4px 0 0 18px' }}>{c.standing_questions.map((q: string) => <li key={q}>{q}</li>)}</ul> : null}
       <div style={{ marginTop: 4 }}>Roots: {c.roots?.length ? c.roots.map((r: string) => <code key={r} style={{ marginRight: 8 }}>{r}</code>) : <span className="muted">none; the catalogue scanner has nothing to survey</span>}</div>
-      <div className="row" style={{ marginTop: 6 }}><span>Catalogue: {overview.catalogue?.total ?? 0} entries, {overview.catalogue?.annotated ?? 0} annotated · <a href="#/library">open the library</a></span>{c.roots?.length ? <button className="quiet" disabled={act.busy} onClick={scan} title="Deterministic survey of the roots; annotation needs the librarian (start the knowledge-index process)">{act.busy ? 'Scanning…' : 'Scan roots now'}</button> : null}</div>
+      <div className="row" style={{ marginTop: 6 }}><span>Catalogue: {overview.catalogue?.total ?? 0} entries, {overview.catalogue?.annotated ?? 0} annotated · <a href="#/index">open the Index</a></span>{c.roots?.length ? <button className="quiet" disabled={act.busy} onClick={scan} title="Deterministic survey of the roots; annotation needs the librarian (start the knowledge-index process)">{act.busy ? 'Scanning…' : 'Scan roots now'}</button> : null}</div>
     </div> : <div className="form" style={{ marginTop: 8 }}>
       <label>Mission<textarea value={mission} onChange={e => setMission(e.target.value)} /></label>
       <label>Standing questions (one per line)<textarea value={questions} onChange={e => setQuestions(e.target.value)} /></label>
@@ -100,7 +100,7 @@ export function NewLeitprojekt({ onDone }: { onDone: (id: string) => void }) {
   const id = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
   return <div className="form" style={{ margin: '10px 0 16px' }}>
     <div className="small muted">A Leitprojekt is the umbrella for strategic knowledge work and basic research that no delivery project can be billed for. Its runs start at once (no team staffing, no plan gate); what must be repeated later is a new run.</div>
-    <div className="row"><label style={{ flex: 1 }}>Name<input value={name} onChange={e => setName(e.target.value)} placeholder="Knowledge & Library" /></label><label style={{ width: 200 }}>Id<input value={id} readOnly /></label></div>
+    <div className="row"><label style={{ flex: 1 }}>Name<input value={name} onChange={e => setName(e.target.value)} placeholder="Knowledge & Index" /></label><label style={{ width: 200 }}>Id<input value={id} readOnly /></label></div>
     <label>Mission<textarea value={mission} onChange={e => setMission(e.target.value)} placeholder="Know what code, publications, documents and data we already have and where." /></label>
     <label>Standing questions (one per line)<textarea value={questions} onChange={e => setQuestions(e.target.value)} placeholder={'What optical-flow code and datasets do we own?\nWhich publications exist per topic?'} /></label>
     <label>Roots to survey (absolute paths, one per line; read-only)<textarea value={roots} onChange={e => setRoots(e.target.value)} placeholder={'/home/me/Code\n/home/me/Documents/publications'} /></label>

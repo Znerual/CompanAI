@@ -6,7 +6,7 @@ import { Markdown } from './Markdown.tsx'
 type Any = Record<string, any>
 
 /** Guidelines: versioned company doctrine, with where each applies and which processes reference it. */
-export function GuidelineLibrary({ tick }: { tick: number }) {
+export function GuidelineList({ tick }: { tick: number }) {
   const q = useAsync(() => call<Any[]>('guidelines.list'), [tick])
   const act = useAction()
   const [draft, setDraft] = useState<{ id: string; change: string } | null>(null)
@@ -14,7 +14,7 @@ export function GuidelineLibrary({ tick }: { tick: number }) {
   const retired = [...new Set((q.data ?? []).filter(g => g.status === 'retired').map(g => g.guideline_id))]
   const scope = (g: Any) => [g.on_demand ? 'on demand (read with a tool, not injected)' : null, g.applies_to.roles.length ? `roles: ${g.applies_to.roles.join(', ')}` : 'all roles', g.applies_to.processes.length ? `processes: ${g.applies_to.processes.join(', ')}` : null, g.applies_to.stages.length ? `stages: ${g.applies_to.stages.join(', ')}` : null].filter(Boolean).join(' · ')
   return <div>
-    <div className="row between"><h2>Guidelines</h2><button onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Propose a guideline</button></div>
+    <div className="row end"><button onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Propose a guideline</button></div>
     <p className="small muted">Versioned doctrine. A guideline reaches a prompt when it applies to the role, process and stage at hand or when a process references it. Changes go through the guideline-change process (management jury), retirements through guideline-retire (chairman jury).</p>
     {draft ? <div className="form" style={{ marginBottom: 10 }}><input placeholder="Guideline id to update (leave empty for a new one)" value={draft.id} onChange={e => setDraft({ ...draft, id: e.target.value })} /><textarea rows={3} placeholder="What should the guideline say, and why" value={draft.change} onChange={e => setDraft({ ...draft, change: e.target.value })} /><div className="row"><button className="primary" disabled={act.busy || !draft.change.trim()} onClick={() => act.run(() => call('guidelines.request_change', { ...(draft.id ? { guideline_id: draft.id } : {}), rationale: draft.change.split('\n')[0], change: draft.change }), () => setDraft(null))}>Start the guideline-change process</button></div>{act.error ? <div className="error">{act.error}</div> : null}</div> : null}
     <div className="rows">{current.map(g => <div key={g.id} className="rowitem" onClick={() => go(`guideline/${g.guideline_id}`)}><div><div className="t">{g.title} <span className="faint">{g.guideline_id} v{g.version}</span></div><div className="d">{scope(g)}{g.references.length ? ` · referenced by ${g.references.map((r: Any) => r.process_id + (r.stage_id ? '/' + r.stage_id : '')).join(', ')}` : ''}</div></div><div className="small muted">{fmtDate(g.created_at)}</div></div>)}</div>
@@ -34,7 +34,7 @@ export function GuidelineView({ id, tick }: { id: string; tick: number }) {
   if (!g) return <div className="muted">Loading…</div>
   const discuss = () => go('meeting/new', { purpose: 'guideline_change', guideline: g.guideline_id, agenda: `Guideline change for "${g.title}" (${g.guideline_id} v${g.version}): what is wrong or missing, what should it say instead, who does it apply to. End with the exact new wording.` })
   return <div>
-    <div className="crumbs"><span><a href="#/guidelines">Guidelines</a></span><span>{g.guideline_id}</span></div>
+    <div className="crumbs"><span><a href="#/library/guidelines">Guidelines</a></span><span>{g.guideline_id}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{g.title}</div><div className="meta">{g.guideline_id} · v{g.version}{g.current ? ' · current' : ''} · <State v={g.status} /> · {g.source} · {fmtTime(g.created_at)} by {g.created_by}{g.run_id ? <> · <a href={`#/run/${g.run_id}`}>run</a></> : null}</div></div>
       <div className="row"><button className={editing ? '' : 'primary'} onClick={() => setEditing(e => !e)} disabled={g.status !== 'active'}>{editing ? 'Cancel editing' : 'Edit'}</button><button onClick={discuss}>Discuss in a meeting</button><button className="quiet" onClick={() => { const change = prompt('What should change, and why? The guideline-change process (management jury) drafts and gates it.'); if (change) act.run(() => call('guidelines.request_change', { guideline_id: g.guideline_id, rationale: change.split('\n')[0], change })) }}>Let the agents propose an update</button>{g.status === 'active' ? <button className="quiet" onClick={() => { const why = prompt('Why retire this guideline?'); if (why) act.run(() => call('guidelines.retire', { guideline_id: g.guideline_id, reason: why })) }}>Retire</button> : null}</div></div>
     {act.error ? <div className="error">{act.error}</div> : null}
@@ -103,7 +103,7 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
 }
 
 /** Templates: company-wide set with project adaptations; the secretary owns them. */
-export function TemplateLibrary({ tick, projectId }: { tick: number; projectId?: string }) {
+export function TemplateList({ tick, projectId }: { tick: number; projectId?: string }) {
   const q = useAsync(() => call<Any[]>('templates.list', projectId ? { project_id: projectId } : {}), [tick, projectId])
   const act = useAction()
   const [draft, setDraft] = useState<{ id: string; change: string } | null>(null)
@@ -115,7 +115,7 @@ export function TemplateLibrary({ tick, projectId }: { tick: number; projectId?:
   </>
   if (projectId) return <details className="disclosure"><summary>Templates <span className="faint">{list.filter(t => t.scope === 'project').length} adapted · {list.filter(t => t.scope === 'company').length} inherited</span></summary><div><div className="row small" style={{ marginBottom: 6 }}><span className="muted">Company templates apply here unless the project adapted them. The secretary drafts adaptations; this project's management gates them.</span><button className="quiet" onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Adapt a template</button></div>{body}</div></details>
   return <div>
-    <div className="row between"><h2>Templates</h2><button onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Propose a template</button></div>
+    <div className="row end"><button onClick={() => setDraft(draft ? null : { id: '', change: '' })}>Propose a template</button></div>
     <p className="small muted">What deliverables look like. Company templates are seeded from <code>templates/*.md</code> and changed by the secretary through template-change (management + chairman jury); projects adapt them through project-template-change (their management). Agents see the templates for their step and record which one an artefact follows; the secretary checks consistency at every project gate, allowing justified deviations.</p>
     {body}
   </div>
@@ -133,7 +133,7 @@ export function TemplateView({ id, projectId, version, tick }: { id: string; pro
   const scopeKey = t.scope === 'project' ? t.project_id : 'company'
   const discuss = () => go('meeting/new', { purpose: 'template_change', template: t.template_id, project: t.scope === 'project' ? t.project_id : undefined, agenda: `Template change for "${t.title}" (${t.template_id} v${t.version}${t.scope === 'project' ? `, adapted for ${t.project_id}` : ''}): which section should change, what structure instead, and why. End with the exact new template text.` })
   return <div>
-    <div className="crumbs"><span><a href="#/templates">Templates</a></span><span>{t.template_id}</span>{t.scope === 'project' ? <span>{t.project_id}</span> : null}</div>
+    <div className="crumbs"><span><a href="#/library/templates">Templates</a></span><span>{t.template_id}</span>{t.scope === 'project' ? <span>{t.project_id}</span> : null}</div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{t.title}</div><div className="meta">{t.template_id} · v{t.version} · {t.scope === 'project' ? <>adapted for <a href={`#/project/${t.project_id}`}>{t.project_id}</a></> : 'company'} · {t.kind} · <State v={t.status} /> · {t.source} · {fmtTime(t.created_at)} by {t.created_by}{t.run_id ? <> · <a href={`#/run/${t.run_id}`}>run</a></> : null}</div></div>
       <div className="row"><button className={editing ? '' : 'primary'} onClick={() => setEditing(e => !e)} disabled={t.status !== 'active'}>{editing ? 'Cancel editing' : 'Edit'}</button><button onClick={discuss}>Discuss in a meeting</button><button className="quiet" onClick={() => { const change = prompt(t.scope === 'project' ? 'What should change in this adaptation, and why? The project-template-change process (project management) gates it.' : 'What should change, and why? The secretary drafts it; management and chairman gate it.'); if (change) act.run(() => call('templates.request_change', { template_id: t.template_id, ...(t.scope === 'project' ? { project_id: t.project_id } : {}), rationale: change.split('\n')[0], change })) }}>Let the agents propose an update</button></div></div>
     {act.error ? <div className="error">{act.error}</div> : null}
