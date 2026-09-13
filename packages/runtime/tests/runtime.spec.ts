@@ -1283,6 +1283,9 @@ describe('workspace guard: bash write intent', () => {
     expect(bashWriteTargets('mkdir -p Data/raw/deep')).toEqual(['Data/raw/deep'])
     expect(bashWriteTargets('cp Work/a.csv Data/raw/a.csv')).toEqual(['Work/a.csv', 'Data/raw/a.csv'])
     expect(bashWriteTargets('echo hi > Data/raw/z.txt')).toEqual(['Data/raw/z.txt'])
+    expect(bashWriteTargets("sed -i 's/a/b/' Data/raw/f.csv")).toEqual(['Data/raw/f.csv'])
+    expect(bashWriteTargets('tar -xf a.tar -C Data/raw')).toEqual(['Data/raw'])
+    expect(bashWriteTargets('git clone https://x/y.git Data/raw/y')).toEqual(['Data/raw/y'])
     expect(bashWriteTargets("mkdir -p '/home/me/My Projects/p/Work'")).toEqual(['/home/me/My Projects/p/Work'])
     expect(bashWriteTargets('touch /home/me/My\\ Projects/p/x')).toEqual(['/home/me/My Projects/p/x'])
     expect(bashWriteTargets('echo hi > "/home/me/My Projects/p/out.txt"')).toEqual(['/home/me/My Projects/p/out.txt'])
@@ -1364,9 +1367,14 @@ describe('protected folders', () => {
     const claim = core.workspace.claimWrite({ project_id: 'prot-p', actor: 'engineering:prot-p:default', run, path: 'Data/raw/x.csv', intent: 'Write the calibration table the analysis stage needs, which has nowhere else to live.' })
     expect(claim.run_context.gate_jury, "the folder's own jury judges entry to it").toEqual(['budget'])
     expect(() => core.workspace.claimWrite({ project_id: 'prot-p', actor: 'engineering:prot-p:default', run, path: 'Data/raw/y.csv', intent: 'Something else entirely that also wants to live in there.' }), 'one claim per folder per run while it is being judged').toThrow(/already being judged/)
+    // A claim that fell over was judged by nobody, so the persona may ask again; one a jury refused may not.
+    core.store.runs.put({ ...core.store.runs.require(claim.id), state: 'failed' })
+    const again = core.workspace.claimWrite({ project_id: 'prot-p', actor: 'engineering:prot-p:default', run, path: 'Data/raw/x.csv', intent: 'Write the calibration table the analysis stage needs, which has nowhere else to live.' })
+    core.store.runs.put({ ...core.store.runs.require(again.id), state: 'interrupted' })
+    expect(() => core.workspace.claimWrite({ project_id: 'prot-p', actor: 'engineering:prot-p:default', run, path: 'Data/raw/x.csv', intent: 'Write the calibration table the analysis stage needs, which has nowhere else to live.' }), 'a refusal survives the run that earned it').toThrow(/already judged in this run/)
+    core.store.runs.put({ ...core.store.runs.require(again.id), state: 'completed' })
 
-    // The jury approving completes the claim's own run, and that run IS the grant.
-    core.store.runs.put({ ...core.store.runs.require(claim.id), state: 'completed' })
+    // The jury approving completes a claim's own run, and that run IS the grant.
     expect(core.workspace.readOnlyRootsFor('prot-p', run.id), 'the carve-out is gone for the run that was let in').toEqual([])
     expect(guard({ name: 'write', arguments: { file_path: join(cwd, 'Data', 'raw', 'x.csv') } } as never)).toBeUndefined()
     const other = engine.createRun({ process_id: 'project-start', project_id: 'prot-p', initiator: 'human' })

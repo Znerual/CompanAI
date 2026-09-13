@@ -2,6 +2,13 @@
 
 A `Protected folder` is enforced in two places that answer two different questions, and neither of them is as strong as the name suggests. The kernel sandbox answers "may this project's agent write here at all": on Linux the Landlock launcher grants read-write beneath a set of roots and read-only over everything else, and a protected subtree is simply absent from that set. The tool guard in the runtime answers "did this step state an intent a jury approved": it inspects `write`, `edit`, `str_replace_editor` and `bash`, refuses before the syscall, and tells the persona to file a `Write claim`. The guard explains and scopes. The kernel stops.
 
+One cost of that is worth naming before anyone meets it. Landlock rules are a union rather than an override: a
+nested read-only grant does not narrow a writable ancestor, which was measured on a 6.17 kernel rather than assumed.
+So the carve-out is expressed by granting each sibling on the way down and not the ancestor — and a directory that
+has a Protected folder below it is therefore not itself writable. New entries cannot be created directly in it while
+the protection stands. Protecting `Data/raw` in a project means nobody adds a new file at the project root either,
+until the layout the project was started with is enough. Seatbelt and bwrap subtract properly and pay nothing.
+
 Neither layer is a wall against a persona that wants out. The guard reads a bash command line with a lexer and a verb list, and a persona that writes through `python -c`, a heredoc, a language runtime's own file API, or a tool nobody added to the extractor walks straight past it. The kernel is real, but its granularity is a directory tree per agent launch, and everything CompanAI runs shares one process and one project folder. So the honest claim is that a persona cannot write into a Protected folder by accident or by ordinary intent, and that is all. It is worth saying out loud because the alternative is a future reader trusting a boundary that was never built.
 
 The step and run scoping of a grant is advisory in the same way. An approved claim opens a folder for the rest of the process run that claimed it, and that scope lives only in the guard: the kernel policy is built when an agent session starts, from the project's protection list and that run's settled claims, and it is coarse. Two steps of the same project run concurrently in the same directory, serialised only by a lock on the actor, so a kernel grant that one run's step earned is a grant the directory holds while other work is happening in it. Narrowing that would mean a directory per step or a uid per persona, which is a different system.

@@ -282,11 +282,15 @@ export class Workspace {
     if (!dir) throw new ProcessError(`${input.path} is not inside a protected folder of ${input.project_id}; write it and carry on`, 'BAD_REQUEST')
     if (this.grantedDirs(input.project_id, input.run.id).includes(dir.path)) throw new ProcessError(`this run was already let into ${dir.path}/; the folder opens from your next step`, 'ALREADY_DECIDED')
     const earlier = this.claimsFor(input.project_id, input.run.id, dir.path)
-    const open = earlier.find(r => r.state === 'running' || r.state === 'waiting_gate')
+    const open = earlier.find(r => !SETTLED_RUN_STATES.has(r.state))
     if (open) throw new ProcessError(`a claim for ${dir.path}/ is already being judged in this run (${open.id})`, 'ALREADY_WAITING')
     // A refusal survives the run that earned it: re-rolling the same claim until a jury happens to agree is how
-    // unanimity is defeated by repetition.
-    if (earlier.length) throw new ProcessError(`${dir.path}/ was already judged in this run and not opened; ask again in another run, or ask a person to lift the protection`, 'ALREADY_DECIDED')
+    // unanimity is defeated by repetition. A claim that fell over on its way to a jury is not a refusal, though —
+    // nobody judged it, so it may be asked again.
+    // A jury that rejected leaves the run aborted; one that never settled leaves it interrupted by the grace. A run
+    // that merely fell over — a model error, a spent budget — was judged by nobody and may be asked again.
+    const refused = earlier.find(r => r.state === 'aborted' || r.state === 'interrupted')
+    if (refused) throw new ProcessError(`${dir.path}/ was already judged in this run and not opened; ask again in another run, or ask a person to lift the protection`, 'ALREADY_DECIDED')
     const intent = input.intent.trim()
     if (intent.length < 20) throw new ProcessError('say what you intend to write there and why the work needs it; a jury cannot judge one line', 'BAD_REQUEST')
     const brief = [`# Write claim: \`${dir.path}/\` in ${input.project_id}`, '', `**Claimed by:** ${input.actor}`, `**Folder:** \`${dir.path}/\`${dir.reason ? ` — protected because ${dir.reason}` : ''}`, `**Path wanted:** \`${relative(root, target) || dir.path}\``, '',
@@ -401,7 +405,9 @@ export class Workspace {
     if (!asked) throw new ProcessError('ask something', 'BAD_REQUEST')
     const { system, situation } = this.explainContext(rec)
     const history = [...rec.chat, { role: 'human' as const, text: asked, at: Date.now() }]
-    const transcript = history.map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
+    // The whole transcript is kept on the request, but only the tail is re-sent: a long conversation would otherwise
+    // grow every later answer's prompt without telling anyone why it costs more.
+    const transcript = history.slice(-CHAT_CONTEXT_TURNS).map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
     const user = [situation, rec.explanation ? `What you already said:\nwhat: ${rec.explanation.what}\nwhy: ${rec.explanation.why}` : '', `The conversation so far:\n${transcript}`, 'Answer the last message. Plain prose, a few sentences at most.'].filter(Boolean).join('\n\n')
     const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS })
     const answer = text.trim() || 'I have nothing to add.'
@@ -427,10 +433,14 @@ export class Workspace {
       // created, cwd is the harness workspace, and holding what the sandbox allows would leave the persona with
       // nowhere to write — the deadlock this guard is not for.
       const wanted = targets(exec.name, exec.arguments)
+      // Reads, searches and globs name no write target, and this guard runs on every tool call a persona makes: the
+      // queries below read whole tables, so nothing may run before the call is known to write something.
+      if (!wanted.length) return undefined
       // Inside the project but inside a Protected folder this run was not let into: refused, and the persona is told
       // which tool asks. The guard cannot invent the intent, and an intent nobody stated is not one a jury can judge.
-      const granted = new Set(self.grantedDirs(input.project_id, input.run_id))
-      const guarded = wanted.map(t => ({ t, dir: self.protectionFor(input.project_id, t) })).filter(x => x.dir && !granted.has(x.dir.path))
+      const protectedHere = self.protectedDirs(input.project_id)
+      const granted = protectedHere.length ? new Set(self.grantedDirs(input.project_id, input.run_id)) : new Set<string>()
+      const guarded = protectedHere.length ? wanted.map(t => ({ t, dir: protectedHere.find(d => self.isInside(d.abs, t)) })).filter(x => x.dir && !granted.has(x.dir.path)) : []
       if (guarded.length) {
         const names = [...new Set(guarded.map(x => x.dir!.path))]
         return `${exec.name} targets ${guarded.map(x => x.t).join(', ')}, inside the protected folder${names.length > 1 ? 's' : ''} ${names.map(n => `${n}/`).join(', ')}. This run has not been let in. Call companai_claim_write with the folder and what you intend to write there; a jury judges it, and an approved claim opens the folder from your next step onward. Carry on with other work meanwhile.`
@@ -536,8 +546,11 @@ const ARGUMENTS_MAX = 2000
 export const WRITE_CLAIM_PROCESS = 'write-claim'
 /** The process a `Protection proposal` is a run of: protecting a folder, and letting one go.  */
 export const PROTECTION_PROCESS = 'directory-protection'
+/** Run states in which a claim is over. Anything else means a jury still has it, whatever stage the run is in. */
+const SETTLED_RUN_STATES = new Set(['completed', 'failed', 'blocked_budget', 'interrupted', 'aborted'])
 const EXPLAIN_MAX_TOKENS = 300
 const CHAT_MAX_TOKENS = 600
+const CHAT_CONTEXT_TURNS = 20
 
 const EXPLAIN_TASK = `A write you made is held outside the project folder and waits for a person, and you gave no reason for it. Write two things about it, each at most two sentences.
 "what": what this write does, from the file's side — which path, what lands there, what changes as a result. Someone who knows nothing about your step must be able to read it.
@@ -642,9 +655,11 @@ export function bashWriteTargets(command: string): string[] {
     const args = toksSeg.slice(i + 1)
     const paths = args.filter(pathLike)
     if (WRITE_VERBS.has(verb)) for (const p of args.filter(targetLike)) out.add(p)
-    else if ((verb === 'sed' || verb === 'perl') && args.some(x => /^-[a-zA-Z]*i/.test(x))) for (const p of paths) out.add(p)
-    else if (verb === 'tar' && args.some(x => /^-?[a-zA-Z]*x/.test(x))) { const c = args.findIndex(x => x === '-C' || x === '--directory'); const dir = c >= 0 ? args[c + 1] : undefined; if (dir && pathLike(dir)) out.add(dir); else out.add('.') }
-    else if (verb === 'git' && ['clone', 'init', 'worktree'].includes(args[0] ?? '')) for (const p of paths) out.add(p)
+    // `sed -i` keeps the absolute-only rule for its arguments because its script (`s/a/b/`) reads as a relative path;
+    // the file it edits is whatever comes last, and that one is taken relatively too.
+    else if ((verb === 'sed' || verb === 'perl') && args.some(x => /^-[a-zA-Z]*i/.test(x))) { for (const p of paths) out.add(p); const last = args.at(-1); if (last && !paths.length && targetLike(last)) out.add(last) }
+    else if (verb === 'tar' && args.some(x => /^-?[a-zA-Z]*x/.test(x))) { const c = args.findIndex(x => x === '-C' || x === '--directory'); const dir = c >= 0 ? args[c + 1] : undefined; if (dir && targetLike(dir)) out.add(dir); else out.add('.') }
+    else if (verb === 'git' && ['clone', 'init', 'worktree'].includes(args[0] ?? '')) for (const p of args.slice(1).filter(targetLike)) out.add(p)
     else if (verb === 'python' || verb === 'python3' || verb === 'node') { /* scripts may write anywhere; the sandbox is the stop, not this guard */ }
   }
   out.delete('.')
