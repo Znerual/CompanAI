@@ -248,6 +248,36 @@ _Avoid_: Write permission, access grant, write request
 A persona's suggestion that a folder become `Protected`, or that a Protected one stop being. Both are judged by a jury and neither may be settled by silence. A folder whose protection would brick the project — the project root, `.git/`, the personal workspaces — is refused when the proposal is made rather than when a persona next tries to commit.
 _Avoid_: Lock request, protect request, policy change
 
+## Learning
+
+**Trace**:
+One model request and the answer it got, kept whole: what the persona was asked, what it was told it could do, what it wrote, and what the answer cost. A `Trace` is kept so the company can later learn from its own work; it is not what a reader of the `Audit` log sees, which is the harness's own record of the same moment.
+_Avoid_: Log line, sample, transcript, rollout
+
+**Attempt**:
+One pass a stage made at its own work, from the first step to the `Gate` that judged it. A stage that is reworked has several Attempts, and the one that was approved is the one that stands. An Attempt is what a `Reward` is about, because it is the smallest piece of work the company actually judges.
+_Avoid_: Try, iteration, episode, run
+
+**Reward**:
+What an `Attempt` is worth as a lesson: the gate's outcome, what the human said about the artefact, whether the persona reported its result the way it was told to, and what went wrong on the way. A Reward is never stored as a single number — the company keeps the facts and decides what they are worth when it learns, because the weighing changes and the facts do not.
+_Avoid_: Score, rating, grade, return
+
+**Label provenance**:
+Who decided a `Reward`: a person, a jury, the `Final authority`, or a rule the company can check for itself. It matters because a gate the company decided in a person's absence is the company's own opinion, and a company that learns from its own opinions only becomes more sure of them.
+_Avoid_: Source, author, origin
+
+**Export**:
+The deliberate act of turning `Trace`s into a set that may leave the machine. It is where what must not go out is taken out, and where what left is written down. Nothing else moves a Trace off the company's own disk.
+_Avoid_: Dump, extract, dataset build
+
+**Scoring**:
+Asking the model that answered how likely its own answer was, word by word, by showing it the question and the answer it already gave. Nothing new is written, so Scoring costs a fraction of what the answer cost. It needs an `Endpoint` willing to say — not all of them are.
+_Avoid_: Logprob pass, evaluation, grading
+
+**Re-roll**:
+Asking the same question again, several times, to see the spread of answers one persona gives. Unlike `Scoring` the model writes every time, so a Re-roll costs as many answers as it asks for. It is what the company falls back to when an `Endpoint` will not answer a `Scoring` question.
+_Avoid_: Resample, replay, retry
+
 ## The console
 
 **Inbox**:

@@ -93,9 +93,14 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
       <tr><th>Path</th><td><code>{r.path}</code></td></tr>
       <tr><th>Tool</th><td><code>{r.tool}</code></td></tr>
       <tr><th>Who asks</th><td>{r.actor}</td></tr>
-      <tr><th>Why</th><td>{r.reason || <span className="faint">no reason given</span>}</td></tr>
+      <tr><th>What it does</th><td>{r.explanation ? r.explanation.what : <span className="faint">not asked yet</span>}</td></tr>
+      <tr><th>Why</th><td>{r.explanation ? r.explanation.why : r.reason || <span className="faint">no reason given</span>}</td></tr>
       <tr><th>Status</th><td><State v={r.status} />{decided ? ` · ${r.decided_by}: ${r.decision_reason}${r.scope === 'subtree' ? ` (and everything in ${folder})` : ''}` : ''}</td></tr>
     </tbody></table>
+    <div className="row small" style={{ marginTop: 10 }}>
+      {r.explanation ? null : <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.explain_write', { id: r.id }), q.reload)}>{act.busy ? 'Asking…' : 'Ask why'}</button>}
+      <button className="quiet" onClick={() => go(`write/${r.id}/chat`)}>Chat about it{r.chat?.length ? ` (${Math.ceil(r.chat.length / 2)})` : ''}</button>
+    </div>
     {decided ? null : <div style={{ marginTop: 12 }}>
       <label className="small" style={{ display: 'block', marginBottom: 6 }}><input type="checkbox" checked={subtree} onChange={e => setSubtree(e.currentTarget.checked)} /> and everything in <code>{folder}</code> from now on</label>
       <div className="row">
@@ -105,6 +110,37 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
     </div>}
     {act.error ? <div className="error">{act.error}</div> : null}
     {decided ? <p className="small muted" style={{ marginTop: 12 }}>Nothing is left to decide here. <a onClick={() => go('')}>Back to the inbox</a>.</p> : null}
+  </div>
+}
+
+/**
+ * Talking to the persona about a write it made. Its own route rather than a modal over the request, so it is linkable
+ * and reloadable like every other drill-down. Nothing said here reaches the step the persona is parked in.
+ */
+export function WriteChatPage({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('workspace.request', { id }), [id, tick])
+  const act = useAction()
+  const [text, setText] = useState('')
+  const r = q.data
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!r) return <div className="muted">Reading the request…</div>
+  const ask = () => { const t = text.trim(); if (!t) return; act.run(() => call('workspace.chat_write', { id: r.id, text: t }), () => { setText(''); q.reload() }) }
+  const turns = (r.chat ?? []) as Any[]
+  return <div>
+    <div className="crumbs"><a href="#/">Inbox</a> › <a href={`#/project/${r.project_id}`}>{r.project_name}</a> › <a href={`#/write/${r.id}`}>write outside the folder</a> › chat</div>
+    <h2>About {r.actor}&rsquo;s write to <code>{r.path}</code></h2>
+    <p className="small muted">This conversation stays here. The persona answers from what it knew when it made the write, and nothing it says goes back into its work.</p>
+    <div className="chat">
+      {r.explanation ? <div className="turn system"><div className="who" /><div className="text">{r.explanation.what} {r.explanation.why}</div></div> : null}
+      {turns.length ? null : <div className="turn system"><div className="who" /><div className="text">Nothing asked yet.</div></div>}
+      {turns.map((t, i) => <div key={i} className={`turn ${t.role === 'human' ? 'user' : 'agent'}`}><div className="who">{t.role === 'human' ? 'You' : r.actor}</div><div className="text plain">{t.text}</div></div>)}
+      {act.busy ? <div className="turn system"><div className="who" /><div className="text"><span className="pulse" />thinking</div></div> : null}
+    </div>
+    <div className="row" style={{ marginTop: 8 }}>
+      <input style={{ flex: 1 }} placeholder="Ask about this write" value={text} onChange={e => setText(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Enter') ask() }} disabled={act.busy} />
+      <button className="primary" disabled={act.busy || !text.trim()} onClick={ask}>Ask</button>
+    </div>
+    {act.error ? <div className="error">{act.error}</div> : null}
   </div>
 }
 

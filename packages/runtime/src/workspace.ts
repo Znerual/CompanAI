@@ -202,6 +202,81 @@ export class Workspace {
     return next
   }
 
+  // -- the empty why -----------------------------------------------------------------------------
+  /**
+   * The context a persona is given to talk about one held write: its own system prompt, the tool call that tripped the
+   * gate, and the brief of the step it was in. Without the brief it can say what it is writing and not why it needs to.
+   */
+  private explainContext(rec: WriteRequest): { system: string; situation: string } {
+    const actor = this.core.specialists.resolveActor(rec.actor, rec.project_id)
+    const engine = this.core.collaboration.engine
+    const run = rec.run_id ? this.store.runs.get(rec.run_id) : undefined
+    const stepRun = rec.step_run_id ? this.store.stepRuns.get(rec.step_run_id) : undefined
+    const stageRun = stepRun ? this.store.stageRuns.get(stepRun.stage_run_id) : undefined
+    let stageId: string | undefined = stageRun?.stage_id ?? run?.current_stage_id
+    let stepLine = 'no step recorded'
+    try {
+      if (run) {
+        const proc = engine.process(run.process_id, run.process_version)
+        const stage = proc.stages.find(st => st.id === stageId)
+        const step = stage?.steps.find(st => st.id === stepRun?.step_id)
+        stageId = stage?.id ?? stageId
+        if (step) stepLine = `${step.name}${step.description ? ` — ${step.description}` : ''}`
+        else if (stage) stepLine = `stage ${stage.display_name}`
+      }
+    } catch { /* the process version may be gone; the rest of the context still stands */ }
+    const system = this.core.specialists.prompt(actor, [], undefined, run ? { process_id: run.process_id, ...(stageId ? { stage_id: stageId } : {}) } : {})
+    const brief = run ? String(run.run_context.topic ?? run.run_context.goal ?? '') : ''
+    const situation = [
+      `The write that was held: ${rec.tool} → ${rec.path}`,
+      rec.arguments ? `The call you made: ${rec.arguments}` : 'The call you made was not recorded.',
+      `The project folder it left: ${this.rootFor(rec.project_id)}`,
+      run ? `You were in run ${run.id} of ${run.process_id}${stageId ? `, stage ${stageId}` : ''}.` : 'No run was recorded for this write.',
+      `The step you were working on: ${stepLine}`,
+      brief ? `What the run is about: ${brief}` : '',
+    ].filter(Boolean).join('\n')
+    return { system, situation }
+  }
+
+  /**
+   * The persona's own two sentences about a held write: what it does, and why its step needed it. A detached call on
+   * the utility route, never the parked persona's turn — resuming a persona to write two sentences risks it carrying
+   * on with its actual work, and what it says here must not become part of what it carries into the rest of the step.
+   */
+  async explainWrite(id: string): Promise<WriteRequest> {
+    const rec = this.store.writeRequests.require(id)
+    if (rec.explanation) return rec
+    const { system, situation } = this.explainContext(rec)
+    const { value } = await this.core.llm.json(this.core.route('utility'), `${system}\n\n${EXPLAIN_TASK}`, situation, v => {
+      const o = (v ?? {}) as Record<string, unknown>
+      const what = twoSentences(String(o.what ?? '')), why = twoSentences(String(o.why ?? ''))
+      if (!what || !why) throw new Error('both "what" and "why" are required, each at most two sentences')
+      return { what, why }
+    }, { maxTokens: EXPLAIN_MAX_TOKENS })
+    const next = this.store.writeRequests.put({ ...rec, explanation: { ...value, written_at: Date.now() }, updated_at: Date.now() })
+    this.core.record('workspace/write-explained', rec.actor, { request_id: rec.id, project_id: rec.project_id, path: rec.path, what: value.what, why: value.why }, { kind: 'project', id: rec.project_id })
+    return next
+  }
+
+  /**
+   * One exchange about a held write. The transcript lives on the request and nowhere else: the persona answers from
+   * the same context the explanation was written from, and never reads this back into the step it is parked in.
+   */
+  async chatWrite(id: string, question: string): Promise<WriteRequest> {
+    const rec = this.store.writeRequests.require(id)
+    const asked = question.trim()
+    if (!asked) throw new ProcessError('ask something', 'BAD_REQUEST')
+    const { system, situation } = this.explainContext(rec)
+    const history = [...rec.chat, { role: 'human' as const, text: asked, at: Date.now() }]
+    const transcript = history.map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
+    const user = [situation, rec.explanation ? `What you already said:\nwhat: ${rec.explanation.what}\nwhy: ${rec.explanation.why}` : '', `The conversation so far:\n${transcript}`, 'Answer the last message. Plain prose, a few sentences at most.'].filter(Boolean).join('\n\n')
+    const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS })
+    const answer = text.trim() || 'I have nothing to add.'
+    const next = this.store.writeRequests.put({ ...rec, chat: [...history, { role: 'persona', text: answer, at: Date.now() }], updated_at: Date.now() })
+    this.core.record('workspace/write-discussed', rec.actor, { request_id: rec.id, project_id: rec.project_id, path: rec.path, question: asked }, { kind: 'project', id: rec.project_id })
+    return next
+  }
+
   /** Harness tool guard for a step agent: write/edit outside the project folder are held for management. */
   guardFor(input: { project_id: string; actor: string; cwd: string; run_id?: string; step_run_id?: string }): ToolGuard {
     const root = this.rootFor(input.project_id)
@@ -293,6 +368,25 @@ export type ShellToken = { kind: 'word'; value: string; tilde: boolean } | { kin
 const SHELL_OPS = ['||', '&&', '>>', '<<', '|', '&', ';', '>', '<', '\n']
 const SEGMENT_OPS = new Set(['||', '&&', '|', '&', ';', '\n'])
 const ARGUMENTS_MAX = 2000
+const EXPLAIN_MAX_TOKENS = 300
+const CHAT_MAX_TOKENS = 600
+
+const EXPLAIN_TASK = `A write you made is held outside the project folder and waits for a person, and you gave no reason for it. Write two things about it, each at most two sentences.
+"what": what this write does, from the file's side — which path, what lands there, what changes as a result. Someone who knows nothing about your step must be able to read it.
+"why": what in the work you are doing right now made that necessary, from the step's side.
+Do not name your step in "what" and do not describe the file in "why": if both sentences say the same thing, you have answered only one of them.`
+
+const CHAT_TASK = `A person is deciding whether to allow a write you made outside the project folder, and is asking you about it. Answer plainly and briefly, from what you know of the work. If you do not know something, say so rather than inventing it. This conversation is not part of your step: nothing you say here continues the work.`
+
+/**
+ * Two sentences is what was asked for; a model that writes five gets the first two. A full stop only ends a sentence
+ * when whitespace or the end of the text follows it, or `probe.md` becomes two sentences and the text is cut in half.
+ */
+export function twoSentences(text: string): string {
+  const t = text.trim().replace(/\s+/g, ' ')
+  const ends = [...t.matchAll(/[.!?]+(?=\s|$)/g)].map(m => m.index + m[0].length)
+  return (ends.length > 1 ? t.slice(0, ends[1]) : t).trim()
+}
 
 /**
  * Split a shell command into words and the operators between them, honouring single quotes, double quotes and

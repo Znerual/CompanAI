@@ -1340,6 +1340,30 @@ describe('workspace: the project folder a step writes in', () => {
   })
 })
 
+describe('the empty why on a held write', () => {
+  it('asks the persona that made the write, keeps two sentences of each answer, and asks only once', async () => {
+    let asked = 0
+    const { services } = makeServices(cooperative, {
+      json: (_system, user) => { asked++; return { what: `Writes ${user.includes('probe.md') ? 'probe.md' : 'something'} outside the folder. It carries the extracted table.`, why: 'The step needs it there. Second sentence. Third sentence that must not survive.' } },
+      text: () => 'Because the shared folder is where the other project reads it from.',
+    })
+    const { core } = services
+    const cwd = core.workspace.cwdFor('why-p', 'engineering:why-p:default')
+    const guard = core.workspace.guardFor({ project_id: 'why-p', actor: 'engineering:why-p:default', cwd })
+    guard({ name: 'write', arguments: { file_path: join(tmpdir(), 'companai-why', 'probe.md'), content: 'x' } } as never)
+    const held = core.workspace.pending('why-p')[0]!
+    expect(held.reason, 'nothing writes a reason when the write is held').toBe('')
+    const explained = await core.workspace.explainWrite(held.id)
+    expect(explained.explanation!.what).toContain('probe.md')
+    expect(explained.explanation!.why, 'two sentences is what was asked for').toBe('The step needs it there. Second sentence.')
+    await core.workspace.explainWrite(held.id)
+    expect(asked, 'the same context and the same prompt buy the same two sentences twice').toBe(1)
+    const chatted = await core.workspace.chatWrite(held.id, 'Why not inside the project?')
+    expect(chatted.chat.map(t => t.role)).toEqual(['human', 'persona'])
+    expect(chatted.chat[1]!.text).toContain('shared folder')
+  })
+})
+
 describe('the answer ceiling', () => {
   it('staffs no higher than the model can write, and lets a persona raise it up to that', () => {
     const { services } = makeServices(cooperative, { json: () => ({}) })

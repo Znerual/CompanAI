@@ -1,0 +1,9 @@
+# Export is where redaction happens
+
+`Trace`s are stored exactly as they happened — the prompt as it was rendered, the tool results as they came back, the answer as it was written — and nothing is removed on the way in. What must not leave is removed at `Export`, the one deliberate act that produces a set of Traces allowed off the machine, and Export records what went out.
+
+Redacting at write time was the safer-sounding option and it is the wrong one. A Trace carries whatever the work carried: the contents of files in the workspace, what the `Index` surveyed from a Leitprojekt's roots, whatever a web search dragged in, and credentials in a request header. Stripping that as it arrives means guessing the patterns on the first day, and a bad guess is unrecoverable — the original is gone and the Trace is quietly wrong in a way nothing will ever surface. Worse, it protects the wrong boundary. The disk is the same trust boundary as the workspace those files already live in; nothing is gained by scrubbing a local file that sits beside the originals. The boundary that matters is the moment the data leaves, which may be a rented machine belonging to someone else, and that moment is Export and only Export.
+
+This puts a real obligation on Export rather than on capture: it must resolve what capture stored by reference, it must be the only path outward, and a Trace that has not been through it has not been cleared for anything. It also means the raw store is sensitive in a way nothing else the company keeps is, and should be treated as such.
+
+What this costs: the company holds, in one place, a faithful copy of everything it has ever read or written, for as long as retention keeps it. That is the point — it is what makes learning from past work possible at all — but it is a liability that did not exist before, and it is why the decision is written down rather than assumed.

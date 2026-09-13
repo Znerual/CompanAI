@@ -194,6 +194,10 @@ export class CompanaiApi {
       const project = core.store.projects.get(rec.project_id)
       return { ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root }
     })
+    // The `why` is empty on every held write, because nothing ever asked for one. These two ask, detached from the
+    // persona's own step: what it says here never returns to the work it is parked in.
+    o('workspace.explain_write', p => core.workspace.explainWrite(s(p.id, 'id')))
+    o('workspace.chat_write', p => core.workspace.chatWrite(s(p.id, 'id'), s(p.text, 'text')))
     o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? 'human', opt(p.reason) ?? '', opt(p.scope) === 'subtree' ? 'subtree' : 'path'))
     o('memory.list', p => core.memory.list({ ...(opt(p.owner) ? { owner: opt(p.owner)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(opt(p.status) ? { status: opt(p.status) as never } : {}), ...(opt(p.created_by) ? { created_by: opt(p.created_by)! } : {}) }, num(p.limit) ?? 200))
     o('memory.cohort', p => core.memory.cohortMemories(s(p.project_id, 'project_id')))
@@ -589,7 +593,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     else if (m.status === 'scheduled' && m.scheduled_at && m.scheduled_at < Date.now() + 3600_000) items.push({ id: `upcoming:${m.id}`, kind: 'meeting', title: `Upcoming: “${m.title}”`, detail: new Date(m.scheduled_at).toLocaleString(), ref_kind: 'meeting', ref_id: m.id, created_at: m.created_at, due_at: m.scheduled_at, priority: 3, ...(m.project_id ? { project_id: m.project_id } : {}) })
   }
   // `focus_id` is what the console opens on the project page: the held write itself, with its Approve/Reject buttons.
-  for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id, focus_id: w.id })
+  for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.explanation?.why ? ` — ${w.explanation.why}` : w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id, focus_id: w.id })
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   // A reply the company owed is judged on its own message, not on the run the message was sent from: that run moving on

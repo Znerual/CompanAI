@@ -21,6 +21,8 @@ function parentRoute(r: Route): string {
   const [top, id, sub] = r.path
   // A gate belongs to its run: Back from `run/<id>/gate/<stage>` is the run, not the inbox two levels up.
   if (top === 'run' && id && sub) return `run/${id}`
+  // The chat about a held write belongs to that write, not to the inbox the write came from.
+  if (top === 'write' && id && sub) return `write/${id}`
   switch (top) {
     // A message belongs to its project, and the link that opened it says which one; without that, the inbox it came from.
     case 'message': return r.query.project ? `project/${r.query.project}` : ''
