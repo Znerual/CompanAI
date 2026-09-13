@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { callTool, makeServices, type Script } from './harness.ts'
 import YAML from 'yaml'
@@ -1276,6 +1276,21 @@ describe('workspace guard: bash write intent', () => {
     expect(bashWriteTargets('pdftotext -l 1 /home/me/paper.pdf -')).toEqual([])
     expect(bashWriteTargets('pdftotext /home/me/paper.pdf /home/me/paper.txt')).toEqual([])
   })
+
+  it('keeps a quoted or escaped path whole, so a project folder with a space in its name is not read as its parent', () => {
+    expect(bashWriteTargets('cp /home/me/a "/home/me/My Projects/p/b.md"')).toEqual(['/home/me/a', '/home/me/My Projects/p/b.md'])
+    expect(bashWriteTargets("mkdir -p '/home/me/My Projects/p/Work'")).toEqual(['/home/me/My Projects/p/Work'])
+    expect(bashWriteTargets('touch /home/me/My\\ Projects/p/x')).toEqual(['/home/me/My Projects/p/x'])
+    expect(bashWriteTargets('echo hi > "/home/me/My Projects/p/out.txt"')).toEqual(['/home/me/My Projects/p/out.txt'])
+    // A `;` inside quotes is text, not the end of the command.
+    expect(bashWriteTargets(`sed -i 's/a;b/c/' "/home/me/My Projects/p/f.txt"`)).toEqual(['/home/me/My Projects/p/f.txt'])
+  })
+
+  it('expands ~ and leaves what it cannot resolve alone', () => {
+    expect(bashWriteTargets('touch ~/notes.txt')).toEqual([`${homedir()}/notes.txt`])
+    expect(bashWriteTargets('touch "~/notes.txt"'), 'quoted tilde is a literal, as in any shell').toEqual([])
+    expect(bashWriteTargets('cp /home/me/a "$DEST/b"'), 'an unexpanded variable is not a path this guard claims to know').toEqual(['/home/me/a'])
+  })
 })
 
 describe('workspace: the project folder a step writes in', () => {
@@ -1294,6 +1309,34 @@ describe('workspace: the project folder a step writes in', () => {
     const held = guard({ name: 'write', arguments: { file_path: '/etc/companai-probe' } } as never)
     expect(String(held), 'a write that really is outside is still held').toMatch(/outside the project folder/)
     expect(core.workspace.pending('fresh-p')).toHaveLength(1)
+  })
+
+  it('holds str_replace_editor the same as write, and reads through it freely', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const cwd = core.workspace.cwdFor('sre-p', 'engineering:sre-p:default')
+    const guard = core.workspace.guardFor({ project_id: 'sre-p', actor: 'engineering:sre-p:default', cwd })
+    expect(guard({ name: 'str_replace_editor', arguments: { command: 'view', path: '/etc/hosts' } } as never), 'reading is never held').toBeUndefined()
+    expect(guard({ name: 'str_replace_editor', arguments: { command: 'create', path: join(cwd, 'PM', 'x.md') } } as never)).toBeUndefined()
+    expect(String(guard({ name: 'str_replace_editor', arguments: { command: 'create', path: '/etc/companai-probe' } } as never))).toMatch(/outside the project folder/)
+  })
+
+  it('approves the path it was asked about, not the folder it sits in', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const outside = join(tmpdir(), 'companai-scope-test')
+    const cwd = core.workspace.cwdFor('scope-p', 'engineering:scope-p:default')
+    const guard = core.workspace.guardFor({ project_id: 'scope-p', actor: 'engineering:scope-p:default', cwd })
+    expect(String(guard({ name: 'write', arguments: { file_path: join(outside, 'a.md') } } as never))).toMatch(/outside the project folder/)
+    const held = core.workspace.pending('scope-p')[0]!
+    expect(held.scope, 'a held write is about one path until somebody widens it').toBe('path')
+    expect(held.arguments, 'what the persona was doing is kept with the request').toContain('a.md')
+    core.workspace.decideWrite(held.id, 'approved', 'human', 'ok')
+    expect(guard({ name: 'write', arguments: { file_path: join(outside, 'a.md') } } as never), 'the approved path goes through').toBeUndefined()
+    expect(String(guard({ name: 'write', arguments: { file_path: join(outside, 'b.md') } } as never)), 'its sibling does not').toMatch(/outside the project folder/)
+    const sibling = core.workspace.pending('scope-p')[0]!
+    core.workspace.decideWrite(sibling.id, 'approved', 'human', 'stop asking about this folder', 'subtree')
+    expect(guard({ name: 'write', arguments: { file_path: join(outside, 'deep', 'c.md') } } as never), 'a subtree approval covers the folder the path sits in').toBeUndefined()
   })
 })
 

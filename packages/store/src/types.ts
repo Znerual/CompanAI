@@ -119,6 +119,17 @@ export const WriteRequest = z.object({
   tool: z.string(),
   path: z.string(),
   reason: z.string().default(''),
+  /**
+   * What an approval allows: the exact `path`, or everything beneath it. Defaults to the path, which is also what
+   * every row written before this field existed becomes on its next read — the wide grants were never chosen.
+   */
+  scope: z.enum(['path', 'subtree']).default('path'),
+  /** What the persona was doing when the write was held: the tool's own arguments, bounded. Seeds the reason the human can ask for. */
+  arguments: z.string().default(''),
+  /** The two sentences a persona wrote when asked why, and what the write does. Empty until someone asks. */
+  explanation: z.object({ what: z.string(), why: z.string(), written_at: z.number() }).optional(),
+  /** The human's questions and the persona's answers about this write. Never part of the persona's own work context. */
+  chat: z.array(z.object({ role: z.enum(['human', 'persona']), text: z.string(), at: z.number() })).default([]),
   run_id: z.string().optional(),
   step_run_id: z.string().optional(),
   status: z.enum(['pending', 'approved', 'rejected']),

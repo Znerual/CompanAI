@@ -194,7 +194,7 @@ export class CompanaiApi {
       const project = core.store.projects.get(rec.project_id)
       return { ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root }
     })
-    o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
+    o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? 'human', opt(p.reason) ?? '', opt(p.scope) === 'subtree' ? 'subtree' : 'path'))
     o('memory.list', p => core.memory.list({ ...(opt(p.owner) ? { owner: opt(p.owner)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(opt(p.status) ? { status: opt(p.status) as never } : {}), ...(opt(p.created_by) ? { created_by: opt(p.created_by)! } : {}) }, num(p.limit) ?? 200))
     o('memory.cohort', p => core.memory.cohortMemories(s(p.project_id, 'project_id')))
     o('memory.act', p => core.memory.act(opt(p.actor) ?? 'human', { action: s(p.action, 'action') as never, reason: opt(p.reason) ?? 'human', ...(opt(p.memory_id) ? { memory_id: opt(p.memory_id)! } : {}), ...(Array.isArray(p.memory_ids) ? { memory_ids: p.memory_ids as string[] } : {}), ...(opt(p.title) ? { title: opt(p.title)! } : {}), ...(opt(p.content) ? { content: opt(p.content)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(num(p.significance) !== undefined ? { significance: num(p.significance)! } : {}) }))

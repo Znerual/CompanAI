@@ -78,10 +78,13 @@ export function WorkspacePanel({ projectId, tick, focusWrite }: { projectId: str
 export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
   const q = useAsync(() => call<Any>('workspace.request', { id }), [id, tick])
   const act = useAction()
+  // Approving one path is the default: a held path is a file, and every approval used to quietly open its whole folder.
+  const [subtree, setSubtree] = useState(false)
   const r = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!r) return <div className="muted">Reading the request…</div>
   const decided = r.status !== 'pending'
+  const folder = String(r.path).replace(/\/[^/]*$/, '') || '/'
   return <div>
     <div className="crumbs"><a href="#/">Inbox</a> › <a href={`#/project/${r.project_id}`}>{r.project_name}</a> › write outside the folder</div>
     <h2>{r.actor} wants to <code>{r.tool}</code> outside the project folder</h2>
@@ -91,11 +94,14 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
       <tr><th>Tool</th><td><code>{r.tool}</code></td></tr>
       <tr><th>Who asks</th><td>{r.actor}</td></tr>
       <tr><th>Why</th><td>{r.reason || <span className="faint">no reason given</span>}</td></tr>
-      <tr><th>Status</th><td><State v={r.status} />{decided ? ` · ${r.decided_by}: ${r.decision_reason}` : ''}</td></tr>
+      <tr><th>Status</th><td><State v={r.status} />{decided ? ` · ${r.decided_by}: ${r.decision_reason}${r.scope === 'subtree' ? ` (and everything in ${folder})` : ''}` : ''}</td></tr>
     </tbody></table>
-    {decided ? null : <div className="row" style={{ marginTop: 12 }}>
-      <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human' }), q.reload)}>Approve this write</button>
-      <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject it</button>
+    {decided ? null : <div style={{ marginTop: 12 }}>
+      <label className="small" style={{ display: 'block', marginBottom: 6 }}><input type="checkbox" checked={subtree} onChange={e => setSubtree(e.currentTarget.checked)} /> and everything in <code>{folder}</code> from now on</label>
+      <div className="row">
+        <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human', scope: subtree ? 'subtree' : 'path' }), q.reload)}>Approve this write</button>
+        <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject it</button>
+      </div>
     </div>}
     {act.error ? <div className="error">{act.error}</div> : null}
     {decided ? <p className="small muted" style={{ marginTop: 12 }}>Nothing is left to decide here. <a onClick={() => go('')}>Back to the inbox</a>.</p> : null}

@@ -230,6 +230,24 @@ _Avoid_: Policy, rule, standard
 The hash of all active `Guideline`s taken together, at one moment. A persona is created against one and carries its hash for life, which is what makes it possible to ask later what a persona was told. A Guidelines version is not a `Guideline`: it names the whole body of doctrine, never one document in it.
 _Avoid_: Guideline version, doctrine snapshot
 
+## Workspace
+
+**Write request**:
+A persona's write to a path outside its project folder, held until a person or management says yes. It carries no intent and nobody judges it against one: the only question is whether that path may be written at all. An approved Write request allows exactly the path it names, never the folder it sits in.
+_Avoid_: Permission request, write approval, access request
+
+**Protected folder**:
+A folder inside a project's own workspace that a persona may not write to on its own word. Protection covers the folder and everything beneath it, whether it exists yet or not, so creating a directory under one is itself a write that needs judging. Reading is never restricted. Protection stops a persona working honestly, not a persona working around it: the boundary is what the sandbox can express, and what a persona does inside a language runtime is beyond it.
+_Avoid_: Restricted directory, locked folder, private folder, ACL
+
+**Write claim**:
+A persona's request to write into a `Protected folder`, carrying the intent it states and judged at a `Gate` by the folder's jury. Unlike a `Write request` it is a run of its own, because an intent is evidence and evidence is what a jury judges. An approved claim opens the folder for the rest of the process run that claimed it, from that run's next step onward — never in the step that filed it, because what the sandbox allows is fixed when a step's agent starts.
+_Avoid_: Write permission, access grant, write request
+
+**Protection proposal**:
+A persona's suggestion that a folder become `Protected`, or that a Protected one stop being. Both are judged by a jury and neither may be settled by silence. A folder whose protection would brick the project — the project root, `.git/`, the personal workspaces — is refused when the proposal is made rather than when a persona next tries to commit.
+_Avoid_: Lock request, protect request, policy change
+
 ## The console
 
 **Inbox**:
