@@ -1,0 +1,38 @@
+id: directory-protection
+version: 1.0.0
+display_name: Protect a folder, or let one go
+kind: company
+company_role: directory_protection
+trigger: a persona calling companai_propose_protection, or a human asking for one
+auto_execute: true
+mission: Decide what a project guards, by judgement rather than by silence.
+description: >
+  Started by anyone with a reason. Its one stage sets out what the change means for the people who work in the project,
+  and the gate judges it. Protecting and releasing go through the same process because they are the same decision read
+  in two directions, and neither may be settled by nobody turning up: the gate is the jury's alone.
+stages:
+  - id: weigh-it
+    display_name: Weigh what the change costs
+    owner: general
+    metadata:
+      description: Say what the folder holds, who writes there today, and what changes for them.
+      expected_artefacts: [protection proposal]
+      checklist:
+        - what the folder holds and why it is worth guarding, or no longer is
+        - who writes there today and what they would have to do instead
+        - who should judge entry to it
+    steps:
+      - id: weigh
+        name: Weigh it
+        description: >
+          The brief holds the proposal. Read the folder with the file tools. Publish a short markdown memo: what is in
+          there, who writes to it, what guarding it (or releasing it) changes for them, and who should judge entry.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      decided_by: jury_only
+      reviewers: [management]
+      sla_seconds: 86400
+      escalation: escalate
+      require_artefact: true
+    on_approve: apply_protection

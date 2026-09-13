@@ -165,7 +165,9 @@ export class Autonomy {
       const run = this.store.runs.get(p.run_id)
       if (!run?.project_id || !driven.has(run.project_id)) continue
       const gate = p.payload.gate as Stage['gate'] | undefined
-      if (gate?.decided_by === 'human') { try { out.push(await this.blockUndecidable(p)) } catch (error) { this.ctx.logger.warn('companai autonomy could not close gate %s: %o', p.id, error) } continue }
+      // Two kinds of gate the company may not decide for itself: one a person must take, and one the named jury alone
+      // may open. Both are closed on the safe side when the grace passes; neither reaches the chairman.
+      if (gate?.decided_by === 'human' || gate?.decided_by === 'jury_only') { try { out.push(await this.blockUndecidable(p, gate.decided_by)) } catch (error) { this.ctx.logger.warn('companai autonomy could not close gate %s: %o', p.id, error) } continue }
       try { out.push(await this.chairmanDecides(p)) } catch (error) { this.ctx.logger.warn('companai autonomy could not decide gate %s: %o', p.id, error) }
     }
     return out
@@ -177,9 +179,12 @@ export class Autonomy {
    * side — blocked, by policy, saying why. A person who comes back reads the reason and proposes the stage again
    * (ADR 0007).
    */
-  private async blockUndecidable(p: Proposal): Promise<AutonomyAction> {
+  private async blockUndecidable(p: Proposal, decidedBy: 'human' | 'jury_only'): Promise<AutonomyAction> {
     const run = this.store.runs.require(p.run_id)
-    const reason = `nobody confirmed a decision that cannot be undone: this gate waits for a person, and none came within ${Math.round(this.cfg.gateGraceMs / 60_000)} min. Blocked rather than approved on the company's word.`
+    const minutes = Math.round(this.cfg.gateGraceMs / 60_000)
+    const reason = decidedBy === 'jury_only'
+      ? `the jury named on this gate did not settle it within ${minutes} min, and nobody else may: a protection the company can lift by falling quiet is no protection. Blocked rather than approved.`
+      : `nobody confirmed a decision that cannot be undone: this gate waits for a person, and none came within ${minutes} min. Blocked rather than approved on the company's word.`
     await this.decisions.decide(p.id, 'blocked', 'policy:autonomy', reason)
     // A block is normally an instruction to rework, but reworking cannot help here: the next proposal waits for the
     // same person and is blocked by the same rule. So the run stops and says why, instead of spending a stage of

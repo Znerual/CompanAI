@@ -1,0 +1,41 @@
+id: write-claim
+version: 1.0.0
+display_name: Claim a write into a protected folder
+kind: company
+company_role: write_claim
+trigger: a persona calling companai_claim_write while a protected folder stands in its way
+auto_execute: true
+mission: Let a persona into a guarded folder on a stated intent, judged by the folder's own jury.
+description: >
+  Started by the persona that wanted to write. Its one stage assembles the evidence — which folder, which path, what it
+  intends to write there and what its current work needs it for — and the gate hands that to the jury the folder names.
+  Approval opens the folder for the rest of the run that claimed it, from that run's next step onward; the step that
+  filed the claim is never let in, because the sandbox resolves what a step may write when the step starts.
+stages:
+  - id: state-the-case
+    display_name: State the case for the write
+    owner: general
+    metadata:
+      description: >-
+        Turn the claim into something a jury can judge: the folder, the path, the intent, and the work behind it.
+      expected_artefacts: [write claim]
+      checklist:
+        - names the folder and the exact path wanted
+        - says what will be written there, not only that something will be
+        - says what the current work needs it for, and what happens if the folder stays shut
+        - says whether anything outside the folder would do instead
+    steps:
+      - id: state
+        name: State the claim
+        description: >
+          The brief holds the claim as it was filed. Publish a short markdown memo the jury can decide on: the folder,
+          the path, what you intend to write there, what your work needs it for, and what you would do instead if the
+          answer is no. Do not argue about the protection itself — that is a different process.
+        expected_artefact_kinds: [markdown]
+    gate:
+      type: management
+      decided_by: jury_only
+      reviewers: [management]
+      sla_seconds: 3600
+      escalation: escalate
+      require_artefact: true

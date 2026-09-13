@@ -67,10 +67,12 @@ export const StageGate = z.object({
    * `jury` (default): the reviewers vote as a jury and settle the gate themselves when unanimous; a gate they leave open
    * is decided by the `final_authority` once the grace has passed. `human`: the decision cannot be undone, so the company
    * may never take it — when the grace passes with nobody there the gate is decided on the safe side (blocked) rather
-   * than approved or left hanging. Independent of `risk`, which says how senior the decider must be, not whether the
-   * company may decide at all.
+   * than approved or left hanging. `jury_only`: the jury decides and nobody else may, so a gate it leaves open is
+   * blocked when the grace passes rather than handed to the `final_authority` — what a `Protected folder` needs, because
+   * protection the chairman can lift after thirty minutes of quiet is protection during office hours. Independent of
+   * `risk`, which says how senior the decider must be, not whether the company may decide at all.
    */
-  decided_by: z.enum(['human', 'jury']).default('jury'),
+  decided_by: z.enum(['human', 'jury', 'jury_only']).default('jury'),
 })
 export type StageGate = z.infer<typeof StageGate>
 
@@ -158,7 +160,7 @@ export type Stage = z.infer<typeof Stage>
 
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 
-export const CompanyRole = z.enum(['project_start', 'leit_start', 'topology_change', 'reflection', 'memory_review', 'process_change', 'guideline_change', 'guideline_retire', 'human_question', 'template_change', 'project_template_change'])
+export const CompanyRole = z.enum(['project_start', 'leit_start', 'topology_change', 'reflection', 'memory_review', 'process_change', 'guideline_change', 'guideline_retire', 'human_question', 'template_change', 'project_template_change', 'write_claim', 'directory_protection'])
 export type CompanyRole = z.infer<typeof CompanyRole>
 /** Definitions from before `company_role` existed are recognised by their historical id. */
 export function legacyCompanyProcessId(role: CompanyRole): string { return role.replace(/_/g, '-') }
@@ -314,6 +316,7 @@ export function renderManagementCard(stage: Stage): string {
     `**Owner:** \`${stage.owner}\`  |  **Gate:** \`${g.type}\`  |  **SLA:** ${g.sla_seconds}s → \`${g.escalation}\``,
     `**Reviewers:** ${g.reviewers.length ? g.reviewers.join(', ') : '— (auto/jury)'}  |  **Jury:** ${g.jury.length ? g.jury.join(', ') : '—'}`,
     ...(g.decided_by === 'human' ? ['', '**This decision cannot be undone, so only a person may take it.** With nobody there when the grace passes, the gate is blocked rather than approved.'] : []),
+    ...(g.decided_by === 'jury_only' ? ['', '**This gate is the named jury\'s alone.** No policy, clock or final authority may open it; a jury that does not settle it within the grace leaves it blocked.'] : []),
     '',
     `**Description:** ${md.description}`,
   ]

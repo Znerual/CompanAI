@@ -163,7 +163,7 @@ export class ProcessEngine {
       }
       for (const p of this.decisions.pending()) {
         const gate = p.payload.gate as { decided_by?: string } | undefined
-        if (gate?.decided_by !== 'jury' || p.jury) continue
+        if ((gate?.decided_by !== 'jury' && gate?.decided_by !== 'jury_only') || p.jury) continue
         this.core.record('decision/jury-refired', 'system', { proposal_id: p.id, run_id: p.run_id, reason: 'restart recovery' }, { kind: 'proposal', id: p.id })
         setTimeout(() => { this.decisions.juryDecide(p.id).catch(error => this.ctx.logger.warn('companai jury decision failed for %s: %o', p.id, error)) }, 0)
         n++
@@ -629,11 +629,13 @@ export class ProcessEngine {
       ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
       ...(this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) ? [{ title: 'Templates', text: this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) }] : []),
       ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\` — this is your cwd; relative paths resolve against it. Your personal workspace for notes and scratch files is \`${actor.actor.includes(':') ? relative(this.core.workspace.rootFor(run.project_id), this.core.workspace.personaDir(run.project_id, actor.actor)) : '.'}/\`. Working files, data, code and results live there per the project-folder-structure guideline; writes outside the project folder are held for management.` }] : []),
+      ...(run.project_id && this.core.workspace.protectionBriefing(run.project_id, run.id) ? [{ title: 'Protected folders', text: this.core.workspace.protectionBriefing(run.project_id, run.id) }] : []),
       ...(leitCharter ? [{ title: 'Leitprojekt charter', text: leitCharter }] : []),
     ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
     const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
     const fileTools = run.project_id ? ['read', 'write', 'edit', 'bash', 'glob', 'grep'] : []
     const guard = run.project_id ? this.core.workspace.guardFor({ project_id: run.project_id, actor: actor.actor, cwd: cwd!, run_id: run.id, step_run_id: stepRun.id }) : undefined
+    const readOnlyRoots = run.project_id ? this.core.workspace.readOnlyRootsFor(run.project_id, run.id) : []
     if (run.project_id) this.core.collaboration.ensureTopology(run.project_id)
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
     const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined)
@@ -641,7 +643,7 @@ export class ProcessEngine {
     const maxTokens = this.stageMaxTokens(run, stage, route)
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}),
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}), ...(readOnlyRoots.length ? { readOnlyRoots } : {}),
         // A ceiling the persona raised belongs to the stage, not to this one agent: a retry, a continuation and the
         // next step of the stage write under the number the work turned out to need, and the console shows it as the
         // run's own override.
@@ -1094,7 +1096,11 @@ export class ProcessEngine {
       if (run.state !== 'running') throw new ProcessError(`Run ${runId} cannot propose a gate in state ${run.state}`, 'NOT_RUNNABLE')
       if (run.waiting_proposal_id) throw new ProcessError(`Run ${runId} already waits on proposal ${run.waiting_proposal_id}`, 'ALREADY_WAITING')
       const proc = this.process(run.process_id, run.process_version)
-      const stage = getStage(proc, run.current_stage_id!)
+      const defined = getStage(proc, run.current_stage_id!)
+      // A run may name the jury for its own gate. A `Write claim` needs it: whoever guarded a folder said who should
+      // judge entry to it, and that is a property of the folder, not of the one process every claim runs through.
+      const named = (Array.isArray(run.run_context.gate_jury) ? run.run_context.gate_jury as unknown[] : []).filter((x): x is string => typeof x === 'string' && x.length > 0)
+      const stage = named.length ? { ...defined, gate: { ...defined.gate, reviewers: named, jury: named } } : defined
       // A reworked stage republishes its deliverables: the gate judges the latest artefact per title; older versions are listed as superseded.
       const allStageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
       const stageArtefacts = read.latestPerTitle(allStageArtefacts)
@@ -1127,7 +1133,7 @@ export class ProcessEngine {
         this.save({ ...run, state: 'waiting_gate', waiting_proposal_id: proposal.id })
         this.core.record('process/waiting-gate', proposer, { run_id: run.id, stage_id: stage.id, proposal_id: proposal.id, gate: stage.gate.type, decided_by: stage.gate.decided_by, deadline_at: proposal.deadline_at }, { kind: 'run', id: run.id })
         // Jury-decided gates settle themselves once the reviewers have voted (after this lock is released).
-        if (stage.gate.decided_by === 'jury') setTimeout(() => { this.decisions.juryDecide(proposal.id).catch(error => this.ctx.logger.warn('companai jury decision failed for %s: %o', proposal.id, error)) }, 0)
+        if (stage.gate.decided_by === 'jury' || stage.gate.decided_by === 'jury_only') setTimeout(() => { this.decisions.juryDecide(proposal.id).catch(error => this.ctx.logger.warn('companai jury decision failed for %s: %o', proposal.id, error)) }, 0)
       }
       return this.store.proposals.require(proposal.id)
     })

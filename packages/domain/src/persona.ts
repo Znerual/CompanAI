@@ -39,12 +39,43 @@ export const Project = z.object({
   process_ids: z.array(z.string()).default([]),
   /** Absolute path of the project folder (`<projectsDir>/<id>--<slug>`), set when the project is created. */
   root_dir: z.string().optional(),
+  /**
+   * `Protected folder`s: paths inside the project folder, relative to it, a persona may not write to on its own word.
+   * Each names the jury that judges entry to it — whoever guarded a folder knows who should judge who gets in — and an
+   * empty jury falls back to the write-claim gate's own roster. The list lives here rather than in the workspace so
+   * that a persona cannot read, let alone edit, the thing that constrains it.
+   */
+  protected_dirs: z.array(z.object({ path: z.string(), jury: z.array(z.string()).default([]), reason: z.string().default(''), by: z.string().default('human'), at: z.number() })).default([]),
   /** Secretary's decision per company template at project start: inherit / adapted / not-needed. */
   template_review: z.record(z.string(), z.object({ action: z.string(), reason: z.string(), by: z.string(), at: z.number() })).default({}),
   created_by: z.string().default('human'),
   created_at: z.number(),
 })
 export type Project = z.infer<typeof Project>
+
+/**
+ * Top-level folders protection may never cover. `.git` would break every commit, and `Personas` is where each persona
+ * keeps its own workspace — protecting either bricks the project, so a `Protection proposal` naming one fails when it
+ * is made rather than when a persona next tries to commit. The project root is refused for the same reason: a project
+ * nobody may write in is not protected, it is finished.
+ */
+export const UNPROTECTABLE_DIRS = ['.git', 'Personas']
+
+/**
+ * A `Protected folder`'s path as it is stored: relative to the project folder, forward slashes, no leading `./` and no
+ * trailing slash, so two spellings of the same folder cannot both be protected and only one of them enforced.
+ * @throws when the path leaves the project folder, names the root, or names a folder protection may not cover.
+ */
+export function normalizeProtectedPath(path: string): string {
+  let clean = path.trim().replaceAll('\\', '/')
+  while (clean.startsWith('./')) clean = clean.slice(2)
+  clean = clean.replace(/^\/+/, '').replace(/\/+$/, '')
+  if (!clean || clean === '.') throw new Error('a Protected folder is a folder inside the project, and the project folder itself is not one')
+  const parts = clean.split('/').filter(Boolean)
+  if (parts.includes('..')) throw new Error(`${path} leaves the project folder; a Protected folder is inside it`)
+  if (UNPROTECTABLE_DIRS.includes(parts[0]!)) throw new Error(`${parts[0]} may not be protected: the project needs it to commit and to give every persona a workspace`)
+  return parts.join('/')
+}
 
 export const RoleSpec = z.object({
   role: z.string(),

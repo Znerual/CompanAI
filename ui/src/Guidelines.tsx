@@ -63,6 +63,7 @@ export function WorkspacePanel({ projectId, tick, focusWrite }: { projectId: str
       {pending.length ? <div style={{ marginBottom: 8 }}>{pending.map(r => <div key={r.id} data-write={r.id} className={`small${r.id === focusWrite ? ' focusrow' : ''}`} style={{ padding: '5px 0', borderBottom: '1px solid var(--rule-2)' }}><b>{r.actor}</b> wants to <code>{r.tool}</code> <code>{r.path}</code>{r.reason ? ` — ${r.reason}` : ''}{r.run_id ? <> · <a href={`#/run/${r.run_id}`}>run</a></> : null}<div className="row" style={{ marginTop: 3 }}><button disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human' }), q.reload)}>Approve</button><button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject</button></div></div>)}</div> : null}
       {act.error ? <div className="error">{act.error}</div> : null}
       <div className="row small" style={{ marginBottom: 6 }}>{!w.ok ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.init', { project_id: projectId }), q.reload)}>Create the required layout now</button> : null}{w.git.dirty ? <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.commit', { project_id: projectId, message: 'commit from the console' }), q.reload)}>Commit changes</button> : null}</div>
+      <ProtectedDirs projectId={projectId} tick={tick} />
       {w.tree?.length ? <pre className="tree">{(w.tree as Any[]).map(t => `${'  '.repeat(Math.max(0, t.path.replace(/\/$/, '').split('/').length - 1))}${t.path.replace(/^.*\/(?=[^/]+\/?$)/, '')}`).join('\n')}</pre> : null}
       {(w.requests as Any[]).filter(r => r.status !== 'pending').length ? <details className="disclosure inline"><summary>decided writes ({(w.requests as Any[]).filter(r => r.status !== 'pending').length})</summary><div className="small">{(w.requests as Any[]).filter(r => r.status !== 'pending').map(r => <div key={r.id}><State v={r.status} /> {r.actor} · {r.path} · {r.decided_by}: {r.decision_reason}</div>)}</div></details> : null}
     </div>
@@ -70,6 +71,38 @@ export function WorkspacePanel({ projectId, tick, focusWrite }: { projectId: str
 }
 
 
+
+/**
+ * The project's `Protected folder`s. Protecting one is something the company may also propose and a jury ratify;
+ * releasing one is a person's alone, and this is where that happens. The list lives on the project record rather than
+ * in the folder itself, so no persona can read or edit the thing that constrains it.
+ */
+function ProtectedDirs({ projectId, tick }: { projectId: string; tick: number }) {
+  const q = useAsync(() => call<Any[]>('workspace.protected_dirs', { project_id: projectId }), [projectId, tick])
+  const act = useAction()
+  const [draft, setDraft] = useState<Any[] | null>(null)
+  const dirs = draft ?? q.data
+  if (!dirs) return null
+  const set = (i: number, patch: Any) => setDraft(dirs.map((d, j) => j === i ? { ...d, ...patch } : d))
+  return <details className="disclosure inline">
+    <summary>Protected folders ({dirs.length})</summary>
+    <div className="small">
+      <p className="muted">A persona may read these, and may not write in one until a jury lets its run in. The project folder itself, <code>.git/</code> and <code>Personas/</code> cannot be protected.</p>
+      {dirs.map((d, i) => <div key={i} className="row" style={{ marginBottom: 4 }}>
+        <input style={{ flex: 2 }} placeholder="Data/raw" value={d.path} onChange={e => set(i, { path: e.currentTarget.value })} />
+        <input style={{ flex: 2 }} placeholder="jury roles, comma separated" value={(d.jury ?? []).join(', ')} onChange={e => set(i, { jury: e.currentTarget.value.split(',').map(x => x.trim()).filter(Boolean) })} />
+        <input style={{ flex: 3 }} placeholder="why it is guarded" value={d.reason ?? ''} onChange={e => set(i, { reason: e.currentTarget.value })} />
+        <button className="quiet" onClick={() => setDraft(dirs.filter((_, j) => j !== i))}>Remove</button>
+      </div>)}
+      <div className="row">
+        <button className="quiet" onClick={() => setDraft([...dirs, { path: '', jury: [], reason: '' }])}>Add a folder</button>
+        {draft ? <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.set_protected_dirs', { project_id: projectId, dirs: draft.filter(d => d.path.trim()) }), () => { setDraft(null); q.reload() })}>Save</button> : null}
+        {draft ? <button className="quiet" onClick={() => setDraft(null)}>Cancel</button> : null}
+      </div>
+      {act.error ? <div className="error">{act.error}</div> : null}
+    </div>
+  </details>
+}
 
 /**
  * One held write, on a page about nothing else. A write outside the project folder is a decision the human makes on the

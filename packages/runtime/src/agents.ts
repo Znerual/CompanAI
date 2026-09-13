@@ -45,6 +45,11 @@ export interface AgentSpec {
   scopedTools?: ToolDefinition[]
   /** Tool guard on the agent scope (e.g. the workspace write gate). */
   guard?: ToolGuard
+  /**
+   * Absolute paths beneath `cwd` the kernel sandbox must keep read-only for this turn — a project's `Protected
+   * folder`s. Resolved when the session starts, so a grant that arrives mid-turn cannot widen it.
+   */
+  readOnlyRoots?: string[]
   /** Structured result contract; the agent finishes by calling `companai_submit`. */
   outputSchema?: ObjectJsonSchema
   cwd?: string
@@ -318,6 +323,8 @@ export class AgentRunner {
     // once (the model gets the denial and works within the project folder) instead of waiting for an answer until the
     // step's timeout. Same setting the harness applies to its own delegated subagents.
     ;(agent.session as unknown as { append(type: string, data: unknown): void }).append('approval/policy', { policy: 'never', source: 'delegation' })
+    // The kernel's own carve-outs for this turn. The guard in front of it explains and scopes; this is what stops.
+    if (spec.readOnlyRoots?.length) (agent.session as unknown as { append(type: string, data: unknown): void }).append('sandbox/read-only-roots', { roots: spec.readOnlyRoots, source: 'delegation' })
     const runner = this
     const persona: PersonaAgent = {
       sessionId, agent, route: spec.route,

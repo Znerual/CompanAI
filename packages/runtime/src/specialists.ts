@@ -6,7 +6,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import YAML from 'yaml'
 import {
-  buildPersonaPrompt, guidelineHash, newId, shortHash, parseActorRef, personaId, personaVersion, type Guideline, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
+  buildPersonaPrompt, guidelineHash, newId, normalizeProtectedPath, shortHash, parseActorRef, personaId, personaVersion, type Guideline, type PersonaInstance, type PromptParts, type RoleSpec, type Project,
 } from '@companai/domain'
 import type { CompanaiStore, KnowledgeItem, KnowledgeHit } from '@companai/store'
 import type { Embeddings } from './embeddings.ts'
@@ -165,7 +165,7 @@ export class Specialists {
   guidelineHash(): string { return this.gHash }
 
   // -- projects / instances --------------------------------------------------------
-  createProject(input: { id: string; display_name: string; description?: string; process_ids?: string[]; created_by?: string; kind?: Project['kind']; charter?: Partial<NonNullable<Project['charter']>>; monthly_cap_usd?: number; default_booking?: boolean }): Project {
+  createProject(input: { id: string; display_name: string; description?: string; process_ids?: string[]; created_by?: string; kind?: Project['kind']; charter?: Partial<NonNullable<Project['charter']>>; monthly_cap_usd?: number; default_booking?: boolean; protected_dirs?: { path: string; jury?: string[]; reason?: string }[] }): Project {
     if (this.store.projects.has(input.id)) throw new Error(`Project ${input.id} already exists`)
     if (!/^[a-z0-9][a-z0-9-]*$/.test(input.id)) throw new Error(`Project id ${input.id} must be lowercase letters, digits and dashes`)
     const kind = input.kind ?? 'delivery'
@@ -175,7 +175,7 @@ export class Specialists {
       const created = this.store.projects.put({
         id: input.id, display_name: input.display_name, ...(input.description ? { description: input.description } : {}), kind,
         ...(kind === 'leit' ? { charter: { mission: input.charter?.mission ?? '', standing_questions: input.charter?.standing_questions ?? [], roots: (input.charter?.roots ?? []).map(r => r.trim()).filter(Boolean) }, default_booking: Boolean(input.default_booking), ...(input.monthly_cap_usd !== undefined ? { monthly_cap_usd: input.monthly_cap_usd } : {}) } : { default_booking: false }),
-        process_ids: input.process_ids ?? [], template_review: {}, created_by: input.created_by ?? 'human', created_at: Date.now(),
+        process_ids: input.process_ids ?? [], protected_dirs: (input.protected_dirs ?? []).map(d => ({ path: normalizeProtectedPath(d.path), jury: d.jury ?? [], reason: d.reason ?? '', by: input.created_by ?? 'human', at: Date.now() })), template_review: {}, created_by: input.created_by ?? 'human', created_at: Date.now(),
       })
       // The audit chain joins the caller's transaction, so the row and the event that describes it land together.
       this.audit?.('project/created', input.created_by ?? 'human', { project_id: created.id, kind: created.kind, charter: created.charter ?? null, monthly_cap_usd: created.monthly_cap_usd ?? null, default_booking: created.default_booking }, { kind: 'project', id: created.id })
@@ -211,7 +211,7 @@ export class Specialists {
     if (known) return known
     // A project minted from an id nobody typed is how a typo (or a URL-encoded name) becomes a second project with
     // its own folder. It still happens — staffing needs a project row — but never silently.
-    const fresh = this.store.projects.put({ id, display_name: id, kind: 'delivery', default_booking: false, process_ids: [], template_review: {}, created_by: 'system', created_at: Date.now() })
+    const fresh = this.store.projects.put({ id, display_name: id, kind: 'delivery', default_booking: false, process_ids: [], protected_dirs: [], template_review: {}, created_by: 'system', created_at: Date.now() })
     this.audit?.('project/auto-created', 'system', { project_id: id }, { kind: 'project', id })
     return fresh
   }

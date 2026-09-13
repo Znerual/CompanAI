@@ -196,6 +196,9 @@ export class CompanaiApi {
     })
     // The `why` is empty on every held write, because nothing ever asked for one. These two ask, detached from the
     // persona's own step: what it says here never returns to the work it is parked in.
+    // Unprotecting is a person's alone from here; the company changes the list through a `Protection proposal`.
+    o('workspace.protected_dirs', p => core.workspace.protectedDirs(s(p.project_id, 'project_id')).map(d => ({ path: d.path, jury: d.jury, reason: d.reason })))
+    o('workspace.set_protected_dirs', p => core.workspace.setProtectedDirs(s(p.project_id, 'project_id'), (Array.isArray(p.dirs) ? p.dirs : []) as { path: string; jury?: string[]; reason?: string }[], opt(p.actor) ?? 'human').protected_dirs)
     o('workspace.explain_write', p => core.workspace.explainWrite(s(p.id, 'id')))
     o('workspace.chat_write', p => core.workspace.chatWrite(s(p.id, 'id'), s(p.text, 'text')))
     o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? 'human', opt(p.reason) ?? '', opt(p.scope) === 'subtree' ? 'subtree' : 'path'))
@@ -594,6 +597,12 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   }
   // `focus_id` is what the console opens on the project page: the held write itself, with its Approve/Reject buttons.
   for (const w of core.workspace.pending()) items.push({ id: `write:${w.id}`, kind: 'write', title: `Approve a write outside the project folder of ${w.project_id}`, detail: `${w.actor} wants to ${w.tool} ${w.path}${w.explanation?.why ? ` — ${w.explanation.why}` : w.reason ? ` — ${w.reason}` : ''}`, ref_kind: 'project', ref_id: w.project_id, created_at: w.created_at, priority: 2, project_id: w.project_id, focus_id: w.id })
+  // A `Write claim` needs nobody while its jury has it. One the jury never settled is blocked and stays blocked, and
+  // the only way past it is a person: that is the moment it belongs in the Inbox and not before.
+  for (const r of core.store.runs.list({ state: 'interrupted' })) {
+    if (r.process_id !== 'write-claim' || !r.project_id) continue
+    items.push({ id: `claim:${r.id}`, kind: 'run', title: `A write claim in ${r.project_id} was blocked with nobody deciding it`, detail: `${r.run_context.claim_actor ?? 'a persona'} asked to write in ${r.run_context.claim_dir ?? 'a protected folder'}/ and the jury did not settle it. Only a person can open that folder now.`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, project_id: r.project_id, focus_id: r.id })
+  }
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   // A reply the company owed is judged on its own message, not on the run the message was sent from: that run moving on

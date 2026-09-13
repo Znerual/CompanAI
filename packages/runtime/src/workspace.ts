@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, statSync, writeFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { newId, type Artefact, type ProcessRun } from '@companai/domain'
+import { newId, normalizeProtectedPath, type Artefact, type ProcessRun, type Project } from '@companai/domain'
 import type { WriteRequest } from '@companai/store'
 import type { Companai } from './core.ts'
 import { ProcessError } from './engine.ts'
@@ -202,6 +202,139 @@ export class Workspace {
     return next
   }
 
+  // -- protected folders -------------------------------------------------------------------------
+  /** This project's `Protected folder`s, absolute, with the jury that judges entry to each. */
+  protectedDirs(projectId: string): { path: string; abs: string; jury: string[]; reason: string }[] {
+    const project = this.core.specialists.ensureProject(projectId)
+    const root = this.rootFor(projectId)
+    return (project.protected_dirs ?? []).map(d => ({ path: d.path, abs: resolve(root, d.path), jury: d.jury, reason: d.reason }))
+  }
+
+  /** The Protected folder a target falls in, if any. A folder covers everything beneath it, existing or not. */
+  protectionFor(projectId: string, target: string): { path: string; abs: string; jury: string[]; reason: string } | undefined {
+    return this.protectedDirs(projectId).find(d => this.isInside(d.abs, target))
+  }
+
+  /**
+   * Paths a run has been let into. A `Write claim` that its jury approved completes its own run, and the grant is that
+   * completed run — nothing else to write down, nothing to expire, and no grant can outlive the run that earned it.
+   */
+  grantedDirs(projectId: string, runId?: string): string[] {
+    if (!runId) return []
+    return this.store.runs.list({ project_id: projectId })
+      .filter(r => r.process_id === WRITE_CLAIM_PROCESS && r.state === 'completed' && r.run_context.claim_run_id === runId)
+      .map(r => String(r.run_context.claim_dir ?? ''))
+      .filter(Boolean)
+  }
+
+  /** Whether a claim for this folder was already judged in this run, and how. A refusal survives the run that earned it. */
+  claimsFor(projectId: string, runId: string, dir: string): ProcessRun[] {
+    return this.store.runs.list({ project_id: projectId })
+      .filter(r => r.process_id === WRITE_CLAIM_PROCESS && r.run_context.claim_run_id === runId && r.run_context.claim_dir === dir)
+  }
+
+  /**
+   * The read-only carve-outs one agent launch runs under: every Protected folder this run has not been let into. The
+   * sandbox resolves its policy once when the session starts, so a grant that arrives mid-step cannot widen it — which
+   * is why a claim opens the folder from the run's NEXT step onward and never the one that filed it.
+   */
+  readOnlyRootsFor(projectId: string, runId?: string): string[] {
+    const granted = new Set(this.grantedDirs(projectId, runId))
+    return this.protectedDirs(projectId).filter(d => !granted.has(d.path)).map(d => d.abs)
+  }
+
+  /** What a step agent is told about the folders it may not write in, so it meets a rule rather than a wall. */
+  protectionBriefing(projectId: string, runId?: string): string {
+    const granted = new Set(this.grantedDirs(projectId, runId))
+    const dirs = this.protectedDirs(projectId)
+    if (!dirs.length) return ''
+    const lines = dirs.map(d => `- \`${d.path}/\`${granted.has(d.path) ? ' — this run may write here' : `${d.reason ? ` — ${d.reason}` : ''} (jury: ${d.jury.join(', ') || 'the write-claim gate\'s own'})`}`)
+    return [`Protected folders in this project. You may read all of them. You may not write in one unless this run has been let in:`, ...lines,
+      'To ask, call `companai_claim_write` with the folder and what you intend to write there. A jury judges the intent. An approved claim opens the folder for the rest of this run, from your next step onward — never this one, so file it and carry on with other work.'].join('\n')
+  }
+
+  /** Set a project's Protected folders. Human-only from the console; the company changes them through a proposal. */
+  setProtectedDirs(projectId: string, dirs: { path: string; jury?: string[]; reason?: string }[], by: string): Project {
+    const project = this.core.specialists.ensureProject(projectId)
+    const now = Date.now()
+    const seen = new Set<string>()
+    const next = dirs.map(d => {
+      const path = normalizeProtectedPath(d.path)
+      if (seen.has(path)) throw new ProcessError(`${path} is listed twice`, 'BAD_REQUEST')
+      seen.add(path)
+      const was = (project.protected_dirs ?? []).find(x => x.path === path)
+      return { path, jury: d.jury ?? was?.jury ?? [], reason: d.reason ?? was?.reason ?? '', by: was?.by ?? by, at: was?.at ?? now }
+    })
+    const saved = this.store.projects.put({ ...project, protected_dirs: next })
+    this.core.record('workspace/protection-set', by, { project_id: projectId, protected_dirs: next.map(d => d.path) }, { kind: 'project', id: projectId })
+    return saved
+  }
+
+  /**
+   * A persona asking to write into a `Protected folder`. The intent is the whole point, so the persona states it: the
+   * guard cannot invent one, and an intent nobody stated is not one a jury can judge. The claim is a run of its own,
+   * carrying the folder's jury, and an approval opens the folder for the rest of the claiming run.
+   */
+  claimWrite(input: { project_id: string; actor: string; run: ProcessRun; path: string; intent: string }): ProcessRun {
+    const root = this.rootFor(input.project_id)
+    const target = resolve(root, input.path)
+    const dir = this.protectionFor(input.project_id, target)
+    if (!dir) throw new ProcessError(`${input.path} is not inside a protected folder of ${input.project_id}; write it and carry on`, 'BAD_REQUEST')
+    if (this.grantedDirs(input.project_id, input.run.id).includes(dir.path)) throw new ProcessError(`this run was already let into ${dir.path}/; the folder opens from your next step`, 'ALREADY_DECIDED')
+    const earlier = this.claimsFor(input.project_id, input.run.id, dir.path)
+    const open = earlier.find(r => r.state === 'running' || r.state === 'waiting_gate')
+    if (open) throw new ProcessError(`a claim for ${dir.path}/ is already being judged in this run (${open.id})`, 'ALREADY_WAITING')
+    // A refusal survives the run that earned it: re-rolling the same claim until a jury happens to agree is how
+    // unanimity is defeated by repetition.
+    if (earlier.length) throw new ProcessError(`${dir.path}/ was already judged in this run and not opened; ask again in another run, or ask a person to lift the protection`, 'ALREADY_DECIDED')
+    const intent = input.intent.trim()
+    if (intent.length < 20) throw new ProcessError('say what you intend to write there and why the work needs it; a jury cannot judge one line', 'BAD_REQUEST')
+    const brief = [`# Write claim: \`${dir.path}/\` in ${input.project_id}`, '', `**Claimed by:** ${input.actor}`, `**Folder:** \`${dir.path}/\`${dir.reason ? ` — protected because ${dir.reason}` : ''}`, `**Path wanted:** \`${relative(root, target) || dir.path}\``, '',
+      '## What the persona intends', intent, '', `It is working in run ${input.run.id} of ${input.run.process_id}.`, '',
+      'Judge the intent, not the persona. Approving opens the whole folder for the rest of that run, from its next step onward.'].join('\n')
+    const run = this.core.collaboration.engine.createRun({
+      process_id: this.core.collaboration.engine.companyProcessId('write_claim'), initiator: input.actor, project_id: input.project_id,
+      run_context: { topic: brief, claim_run_id: input.run.id, claim_dir: dir.path, claim_path: relative(root, target) || dir.path, claim_actor: input.actor, claim_intent: intent, gate_jury: dir.jury },
+    })
+    this.core.record('workspace/write-claimed', input.actor, { run_id: run.id, project_id: input.project_id, dir: dir.path, path: relative(root, target), claim_run_id: input.run.id, intent }, { kind: 'run', id: run.id })
+    return run
+  }
+
+  /**
+   * A persona suggesting that a folder become `Protected`, or that a Protected one stop being. Both are judged, and
+   * neither may be settled by silence: a protection the company can lift by falling quiet is not one.
+   */
+  proposeProtection(input: { project_id: string; actor: string; path: string; action: 'protect' | 'release'; reason: string; jury?: string[] }): ProcessRun {
+    const path = normalizeProtectedPath(input.path)
+    const existing = this.protectedDirs(input.project_id).find(d => d.path === path)
+    if (input.action === 'protect' && existing) throw new ProcessError(`${path}/ is already protected`, 'ALREADY_DECIDED')
+    if (input.action === 'release' && !existing) throw new ProcessError(`${path}/ is not protected`, 'NOT_FOUND')
+    const reason = input.reason.trim()
+    if (reason.length < 20) throw new ProcessError('say why; a jury cannot judge one line', 'BAD_REQUEST')
+    const brief = [`# ${input.action === 'protect' ? 'Protect' : 'Release'} \`${path}/\` in ${input.project_id}`, '', `**Proposed by:** ${input.actor}`, '', '## Why', reason, '',
+      input.action === 'protect' ? `Proposed jury for entry to it: ${(input.jury ?? []).join(', ') || "the write-claim gate's own roster"}.` : `It has been protected since${existing ? '' : ''} and its jury is ${existing?.jury.join(', ') || "the write-claim gate's own roster"}.`,
+      '', 'Approving changes what every persona in this project may write without asking.'].join('\n')
+    const run = this.core.collaboration.engine.createRun({
+      process_id: this.core.collaboration.engine.companyProcessId('directory_protection'), initiator: input.actor, project_id: input.project_id,
+      run_context: { topic: brief, protection_action: input.action, protection_path: path, protection_reason: reason, protection_jury: input.jury ?? existing?.jury ?? [] },
+    })
+    this.core.record('workspace/protection-proposed', input.actor, { run_id: run.id, project_id: input.project_id, path, action: input.action, reason }, { kind: 'run', id: run.id })
+    return run
+  }
+
+  /** Gate effect: an approved `Protection proposal` changes the project's list. */
+  protectionEffect = (run: ProcessRun, decidedBy: string): void => {
+    const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
+    const path = run.run_context.protection_path as string | undefined
+    const action = run.run_context.protection_action as 'protect' | 'release' | undefined
+    if (!projectId || !path || !action) return
+    const current = this.protectedDirs(projectId).map(d => ({ path: d.path, jury: d.jury, reason: d.reason }))
+    const next = action === 'protect'
+      ? [...current.filter(d => d.path !== path), { path, jury: (run.run_context.protection_jury as string[] | undefined) ?? [], reason: String(run.run_context.protection_reason ?? '') }]
+      : current.filter(d => d.path !== path)
+    this.setProtectedDirs(projectId, next, decidedBy)
+  }
+
   // -- the empty why -----------------------------------------------------------------------------
   /**
    * The context a persona is given to talk about one held write: its own system prompt, the tool call that tripped the
@@ -293,7 +426,16 @@ export class Workspace {
       // The cwd the agent was actually given counts as inside, whatever it is. If the project folder could not be
       // created, cwd is the harness workspace, and holding what the sandbox allows would leave the persona with
       // nowhere to write — the deadlock this guard is not for.
-      const outside = targets(exec.name, exec.arguments).filter(t => !self.isInside(root, t) && !self.isInside(input.cwd, t) && !self.isApproved(input.project_id, t))
+      const wanted = targets(exec.name, exec.arguments)
+      // Inside the project but inside a Protected folder this run was not let into: refused, and the persona is told
+      // which tool asks. The guard cannot invent the intent, and an intent nobody stated is not one a jury can judge.
+      const granted = new Set(self.grantedDirs(input.project_id, input.run_id))
+      const guarded = wanted.map(t => ({ t, dir: self.protectionFor(input.project_id, t) })).filter(x => x.dir && !granted.has(x.dir.path))
+      if (guarded.length) {
+        const names = [...new Set(guarded.map(x => x.dir!.path))]
+        return `${exec.name} targets ${guarded.map(x => x.t).join(', ')}, inside the protected folder${names.length > 1 ? 's' : ''} ${names.map(n => `${n}/`).join(', ')}. This run has not been let in. Call companai_claim_write with the folder and what you intend to write there; a jury judges it, and an approved claim opens the folder from your next step onward. Carry on with other work meanwhile.`
+      }
+      const outside = wanted.filter(t => !self.isInside(root, t) && !self.isInside(input.cwd, t) && !self.isApproved(input.project_id, t))
       if (!outside.length) return undefined
       const args = describeArguments(exec.arguments)
       const reqs = outside.map(path => self.requestWrite({ project_id: input.project_id, actor: input.actor, tool: exec.name, path, arguments: args, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}) }))
@@ -322,6 +464,28 @@ export class Workspace {
         async execute(args) { if (!projectId) return 'this run has no project'; const g = self.commit(projectId, args.message, actor, run.id); return g.initialised ? `committed; ${g.commits} commit(s), head ${g.head ?? '-'}` : 'git is not initialised in the project folder' },
       }),
     ]
+    if (projectId && this.protectedDirs(projectId).length) list.push(
+      defineTool({
+        name: 'companai_claim_write',
+        description: 'Ask to write into a protected folder of this project. State what you intend to write there and why the work needs it; a jury judges the intent. An approved claim opens the folder for the rest of this run, from your next step onward — never this one, so file it and carry on with other work.',
+        parameters: { path: { type: 'string', required: true, description: 'The folder or file you want to write, relative to the project folder.' }, intent: { type: 'string', required: true, description: 'What you intend to write there and why this step needs it.' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!projectId) return 'this run has no project'
+          try { const claim = self.claimWrite({ project_id: projectId, actor, run, path: args.path, intent: args.intent }); return `claim ${claim.id} filed for the folder; a jury is judging it. Carry on with other work — this step will not be let in.` } catch (error) { return error instanceof Error ? error.message : String(error) }
+        },
+      }),
+    )
+    if (projectId) list.push(defineTool({
+      name: 'companai_propose_protection',
+      description: 'Propose that a folder of this project become protected, or that a protected one be released. A jury judges it, and silence decides nothing.',
+      parameters: { path: { type: 'string', required: true }, action: { type: 'string', enum: ['protect', 'release'], required: true }, reason: { type: 'string', required: true }, jury: { type: 'array', items: { type: 'string' }, description: 'Roles that should judge entry to the folder.' } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) {
+        if (!projectId) return 'this run has no project'
+        try { const r = self.proposeProtection({ project_id: projectId, actor, path: args.path, action: args.action as 'protect' | 'release', reason: args.reason, ...(Array.isArray(args.jury) ? { jury: args.jury as string[] } : {}) }); return `${r.id}: proposed; a jury decides it` } catch (error) { return error instanceof Error ? error.message : String(error) }
+      },
+    }))
     if (this.core.collaboration.engine.runHasRole(run, 'project_start') || this.core.collaboration.engine.runHasRole(run, 'leit_start')) list.push(defineTool({
       name: 'companai_init_workspace',
       description: 'Create the required project folder layout (per the project-folder-structure guideline), personal workspaces for the team, README/.gitignore templates, and initialise git with a first commit. Idempotent; adapt the result afterwards.',
@@ -368,6 +532,10 @@ export type ShellToken = { kind: 'word'; value: string; tilde: boolean } | { kin
 const SHELL_OPS = ['||', '&&', '>>', '<<', '|', '&', ';', '>', '<', '\n']
 const SEGMENT_OPS = new Set(['||', '&&', '|', '&', ';', '\n'])
 const ARGUMENTS_MAX = 2000
+/** The process a `Write claim` is a run of. Its gate is where the folder's jury judges the stated intent. */
+export const WRITE_CLAIM_PROCESS = 'write-claim'
+/** The process a `Protection proposal` is a run of: protecting a folder, and letting one go.  */
+export const PROTECTION_PROCESS = 'directory-protection'
 const EXPLAIN_MAX_TOKENS = 300
 const CHAT_MAX_TOKENS = 600
 
@@ -445,6 +613,11 @@ function expandTilde(t: Extract<ShellToken, { kind: 'word' }>): string {
 export function bashWriteTargets(command: string): string[] {
   const out = new Set<string>()
   const pathLike = (tok: string) => /^\/[\w.~@%+-][\w.~@%+\/ -]*$/.test(tok) && !IGNORED_PREFIXES.some(p => tok.startsWith(p))
+  // Where the position already says "this is what gets written" — a redirection target, an argument of a
+  // file-changing verb — a relative path counts too. Personas work from the project root and write `Data/raw/x.csv`,
+  // not its absolute spelling, so absolute-only extraction saw none of it. Guessing wrong here is cheap: a token that
+  // is not really a path resolves to somewhere inside the project, which is allowed anyway.
+  const targetLike = (tok: string) => pathLike(tok) || (!tok.startsWith('-') && !tok.includes('://') && !/[*?]/.test(tok) && !tok.startsWith('/') && /^[\w.~][\w.~@%+\/ -]*$/.test(tok))
   const toks = lexShell(command).map(t => t.kind === 'word' ? { kind: 'word' as const, value: expandTilde(t), tilde: t.tilde } : t)
   // Redirections anywhere in the command: `> file`, `>> file`, and `>&` forms whose target is a descriptor, not a path.
   for (let i = 0; i < toks.length; i++) {
@@ -453,7 +626,7 @@ export function bashWriteTargets(command: string): string[] {
     let j = i + 1
     while (toks[j]?.kind === 'op' && (toks[j] as { op: string }).op === '&') j++
     const target = toks[j]
-    if (target?.kind === 'word' && pathLike(target.value)) out.add(target.value)
+    if (target?.kind === 'word' && targetLike(target.value)) out.add(target.value)
   }
   // Per pipeline segment: the verb decides whether its path arguments are write targets.
   const segments: string[][] = [[]]
@@ -468,7 +641,7 @@ export function bashWriteTargets(command: string): string[] {
     const verb = (toksSeg[i] ?? '').replace(/^.*\//, '')
     const args = toksSeg.slice(i + 1)
     const paths = args.filter(pathLike)
-    if (WRITE_VERBS.has(verb)) for (const p of paths) out.add(p)
+    if (WRITE_VERBS.has(verb)) for (const p of args.filter(targetLike)) out.add(p)
     else if ((verb === 'sed' || verb === 'perl') && args.some(x => /^-[a-zA-Z]*i/.test(x))) for (const p of paths) out.add(p)
     else if (verb === 'tar' && args.some(x => /^-?[a-zA-Z]*x/.test(x))) { const c = args.findIndex(x => x === '-C' || x === '--directory'); const dir = c >= 0 ? args[c + 1] : undefined; if (dir && pathLike(dir)) out.add(dir); else out.add('.') }
     else if (verb === 'git' && ['clone', 'init', 'worktree'].includes(args[0] ?? '')) for (const p of paths) out.add(p)

@@ -1279,6 +1279,10 @@ describe('workspace guard: bash write intent', () => {
 
   it('keeps a quoted or escaped path whole, so a project folder with a space in its name is not read as its parent', () => {
     expect(bashWriteTargets('cp /home/me/a "/home/me/My Projects/p/b.md"')).toEqual(['/home/me/a', '/home/me/My Projects/p/b.md'])
+    // A persona works from the project root and writes relative paths; the guard resolves them against its cwd.
+    expect(bashWriteTargets('mkdir -p Data/raw/deep')).toEqual(['Data/raw/deep'])
+    expect(bashWriteTargets('cp Work/a.csv Data/raw/a.csv')).toEqual(['Work/a.csv', 'Data/raw/a.csv'])
+    expect(bashWriteTargets('echo hi > Data/raw/z.txt')).toEqual(['Data/raw/z.txt'])
     expect(bashWriteTargets("mkdir -p '/home/me/My Projects/p/Work'")).toEqual(['/home/me/My Projects/p/Work'])
     expect(bashWriteTargets('touch /home/me/My\\ Projects/p/x')).toEqual(['/home/me/My Projects/p/x'])
     expect(bashWriteTargets('echo hi > "/home/me/My Projects/p/out.txt"')).toEqual(['/home/me/My Projects/p/out.txt'])
@@ -1288,7 +1292,7 @@ describe('workspace guard: bash write intent', () => {
 
   it('expands ~ and leaves what it cannot resolve alone', () => {
     expect(bashWriteTargets('touch ~/notes.txt')).toEqual([`${homedir()}/notes.txt`])
-    expect(bashWriteTargets('touch "~/notes.txt"'), 'quoted tilde is a literal, as in any shell').toEqual([])
+    expect(bashWriteTargets('touch "~/notes.txt"'), 'quoted tilde is a literal directory named ~, as in any shell').toEqual(['~/notes.txt'])
     expect(bashWriteTargets('cp /home/me/a "$DEST/b"'), 'an unexpanded variable is not a path this guard claims to know').toEqual(['/home/me/a'])
   })
 })
@@ -1337,6 +1341,45 @@ describe('workspace: the project folder a step writes in', () => {
     const sibling = core.workspace.pending('scope-p')[0]!
     core.workspace.decideWrite(sibling.id, 'approved', 'human', 'stop asking about this folder', 'subtree')
     expect(guard({ name: 'write', arguments: { file_path: join(outside, 'deep', 'c.md') } } as never), 'a subtree approval covers the folder the path sits in').toBeUndefined()
+  })
+})
+
+describe('protected folders', () => {
+  it('refuses a write into one, names the tool that asks, and opens the folder only for the run a jury let in', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core, engine } = services
+    const cwd = core.workspace.cwdFor('prot-p', 'engineering:prot-p:default')
+    core.workspace.setProtectedDirs('prot-p', [{ path: 'Data/raw', jury: ['budget'], reason: 'the measurements are what everything else is checked against' }], 'human')
+    const run = engine.createRun({ process_id: 'project-start', project_id: 'prot-p', initiator: 'human' })
+    const guard = core.workspace.guardFor({ project_id: 'prot-p', actor: 'engineering:prot-p:default', cwd, run_id: run.id })
+    expect(guard({ name: 'write', arguments: { file_path: join(cwd, 'Work', 'notes.md') } } as never), 'the rest of the project is untouched').toBeUndefined()
+    expect(guard({ name: 'read', arguments: { file_path: join(cwd, 'Data', 'raw', 'x.csv') } } as never), 'reading is never restricted').toBeUndefined()
+    const held = String(guard({ name: 'write', arguments: { file_path: join(cwd, 'Data', 'raw', 'x.csv') } } as never))
+    expect(held).toMatch(/companai_claim_write/)
+    expect(core.workspace.pending('prot-p'), 'a protected folder is not a held write: it is a claim').toHaveLength(0)
+    // Creating a directory under one is itself a write.
+    expect(String(guard({ name: 'bash', arguments: { command: 'mkdir -p Data/raw/deep' } } as never))).toMatch(/companai_claim_write/)
+    expect(core.workspace.readOnlyRootsFor('prot-p', run.id)).toEqual([join(cwd, 'Data/raw')])
+
+    const claim = core.workspace.claimWrite({ project_id: 'prot-p', actor: 'engineering:prot-p:default', run, path: 'Data/raw/x.csv', intent: 'Write the calibration table the analysis stage needs, which has nowhere else to live.' })
+    expect(claim.run_context.gate_jury, "the folder's own jury judges entry to it").toEqual(['budget'])
+    expect(() => core.workspace.claimWrite({ project_id: 'prot-p', actor: 'engineering:prot-p:default', run, path: 'Data/raw/y.csv', intent: 'Something else entirely that also wants to live in there.' }), 'one claim per folder per run while it is being judged').toThrow(/already being judged/)
+
+    // The jury approving completes the claim's own run, and that run IS the grant.
+    core.store.runs.put({ ...core.store.runs.require(claim.id), state: 'completed' })
+    expect(core.workspace.readOnlyRootsFor('prot-p', run.id), 'the carve-out is gone for the run that was let in').toEqual([])
+    expect(guard({ name: 'write', arguments: { file_path: join(cwd, 'Data', 'raw', 'x.csv') } } as never)).toBeUndefined()
+    const other = engine.createRun({ process_id: 'project-start', project_id: 'prot-p', initiator: 'human' })
+    expect(core.workspace.readOnlyRootsFor('prot-p', other.id), 'another run was let into nothing').toEqual([join(cwd, 'Data/raw')])
+  })
+
+  it('refuses to protect what the project needs to work', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    for (const path of ['.git', 'Personas', '.', '/', 'Personas/engineering--default']) {
+      expect(() => core.workspace.setProtectedDirs('brick-p', [{ path }], 'human'), path).toThrow()
+    }
+    expect(() => core.workspace.setProtectedDirs('brick-p', [{ path: 'Data/raw' }, { path: './Data/raw/' }], 'human'), 'two spellings of one folder').toThrow(/listed twice/)
   })
 })
 

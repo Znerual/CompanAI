@@ -49,7 +49,10 @@ export class DecisionChain {
       sla_seconds: gate.sla_seconds, escalation: gate.escalation, escalated_level: 0, deadline_at: now + gate.sla_seconds * 1000, created_at: now, updated_at: now,
     }
     // A gate whose effects cannot be undone is never approved by policy — not on confidence, not on the clock (ADR 0007).
-    const route = gate.decided_by === 'human' ? { action: 'needs_review' as const, reason: 'the decision cannot be undone: only a person may take it' } : evaluatePolicy(proposal, DEFAULT_POLICY)
+    // A `jury_only` gate is never approved by policy either: the jury it names is the only thing that may open it.
+    const route = gate.decided_by === 'human' ? { action: 'needs_review' as const, reason: 'the decision cannot be undone: only a person may take it' }
+      : gate.decided_by === 'jury_only' ? { action: 'needs_review' as const, reason: 'this gate is the jury\'s alone: no policy, clock or authority may open it' }
+      : evaluatePolicy(proposal, DEFAULT_POLICY)
     if (route.action === 'auto_approve') {
       proposal = this.store.proposals.put({ ...proposal, status: 'auto_approved' })
       this.core.record('decision/proposed', input.proposer, { proposal_id: proposal.id, run_id: run.id, stage_id: stage.id, gate: gate.type, auto: true, reason: route.reason }, { kind: 'proposal', id: proposal.id })
@@ -76,7 +79,7 @@ export class DecisionChain {
       const gate = p.payload.gate as Stage['gate']
       // Closing an unrecoverable gate on the safe side is not an act of authority: the policy may block a gate nobody
       // came to decide, and may never approve one. Everything else goes through the gate's own ladder (ADR 0007).
-      const safeSideBlock = decidedBy === 'policy:autonomy' && outcome === 'blocked' && gate.decided_by === 'human'
+      const safeSideBlock = decidedBy === 'policy:autonomy' && outcome === 'blocked' && (gate.decided_by === 'human' || gate.decided_by === 'jury_only')
       if (!safeSideBlock && !isAuthorizedDecider(decidedBy, gate, this.authority())) throw new ProcessError(`${decidedBy} is not authorized to decide a ${gate.type} gate (reviewers: ${gate.reviewers.join(', ') || 'ladder only'})`, 'NOT_AUTHORIZED')
       let delta: DecisionRecord['delta'] = []
       if (outcome === 'amended') {
@@ -294,11 +297,12 @@ export class DecisionChain {
       await this.engine.withRun(p.run_id, async () => {
         const fresh = this.proposal(p.id)
         if (fresh.status !== 'pending' || fresh.deadline_at > now) return
-        const undoable = (fresh.payload.gate as Stage['gate'] | undefined)?.decided_by !== 'human'
-        if (fresh.escalation === 'auto_approve' && !undoable) {
-          // `escalation: auto_approve` on a gate only a person may decide is a contradiction in the definition. The
-          // safe reading wins: the clock may close the gate, never approve it in a person's name.
-          this.settle(fresh, 'blocked', 'policy:sla', `SLA ${fresh.sla_seconds}s expired and this decision cannot be undone: blocked rather than approved`)
+        // The clock may approve only a plain `jury` gate. On `human` the decision cannot be undone; on `jury_only` the
+        // jury is the only thing that may open it. Either way the clock may close the gate and never open it.
+        const clockMayApprove = (fresh.payload.gate as Stage['gate'] | undefined)?.decided_by === 'jury'
+        if (fresh.escalation === 'auto_approve' && !clockMayApprove) {
+          // `escalation: auto_approve` on such a gate is a contradiction in the definition, and the safe reading wins.
+          this.settle(fresh, 'blocked', 'policy:sla', `SLA ${fresh.sla_seconds}s expired and this gate may not be opened by the clock: blocked rather than approved`)
           actions.push({ proposal_id: p.id, action: 'blocked' })
         }
         else if (fresh.escalation === 'auto_approve') { this.settle(fresh, 'auto_approved', 'policy:sla', `SLA ${fresh.sla_seconds}s expired → auto approve`); actions.push({ proposal_id: p.id, action: 'auto_approved' }) }
