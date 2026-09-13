@@ -566,7 +566,7 @@ export class ProcessEngine {
    * caller needed it to take the persona's lock.
    */
   private async runStep(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, actor: ReturnType<Companai['specialists']['resolveActor']>, priorInStage: string[], signal?: AbortSignal, waitedMs = 0): Promise<StepRun> {
-    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
+    if (signal?.aborted) return this.store.stepRuns.put({ id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'failed', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, tool_errors: 0, tools_failed: {}, tool_refusals: 0, started_at: Date.now(), ended_at: Date.now(), error: 'run interrupted before the step started' })
     if (actor.instance) actor.instance = await this.core.staffing.ensureStaffed(actor.instance, run)
     // Re-read the run: steers and answered questions that arrived while earlier steps of this stage ran must be visible.
     run = this.store.runs.get(run.id) ?? run
@@ -614,7 +614,7 @@ export class ProcessEngine {
 
   /** One attempt: this persona, this prompt, one agent turn, whatever it published. */
   private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }, waitedMs = 0): Promise<StepRun> {
-    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, waited_ms: waitedMs, max_tokens: this.stageMaxTokens(run, stage, this.core.specialists.routeFor(actor, this.core.route())), started_at: Date.now() }
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, tool_errors: 0, tools_failed: {}, tool_refusals: 0, waited_ms: waitedMs, max_tokens: this.stageMaxTokens(run, stage, this.core.specialists.routeFor(actor, this.core.route())), started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
@@ -689,6 +689,7 @@ export class ProcessEngine {
     }
     const done: StepRun = {
       ...stepRun, state: error ? 'failed' : 'done', artefact_ids: artefactIds, cost_usd: spent, input_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens, tool_calls: result.toolCalls.length, tools_used: result.toolCalls.reduce<Record<string, number>>((acc, c) => { acc[c.name] = (acc[c.name] ?? 0) + 1; return acc }, {}),
+      tool_errors: result.toolErrors, tools_failed: result.toolsFailed, tool_refusals: result.toolRefusals, ...(result.submitSchemaValid !== undefined ? { submit_schema_valid: result.submitSchemaValid } : {}),
       agent_session_id: result.sessionId, ended_at: Date.now(), max_tokens: maxTokens, ...(result.turnEnd === 'max-tokens' ? { truncated: true } : {}), ...(result.queuedMs !== undefined ? { queued_ms: result.queuedMs } : {}), ...(structured?.summary ? { summary: structured.summary } : result.text ? { summary: result.text.slice(0, 2000) } : {}), ...(error ? { error } : {}),
     }
     this.store.stepRuns.put(done)

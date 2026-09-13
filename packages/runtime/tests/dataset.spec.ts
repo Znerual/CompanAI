@@ -98,6 +98,17 @@ describe('Export', () => {
     expect(manifest.models).toEqual(['ait-internal/qwen3.8-27b', 'ait-internal/qwen3.8-flash-next'])
   })
 
+  it("leaves out what it could not place as the company's work, unless asked", () => {
+    const { core, dir } = services()
+    put(core as never, { origin: 'company' })
+    put(core as never, { origin: 'unknown' })
+    const plain = new TraceExport(core).run(join(dir, 'export'), {})
+    expect(plain.rows).toBe(1)
+    expect(plain.excluded['unplaced']).toBe(1)
+    const all = new TraceExport(core).run(join(dir, 'export-all'), { include_unknown: true })
+    expect(all.rows).toBe(2)
+  })
+
   it('records the export in the audit log', () => {
     const { core, dir } = services()
     put(core as never)

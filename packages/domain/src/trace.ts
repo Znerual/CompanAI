@@ -101,6 +101,22 @@ export const Trace = z.object({
   priority: z.enum(['foreground', 'background']).optional(),
   /** The call came from the agent loop rather than a direct one-shot call. */
   agent_loop: z.boolean().default(false),
+  /**
+   * Whether this call could be placed as the company's work at all. `unknown` is a call the waterfall saw with no
+   * keys: another part of the harness talking to a model in the same process — the person's own chat — or company
+   * work whose keys did not reach that depth. An `unknown` call is kept and marked rather than dropped, and
+   * `Export` leaves it out unless asked for: what must not leave is decided at the boundary, not at the write.
+   */
+  origin: z.enum(['company', 'unknown']).default('company'),
+  /**
+   * The `Wrap-up`: this answer was written with the research tools already closed, so the persona had fewer options
+   * than its prompt describes. Learning from it teaches the shape of an ending, not the shape of the work.
+   */
+  wrap_up: z.enum(['context', 'time']).optional(),
+  /** The persona had lifted its own `Answer ceiling` before this answer: the stage was not run as it was staffed. */
+  ceiling_raised: z.boolean().optional(),
+  /** This answer came from a `Failover`: a different Candidate than the turn started on. */
+  failover: z.boolean().optional(),
 })
 export type Trace = z.infer<typeof Trace>
 

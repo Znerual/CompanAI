@@ -33,6 +33,12 @@ export interface ExportSelection {
   answered_only?: boolean
   /** Leave out work the company ran on itself; learning from it is learning from its own opinions. */
   exclude_background?: boolean
+  /**
+   * Also take the calls that could not be placed as the company's work — another part of the harness talking to a
+   * model in the same process, including the person's own chat. Off by default: an export is the company's work
+   * leaving the machine, and those calls are not it.
+   */
+  include_unknown?: boolean
   limit?: number
 }
 
@@ -146,6 +152,10 @@ export class TraceExport {
     for (const r of records) {
       if (selection.answered_only && !answered(r)) {
         excluded[r.finish] = (excluded[r.finish] ?? 0) + 1
+        continue
+      }
+      if (!selection.include_unknown && r.origin !== 'company') {
+        excluded['unplaced'] = (excluded['unplaced'] ?? 0) + 1
         continue
       }
       if (selection.exclude_background && r.priority === 'background') {

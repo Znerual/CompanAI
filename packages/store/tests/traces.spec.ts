@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import { CompanaiStore } from '../src/index.ts'
 import type { Trace } from '@companai/domain'
 
@@ -143,6 +144,28 @@ describe('TraceStore', () => {
     expect(full.messages).toBe('[{"role":"user"}]')
     expect(full.tools).toBeUndefined()
     expect(full.trace.parts[1]!.text).toBe('ok')
+    s.close()
+  })
+
+  it('adds the columns a later version put on a trace, to a store an earlier one wrote', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companai-traces-old-'))
+    const dbPath = join(dir, 'companai.sqlite')
+    // A traces table as the first version of this store wrote it: no `origin`, no `stage_id`, no prompt hashes.
+    const old = new DatabaseSync(dbPath)
+    old.exec(`CREATE TABLE traces (
+      id TEXT PRIMARY KEY, at REAL NOT NULL, shard TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
+      provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL,
+      run_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
+      actor TEXT, agent_session_id TEXT, guidelines_version TEXT, priority TEXT, agent_loop INTEGER NOT NULL DEFAULT 0)`)
+    old.exec("INSERT INTO traces (id, at, shard, offset, length, provider, model, finish) VALUES ('trc_old', 1, 's', 0, 1, 'p', 'm', 'stop')")
+    old.close()
+
+    const s = new CompanaiStore({ path: dbPath, tracesDir: join(dir, 'traces') })
+    // The old row takes the default, which is the true answer for it: it was the company's own work.
+    expect(s.traces!.list({ origin: 'company' }).map(r => r.id)).toEqual(['trc_old'])
+    // And a new Trace can still be written, which is what actually broke without the migration.
+    const written = s.traces!.append(trace())
+    expect(s.traces!.get(written.id)!.parts[1]!.text).toBe('ok')
     s.close()
   })
 

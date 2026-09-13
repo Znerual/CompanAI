@@ -34,7 +34,7 @@ export class Staffing {
     try {
       const { value } = await this.core.llm.json(this.core.route('utility'),
         `You are the budget and resource controller of a research institute. Assign a model tier to a new AI persona. Tiers, small to large:\n${this.tiers.map(t => `- ${t.name}: ${t.provider}/${t.model}${t.description ? ` — ${t.description}` : ''} (list price in ${this.core.pricing.models[`${t.provider}/${t.model}`] ? 'pricing table' : 'default pricing'})`).join('\n')}\nRule of thumb: coordination and review roles run small; roles that write code, analyse data or draft long documents run medium; large only when the brief demands frontier reasoning and the budget allows. Answer {"tier": name, "rationale": one sentence}.`,
-        `Role: ${inst.role} (${this.core.specialists.role(inst.role).display_name}). Project: ${inst.project_id}. Seniority: ${inst.seniority}.\nRun brief: ${brief || 'none yet'}.\nBudget: cap $${cap.toFixed(2)}, spent $${spent.toFixed(2)}.`, v => Pick.parse(v), { maxTokens: 200 })
+        `Role: ${inst.role} (${this.core.specialists.role(inst.role).display_name}). Project: ${inst.project_id}. Seniority: ${inst.seniority}.\nRun brief: ${brief || 'none yet'}.\nBudget: cap $${cap.toFixed(2)}, spent $${spent.toFixed(2)}.`, v => Pick.parse(v), { maxTokens: 200, attribution: { actor: this.core.config.roles.staffer, ...(inst.project_id !== 'company' ? { project_id: inst.project_id } : {}), ...(run ? { run_id: run.id } : {}) } })
       const t = this.core.specialists.tier(value.tier)
       if (t) { chosen = t; rationale = value.rationale }
     } catch (error) { this.ctx.logger.debug('companai staffing decision failed, using default: %s', String(error)) }

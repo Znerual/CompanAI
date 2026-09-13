@@ -181,6 +181,20 @@ export const StepRun = z.object({
   tool_calls: z.number().default(0),
   /** Tool name → calls, so a jury can see the evidence work (searches, reads) behind a step's claims. */
   tools_used: z.record(z.string(), z.number()).default({}),
+  /**
+   * How the persona handled its tools: calls that came back a failure, and which tools they were. A fact about the
+   * work, kept because how well a persona calls tools is one of the things the company later wants to learn from,
+   * and because a step that produced its artefact after ten failed calls is not the same work as one that did not.
+   */
+  tool_errors: z.number().int().default(0),
+  tools_failed: z.record(z.string(), z.number()).default({}),
+  /** Calls the company itself refused — a wrap-up, the write gate. Not the persona getting its tools wrong. */
+  tool_refusals: z.number().int().default(0),
+  /**
+   * Whether the persona reported its result the way it was told to: `companai_submit` called with arguments matching
+   * the step's output schema. Absent when the step had no structured contract, or the persona never reported at all.
+   */
+  submit_schema_valid: z.boolean().optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
   /** The answer ceiling this step ran under, in tokens, and whether the turn actually hit it (cut off mid-answer). */

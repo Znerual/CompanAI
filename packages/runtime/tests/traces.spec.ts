@@ -50,8 +50,8 @@ const request = { provider: 'ait-internal', model: 'qwen3.8-flash-next', message
 
 describe('trace capture', () => {
   it('writes one trace per model call, with the answer in the parts the model emitted', async () => {
-    const { store, call } = setup()
-    await call(request, answer({ reasoning: 'the question is simple', text: 'hello' }))
+    const { store, traces, call } = setup()
+    await traces.within({}, () => call(request, answer({ reasoning: 'the question is simple', text: 'hello' })))
     const rows = store.traces!.list()
     expect(rows).toHaveLength(1)
     const trace = store.traces!.get(rows[0]!.id)!
@@ -73,8 +73,8 @@ describe('trace capture', () => {
   })
 
   it('keeps the thinking beside the text rather than folded into it', async () => {
-    const { store, call } = setup()
-    await call(request, answer({ reasoning: 'weighing two options', text: 'the second one' }))
+    const { store, traces, call } = setup()
+    await traces.within({}, () => call(request, answer({ reasoning: 'weighing two options', text: 'the second one' })))
     const trace = store.traces!.get(store.traces!.list()[0]!.id)!
     expect(trace.parts).toEqual([
       { type: 'reasoning', text: 'weighing two options' },
@@ -84,8 +84,8 @@ describe('trace capture', () => {
   })
 
   it('records a tool call as its own part, with the arguments the model wrote', async () => {
-    const { store, call } = setup()
-    await call(request, answer({ text: 'reporting', tool: { id: 'call_1', name: 'companai_submit', args: '{"title":"x"}' } }))
+    const { store, traces, call } = setup()
+    await traces.within({}, () => call(request, answer({ text: 'reporting', tool: { id: 'call_1', name: 'companai_submit', args: '{"title":"x"}' } })))
     const trace = store.traces!.get(store.traces!.list()[0]!.id)!
     const toolPart = trace.parts.find(p => p.type === 'tool-call')!
     expect(toolPart.name).toBe('companai_submit')
@@ -95,16 +95,16 @@ describe('trace capture', () => {
   })
 
   it('records a ceiling hit as the finish reason rather than as a normal answer', async () => {
-    const { store, call } = setup()
-    await call(request, answer({ text: 'a long answer that ran out of', finish: { type: 'finish', reason: { kind: 'max-tokens' } } }))
+    const { store, traces, call } = setup()
+    await traces.within({}, () => call(request, answer({ text: 'a long answer that ran out of', finish: { type: 'finish', reason: { kind: 'max-tokens' } } })))
     expect(store.traces!.list()[0]!.finish).toBe('max-tokens')
     store.close()
   })
 
   it('keeps a failed call, with the provider failure on it', async () => {
-    const { store, call } = setup()
+    const { store, traces, call } = setup()
     const failure = { code: 'ECONNREFUSED', message: 'connection refused', provider: 'ait-internal', retryable: true }
-    await call(request, [{ type: 'finish', reason: { kind: 'error', failure } } as StreamChunk])
+    await traces.within({}, () => call(request, [{ type: 'finish', reason: { kind: 'error', failure } } as StreamChunk]))
     const trace = store.traces!.get(store.traces!.list()[0]!.id)!
     expect(trace.finish).toBe('error')
     expect(trace.failure).toEqual({ code: 'ECONNREFUSED', message: 'connection refused' })
@@ -134,17 +134,29 @@ describe('trace capture', () => {
     store.close()
   })
 
-  it('keeps a call it cannot place, rather than dropping it', async () => {
-    const { store, call } = setup()
-    await call(request, answer({ text: 'facilitator decision' }))
+  it('keeps a company call it cannot place, rather than dropping it', async () => {
+    const { store, traces, call } = setup()
+    // An empty context is what `DirectLlm` opens for a call whose caller named no keys: still the company's work.
+    await traces.within({}, () => call(request, answer({ text: 'facilitator decision' })))
     expect(store.traces!.list({ run_id: null })).toHaveLength(1)
     store.close()
   })
 
+  it("marks a call it could not place, rather than claiming it as the company's", async () => {
+    const { store, traces, call } = setup()
+    // The person's own harness chat runs through the same global waterfall, and arrives here with no keys at all.
+    await call(request, answer({ text: 'a private conversation' }))
+    await traces.within({ run_id: 'run_1' }, () => call(request, answer({ text: 'company work' })))
+    expect(store.traces!.list({ origin: 'unknown' })).toHaveLength(1)
+    expect(store.traces!.list({ origin: 'company' })).toHaveLength(1)
+    expect(traces.unplacedCalls).toBe(1)
+    store.close()
+  })
+
   it('interns the system prompt once across many calls of the same persona', async () => {
-    const { store, call } = setup()
+    const { store, traces, call } = setup()
     for (let i = 0; i < 5; i++) {
-      await call({ ...request, messages: [{ role: 'user', content: [{ type: 'text', text: `question ${i}` }] }] }, answer({ text: `answer ${i}` }))
+      await traces.within({}, () => call({ ...request, messages: [{ role: 'user', content: [{ type: 'text', text: `question ${i}` }] }] }, answer({ text: `answer ${i}` })))
     }
     // One system prompt, five distinct message lists: the prompt is stored once however often the persona speaks.
     expect(store.traces!.blobCount()).toBe(6)
@@ -169,6 +181,49 @@ describe('trace capture', () => {
     const chunks = answer({ text: 'hi' })
     for await (const c of ctx.waterfall('llm/stream' as never, request as never, () => (async function* () { yield* chunks })() as never) as unknown as AsyncIterable<StreamChunk>) seen.push(c)
     expect(seen).toEqual(chunks)
+    store.close()
+  })
+})
+
+describe('what happened to the turn while it ran', () => {
+  it('marks every answer written after the tools closed, and none before', async () => {
+    const { store, traces, call } = setup()
+    const context = { run_id: 'run_1' } as Record<string, unknown>
+    traces.bind('ses_w', context)
+    await call({ ...request, sessionId: 'ses_w' }, answer({ text: 'researching' }))
+    context.wrap_up = 'context'
+    await call({ ...request, sessionId: 'ses_w' }, answer({ text: 'publishing what I have' }))
+    const [first, second] = store.traces!.list().map(r => store.traces!.get(r.id)!)
+    expect(first!.wrap_up).toBeUndefined()
+    expect(second!.wrap_up).toBe('context')
+    store.close()
+  })
+
+  it('forgets what happened to an attempt that was thrown away', async () => {
+    const { store, traces, call } = setup()
+    // What core does on failover: the abandoned session's flags go, because the new session has its own context
+    // window and its own ceiling, and only the failover itself is true of it.
+    const context = { run_id: 'run_1', wrap_up: 'context', ceiling_raised: true } as Record<string, unknown>
+    delete context.wrap_up
+    delete context.ceiling_raised
+    context.failover = true
+    traces.bind('ses_f', context)
+    await call({ ...request, sessionId: 'ses_f' }, answer({ text: 'the second attempt' }))
+    const trace = store.traces!.get(store.traces!.list()[0]!.id)!
+    expect(trace.wrap_up).toBeUndefined()
+    expect(trace.ceiling_raised).toBeUndefined()
+    expect(trace.failover).toBe(true)
+    store.close()
+  })
+
+  it('marks an answer written after a raise, and one written on another candidate', async () => {
+    const { store, traces, call } = setup()
+    const context = { run_id: 'run_1', ceiling_raised: true, failover: true } as Record<string, unknown>
+    traces.bind('ses_r', context)
+    await call({ ...request, sessionId: 'ses_r' }, answer({ text: 'the long one' }))
+    const trace = store.traces!.get(store.traces!.list()[0]!.id)!
+    expect(trace.ceiling_raised).toBe(true)
+    expect(trace.failover).toBe(true)
     store.close()
   })
 })

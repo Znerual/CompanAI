@@ -20,6 +20,15 @@ import type { ModelRoute } from './config.ts'
 import type { Priority } from '@companai/domain'
 
 export const SUBMIT_TOOL = 'companai_submit'
+/**
+ * A tool result can fail because the persona called it wrongly, or because the company refused the call — the
+ * wrap-up closing the research tools, the write gate holding a write, a second `companai_submit` after the result
+ * was already recorded. Only the first kind says anything about how well the persona uses tools, so a refusal the
+ * company itself issued is counted apart from it. The guard returns its reason as the result text, so the reason
+ * is what identifies it.
+ */
+export const RESULT_ALREADY_RECORDED = 'result already recorded'
+
 const SUBMIT_INSTRUCTION = `When your work is complete you MUST report the result by calling the \`${SUBMIT_TOOL}\` tool with arguments matching its parameter schema exactly. A plain text answer does not count as a result.`
 
 export interface UsageReport { provider: string; model: string; usage: TokenUsage; sessionId: string }
@@ -82,6 +91,12 @@ export interface AgentSpec {
   ceilingLimit?: number
   /** Told when the persona raised its own ceiling, so the caller can make it outlast this agent (the stage keeps it). */
   onCeilingRaise?: (maxTokens: number, reason: string) => void
+  /**
+   * The research tools were closed early — the context is nearly full, or the wall clock nearly spent. Everything the
+   * persona writes after this it writes with fewer options than the prompt implies, which is a fact a later training
+   * set has to be able to see.
+   */
+  onWrapUp?: (reason: 'context' | 'time') => void
 }
 
 /** The tool a persona calls when its answer does not fit the `Answer ceiling`. */
@@ -160,6 +175,17 @@ export interface TurnResult {
   structured?: unknown
   usage: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number }
   toolCalls: { name: string; arguments: string }[]
+  /** Tool calls that came back a failure the persona caused — the count, and which tools they were. */
+  toolErrors: number
+  toolsFailed: Record<string, number>
+  /** Calls the company itself refused (wrap-up, the write gate, a second submit). Not the persona's doing. */
+  toolRefusals: number
+  /**
+   * Whether the persona reported its result the way it was told to: `companai_submit` called with arguments that
+   * matched the step's output schema. Absent when the step had no structured contract, or the persona never called it
+   * — which is itself the answer to a different question (`structured`).
+   */
+  submitSchemaValid?: boolean
   retries: number
   turnEnd: string
   error?: string
@@ -311,6 +337,7 @@ export class AgentRunner {
             }
             if (watchdog.ceiling && prompt >= watchdog.ceiling && !watchdog.closed) {
               watchdog.closed = WRAPUP_CONTEXT
+              spec.onWrapUp?.('context')
               spec.onIncident?.({ kind: 'error', detail: `context watchdog: ${prompt} of ${spec.contextWindow} tokens — tools closed, asked for the result`, sessionId })
               ctx.logger.info('companai agent %s: context watchdog at %d/%d tokens — tools closed', spec.label, prompt, spec.contextWindow ?? 0)
             }
@@ -367,6 +394,7 @@ export class AgentRunner {
         const wrapTimer = timed ? setTimeout(() => {
           if (watchdog.closed || turnHooks.toolsClosed) return
           watchdog.closed = WRAPUP_TIME
+          spec.onWrapUp?.('time')
           spec.onIncident?.({ kind: 'error', detail: `time watchdog at ${Math.round(wrap.timeFraction * 100)}% of ${timeoutMs}ms — tools closed, asked for the result`, sessionId })
           ctx.logger.info('companai agent %s: time watchdog — tools closed with %dms left', spec.label, Math.round(timeoutMs * (1 - wrap.timeFraction)))
         }, Math.max(1_000, Math.floor(timeoutMs * wrap.timeFraction))) : undefined
@@ -392,7 +420,8 @@ export class AgentRunner {
         }
         const endSeq = agent.session.seq as number
         const events = agent.session.snapshotEvents(startSeq as never)
-        const result = summarize(events, sessionId, spec.route, startSeq, endSeq)
+        // The refusals this turn could have issued: the two watchdogs, and whatever the caller closed the tools with.
+        const result = summarize(events, sessionId, spec.route, startSeq, endSeq, [WRAPUP_CONTEXT, WRAPUP_TIME, turnHooks.toolsClosed].filter((r): r is string => Boolean(r)))
         reservation?.settle(result.usage.input_tokens + result.usage.output_tokens)
         result.queuedMs = queuedMs
         if (hung) result.error = `agent hung: no idle after ${timeoutMs + 30_000}ms (cancelled)`
@@ -420,15 +449,41 @@ export class AgentRunner {
   }
 }
 
-function summarize(events: readonly SessionEvent[], sessionId: string, route: ModelRoute, startSeq: number, endSeq: number): TurnResult {
+/** The turn summary, exposed so the facts it derives can be tested without booting a harness agent. */
+export const summarizeForTest = (events: readonly SessionEvent[], sessionId: string, route: ModelRoute, startSeq: number, endSeq: number, refusals: string[] = []): TurnResult => summarize(events, sessionId, route, startSeq, endSeq, refusals)
+
+function summarize(events: readonly SessionEvent[], sessionId: string, route: ModelRoute, startSeq: number, endSeq: number, refusals: string[] = []): TurnResult {
   const texts: string[] = []
   const toolCalls: { name: string; arguments: string }[] = []
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }
   let turnEnd = 'unknown'
   let error: string | undefined
   let retries = 0
+  // How the persona handled its tools, which is one of the things a later training set is judged on. A result
+  // carries no tool name, so the call it answers is remembered by its id.
+  const calledBy = new Map<string, string>()
+  const toolsFailed: Record<string, number> = {}
+  const refused = [...refusals, RESULT_ALREADY_RECORDED].filter(Boolean)
+  let toolErrors = 0
+  let toolRefusals = 0
+  let submitCalled = false
+  let submitSchemaValid: boolean | undefined
   for (const e of events) {
     if ((e.type as string) === 'llm/retry') retries++
+    if (e.type === 'tool/result') {
+      const name = calledBy.get(String(e.data.message.source.callId)) ?? 'unknown'
+      const failed = e.data.error !== undefined || e.data.message.content.some(b => (b as { isError?: boolean }).isError === true)
+      const text = e.data.message.content.map(b => (b as { text?: string }).text ?? '').join(' ')
+      const ourRefusal = failed && refused.some(r => text.includes(r))
+      if (failed) {
+        if (ourRefusal) toolRefusals++
+        else { toolErrors++; toolsFailed[name] = (toolsFailed[name] ?? 0) + 1 }
+      }
+      // `companai_submit` validates its arguments against the step's output schema, so a failed result on it is
+      // the persona getting the reporting contract wrong. A submit the company itself refused says nothing about
+      // the contract — the commonest is a second submit after the first already recorded the result.
+      if (name === SUBMIT_TOOL && !ourRefusal) submitSchemaValid = !failed
+    }
     if (e.type === 'assistant/message') {
       const t = e.data.message.content.filter(b => b.type === 'text').map(b => (b as { text: string }).text).join('')
       if (t.trim()) texts.push(t)
@@ -438,7 +493,11 @@ function summarize(events: readonly SessionEvent[], sessionId: string, route: Mo
         usage.cache_read_tokens += e.data.usage.cacheReadTokens ?? 0
         usage.cache_write_tokens += e.data.usage.cacheWriteTokens ?? 0
       }
-    } else if (e.type === 'tool/call') toolCalls.push({ name: e.data.name, arguments: e.data.arguments })
+    } else if (e.type === 'tool/call') {
+      toolCalls.push({ name: e.data.name, arguments: e.data.arguments })
+      calledBy.set(String(e.data.callId), e.data.name)
+      if (e.data.name === SUBMIT_TOOL) submitCalled = true
+    }
     else if (e.type === 'turn/end') {
       turnEnd = e.data.reason.kind
       if (e.data.reason.kind === 'error') error = `${e.data.reason.error.code}: ${e.data.reason.error.message}`
@@ -446,7 +505,12 @@ function summarize(events: readonly SessionEvent[], sessionId: string, route: Mo
       else if (e.data.reason.kind === 'max-tokens') error = 'max-tokens reached'
     }
   }
-  return { sessionId, text: texts.join('\n\n').trim(), usage, toolCalls, retries, turnEnd, ...(error ? { error } : {}), route, startSeq, endSeq }
+  return {
+    sessionId, text: texts.join('\n\n').trim(), usage, toolCalls, retries, turnEnd, ...(error ? { error } : {}),
+    toolErrors, toolsFailed, toolRefusals,
+    ...(submitCalled && submitSchemaValid !== undefined ? { submitSchemaValid } : {}),
+    route, startSeq, endSeq,
+  }
 }
 
 /** Scoped structured-output capture (simplified port of the harness in-process driver pattern). */

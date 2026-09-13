@@ -13,8 +13,27 @@ export class DirectLlm {
    * is Unattributed rather than hidden, which is the glossary's rule; a call made for a project should not be either.
    */
   book?: (usage: TokenUsage, route: ModelRoute, attribution: Attribution) => void
+  /**
+   * Set by the core: run the call with the keys a `Trace` is written under. A direct call belongs to no harness
+   * session, so the async context is the only thing that can say whose work it was — and a Trace whose usage row
+   * carries keys it does not carry itself would break the one-to-one join ADR 0013 rests on.
+   */
+  attribute?: <T>(attribution: Attribution, fn: () => Promise<T>) => Promise<T>
+
+  /**
+   * Every call goes through here, so naming the attribution books the tokens and keys the Trace in one place. A
+   * call with no attribution still opens a context, an empty one: that is what marks the call as the company's,
+   * and the waterfall keeps no record of a call nobody opened a context for.
+   */
+  private run<T>(attribution: Attribution | undefined, fn: () => Promise<T>): Promise<T> {
+    return this.attribute ? this.attribute(attribution ?? {}, fn) : fn()
+  }
 
   async text(route: ModelRoute, system: string, user: string, opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number; attribution?: Attribution } = {}): Promise<DirectCallResult> {
+    return this.run(opts.attribution, () => this.textNow(route, system, user, opts))
+  }
+
+  private async textNow(route: ModelRoute, system: string, user: string, opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number; attribution?: Attribution }): Promise<DirectCallResult> {
     const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })]
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(new Error('direct llm call timed out')), opts.timeoutMs ?? 120_000)

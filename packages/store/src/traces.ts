@@ -32,6 +32,8 @@ export interface TraceRecord {
   provider: string
   model: string
   finish: string
+  /** Whether the call could be placed as the company's work. `Export` leaves `unknown` out unless asked. */
+  origin: string
   run_id: string | null
   stage_id: string | null
   stage_run_id: string | null
@@ -59,6 +61,7 @@ export interface HydratedTrace {
 }
 
 export interface TraceQuery {
+  origin?: string
   run_id?: string | null
   stage_id?: string | null
   stage_run_id?: string | null
@@ -75,7 +78,7 @@ export interface TraceQuery {
   limit?: number
 }
 
-const COLUMNS = ['run_id', 'stage_id', 'stage_run_id', 'step_run_id', 'meeting_id', 'proposal_id', 'project_id', 'actor', 'agent_session_id', 'guidelines_version', 'finish'] as const
+const COLUMNS = ['origin', 'run_id', 'stage_id', 'stage_run_id', 'step_run_id', 'meeting_id', 'proposal_id', 'project_id', 'actor', 'agent_session_id', 'guidelines_version', 'finish'] as const
 
 /** 64 MiB: big enough that a busy day is a handful of files, small enough to copy one out for an experiment. */
 const DEFAULT_MAX_SHARD_BYTES = 64 * 1024 * 1024
@@ -90,7 +93,7 @@ export class TraceStore {
     mkdirSync(dir, { recursive: true })
     this.db.exec(`CREATE TABLE IF NOT EXISTS traces (
       id TEXT PRIMARY KEY, at REAL NOT NULL, shard TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
-      provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL,
+      provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'company',
       run_id TEXT, stage_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
       actor TEXT, agent_session_id TEXT, guidelines_version TEXT, priority TEXT, agent_loop INTEGER NOT NULL DEFAULT 0,
       system_hash TEXT, tools_hash TEXT, messages_hash TEXT);
@@ -98,9 +101,25 @@ export class TraceStore {
       CREATE TABLE IF NOT EXISTS trace_scores (trace_id TEXT PRIMARY KEY, at REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, answer_logprob REAL NOT NULL, reproduced INTEGER, data BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_traces_at ON traces(at);
       CREATE INDEX IF NOT EXISTS idx_trace_scores_model ON trace_scores(model);`)
+    this.migrate()
     for (const c of COLUMNS) this.db.exec(`CREATE INDEX IF NOT EXISTS idx_traces_${c} ON traces(${c})`)
     this.shard = this.resumeShard()
     this.shardBytes = this.sizeOf(this.shard)
+  }
+
+  /**
+   * Add the columns a later version put on a Trace. `CREATE TABLE IF NOT EXISTS` never touches a table that already
+   * exists, so without this a store written by an earlier build keeps its old shape and every `append` fails on the
+   * missing column — silently, because capture is not allowed to fail a turn. Existing rows take the default, which
+   * is the honest answer for them: a Trace written before `origin` existed was the company's own work.
+   */
+  private migrate(): void {
+    const have = new Set((this.db.prepare('PRAGMA table_info(traces)').all() as unknown as { name: string }[]).map(c => c.name))
+    const added: [string, string][] = [
+      ['origin', "TEXT NOT NULL DEFAULT 'company'"], ['stage_id', 'TEXT'],
+      ['system_hash', 'TEXT'], ['tools_hash', 'TEXT'], ['messages_hash', 'TEXT'],
+    ]
+    for (const [name, type] of added) if (!have.has(name)) this.db.exec(`ALTER TABLE traces ADD COLUMN ${name} ${type}`)
   }
 
   /**
@@ -134,7 +153,7 @@ export class TraceStore {
     this.shardBytes += frame.length
     const rec: TraceRecord = {
       id: trace.id, at: trace.at, shard: this.shard, offset, length: frame.length,
-      provider: trace.request.provider, model: trace.request.model, finish: trace.finish,
+      provider: trace.request.provider, model: trace.request.model, finish: trace.finish, origin: trace.origin,
       run_id: trace.run_id ?? null, stage_id: trace.stage_id ?? null, stage_run_id: trace.stage_run_id ?? null, step_run_id: trace.step_run_id ?? null,
       meeting_id: trace.meeting_id ?? null, proposal_id: trace.proposal_id ?? null, project_id: trace.project_id ?? null,
       actor: trace.actor ?? null, agent_session_id: trace.agent_session_id ?? null,
@@ -143,9 +162,9 @@ export class TraceStore {
       system_hash: trace.request.system_hash ?? null, tools_hash: trace.request.tools_hash ?? null,
       messages_hash: trace.request.messages_hash,
     }
-    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, run_id, stage_id, stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.run_id, rec.stage_id, rec.stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash)
+    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash)
     return rec
   }
 

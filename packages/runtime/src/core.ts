@@ -129,6 +129,7 @@ export class Companai extends Service {
     this.llm = new DirectLlm(ctx)
     // A direct call names no session, so it books by attribution alone. Callers that know what the call was for pass it.
     this.llm.book = (usage, route, attribution) => { this.meter({ provider: route.provider, model: route.model, usage, sessionId: '' }, attribution) }
+    this.llm.attribute = (attribution, fn) => this.traces.within(this.traceContext({}, attribution), fn)
     // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013).
     this.traces = new Traces(ctx, this.store)
     ctx.effect(() => this.traces.install(), 'companai: trace capture')
@@ -228,7 +229,7 @@ export class Companai extends Service {
    * anything (credentials, connectivity) counts against its Endpoint and restarts on the Tier's next Candidate.
    * A turn walks at most two Candidates, and a paid Candidate is taken only while the budget covers it.
    */
-  async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
+  async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
     // A turn's model calls are made deep inside the agent loop, where nothing knows whose work they are. Running
     // the whole turn in the trace context is what lets a Trace carry the same keys as the ledger row beside it.
     return this.traces.within(this.traceContext(spec, attribution), () => this.runAgentTraced(spec, prompt, attribution, hooks))
@@ -246,13 +247,21 @@ export class Companai extends Service {
     }
   }
 
-  private async runAgentTraced(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
+  private async runAgentTraced(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
     const context = this.traceContext(spec, attribution)
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
     const attempt = async (route: ModelRoute): Promise<TurnResult> => {
       const bound: string[] = []
+      // The context is one object per turn and it is mutated as the turn goes: an answer written after the tools
+      // closed carries the wrap-up, the ones written before it do not.
       const result = await this.runner.runOnce({
-        ...spec, route, onSession: id => { bound.push(id); this.traces.bind(id, context) }, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
+        ...spec, route,
+        onSession: id => { bound.push(id); this.traces.bind(id, context) },
+        // Chained, never replaced: the engine passes its own `onCeilingRaise` to carry the raise into the stage,
+        // and spreading `...spec` above means a plain assignment here would quietly drop it.
+        onWrapUp: reason => { context.wrap_up = reason },
+        onCeilingRaise: (maxTokens, reason) => { context.ceiling_raised = true; spec.onCeilingRaise?.(maxTokens, reason) },
+        maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
         answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
         onUsage: r => this.meter(r, attribution),
         onIncident: i => {
@@ -291,6 +300,12 @@ export class Companai extends Service {
         break
       }
       this.record('endpoint/failover', 'system', { from, to: next, label: spec.label, error: result.error ?? null, free_to_paid: this.endpoints.isFree(from.provider) && !this.endpoints.isFree(next.provider) }, ref)
+      // Everything the restarted turn writes was written on a different Candidate than the stage was staffed on.
+      // The rest is forgotten: the new session has its own context window and its own ceiling, so a watchdog that
+      // closed the tools of the attempt we threw away says nothing about this one.
+      delete context.wrap_up
+      delete context.ceiling_raised
+      context.failover = true
       result = await attempt(next)
       from = next
       counted = false
@@ -307,13 +322,18 @@ export class Companai extends Service {
    * anything restarts on the Tier's next Candidate by recreating the agent there — a session's route is bound for
    * its life, so switching model means a new session.
    */
-  async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
+  async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
+    // A meeting agent lives for many rounds on one session, so the keys it is bound to are one object that is
+    // reset at the start of every turn: a watchdog that closed the tools in round three is not true of round four.
+    let turn = this.traceContext(spec, attribution)
     const ref = attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined
     const make = (route: ModelRoute) => this.runner.create({
       ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
       answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
       onUsage: r => this.meter(r, attribution),
-      onSession: id => this.traces.bind(id, this.traceContext(spec, attribution)),
+      onSession: id => this.traces.bind(id, turn),
+      onWrapUp: reason => { turn.wrap_up = reason },
+      onCeilingRaise: (maxTokens, reason) => { turn.ceiling_raised = true; spec.onCeilingRaise?.(maxTokens, reason) },
       onIncident: i => { this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail); this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref) },
     })
     // A route from a role file or a human-chosen model may belong to no tier at all; when its own Endpoint cannot
@@ -325,7 +345,11 @@ export class Companai extends Service {
     const wrapped: PersonaAgent = {
       get sessionId() { return agent.sessionId }, get agent() { return agent.agent }, get route() { return agent.route },
       async send(prompt, hooks) {
-        let result = await core.traces.within(core.traceContext(spec, attribution), () => agent.send(prompt, hooks))
+        // A fresh object per turn, and the same one the session is bound to, so a flag set mid-turn reaches this
+        // turn's answers and no later one.
+        turn = core.traceContext(spec, attribution)
+        core.traces.bind(agent.sessionId, turn)
+        let result = await core.traces.within(turn, () => agent.send(prompt, hooks))
         if (isInfrastructureFailure(result) && core.endpoints.markFailure(route.provider, result.error) !== 'ignored') {
           const next = core.endpoints.chain(route, { ...(spec.tier ? { tier: spec.tier } : {}) }).find(c => c.provider !== route.provider || c.model !== route.model)
           const afford: { ok: true } | { ok: false; reason: string } = next ? core.affordable(next, attribution, prompt.length) : { ok: false, reason: 'no other candidate in this tier is usable' }
@@ -335,7 +359,11 @@ export class Companai extends Service {
             route = next
             agent = await make(route)
             await old.dispose().catch(() => undefined)
-            result = await agent.send(prompt, hooks)
+            core.traces.release(old.sessionId)
+            // A new session on a new Candidate: the turn starts again, and only the failover is true of it.
+            turn = { ...core.traceContext(spec, attribution), failover: true }
+            core.traces.bind(agent.sessionId, turn)
+            result = await core.traces.within(turn, () => agent.send(prompt, hooks))
             if (isInfrastructureFailure(result)) core.endpoints.markFailure(route.provider, result.error)
             else if (!result.error) core.endpoints.markSuccess(route.provider)
           } else if (next && !afford.ok) {
@@ -345,7 +373,9 @@ export class Companai extends Service {
         if (result.error) core.record('agent/turn-failed', attribution.actor ?? 'agent', { label: spec.label, error: result.error, retries: result.retries, route, turn_end: result.turnEnd }, ref, result.sessionId)
         return result
       },
-      inject: text => agent.inject(text), cancel: reason => agent.cancel(reason), dispose: () => agent.dispose(),
+      inject: text => agent.inject(text), cancel: reason => agent.cancel(reason),
+      // A disposed agent's keys go with it, or the map grows for the life of the process.
+      dispose: async () => { core.traces.release(agent.sessionId); await agent.dispose() },
     }
     return wrapped
   }
