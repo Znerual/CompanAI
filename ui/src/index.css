@@ -464,3 +464,11 @@ table.rework td { vertical-align: top; padding: 6px 8px 6px 0; border-bottom: 1p
 .setfield.check > label { color: var(--ink); display: flex; gap: 6px; align-items: center; }
 .setcand { display: grid; grid-template-columns: 20px minmax(0, 220px) minmax(0, 300px) auto auto auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 12.5px; }
 .setmodel { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 200px) 110px 110px auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 12.5px; }
+
+/* Rating: an order between two versions, not a score. It sits under the work it is about and stays out of the way
+   until asked — one link closed, an input and two buttons open — because it is never what the page is for. */
+.rate { padding: 4px 0 2px; }
+.rate > a { color: var(--ink-3); }
+.rate > a:hover { color: var(--accent); }
+.rate.open { border-left: 2px solid var(--rule); padding-left: 10px; margin: 4px 0 2px; }
+.ratingline { padding: 1px 0; }

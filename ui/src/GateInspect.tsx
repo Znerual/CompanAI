@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { call, fmtDate, fmtTime, fmtUsd } from './api.ts'
 import { State, useAsync } from './App.tsx'
+import { Rate } from './Rating.tsx'
 
 type Any = Record<string, any>
 
@@ -100,6 +101,7 @@ export function ArtefactVersions({ runId, stageId }: { runId: string; stageId: s
       <div><div className="t"><a href={`#/artefact/${cur.id}`} target="_blank" rel="noreferrer">{v.title}</a> <span className="faint">{cur.kind} · {cur.created_by.split(':')[0]} · {fmtTime(cur.created_at)}</span></div>
         <div className="d">{v.versions.length === 1 ? 'first version' : v.changed ? <>changed since the previous attempt · <a onClick={() => setDiff(diff?.b === cur.id ? null : { a: prev.id, b: cur.id })}>{diff?.b === cur.id ? 'hide diff' : 'show what changed'}</a></> : 'unchanged since the previous attempt'} · {v.versions.length} version{v.versions.length === 1 ? '' : 's'}</div>
         {diff && diff.b === cur.id ? <Diff a={diff.a} b={diff.b} /> : null}
+        <Rate artefactId={cur.id} {...(prev ? { previousId: prev.id } : {})} />
       </div>
     </div> })}
   </div>

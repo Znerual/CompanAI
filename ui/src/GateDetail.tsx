@@ -59,7 +59,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
           <h4>Deliverables</h4>
           <div className="small muted">{p.payload.stage_display} · {p.process_id}{p.payload.project_id ? <> · <a href={`#/project/${p.payload.project_id}`}>{p.payload.project_id}</a></> : null}</div>
           {artefacts.length ? <ul className="brief-list">{artefacts.map(a => <li key={a.id}><a href={`#/artefact/${a.id}`} target="_blank" rel="noreferrer" title="Opens in a new tab">{a.title}</a> <span className="faint">{a.kind} · {a.created_by?.split(':')[0]}</span></li>)}</ul> : <div className="muted small">No artefact in this stage.</div>}
-          {superseded.length ? <div className="faint small">{superseded.length} earlier version{superseded.length === 1 ? '' : 's'} superseded by rework · <a onClick={() => setInspect('artefacts')}>what changed</a></div> : null}
+          {superseded.length ? <div className="faint small">{superseded.length} earlier version{superseded.length === 1 ? '' : 's'} superseded by rework · <a onClick={() => setInspect('artefacts')}>what changed</a> · <a onClick={() => setInspect('artefacts')} title="A gate says whether the work may go on; this says which version was better, which is the only thing a preference dataset can learn from">which version was better</a></div> : null}
           {unmet.length ? <div className="small" style={{ marginTop: 4 }}>{unmet.map(r => <div key={r.id}><State v={r.blocking ? 'blocked' : 'pending'} /> {r.description}</div>)}</div> : null}
         </div>
       </div>
