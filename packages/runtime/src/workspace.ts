@@ -320,7 +320,9 @@ export class Workspace {
       '', 'Approving changes what every persona in this project may write without asking.'].join('\n')
     const run = this.core.collaboration.engine.createRun({
       process_id: this.core.collaboration.engine.companyProcessId('directory_protection'), initiator: input.actor, project_id: input.project_id,
-      run_context: { topic: brief, protection_action: input.action, protection_path: path, protection_reason: reason, protection_jury: input.jury ?? existing?.jury ?? [] },
+      // Releasing a folder is judged by the jury that guards it: whoever was trusted to decide who gets in is who
+      // should decide that nobody needs to ask any more. Protecting one has no such jury yet, so the gate's own stands.
+      run_context: { topic: brief, protection_action: input.action, protection_path: path, protection_reason: reason, protection_jury: input.jury ?? existing?.jury ?? [], ...(input.action === 'release' && existing?.jury.length ? { gate_jury: existing.jury } : {}) },
     })
     this.core.record('workspace/protection-proposed', input.actor, { run_id: run.id, project_id: input.project_id, path, action: input.action, reason }, { kind: 'run', id: run.id })
     return run
@@ -389,7 +391,7 @@ export class Workspace {
       const what = twoSentences(String(o.what ?? '')), why = twoSentences(String(o.why ?? ''))
       if (!what || !why) throw new Error('both "what" and "why" are required, each at most two sentences')
       return { what, why }
-    }, { maxTokens: EXPLAIN_MAX_TOKENS })
+    }, { maxTokens: EXPLAIN_MAX_TOKENS, attribution: { project_id: rec.project_id, actor: rec.actor, ...(rec.run_id ? { run_id: rec.run_id } : {}), ...(rec.step_run_id ? { step_run_id: rec.step_run_id } : {}) } })
     const next = this.store.writeRequests.put({ ...rec, explanation: { ...value, written_at: Date.now() }, updated_at: Date.now() })
     this.core.record('workspace/write-explained', rec.actor, { request_id: rec.id, project_id: rec.project_id, path: rec.path, what: value.what, why: value.why }, { kind: 'project', id: rec.project_id })
     return next
@@ -409,10 +411,59 @@ export class Workspace {
     // grow every later answer's prompt without telling anyone why it costs more.
     const transcript = history.slice(-CHAT_CONTEXT_TURNS).map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
     const user = [situation, rec.explanation ? `What you already said:\nwhat: ${rec.explanation.what}\nwhy: ${rec.explanation.why}` : '', `The conversation so far:\n${transcript}`, 'Answer the last message. Plain prose, a few sentences at most.'].filter(Boolean).join('\n\n')
-    const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS })
+    const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS, attribution: { project_id: rec.project_id, actor: rec.actor, ...(rec.run_id ? { run_id: rec.run_id } : {}) } })
     const answer = text.trim() || 'I have nothing to add.'
     const next = this.store.writeRequests.put({ ...rec, chat: [...history, { role: 'persona', text: answer, at: Date.now() }], updated_at: Date.now() })
     this.core.record('workspace/write-discussed', rec.actor, { request_id: rec.id, project_id: rec.project_id, path: rec.path, question: asked }, { kind: 'project', id: rec.project_id })
+    return next
+  }
+
+  /**
+   * The context for talking about a `Write claim`: the folder, the stated intent, and who is answering. A juror
+   * answers as the persona that voted, which is usually the interesting question — "why did you block it" is not the
+   * proposer's to answer.
+   */
+  private claimContext(run: ProcessRun, to: string): { system: string; situation: string } {
+    const projectId = run.project_id ?? String(run.run_context.project_id ?? '')
+    const actor = this.core.specialists.resolveActor(to, projectId)
+    const proposer = String(run.run_context.claim_actor ?? '')
+    const votes = this.store.proposals.list({ run_id: run.id }).flatMap(p => p.jury?.votes ?? [])
+    const own = votes.find(v => (v.instance_id ?? v.role) === actor.actor || v.role === actor.role.role)
+    const system = this.core.specialists.prompt(actor, [], undefined, { process_id: run.process_id })
+    const situation = [
+      `A write claim in ${projectId}: ${proposer} asked to write into \`${run.run_context.claim_dir}/\`.`,
+      `The path wanted: \`${run.run_context.claim_path}\`.`,
+      `The intent stated: ${run.run_context.claim_intent}`,
+      actor.actor === proposer ? 'You are the persona that made the claim.' : own ? `You judged it: you voted ${own.vote}${own.rationale ? ` — ${own.rationale}` : ''}.` : 'You are on the jury for that folder.',
+      `The claim is ${run.state === 'completed' ? 'approved' : run.state === 'aborted' ? 'rejected' : run.state === 'interrupted' ? 'blocked with nobody deciding it' : 'still being judged'}.`,
+    ].join('\n')
+    return { system, situation }
+  }
+
+  /** Who a human may ask about a claim: the persona that made it, and every juror that voted on it. */
+  claimVoices(run: ProcessRun): string[] {
+    const proposer = String(run.run_context.claim_actor ?? '')
+    const jurors = this.store.proposals.list({ run_id: run.id }).flatMap(p => (p.jury?.votes ?? []).map(v => v.instance_id ?? v.role))
+    return [...new Set([proposer, ...jurors].filter(Boolean))]
+  }
+
+  /** One exchange about a claim. Same shape as the chat about a held write, and just as detached from the work. */
+  async chatClaim(runId: string, to: string, question: string): Promise<ProcessRun> {
+    const run = this.store.runs.require(runId)
+    if (run.process_id !== WRITE_CLAIM_PROCESS) throw new ProcessError(`${runId} is not a write claim`, 'BAD_REQUEST')
+    const asked = question.trim()
+    if (!asked) throw new ProcessError('ask something', 'BAD_REQUEST')
+    if (!this.claimVoices(run).includes(to)) throw new ProcessError(`${to} did not make or judge this claim`, 'BAD_REQUEST')
+    const { system, situation } = this.claimContext(run, to)
+    const prior = (run.run_context.claim_chat as { role: string; actor?: string; text: string; at: number }[] | undefined) ?? []
+    const history = [...prior, { role: 'human' as const, text: asked, at: Date.now() }]
+    const mine = history.filter(t => t.role === 'human' || t.actor === to)
+    const transcript = mine.slice(-CHAT_CONTEXT_TURNS).map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
+    const user = [situation, `The conversation so far:\n${transcript}`, 'Answer the last message. Plain prose, a few sentences at most.'].filter(Boolean).join('\n\n')
+    const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS, attribution: { ...(run.project_id ? { project_id: run.project_id } : {}), actor: to, run_id: run.id } })
+    const answer = text.trim() || 'I have nothing to add.'
+    const next = this.store.runs.put({ ...run, run_context: { ...run.run_context, claim_chat: [...history, { role: 'persona', actor: to, text: answer, at: Date.now() }] }, updated_at: Date.now() })
+    this.core.record('workspace/claim-discussed', to, { run_id: run.id, project_id: run.project_id ?? null, dir: run.run_context.claim_dir ?? null, question: asked }, { kind: 'run', id: run.id })
     return next
   }
 
@@ -557,7 +608,7 @@ const EXPLAIN_TASK = `A write you made is held outside the project folder and wa
 "why": what in the work you are doing right now made that necessary, from the step's side.
 Do not name your step in "what" and do not describe the file in "why": if both sentences say the same thing, you have answered only one of them.`
 
-const CHAT_TASK = `A person is deciding whether to allow a write you made outside the project folder, and is asking you about it. Answer plainly and briefly, from what you know of the work. If you do not know something, say so rather than inventing it. This conversation is not part of your step: nothing you say here continues the work.`
+const CHAT_TASK = `A person is asking you about a write, or about a claim to write into a guarded folder. Answer plainly and briefly, from what you know of the work. If you do not know something, say so rather than inventing it. This conversation is not part of your step: nothing you say here continues the work.`
 
 /**
  * Two sentences is what was asked for; a model that writes five gets the first two. A full stop only ends a sentence

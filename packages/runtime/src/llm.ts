@@ -2,13 +2,19 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, createUserMessage, type Message, type TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { ModelRoute } from './config.ts'
+import type { Attribution } from './core.ts'
 
 export interface DirectCallResult { text: string; usage?: TokenUsage; route: ModelRoute; finish: string }
 
 export class DirectLlm {
   constructor(private readonly ctx: Context) {}
+  /**
+   * Set by the core: what a direct call's tokens are booked to, when the caller names it. A call with no attribution
+   * is Unattributed rather than hidden, which is the glossary's rule; a call made for a project should not be either.
+   */
+  book?: (usage: TokenUsage, route: ModelRoute, attribution: Attribution) => void
 
-  async text(route: ModelRoute, system: string, user: string, opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<DirectCallResult> {
+  async text(route: ModelRoute, system: string, user: string, opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number; attribution?: Attribution } = {}): Promise<DirectCallResult> {
     const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })]
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(new Error('direct llm call timed out')), opts.timeoutMs ?? 120_000)
@@ -26,11 +32,12 @@ export class DirectLlm {
     const finish = assembler.finish
     if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(`llm ${route.provider}/${route.model} failed: ${finish.failure.code} ${finish.failure.message}`)
     const text = assembler.blocks().filter(b => b.type === 'text').map(b => (b as { text: string }).text).join('')
+    if (assembler.usage && opts.attribution) this.book?.(assembler.usage, route, opts.attribution)
     return { text, ...(assembler.usage ? { usage: assembler.usage } : {}), route, finish: finish.kind }
   }
 
   /** Ask for JSON; tolerant parse (strips fences / leading prose). Retries once with a stricter reminder. */
-  async json<T>(route: ModelRoute, system: string, user: string, validate: (v: unknown) => T, opts: { maxTokens?: number; signal?: AbortSignal } = {}): Promise<{ value: T; usage?: TokenUsage; raw: string }> {
+  async json<T>(route: ModelRoute, system: string, user: string, validate: (v: unknown) => T, opts: { maxTokens?: number; signal?: AbortSignal; attribution?: Attribution } = {}): Promise<{ value: T; usage?: TokenUsage; raw: string }> {
     let prompt = user
     let lastErr: unknown
     for (let attempt = 0; attempt < 2; attempt++) {

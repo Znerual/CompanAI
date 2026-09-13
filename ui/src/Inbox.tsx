@@ -15,6 +15,8 @@ export function Inbox({ tick }: { tick: number }) {
     if (t.kind === 'question' && t.ref_kind === 'run') go(`run/${t.ref_id}`, { questions: '1' })
     else if (t.ref_kind === 'proposal') go(`proposal/${t.ref_id}`)
     // A failure opens the run at the step that died, or at its stage when only the stage is known.
+    // A blocked write claim opens on the conversation about it: the useful question is why the jury did not settle it.
+    else if (t.kind === 'claim' && t.focus_id) go(`claim/${t.focus_id}`)
     else if (t.ref_kind === 'run') go(`run/${t.ref_id}`, { ...(t.step_id ? { step: t.step_id } : {}), ...(t.stage_id ? { stage: t.stage_id } : {}) })
     else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
     else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)

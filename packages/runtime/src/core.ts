@@ -127,6 +127,8 @@ export class Companai extends Service {
     this.pricing = existsSync(this.paths.pricingPath) ? parsePricingYaml(readFileSync(this.paths.pricingPath, 'utf8')) : DEFAULT_PRICING
     this.hub = new EventHub(ctx)
     this.llm = new DirectLlm(ctx)
+    // A direct call names no session, so it books by attribution alone. Callers that know what the call was for pass it.
+    this.llm.book = (usage, route, attribution) => { this.meter({ provider: route.provider, model: route.model, usage, sessionId: '' }, attribution) }
     // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013).
     this.traces = new Traces(ctx, this.store)
     ctx.effect(() => this.traces.install(), 'companai: trace capture')

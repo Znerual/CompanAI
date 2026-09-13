@@ -1381,6 +1381,22 @@ describe('protected folders', () => {
     expect(core.workspace.readOnlyRootsFor('prot-p', other.id), 'another run was let into nothing').toEqual([join(cwd, 'Data/raw')])
   })
 
+  it('lets a person ask the persona that claimed, and the jurors that judged it', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({}), text: () => 'I blocked it because the calibration table belongs in Work/, not in the raw measurements.' })
+    const { core, engine } = services
+    const cwd = core.workspace.cwdFor('chat-p', 'engineering:chat-p:default')
+    core.workspace.setProtectedDirs('chat-p', [{ path: 'Data/raw', jury: ['budget'] }], 'human')
+    const run = engine.createRun({ process_id: 'project-start', project_id: 'chat-p', initiator: 'human' })
+    const claim = core.workspace.claimWrite({ project_id: 'chat-p', actor: 'engineering:chat-p:default', run, path: 'Data/raw/x.csv', intent: 'Write the calibration table the analysis stage needs, which has nowhere else to live.' })
+    expect(core.workspace.claimVoices(core.store.runs.require(claim.id)), 'before a vote, only the persona that asked').toEqual(['engineering:chat-p:default'])
+    await expect(core.workspace.chatClaim(claim.id, 'budget:chat-p:default', 'Why did you block it?')).rejects.toThrow(/did not make or judge/)
+    const answered = await core.workspace.chatClaim(claim.id, 'engineering:chat-p:default', 'Why not Work/?')
+    const chat = answered.run_context.claim_chat as { role: string; actor?: string }[]
+    expect(chat.map(t => t.role)).toEqual(['human', 'persona'])
+    expect(chat[1]!.actor).toBe('engineering:chat-p:default')
+    expect(String(cwd)).toContain('chat-p')
+  })
+
   it('refuses to protect what the project needs to work', () => {
     const { services } = makeServices(cooperative, { json: () => ({}) })
     const { core } = services

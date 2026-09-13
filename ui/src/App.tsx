@@ -27,6 +27,8 @@ function parentRoute(r: Route): string {
     // A message belongs to its project, and the link that opened it says which one; without that, the inbox it came from.
     case 'message': return r.query.project ? `project/${r.query.project}` : ''
     case 'run': case 'proposal': case 'artefact': case 'write': return ''
+    // A claim chat belongs to the claim's run, which is the page that shows what the jury saw.
+    case 'claim': return id ? `run/${id}` : ''
     case 'project': return 'projects'
     case 'meeting': return 'meetings'
     case 'persona': case 'role': return 'people'
@@ -49,7 +51,7 @@ const TABS = [
 ]
 /** Which tab a page belongs under, for the highlight in the top bar. Every page renders in the full window. */
 const TAB_OF: Record<string, string> = {
-  projects: 'projects', project: 'projects', run: 'projects', proposal: 'projects', artefact: 'projects', write: 'projects',
+  projects: 'projects', project: 'projects', run: 'projects', proposal: 'projects', artefact: 'projects', write: 'projects', claim: 'projects',
   message: 'projects',
   people: 'people', persona: 'people', role: 'people',
   meetings: 'meetings', meeting: 'meetings', communication: 'communication',

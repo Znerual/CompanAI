@@ -5,8 +5,9 @@ import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { RunDetail } from './RunDetail.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { GateDetail } from './GateDetail.tsx'
+import { Rate } from './Rating.tsx'
 import { Collaboration, Memories, MessagePage } from './Collaboration.tsx'
-import { GuidelineList, GuidelineView, TemplateList, TemplateView, WorkspacePanel, WriteChatPage, WriteRequestPage } from './Guidelines.tsx'
+import { ClaimChatPage, GuidelineList, GuidelineView, TemplateList, TemplateView, WorkspacePanel, WriteChatPage, WriteRequestPage } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
 import { Index, LeitPanel, NewLeitprojekt } from './Index.tsx'
@@ -33,6 +34,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'settings') return <Settings tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} {...(route.query.write ? { focusWrite: route.query.write } : {})} />
+  if (top === 'claim' && id) return <ClaimChatPage id={id} tick={tick} />
   if (top === 'write' && id && sub === 'chat') return <WriteChatPage id={id} tick={tick} />
   if (top === 'write' && id) return <WriteRequestPage id={id} tick={tick} />
   if (top === 'message' && id) return <MessagePage id={id} tick={tick} />
@@ -896,6 +898,7 @@ function ArtefactView({ id, tick }: { id: string; tick: number }) {
     <div className="crumbs">{a.project_id ? <span><a href={`#/project/${a.project_id}`}>{a.project_id}</a></span> : <span><a href="#/projects">Projects</a></span>}{a.run_id ? <span><a href={`#/run/${a.run_id}?stage=${a.stage_id}${a.step_id ? `&step=${a.step_id}` : ''}`}>{a.process_id} / {a.stage_id}{a.step_id ? ` / ${a.step_id}` : ''}</a></span> : a.meeting_id ? <span><a href={`#/meeting/${a.meeting_id}`}>meeting</a></span> : null}<span>{a.title}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{a.title}</div><div className="meta">{a.kind} · by <a href={a.created_by.includes(':') ? `#/persona/${a.created_by}` : `#/role/${a.created_by}`}>{a.created_by}</a> · {fmtDate(a.created_at)}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">agent session</a></> : null}{a.cost_usd !== undefined ? ` · ${fmtUsd(a.cost_usd)}` : ''}</div></div><span className="mono faint">{a.content_hash}</span></div>
     <ArtefactBody kind={a.kind} content={a.content} />
+    <Rate artefactId={a.id} title={a.title} />
     <details className="disclosure" style={{ marginTop: 12 }}><summary>Provenance</summary><div className="facts"><dl>
       <dt>Id</dt><dd className="mono">{a.id}</dd>
       <dt>Process</dt><dd>{a.process_id}{a.process_version ? <> <a href={`#/process/${a.process_id}?v=${a.process_version}`}>v{a.process_version}</a></> : null} · stage {a.stage_id}{a.step_id ? ` · step ${a.step_id}` : ''}</dd>

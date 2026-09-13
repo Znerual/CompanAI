@@ -177,6 +177,43 @@ export function WriteChatPage({ id, tick }: { id: string; tick: number }) {
   </div>
 }
 
+/**
+ * Talking about a `Write claim`. Same surface as the chat about a held write, with one difference that matters: you
+ * pick who answers. A blocked claim's interesting question is usually "why did you block it", and that is a juror's
+ * to answer, not the persona that asked.
+ */
+export function ClaimChatPage({ id, tick }: { id: string; tick: number }) {
+  const q = useAsync(() => call<Any>('workspace.claim', { id }), [id, tick])
+  const act = useAction()
+  const [text, setText] = useState('')
+  const [to, setTo] = useState<string | null>(null)
+  const c = q.data
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!c) return <div className="muted">Reading the claim…</div>
+  const voices: string[] = c.voices ?? []
+  const partner = to ?? c.actor ?? voices[0]
+  const ask = () => { const t = text.trim(); if (!t || !partner) return; act.run(() => call('workspace.chat_claim', { id: c.id, to: partner, text: t }), () => { setText(''); q.reload() }) }
+  const turns = ((c.chat ?? []) as Any[]).filter(t => t.role === 'human' || t.actor === partner)
+  const state = c.state === 'completed' ? 'approved' : c.state === 'aborted' ? 'rejected' : c.state === 'interrupted' ? 'blocked with nobody deciding it' : 'still being judged'
+  return <div>
+    <div className="crumbs"><a href="#/">Inbox</a> › <a href={`#/project/${c.project_id}`}>{c.project_id}</a> › <a href={`#/run/${c.id}`}>write claim</a> › chat</div>
+    <h2>{c.actor} asked to write in <code>{c.dir}/</code></h2>
+    <p className="small muted">{state} · wants <code>{c.path}</code> · {fmtDate(c.created_at)}</p>
+    <table className="kv"><tbody><tr><th>Intent</th><td>{c.intent}</td></tr></tbody></table>
+    <div className="row small" style={{ margin: '8px 0' }}>{voices.map(v => <button key={v} className={v === partner ? '' : 'quiet'} onClick={() => setTo(v)}>{v === c.actor ? `${v} (asked)` : `${v} (judged)`}</button>)}</div>
+    <div className="chat">
+      {turns.length ? null : <div className="turn system"><div className="who" /><div className="text">Nothing asked of {partner} yet.</div></div>}
+      {turns.map((t, i) => <div key={i} className={`turn ${t.role === 'human' ? 'user' : 'agent'}`}><div className="who">{t.role === 'human' ? 'You' : t.actor}</div><div className="text plain">{t.text}</div></div>)}
+      {act.busy ? <div className="turn system"><div className="who" /><div className="text"><span className="pulse" />thinking</div></div> : null}
+    </div>
+    <div className="row" style={{ marginTop: 8 }}>
+      <input style={{ flex: 1 }} placeholder={`Ask ${partner}`} value={text} onChange={e => setText(e.currentTarget.value)} onKeyDown={e => { if (e.key === 'Enter') ask() }} disabled={act.busy} />
+      <button className="primary" disabled={act.busy || !text.trim()} onClick={ask}>Ask</button>
+    </div>
+    {act.error ? <div className="error">{act.error}</div> : null}
+  </div>
+}
+
 /** Templates: company-wide set with project adaptations; the secretary owns them. */
 export function TemplateList({ tick, projectId }: { tick: number; projectId?: string }) {
   const q = useAsync(() => call<Any[]>('templates.list', projectId ? { project_id: projectId } : {}), [tick, projectId])
