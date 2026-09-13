@@ -1,0 +1,234 @@
+/**
+ * Export and retention — the two places a `Trace` may leave, or stop being kept.
+ *
+ * `Export` is the redaction boundary (ADR 0014). Traces are stored exactly as they happened, because guessing
+ * redaction patterns on the first day is irreversible and protects the wrong boundary; what matters is the moment
+ * data leaves the machine, which may be a rented one. So everything that must not go out is taken out here, once,
+ * deliberately, and what left is written down in a manifest beside it.
+ *
+ * Retention keeps anything attached to a judged `Attempt` forever and prunes the rest on the clock. Age is the
+ * wrong axis on its own: a rework pair from a year ago is still a valid preference pair, while yesterday's
+ * background reflection is worth nothing.
+ *
+ * @module @companai/runtime/dataset
+ */
+import { mkdirSync, appendFileSync, writeFileSync, rmSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import { traceProducedAnswer, traceTruncated, type Trace } from '@companai/domain'
+import type { HydratedTrace, TraceRecord } from '@companai/store'
+import type { Companai } from './core.ts'
+import { ProcessError } from './engine.ts'
+
+/** What one exported row is: a `HydratedTrace` whose every text has been through `redact`. */
+export type ExportRow = HydratedTrace
+
+export interface ExportSelection {
+  since?: number
+  until?: number
+  run_id?: string
+  project_id?: string
+  guidelines_version?: string
+  /** Only calls that produced an answer the persona meant to give: no ceiling hits, no failures. */
+  answered_only?: boolean
+  /** Leave out work the company ran on itself; learning from it is learning from its own opinions. */
+  exclude_background?: boolean
+  limit?: number
+}
+
+export interface ExportManifest {
+  at: number
+  selection: ExportSelection
+  rows: number
+  /** Traces the selection matched but the answer-quality filters removed, by reason. */
+  excluded: Record<string, number>
+  /** How many times each redaction rule fired across the whole export. */
+  redactions: Record<string, number>
+  models: string[]
+  guidelines_versions: string[]
+  /** True when the set holds more than one model, or more than one `Guidelines version`. Both are distributions
+   * that must never be mixed by accident; naming it in the manifest is what makes a mix a decision. */
+  mixed_models: boolean
+  mixed_guidelines: boolean
+  file: string
+}
+
+/**
+ * What must never leave. Each rule is named so the manifest can say what fired and how often — a redaction nobody
+ * can audit is a redaction nobody can trust.
+ */
+const REDACTIONS: { name: string; pattern: RegExp; replacement: string }[] = [
+  { name: 'bearer-token', pattern: /\b[Bb]earer\s+[A-Za-z0-9._~+/-]{12,}={0,2}/g, replacement: 'Bearer [redacted]' },
+  { name: 'api-key-assignment', pattern: /\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)[A-Z0-9_]*)\s*[:=]\s*["']?[^\s"',}]{8,}/g, replacement: '$1=[redacted]' },
+  { name: 'private-key-block', pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, replacement: '[redacted private key]' },
+  { name: 'authorization-header', pattern: /"[Aa]uthorization"\s*:\s*"[^"]+"/g, replacement: '"authorization":"[redacted]"' },
+]
+
+/** A call whose answer is the answer the persona meant to give: not cut off at the ceiling, not a failure. */
+function answered(record: Pick<TraceRecord, 'finish'>): boolean {
+  const asTrace = { finish: record.finish, parts: [{ type: 'text', text: '' }] } as Trace
+  return !traceTruncated(asTrace) && traceProducedAnswer(asTrace)
+}
+
+/** Apply every rule, counting what fired. The counts go in the manifest, the matches do not. */
+export function redact(text: string, counts: Record<string, number>): string {
+  let out = text
+  for (const rule of REDACTIONS) {
+    // A fresh regex per pass: the rules are global, and reusing one inside its own replace callback is how
+    // `lastIndex` bugs get written.
+    const pattern = new RegExp(rule.pattern.source, rule.pattern.flags)
+    const hits = out.match(pattern)?.length ?? 0
+    if (!hits) continue
+    counts[rule.name] = (counts[rule.name] ?? 0) + hits
+    out = out.replace(pattern, rule.replacement)
+  }
+  return out
+}
+
+export class TraceExport {
+  constructor(private readonly core: Companai) {}
+
+  /**
+   * Write a redacted set to `dir` as one compressed JSONL file plus a manifest. JSONL because an export is
+   * produced once and read whole; the columnar form a training pipeline wants is one conversion away, and that
+   * conversion is deliberately a separate step so the thing that leaves the machine is reviewable as text first.
+   */
+  run(dir: string, selection: ExportSelection = {}): ExportManifest {
+    // One rule for a company that keeps no Traces: reading finds nothing and sweeping does nothing, but anything
+    // asked to *produce* something says it cannot. Export is the third kind.
+    const traces = this.core.store.traces
+    if (!traces) throw new ProcessError('this company keeps no traces: nothing to export', 'NOT_FOUND')
+    mkdirSync(dir, { recursive: true })
+    const at = Date.now()
+    const file = `traces-${new Date(at).toISOString().replace(/[:.]/g, '-')}.jsonl.zst`
+    const path = join(dir, file)
+    if (existsSync(path)) rmSync(path)
+
+    const redactions: Record<string, number> = {}
+    const excluded: Record<string, number> = {}
+    const models = new Set<string>()
+    const versions = new Set<string>()
+    let rows = 0
+
+    for (const record of this.select(traces.list(this.query(selection)), selection, excluded)) {
+      const row = this.row(record, redactions)
+      if (!row) { excluded['unreadable'] = (excluded['unreadable'] ?? 0) + 1; continue }
+      appendFileSync(path, zstdCompressSync(Buffer.from(JSON.stringify(row) + '\n', 'utf8')))
+      models.add(`${row.trace.request.provider}/${row.trace.request.model}`)
+      if (row.trace.guidelines_version) versions.add(row.trace.guidelines_version)
+      rows++
+      if (selection.limit !== undefined && rows >= selection.limit) break
+    }
+
+    const manifest: ExportManifest = {
+      at, selection, rows, excluded, redactions,
+      models: [...models].sort(), guidelines_versions: [...versions].sort(),
+      mixed_models: models.size > 1, mixed_guidelines: versions.size > 1, file,
+    }
+    writeFileSync(join(dir, `${file}.manifest.json`), JSON.stringify(manifest, null, 2))
+    this.core.record('trace/exported', 'human', { dir, ...manifest }, undefined)
+    return manifest
+  }
+
+  private query(selection: ExportSelection): Record<string, unknown> {
+    return {
+      ...(selection.since !== undefined ? { since: selection.since } : {}),
+      ...(selection.until !== undefined ? { until: selection.until } : {}),
+      ...(selection.run_id ? { run_id: selection.run_id } : {}),
+      ...(selection.project_id ? { project_id: selection.project_id } : {}),
+      ...(selection.guidelines_version ? { guidelines_version: selection.guidelines_version } : {}),
+      limit: Number.MAX_SAFE_INTEGER,
+    }
+  }
+
+  /** Eligibility is a query, never a property of the stored Trace: the filters live here and nowhere else. */
+  private *select(records: TraceRecord[], selection: ExportSelection, excluded: Record<string, number>): Generator<TraceRecord> {
+    for (const r of records) {
+      if (selection.answered_only && !answered(r)) {
+        excluded[r.finish] = (excluded[r.finish] ?? 0) + 1
+        continue
+      }
+      if (selection.exclude_background && r.priority === 'background') {
+        excluded['background'] = (excluded['background'] ?? 0) + 1
+        continue
+      }
+      yield r
+    }
+  }
+
+  private row(record: TraceRecord, redactions: Record<string, number>): ExportRow | undefined {
+    const traces = this.core.store.traces!
+    const hydrated = traces.hydrate(record.id)
+    if (!hydrated) return undefined
+    return {
+      trace: {
+        ...hydrated.trace,
+        parts: hydrated.trace.parts.map(p => ({ ...p, text: redact(p.text, redactions), ...(p.arguments ? { arguments: redact(p.arguments, redactions) } : {}) })),
+        ...(hydrated.trace.failure ? { failure: { ...hydrated.trace.failure, message: redact(hydrated.trace.failure.message, redactions) } } : {}),
+      },
+      ...(hydrated.system !== undefined ? { system: redact(hydrated.system, redactions) } : {}),
+      ...(hydrated.tools !== undefined ? { tools: redact(hydrated.tools, redactions) } : {}),
+      ...(hydrated.messages !== undefined ? { messages: redact(hydrated.messages, redactions) } : {}),
+    }
+  }
+}
+
+export interface RetentionPolicy {
+  /** How long unjudged traffic is kept, in days. Work attached to a judged `Attempt` is never pruned by age. */
+  keepUnjudgedDays: number
+  /** How long the company's own background work is kept. Shorter, because it is the least useful to learn from. */
+  keepBackgroundDays: number
+  now?: number
+}
+
+export interface RetentionReport {
+  considered: number
+  pruned: number
+  kept_judged: number
+  kept_recent: number
+}
+
+/**
+ * Prune by eligibility rather than by age alone. A Trace produced by a judged `Attempt` is what a preference pair
+ * is built from, so it is kept for good; everything else ages out.
+ *
+ * Two things this is careful about. An Attempt is a stage attempt, not a run, so the keep rule reads the stage
+ * that was decided rather than "something in this run was decided once" — otherwise one gate would preserve every
+ * Trace the run ever made. And the company's own background work ages out even inside a judged run: it is not
+ * what the Attempt was judged on, and it is the least useful thing to learn from.
+ *
+ * Only the pointer rows are removed here. The shard bytes stay until a shard has no rows left, at which point the
+ * whole file goes — a shard is append-only, so there is no such thing as deleting one record from inside it.
+ */
+export function pruneTraces(core: Companai, policy: RetentionPolicy): RetentionReport {
+  const traces = core.store.traces
+  if (!traces) return { considered: 0, pruned: 0, kept_judged: 0, kept_recent: 0 }
+  const now = policy.now ?? Date.now()
+  const judged = judgedStages(core)
+  const report: RetentionReport = { considered: 0, pruned: 0, kept_judged: 0, kept_recent: 0 }
+  const doomed: string[] = []
+  for (const r of traces.list({ limit: Number.MAX_SAFE_INTEGER })) {
+    report.considered++
+    const background = r.priority === 'background'
+    if (!background && r.run_id && judged.has(`${r.run_id} ${r.stage_id ?? ''}`)) { report.kept_judged++; continue }
+    const days = background ? policy.keepBackgroundDays : policy.keepUnjudgedDays
+    if (now - r.at < days * 86_400_000) { report.kept_recent++; continue }
+    doomed.push(r.id)
+  }
+  if (doomed.length) {
+    core.store.transaction(() => { for (const id of doomed) traces.forget(id) })
+    report.pruned = doomed.length
+  }
+  traces.collectGarbage()
+  return report
+}
+
+/**
+ * Every stage a gate has decided, as `run_id stage_id`. Read straight from the decision table rather than through
+ * a page of records: a limit here would quietly start pruning judged work the day the company passed it.
+ */
+function judgedStages(core: Companai): Set<string> {
+  // `stage_id` is not an indexed column of the decision repo, so it is read out of the stored document itself.
+  const rows = core.store.db.prepare("SELECT DISTINCT run_id, json_extract(data, '$.stage_id') AS stage_id FROM decisions").all() as unknown as { run_id: string; stage_id: string }[]
+  return new Set(rows.map(r => `${r.run_id} ${r.stage_id}`))
+}

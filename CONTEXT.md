@@ -262,6 +262,10 @@ _Avoid_: Try, iteration, episode, run
 What an `Attempt` is worth as a lesson: the gate's outcome, what the human said about the artefact, whether the persona reported its result the way it was told to, and what went wrong on the way. A Reward is never stored as a single number — the company keeps the facts and decides what they are worth when it learns, because the weighing changes and the facts do not.
 _Avoid_: Score, rating, grade, return
 
+**Rating**:
+What a person says about the work: that one artefact was better than another, or simply that one was good. It is an order, never a score out of five, because one rater cannot calibrate a scale and nothing that learns from it needs them to. A Rating never moves a run — the `Gate` already said whether the work may go on.
+_Avoid_: Thumbs, score, stars, feedback
+
 **Label provenance**:
 Who decided a `Reward`: a person, a jury, the `Final authority`, or a rule the company can check for itself. It matters because a gate the company decided in a person's absence is the company's own opinion, and a company that learns from its own opinions only becomes more sure of them.
 _Avoid_: Source, author, origin

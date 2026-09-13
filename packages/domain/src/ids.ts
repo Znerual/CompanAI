@@ -1,7 +1,7 @@
 /** Ids, canonical JSON, hashing — shared by every CompanAI layer. */
 import { createHash, randomUUID } from 'node:crypto'
 
-export type IdPrefix = 'cat' | 'run' | 'stg' | 'stp' | 'prop' | 'dec' | 'art' | 'know' | 'mtg' | 'turn' | 'delta' | 'job' | 'evt' | 'ses' | 'led' | 'top' | 'msg' | 'tcr' | 'cmt'
+export type IdPrefix = 'cat' | 'run' | 'stg' | 'stp' | 'prop' | 'dec' | 'art' | 'know' | 'mtg' | 'turn' | 'delta' | 'job' | 'evt' | 'ses' | 'led' | 'top' | 'msg' | 'tcr' | 'cmt' | 'trc' | 'rate'
 
 export function newId(prefix: IdPrefix): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`
@@ -39,3 +39,8 @@ export function shortHash(text: string, length = 16): string {
 
 /** kebab-case identifier used for process/stage/step/project/character ids. */
 export const KEBAB_RE = /^[a-z0-9][a-z0-9_-]*$/
+
+/** Drop the keys whose value is `undefined`, so an optional field is absent rather than present-and-empty. */
+export function strip<T extends Record<string, unknown>>(value: T): Partial<T> {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as Partial<T>
+}

@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest'
+import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
+import { execFileSync } from 'node:child_process'
+import { CompanaiStore } from '../src/index.ts'
+import type { Trace } from '@companai/domain'
+
+function store(): { s: CompanaiStore; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'companai-traces-'))
+  return { s: new CompanaiStore({ path: join(dir, 'companai.sqlite'), tracesDir: join(dir, 'traces') }), dir }
+}
+
+function trace(over: Partial<Trace> = {}): Omit<Trace, 'id' | 'at'> {
+  return {
+    request: { provider: 'test', model: 'fake', messages_hash: 'unset' },
+    parts: [{ type: 'reasoning', text: 'we should answer' }, { type: 'text', text: 'ok' }],
+    finish: 'stop',
+    usage: { input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0 },
+    agent_loop: false,
+    ...over,
+  } as Omit<Trace, 'id' | 'at'>
+}
+
+describe('TraceStore', () => {
+  it('round-trips a trace through a shard, keeping the answer parts in emitted order', () => {
+    const { s } = store()
+    const written = s.traces.append(trace())
+    const read = s.traces.get(written.id)
+    expect(read).toBeDefined()
+    expect(read!.parts.map(p => p.type)).toEqual(['reasoning', 'text'])
+    expect(read!.parts[1]!.text).toBe('ok')
+    expect(read!.finish).toBe('stop')
+    expect(read!.usage!.output_tokens).toBe(2)
+    s.close()
+  })
+
+  it('interns a repeated system prompt and tool schema once', () => {
+    const { s } = store()
+    const system = 'You are a scientific persona. '.repeat(200)
+    const tools = JSON.stringify([{ name: 'companai_submit' }])
+    const systemHash = s.traces.intern('system', system)
+    expect(s.traces.intern('system', system)).toBe(systemHash)
+    const toolsHash = s.traces.intern('tools', tools)
+    for (let i = 0; i < 20; i++) {
+      s.traces.append(trace({ request: { provider: 'test', model: 'fake', messages_hash: 'm', system_hash: systemHash, tools_hash: toolsHash } }))
+    }
+    expect(s.traces.blobCount()).toBe(2)
+    expect(s.traces.blob(systemHash)).toBe(system)
+    expect(s.traces.blob(toolsHash)).toBe(tools)
+    s.close()
+  })
+
+  it('writes one shard of self-contained frames, readable back in written order', () => {
+    const { s, dir } = store()
+    const first = s.traces.append(trace())
+    const second = s.traces.append(trace({ finish: 'max-tokens' }))
+    const files = readdirSync(join(dir, 'traces')).filter(f => f.endsWith('.jsonl.zst'))
+    expect(files).toHaveLength(1)
+    expect(s.traces.shards()).toEqual(files)
+    expect(s.traces.readShard(files[0]!).map(t => t.finish)).toEqual(['stop', 'max-tokens'])
+    // Each frame stands alone: the first record's bytes decompress without the second's being present.
+    const bytes = readFileSync(join(dir, 'traces', files[0]!))
+    const line = zstdDecompressSync(bytes.subarray(first.offset, first.offset + first.length)).toString('utf8')
+    expect(JSON.parse(line).id).toBe(first.id)
+    expect(second.offset).toBe(first.length)
+    s.close()
+  })
+
+  it('the shard file is a zstd stream `zstd -d` turns back into jsonl', () => {
+    const { s, dir } = store()
+    s.traces.append(trace())
+    s.traces.append(trace({ finish: 'max-tokens' }))
+    s.close()
+    const shard = join(dir, 'traces', readdirSync(join(dir, 'traces')).find(f => f.endsWith('.jsonl.zst'))!)
+    // node:zlib's zstd decoder stops at the first frame; every standard decoder reads a concatenation whole.
+    const out = execFileSync('zstd', ['-d', '-c', shard], { encoding: 'utf8' })
+    const lines = out.trim().split('\n')
+    expect(lines).toHaveLength(2)
+    expect(JSON.parse(lines[1]!).finish).toBe('max-tokens')
+  })
+
+  it('rotates to a new shard once the current one is full, and still reads the old one', () => {
+    const { s, dir } = store()
+    s.traces.maxShardBytes = 256
+    const ids: string[] = []
+    for (let i = 0; i < 12; i++) ids.push(s.traces.append(trace({ parts: [{ type: 'text', text: `answer number ${i} `.repeat(20) }] })).id)
+    const shards = readdirSync(join(dir, 'traces')).filter(f => f.endsWith('.jsonl.zst'))
+    expect(shards.length).toBeGreaterThan(1)
+    expect(s.traces.get(ids[0]!)!.parts[0]!.text).toContain('answer number 0')
+    expect(s.traces.get(ids.at(-1)!)!.parts[0]!.text).toContain('answer number 11')
+    s.close()
+  })
+
+  it('a shard is only ever appended to: an earlier record keeps its bytes when later ones arrive', () => {
+    const { s, dir } = store()
+    const first = s.traces.append(trace({ parts: [{ type: 'text', text: 'first' }] }))
+    const shard = join(dir, 'traces', first.shard)
+    const sizeAfterFirst = statSync(shard).size
+    const firstBytes = readFileSync(shard).subarray(0, sizeAfterFirst)
+    s.traces.append(trace({ parts: [{ type: 'text', text: 'second' }] }))
+    expect(readFileSync(shard).subarray(0, sizeAfterFirst)).toEqual(firstBytes)
+    expect(s.traces.get(first.id)!.parts[0]!.text).toBe('first')
+    s.close()
+  })
+
+  it('finds traces by the keys the ledger books usage under', () => {
+    const { s } = store()
+    s.traces.append(trace({ run_id: 'run_a', step_run_id: 'stp_1', actor: 'scientific:p:default' }))
+    s.traces.append(trace({ run_id: 'run_a', step_run_id: 'stp_2', actor: 'scientific:p:default' }))
+    s.traces.append(trace({ meeting_id: 'mtg_1', actor: 'management:p:default' }))
+    expect(s.traces.list({ run_id: 'run_a' })).toHaveLength(2)
+    expect(s.traces.list({ meeting_id: 'mtg_1' })).toHaveLength(1)
+    expect(s.traces.list({ step_run_id: 'stp_2' })[0]!.actor).toBe('scientific:p:default')
+    expect(s.traces.count()).toBe(3)
+    s.close()
+  })
+
+  it('keeps a trace with no attribution rather than hiding it', () => {
+    const { s } = store()
+    s.traces.append(trace())
+    expect(s.traces.list({ run_id: null })).toHaveLength(1)
+    s.close()
+  })
+
+  it('keeps a failed call, with the provider failure on it', () => {
+    const { s } = store()
+    const rec = s.traces.append(trace({ parts: [], finish: 'error', failure: { code: 'ECONNREFUSED', message: 'connection refused' } }))
+    const read = s.traces.get(rec.id)!
+    expect(read.parts).toEqual([])
+    expect(read.failure).toEqual({ code: 'ECONNREFUSED', message: 'connection refused' })
+    s.close()
+  })
+
+  it('hydrates a whole trace including the blobs its request referenced', () => {
+    const { s } = store()
+    const systemHash = s.traces.intern('system', 'be brief')
+    const messagesHash = s.traces.intern('messages', '[{"role":"user"}]')
+    const rec = s.traces.append(trace({ request: { provider: 'test', model: 'fake', system_hash: systemHash, messages_hash: messagesHash } }))
+    const full = s.traces.hydrate(rec.id)!
+    expect(full.system).toBe('be brief')
+    expect(full.messages).toBe('[{"role":"user"}]')
+    expect(full.tools).toBeUndefined()
+    expect(full.trace.parts[1]!.text).toBe('ok')
+    s.close()
+  })
+
+  it('is absent, not broken, when no traces directory is configured', () => {
+    const s = CompanaiStore.memory()
+    expect(s.traces).toBeUndefined()
+    s.close()
+  })
+})

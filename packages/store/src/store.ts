@@ -6,11 +6,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, Guideline, GuidelineDelta, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
+  Artefact, DecisionRecord, Guideline, Rating, GuidelineDelta, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
 import { JsonRepo } from './repo.ts'
+import { TraceStore } from './traces.ts'
 import { CatalogueEntry, Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord, WriteRequest, type CatalogueKind } from './types.ts'
 
 const DAY = 86_400_000
@@ -61,7 +62,11 @@ function addTotals(a: LedgerTotals, b: LedgerTotals): void {
   a.cost_usd += b.cost_usd; a.entries += b.entries
 }
 
-export interface StoreOptions { path: string }
+export interface StoreOptions {
+  path: string
+  /** Where `Trace` shards are written. Absent means the company keeps no Traces, and `traces` is undefined. */
+  tracesDir?: string
+}
 
 export class CompanaiStore {
   readonly db: DatabaseSync
@@ -82,8 +87,11 @@ export class CompanaiStore {
   readonly guidelines: JsonRepo<Guideline>
   readonly templates: JsonRepo<Template>
   readonly writeRequests: JsonRepo<WriteRequest>
+  readonly ratings: JsonRepo<Rating>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
+  /** Undefined when no `tracesDir` was configured: a company that keeps no Traces is a company that cannot learn, not a broken one. */
+  readonly traces: TraceStore | undefined
   private txDepth = 0
 
   constructor(readonly options: StoreOptions) {
@@ -118,6 +126,7 @@ export class CompanaiStore {
     this.guidelines = new JsonRepo(this.db, { table: 'guidelines', schema: Guideline, indexes: { guideline_id: r => r.guideline_id, version: r => r.version, current: r => r.current ? 1 : 0, status: r => r.status } })
     this.templates = new JsonRepo(this.db, { table: 'templates', schema: Template, indexes: { template_id: r => r.template_id, scope_key: r => r.scope === 'company' ? 'company' : r.project_id ?? 'company', version: r => r.version, current: r => r.current ? 1 : 0, status: r => r.status } })
     this.writeRequests = new JsonRepo(this.db, { table: 'write_requests', schema: WriteRequest, indexes: { project_id: r => r.project_id, status: r => r.status, actor: r => r.actor } })
+    this.ratings = new JsonRepo(this.db, { table: 'ratings', schema: Rating, indexes: { preferred_id: r => r.preferred_id, rejected_id: r => r.rejected_id ?? null, rated_by: r => r.rated_by, provenance: r => r.provenance, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
     this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
       ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
@@ -131,6 +140,7 @@ export class CompanaiStore {
       CREATE INDEX IF NOT EXISTS idx_catalogue_kind ON catalogue(kind); CREATE INDEX IF NOT EXISTS idx_catalogue_project ON catalogue(project_id); CREATE INDEX IF NOT EXISTS idx_catalogue_root ON catalogue(root);
       CREATE VIRTUAL TABLE IF NOT EXISTS catalogue_fts USING fts5(id UNINDEXED, path, title, summary, tags, excerpt, tokenize = 'unicode61 remove_diacritics 2');`)
     this.migrateLedgerProject()
+    this.traces = options.tracesDir ? new TraceStore(this.db, options.tracesDir) : undefined
   }
 
   /**

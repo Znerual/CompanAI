@@ -1279,13 +1279,13 @@ export class MeetingEngine {
     const recent = this.publicTurns(m.id).slice(-8).map(t => `${this.name(m, t.speaker)}: ${t.text.slice(0, 200)}`).join('\n')
     let picked: MeetingParticipant[] = []
     try {
-      const { value } = await this.core.llm.json(this.core.route('utility'),
+      const { value } = await this.core.traces.within({ meeting_id: m.id, actor: 'facilitator' }, () => this.core.llm.json(this.core.route('utility'),
         [`You facilitate a short business meeting. Pick the ${max === 1 ? 'one participant' : `1 to ${max} participants`} who should speak on the human's latest message.`,
           'Prefer the ones whose role owns the question. A colleague who answered the last round may continue when the exchange is unfinished — a direct answer, a correction, a question put to them.',
           'When that exchange has reached its answer, hand the floor on: pick someone who has been silent and whose role has a stake in the agenda, so the room is not one voice.',
           'Return {"speakers": [actor ids], "rationale": "..."}.'].join(' '),
         `Participants (silence = rounds since they last spoke):\n${m.participants.map(p => `- ${p.actor} — ${p.display_name} (${p.role}), silent ${silence.get(p.actor) ?? 0} round(s)`).join('\n')}\n\nAgenda: ${m.agenda_md.slice(0, 800)}\n\nRecent turns:\n${recent}\n\nLatest human message: "${userTurn.text}"`,
-        v => FacilitatorPick.parse(v))
+        v => FacilitatorPick.parse(v)))
       picked = [...new Set(value.speakers.map(id => m.participants.find(p => p.actor === id || handle(p) === id || p.display_name === id)).filter((p): p is MeetingParticipant => Boolean(p)))].slice(0, max)
     } catch (error) {
       this.ctx.logger.debug('companai facilitator pick failed, round robin: %s', String(error))
@@ -1302,9 +1302,9 @@ export class MeetingEngine {
   private async facilitatorQuestion(m: Meeting, userTurn: MeetingTurn, produced: MeetingTurn[]): Promise<string | undefined> {
     if (!produced.length) return undefined
     try {
-      const r = await this.core.llm.text(this.core.route('utility'),
+      const r = await this.core.traces.within({ meeting_id: m.id, actor: 'facilitator' }, () => this.core.llm.text(this.core.route('utility'),
         'You facilitate a meeting. Given the human\'s message and the replies, write ONE short question (≤ 25 words) that moves the agenda to the next decision. Output only the question.',
-        `Agenda: ${m.agenda_md.slice(0, 600)}\nHuman: ${userTurn.text}\nReplies:\n${produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`).join('\n')}`, { maxTokens: 80 })
+        `Agenda: ${m.agenda_md.slice(0, 600)}\nHuman: ${userTurn.text}\nReplies:\n${produced.map(t => `- ${this.name(m, t.speaker)}: ${t.text}`).join('\n')}`, { maxTokens: 80 }))
       const q = r.text.trim().split('\n')[0]!.trim()
       return q.length > 3 ? q : undefined
     } catch { return undefined }
@@ -1329,9 +1329,9 @@ export class MeetingEngine {
       let goalFromMinutes = ''
       if (turns.some(t => t.kind !== 'system')) {
         try {
-          const { value } = await this.core.llm.json(this.core.route('utility'),
+          const { value } = await this.core.traces.within({ meeting_id: m.id, actor: 'minute-taker' }, () => this.core.llm.json(this.core.route('utility'),
             `You are the minute-taker of a company meeting. From the transcript, produce JSON: {"summary_md": markdown ≤ 300 words, "decisions": [..], "actions": [{"text","owner"}], "guidelines": [{"text": a standing rule the team agreed, "guideline_id": id of the existing guideline it amends or null for a new one, "roles": [roles it applies to, empty = all]}], "adaptations": [{"text": a change to existing practice, "guideline_id", "roles"}], "ideas": [..], "project_goal": what this project is for in one paragraph, as this meeting understands it — concrete enough that someone can tell whether it has been reached; "" if the meeting was not about a project's direction}. Existing guidelines: ${this.core.guidelines.active().map(g => `${g.guideline_id} (${g.title})`).join('; ') || 'none'}. Only include items actually agreed or clearly proposed.`,
-            `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`, v => Summary.parse(v), { maxTokens: 2000 })
+            `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`, v => Summary.parse(v), { maxTokens: 2000 }))
           summaryMd = `# ${m.title} — summary\n\n${value.summary_md}\n\n${value.decisions.length ? `## Decisions\n${value.decisions.map(d => `- ${d}`).join('\n')}\n\n` : ''}${value.actions.length ? `## Actions\n${value.actions.map(a => `- ${a.text}${a.owner ? ` (owner: ${a.owner})` : ''}`).join('\n')}\n\n` : ''}## Transcript\n\n${transcript}`
           const norm = (x: string | { text: string; guideline_id?: string | null | undefined; roles?: string[] | undefined }) => typeof x === 'string' ? { text: x, guideline_id: null, roles: [] as string[] } : { text: x.text, guideline_id: x.guideline_id ?? null, roles: x.roles ?? [] }
           for (const g of value.guidelines.map(norm)) if (!deltas.some(d => d.content === g.text)) mk('guideline', g.text, g.roles.length ? g.roles : m.participants.map(p => p.role), g.guideline_id)
@@ -1376,10 +1376,10 @@ export class MeetingEngine {
     if (!m.project_id) throw new ProcessError(`meeting ${meetingId} belongs to no project`, 'BAD_REQUEST')
     const transcript = renderTranscript(this.publicTurns(meetingId))
     if (!transcript.trim()) return { goal: '', project_id: m.project_id }
-    const { value } = await this.core.llm.json(this.core.route('utility'),
+    const { value } = await this.core.traces.within({ meeting_id: m.id, actor: 'minute-taker', ...(m.project_id ? { project_id: m.project_id } : {}) }, () => this.core.llm.json(this.core.route('utility'),
       'You are the minute-taker. From this meeting, write in one paragraph what the project is for: concrete enough that someone can tell whether it has been reached. Produce JSON: {"project_goal": "..."}. Empty string if the meeting says nothing about the project\'s direction.',
       `Agenda:\n${m.agenda_md}\n\nTranscript:\n${transcript.slice(0, 24000)}`,
-      v => z.object({ project_goal: z.string().default('') }).parse(v), { maxTokens: 600 })
+      v => z.object({ project_goal: z.string().default('') }).parse(v), { maxTokens: 600 }))
     const goal = value.project_goal.trim()
     if (goal) {
       const project = this.store.projects.require(m.project_id)

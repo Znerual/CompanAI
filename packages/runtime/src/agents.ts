@@ -32,6 +32,11 @@ const SHADOWED_HARNESS_SECTIONS = ['harness:identity', 'harness:source', 'app:we
 
 export interface AgentSpec {
   label: string
+  /**
+   * Called once with the harness session id, before the agent runs. Trace capture binds the turn's keys to it:
+   * the agent loop's own model calls happen far from the caller, and the session is what identifies them.
+   */
+  onSession?: (sessionId: string) => void
   /** Observe retries / turn errors (metered separately from usage). */
   onIncident?: (incident: { kind: 'retry' | 'error'; detail: string; sessionId: string }) => void
   /** Complete system persona; shadows the deployment persona for this agent only. */
@@ -219,6 +224,7 @@ export class AgentRunner {
     if (dropped.length) ctx.logger.debug('companai agent %s: unknown tools dropped from allowlist: %s', spec.label, dropped.join(', '))
     // The route we ask for, logged before the harness resolves it: a persona staffed on the small tier was observed
     // running on the primary model, and without this line there is no way to tell who changed it.
+    spec.onSession?.(sessionId)
     ctx.logger.info('companai agent %s → %s/%s (session %s)', spec.label, spec.route.provider, spec.route.model, sessionId.slice(0, 8))
 
     // Whether the tools are still open this turn, and the request size at which they are taken away. Reset on every

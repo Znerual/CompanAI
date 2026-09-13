@@ -14,6 +14,7 @@ import { NotFoundError } from '@companai/store'
 import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Project, type Proposal, type ProcessRun } from '@companai/domain'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
+import { TraceExport, pruneTraces } from './dataset.ts'
 import { LLM_NS } from './backends.ts'
 import { BOOT_ONLY_FIELDS, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
 import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
@@ -111,6 +112,34 @@ export class CompanaiApi {
     o('decisions.metrics', () => decisions.metrics())
     o('artefacts.list', p => core.store.artefacts.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.stage_id) ? { stage_id: opt(p.stage_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }).map(a => ({ ...a, content: p.full ? a.content : a.content.slice(0, 400) })))
     o('artefacts.get', p => core.store.artefacts.require(s(p.id, 'id')))
+    // The console is the human's seat: a rating with no `rated_by` is the human's own (the rule `proposals.decide` follows).
+    o('artefacts.rate', p => core.rate({ preferred_id: s(p.preferred_id, 'preferred_id'), ...(opt(p.rejected_id) ? { rejected_id: opt(p.rejected_id)! } : {}), ...(opt(p.reason) ? { reason: opt(p.reason)! } : {}), ...(opt(p.rated_by) ? { rated_by: opt(p.rated_by)! } : {}) }))
+    o('artefacts.ratings', p => {
+      const id = opt(p.artefact_id)
+      if (!id) return core.store.ratings.list({}, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 200 })
+      return [...core.store.ratings.list({ preferred_id: id }), ...core.store.ratings.list({ rejected_id: id })].sort((a, b) => b.created_at - a.created_at)
+    })
+    o('traces.list', p => core.store.traces?.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.step_run_id) ? { step_run_id: opt(p.step_run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), limit: num(p.limit) ?? 200 }) ?? [])
+    o('traces.get', p => {
+      const traces = core.store.traces
+      if (!traces) throw new ProcessError('this company keeps no traces', 'NOT_FOUND')
+      const full = traces.hydrate(s(p.id, 'id'))
+      if (!full) throw new ProcessError(`trace ${s(p.id, 'id')} not found`, 'NOT_FOUND')
+      return { ...full, score: traces.score(full.trace.id) ?? null }
+    })
+    // Export is the redaction boundary (ADR 0014): it is a write because it puts data somewhere new, and it is
+    // audited for the same reason.
+    o('traces.export', p => new TraceExport(core).run(s(p.dir, 'dir'), {
+      ...(num(p.since) !== undefined ? { since: num(p.since)! } : {}),
+      ...(num(p.until) !== undefined ? { until: num(p.until)! } : {}),
+      ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}),
+      ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}),
+      ...(opt(p.guidelines_version) ? { guidelines_version: opt(p.guidelines_version)! } : {}),
+      ...(p.answered_only ? { answered_only: true } : {}),
+      ...(p.exclude_background ? { exclude_background: true } : {}),
+      ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}),
+    }))
+    o('traces.prune', p => pruneTraces(core, { keepUnjudgedDays: num(p.keep_unjudged_days) ?? 90, keepBackgroundDays: num(p.keep_background_days) ?? 7 }))
     o('knowledge.search', async p => core.store.knowledge.search(await core.embeddings.embed(s(p.query, 'query')), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 8))
     o('knowledge.list', p => core.store.knowledge.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.limit) ?? 100))
     o('projects.list', () => { const spend = new Map(core.store.ledger.byProject().map(r => [r.project_id, r.cost_usd])); const month = new Map(core.store.ledger.byProject(Companai.monthStart()).map(r => [r.project_id, r.cost_usd])); return core.store.projects.list().map(p => ({ ...p, spent_usd: spend.get(p.id) ?? 0, month_spent_usd: month.get(p.id) ?? 0 })) })
@@ -471,9 +500,9 @@ export class CompanaiApi {
       // Every mutating console action is audited as a user action (in addition to the domain events it causes).
       // Reads must stay out of it: a polled read that writes an audit row emits an event, which wakes the console,
       // which polls again — the audit pane's own `llm.sessions` refresh looped that way until it was allowlisted.
-      // The console is the human. Whoever the call names (actor, decided_by, speaker, from) is recorded as acting_as, never as the actor.
+      // The console is the human. Whoever the call names (actor, decided_by, rated_by, speaker, from) is recorded as acting_as, never as the actor.
       if (!READ_OPS.test(op)) {
-        const named = [params.actor, params.decided_by, params.speaker, params.from].find(v => typeof v === 'string' && v && v !== 'human') as string | undefined
+        const named = [params.actor, params.decided_by, params.rated_by, params.speaker, params.from].find(v => typeof v === 'string' && v && v !== 'human') as string | undefined
         this.core.record('user/action', 'human', { op, params: truncateParams(params), ...(named ? { acting_as: named } : {}) }, refOf(params))
       }
       const value = await fn(params)
@@ -543,7 +572,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

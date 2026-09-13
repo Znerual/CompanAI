@@ -7,7 +7,7 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
   ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
-  runPriority, type Artefact, type ArtefactKind, type ParticipantSnapshot, type Priority, type ProcessRun, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
+  runPriority, ratingProvenance, type Rating, type Artefact, type ArtefactKind, type ParticipantSnapshot, type Priority, type ProcessRun, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
@@ -17,6 +17,10 @@ import type { AllowanceReason } from './allowance.ts'
 import { createEmbeddings, type Embeddings } from './embeddings.ts'
 import { EventHub, type CompanaiEvent } from './events.ts'
 import { DirectLlm } from './llm.ts'
+// Caller-input errors speak the runtime's own vocabulary, which the API maps to a status code. The import points
+// back at a module that imports this one; it is referenced inside a method body, never while either is evaluating.
+import { ProcessError } from './engine.ts'
+import { Traces, type TraceContext } from './traces.ts'
 import { Specialists } from './specialists.ts'
 import { Staffing } from './staffing.ts'
 import { Collaboration } from './collaboration.ts'
@@ -38,7 +42,7 @@ export interface Attribution {
   project_id?: string
 }
 
-export interface ResolvedPaths { templatesDir: string; projectsDir: string; rootDir: string; dataDir: string; dbPath: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
+export interface ResolvedPaths { templatesDir: string; projectsDir: string; rootDir: string; dataDir: string; dbPath: string; tracesDir: string; artefactsDir: string; processesDir: string; guidelinesDir: string; specialistsDir: string; pricingPath: string; uiDist: string; workspaceDir: string }
 
 export class BudgetExceededError extends Error {
   constructor(message: string, readonly details: Record<string, unknown>) { super(message); this.name = 'BudgetExceededError' }
@@ -72,6 +76,8 @@ export class Companai extends Service {
   readonly store: CompanaiStore
   readonly hub: EventHub
   readonly llm: DirectLlm
+  /** Trace capture: every model call the company makes, kept so it can learn from its own work. */
+  readonly traces: Traces
   readonly runner: AgentRunner
   readonly embeddings: Embeddings
   readonly specialists: Specialists
@@ -106,7 +112,7 @@ export class Companai extends Service {
     const abs = (p: string) => (isAbsolute(p) ? p : resolve(rootDir, p))
     const dataDir = abs(config.dataDir)
     this.paths = {
-      rootDir, dataDir, dbPath: join(dataDir, 'companai.sqlite'), artefactsDir: join(dataDir, 'artefacts'),
+      rootDir, dataDir, dbPath: join(dataDir, 'companai.sqlite'), artefactsDir: join(dataDir, 'artefacts'), tracesDir: join(dataDir, 'traces'),
       processesDir: abs(config.processesDir), guidelinesDir: abs(config.guidelinesDir), specialistsDir: abs(config.specialistsDir),
       pricingPath: abs(config.pricingPath), uiDist: abs(config.uiDist), workspaceDir: config.workspaceDir ? abs(config.workspaceDir) : join(dataDir, 'workspace'),
       projectsDir: config.projectsDir ? abs(config.projectsDir) : join(dataDir, 'projects'),
@@ -117,10 +123,13 @@ export class Companai extends Service {
     mkdirSync(this.paths.workspaceDir, { recursive: true })
     this.backends = new Backends()
     this.endpoints = new Endpoints(this, this.backends)
-    this.store = new CompanaiStore({ path: this.paths.dbPath })
+    this.store = new CompanaiStore({ path: this.paths.dbPath, tracesDir: this.paths.tracesDir })
     this.pricing = existsSync(this.paths.pricingPath) ? parsePricingYaml(readFileSync(this.paths.pricingPath, 'utf8')) : DEFAULT_PRICING
     this.hub = new EventHub(ctx)
     this.llm = new DirectLlm(ctx)
+    // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013).
+    this.traces = new Traces(ctx, this.store)
+    ctx.effect(() => this.traces.install(), 'companai: trace capture')
     this.embeddings = createEmbeddings(ctx, config.embeddings)
     this.specialists = new Specialists(this.store, this.embeddings, { specialistsDir: this.paths.specialistsDir, guidelinesDir: this.paths.guidelinesDir })
     this.specialists.audit = (type, actor, payload, ref) => this.record(type, actor, payload, ref)
@@ -217,11 +226,31 @@ export class Companai extends Service {
    * anything (credentials, connectivity) counts against its Endpoint and restarts on the Tier's next Candidate.
    * A turn walks at most two Candidates, and a paid Candidate is taken only while the budget covers it.
    */
-  async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
+  async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
+    // A turn's model calls are made deep inside the agent loop, where nothing knows whose work they are. Running
+    // the whole turn in the trace context is what lets a Trace carry the same keys as the ledger row beside it.
+    return this.traces.within(this.traceContext(spec, attribution), () => this.runAgentTraced(spec, prompt, attribution, hooks))
+  }
+
+  /** Whose work a turn is, in the words a `Trace` stores it in. */
+  private traceContext(spec: { tier?: string; priority?: Priority; label?: string }, attribution: Attribution): TraceContext {
+    const persona = attribution.actor?.includes(':') ? this.store.personas.get(attribution.actor) : undefined
+    return {
+      ...strip(attribution),
+      ...(spec.tier ?? persona?.tier ? { tier: (spec.tier ?? persona?.tier)! } : {}),
+      ...(spec.priority ? { priority: spec.priority } : {}),
+      ...(persona?.role ? { role: persona.role } : {}),
+      ...(persona?.guideline_hash ? { guidelines_version: persona.guideline_hash } : {}),
+    }
+  }
+
+  private async runAgentTraced(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
+    const context = this.traceContext(spec, attribution)
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
     const attempt = async (route: ModelRoute): Promise<TurnResult> => {
+      const bound: string[] = []
       const result = await this.runner.runOnce({
-        ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
+        ...spec, route, onSession: id => { bound.push(id); this.traces.bind(id, context) }, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
         answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
         onUsage: r => this.meter(r, attribution),
         onIncident: i => {
@@ -229,6 +258,7 @@ export class Companai extends Service {
           this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref)
         },
       }, prompt, hooks)
+      for (const id of bound) this.traces.release(id)
       if (result.error) this.record('agent/turn-failed', attribution.actor ?? 'agent', { label: spec.label, error: result.error, retries: result.retries, route, turn_end: result.turnEnd }, ref, result.sessionId)
       return result
     }
@@ -275,12 +305,13 @@ export class Companai extends Service {
    * anything restarts on the Tier's next Candidate by recreating the agent there — a session's route is bound for
    * its life, so switching model means a new session.
    */
-  async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
+  async createPersistentAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'route'> & { route?: ModelRoute }, attribution: Attribution): Promise<PersonaAgent> {
     const ref = attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : attribution.run_id ? { kind: 'run', id: attribution.run_id } : undefined
     const make = (route: ModelRoute) => this.runner.create({
       ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
       answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
       onUsage: r => this.meter(r, attribution),
+      onSession: id => this.traces.bind(id, this.traceContext(spec, attribution)),
       onIncident: i => { this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail); this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref) },
     })
     // A route from a role file or a human-chosen model may belong to no tier at all; when its own Endpoint cannot
@@ -292,7 +323,7 @@ export class Companai extends Service {
     const wrapped: PersonaAgent = {
       get sessionId() { return agent.sessionId }, get agent() { return agent.agent }, get route() { return agent.route },
       async send(prompt, hooks) {
-        let result = await agent.send(prompt, hooks)
+        let result = await core.traces.within(core.traceContext(spec, attribution), () => agent.send(prompt, hooks))
         if (isInfrastructureFailure(result) && core.endpoints.markFailure(route.provider, result.error) !== 'ignored') {
           const next = core.endpoints.chain(route, { ...(spec.tier ? { tier: spec.tier } : {}) }).find(c => c.provider !== route.provider || c.model !== route.model)
           const afford: { ok: true } | { ok: false; reason: string } = next ? core.affordable(next, attribution, prompt.length) : { ok: false, reason: 'no other candidate in this tier is usable' }
@@ -326,6 +357,31 @@ export class Companai extends Service {
     this.emitEphemeral('budget/usage', attribution.actor ?? 'agent', { ...booked, provider: report.provider, model: report.model, ...u, cost_usd: cost, session_id: report.sessionId })
     return cost
   }
+  /**
+   * Record what a person said about the work: which of two artefacts was better, or that one was good on its own.
+   * A Rating never changes a `Gate` and never moves a run — the gate already said whether the work may go on.
+   * What it adds is an ordering a preference dataset can use, and, in `provenance`, whether a person said it.
+   */
+  rate(input: { preferred_id: string; rejected_id?: string; reason?: string; rated_by?: string }): Rating {
+    const preferred = this.store.artefacts.require(input.preferred_id)
+    if (input.rejected_id) {
+      const rejected = this.store.artefacts.require(input.rejected_id)
+      if (rejected.id === preferred.id) throw new ProcessError('an artefact cannot be preferred over itself', 'BAD_REQUEST')
+    }
+    const ratedBy = input.rated_by ?? 'human'
+    const rating: Rating = {
+      id: newId('rate'), preferred_id: preferred.id, reason: input.reason ?? '',
+      rated_by: ratedBy, provenance: ratingProvenance(ratedBy), created_at: Date.now(),
+      ...(input.rejected_id ? { rejected_id: input.rejected_id } : {}),
+      ...(preferred.run_id ? { run_id: preferred.run_id } : {}),
+      ...(preferred.stage_id ? { stage_id: preferred.stage_id } : {}),
+      ...(preferred.project_id ? { project_id: preferred.project_id } : {}),
+    }
+    this.store.ratings.put(rating)
+    this.record('artefact/rated', ratedBy, { preferred_id: rating.preferred_id, rejected_id: rating.rejected_id ?? null, provenance: rating.provenance, reason: rating.reason }, { kind: 'artefact', id: preferred.id })
+    return rating
+  }
+
   /**
    * Where a ledger entry is booked: the run's project, else the meeting's, else the persona's own project, else the
    * Leitprojekt flagged `default_booking` — the timesheet rule that unassignable hours go to the Leitprojekt.
@@ -467,13 +523,13 @@ export class Companai extends Service {
   }
 
   // -- job traces: what a background worker is doing right now (streamed text, tool calls, sessions) -----------------
-  private readonly traces = new Map<string, JobTrace>()
+  private readonly jobTraces = new Map<string, JobTrace>()
   private trace(jobId: string): JobTrace {
-    let t = this.traces.get(jobId)
+    let t = this.jobTraces.get(jobId)
     if (!t) {
       t = { streams: {}, events: [], sessions: {}, started_at: Date.now() }
-      this.traces.set(jobId, t)
-      if (this.traces.size > 300) { const oldest = [...this.traces.entries()].sort((a, b) => a[1].started_at - b[1].started_at)[0]; if (oldest) this.traces.delete(oldest[0]) }
+      this.jobTraces.set(jobId, t)
+      if (this.jobTraces.size > 300) { const oldest = [...this.jobTraces.entries()].sort((a, b) => a[1].started_at - b[1].started_at)[0]; if (oldest) this.jobTraces.delete(oldest[0]) }
     }
     return t
   }
@@ -518,7 +574,7 @@ export class Companai extends Service {
     const job = this.store.jobs.get(jobId)
     if (job && !job.agent_session_id) this.store.jobs.put({ ...job, agent_session_id: sessionId, updated_at: Date.now() })
   }
-  jobTrace(jobId: string): { job: Job | undefined; trace: JobTrace | null } { return { job: this.store.jobs.get(jobId), trace: this.traces.get(jobId) ?? null } }
+  jobTrace(jobId: string): { job: Job | undefined; trace: JobTrace | null } { return { job: this.store.jobs.get(jobId), trace: this.jobTraces.get(jobId) ?? null } }
 
   snapshot(): Record<string, unknown> {
     return {
