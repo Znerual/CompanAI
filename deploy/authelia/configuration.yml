@@ -7,6 +7,13 @@ server:
   # The path is part of the address: Caddy serves the portal under /authelia and forwards it unstripped, so Authelia
   # has to generate its own URLs under that prefix.
   address: 'tcp://127.0.0.1:9091/authelia'
+  buffers:
+    # Authelia's default read buffer is 4 KiB, and `forward_auth` hands it the browser's whole request: a real
+    # browser with a session cookie, a launch cookie and an ordinary Accept/User-Agent set goes past that, and
+    # Authelia answers 431, which Caddy relays. The harness behind it allows 16 KiB (Node's own default), so
+    # matching that is the ceiling that actually decides, rather than a second smaller one in front of it.
+    read: 16384
+    write: 16384
 
 log:
   level: info
