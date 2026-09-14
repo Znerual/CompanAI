@@ -15,6 +15,12 @@ Environment=HOME=/var/lib/companai
 Environment=COMPANAI_ROOT=/srv/companai
 Environment=COMPANAI_HARNESS_DIR=/srv/deepseek-harness
 Environment=NO_OPEN=1
+# A service must not rebuild its own dependencies while starting. pnpm checks whether node_modules matches the
+# lockfile before running a script and, finding a difference, wants to delete the directory — which it will not do
+# without a terminal, so the unit died on ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY and restarted forever.
+# Installing is provisioning's job; starting is this unit's.
+Environment=npm_config_verify_deps_before_run=false
+Environment=CI=true
 # Identity, the LAN name and the model keys. Written by deploy/provision.sh, mode 600.
 EnvironmentFile=/etc/companai/env
 ExecStart=/bin/bash /srv/companai/scripts/dsh.sh -- --port 3080 --no-open

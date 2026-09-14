@@ -25,6 +25,9 @@ for k in AIT_INTERN_LLM_API_KEY MISTRAL_API_KEY OPENROUTER_API_KEY; do
 done
 [ -n "${AIT_INTERN_LLM_API_KEY:-}" ] || echo "warning: AIT_INTERN_LLM_API_KEY not set — ait-internal serves the first Candidate of every tier, so most turns fall through to the next one" >&2
 [ -n "${LM_STUDIO_API_KEY:-}" ] || echo "warning: LM_STUDIO_API_KEY not set — the lmstudio route will fail; only the large tier (Mistral) has a route, so most runs fail" >&2
+# pnpm verifies node_modules against the lockfile before running a script, and without a terminal it aborts rather
+# than fixing anything. Installing is `make setup`'s job; launching is this script's.
+export npm_config_verify_deps_before_run="${npm_config_verify_deps_before_run:-false}"
 cd "$HARNESS"
 # COMPANAI_PATCH names an extra overlay applied after the dev one, last write wins per row. `make stack` points it at
 # deploy/companai.lan.patch.yml, which turns identity on and admits the LAN name through the connection origin fence.
