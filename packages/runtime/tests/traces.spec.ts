@@ -229,6 +229,25 @@ describe('what happened to the turn while it ran', () => {
   })
 })
 
+describe('one turn, one counter', () => {
+  it('counts a loop call and a direct call of the same turn in one sequence', async () => {
+    const { store, traces, call } = setup()
+    // What core does: the turn's context is the ALS scope AND the session's binding, one object. Two objects would
+    // count from 0 independently, and two calls of one turn would claim the same place in it.
+    const context = { run_id: 'run_1', step_run_id: 'stp_1' }
+    await traces.within(context, async () => {
+      traces.bind('ses_one', context)
+      // The agent loop's own call, placed by its session.
+      await call({ ...request, sessionId: 'ses_one' }, answer({ text: 'loop turn' }))
+      // A direct call made inside the same turn (a web search, a facilitator question): placed by the scope.
+      await call(request, answer({ text: 'a direct call' }))
+      await call({ ...request, sessionId: 'ses_one' }, answer({ text: 'loop turn again' }))
+    })
+    expect(store.traces!.list().map(r => store.traces!.get(r.id)!.seq)).toEqual([0, 1, 2])
+    store.close()
+  })
+})
+
 describe('binding a turn to its session', () => {
   it('gives the runner a way to announce its session, and lets it go when the turn ends', async () => {
     const { services } = makeServices(async () => ({ text: 'ok' }))

@@ -140,9 +140,10 @@ export class TraceExport {
     let unjudged = 0
     let unattached = 0
 
-    // The selection first, then the trajectories over exactly what survived it: an index that counted rows the
-    // export left behind would describe a Trajectory nobody receives.
+    // The selection first, then the limit, and only then the trajectories: an index computed over rows the export
+    // goes on to leave behind would describe a Trajectory nobody receives. `of` must count what is in the file.
     const selected = [...this.select(traces.list(this.query(selection)), selection, excluded)]
+      .slice(0, selection.limit ?? Number.MAX_SAFE_INTEGER)
     const positions = trajectories(this.core, selected)
     const labels = new Map<string, AttemptLabel | undefined>()
 
@@ -163,7 +164,6 @@ export class TraceExport {
         else unjudged++
       }
       rows++
-      if (selection.limit !== undefined && rows >= selection.limit) break
     }
 
     const manifest: ExportManifest = {

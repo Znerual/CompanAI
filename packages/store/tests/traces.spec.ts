@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
@@ -203,6 +203,28 @@ describe('TraceStore', () => {
     s.traces.append(trace({ at: 1000, seq: 1, stage_run_id: 'stg_1', parts: [{ type: 'text', text: 'second' }] } as Partial<Trace>))
     s.traces.append(trace({ at: 1000, seq: 0, stage_run_id: 'stg_1', parts: [{ type: 'text', text: 'first' }] } as Partial<Trace>))
     expect(s.traces.list({ stage_run_id: 'stg_1' }).map(r => r.seq)).toEqual([0, 1])
+    s.close()
+  })
+
+  it('says which trace and which shard when the bytes are gone, rather than failing inside a decoder', () => {
+    const { s, dir } = store()
+    const written = s.traces.append(trace())
+    // What happens when a traces directory is cleared by hand, or a file is removed while the process that was
+    // appending to it keeps writing from its own byte counter: the row outlives the bytes it addresses.
+    writeFileSync(join(dir, 'traces', written.shard), '')
+    expect(() => s.traces.get(written.id)).toThrow(new RegExp(`${written.id}.*${written.shard}.*0 bytes long`))
+    s.close()
+  })
+
+  it('counts the pointer rows that no longer address readable bytes', () => {
+    const { s, dir } = store()
+    const kept = s.traces.append(trace())
+    expect(s.traces.doctor()).toEqual({ rows: 1, unreadable: 0 })
+    writeFileSync(join(dir, 'traces', kept.shard), '')
+    expect(s.traces.doctor()).toEqual({ rows: 1, unreadable: 1 })
+    // And the company's own check reports it beside every other table.
+    expect(s.doctor().tables['traces']).toEqual({ rows: 1, unreadable: 1 })
+    expect(s.doctor().unreadable_total).toBe(1)
     s.close()
   })
 

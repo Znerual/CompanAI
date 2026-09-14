@@ -185,14 +185,48 @@ export class TraceStore {
     return rec ? this.read(rec) : undefined
   }
 
-  /** Read one Trace's own frame out of its shard, without touching the rest of the file. */
+  /**
+   * Read one Trace's own frame out of its shard, without touching the rest of the file.
+   *
+   * A pointer row can outlive the bytes it points at — someone clears the traces directory by hand, a shard is
+   * restored from a partial copy, or a file is removed while the process that was appending to it still holds its
+   * own byte counter and carries on writing from the old offset. The row then addresses a range past the end of
+   * the file, and the raw failure is a zstd decoder error from three frames down with nothing in it about which
+   * Trace or which shard. Saying so plainly here is the difference between a five-minute diagnosis and an hour.
+   */
   read(rec: TraceRecord): Trace {
-    const fd = openSync(join(this.dir, rec.shard), 'r')
+    const path = join(this.dir, rec.shard)
+    const size = existsSync(path) ? statSync(path).size : 0
+    if (rec.offset + rec.length > size) {
+      throw new Error(`trace ${rec.id} points at bytes ${rec.offset}..${rec.offset + rec.length} of ${rec.shard}, which is ${size} bytes long: the shard was replaced or truncated under its pointer rows (see store.doctor)`)
+    }
+    const fd = openSync(path, 'r')
     try {
       const buf = Buffer.allocUnsafe(rec.length)
       readSync(fd, buf, 0, rec.length, rec.offset)
       return Trace.parse(JSON.parse(zstdDecompressSync(buf).toString('utf8')))
     } finally { closeSync(fd) }
+  }
+
+  /**
+   * How many pointer rows no longer address readable bytes. Counted by arithmetic against each shard's size rather
+   * than by decompressing every Trace: a store of any size would be unusable to check otherwise, and a row that
+   * points past the end of its file is the failure that actually happens.
+   */
+  doctor(): { rows: number; unreadable: number } {
+    const rows = this.db.prepare('SELECT shard, offset, length FROM traces').all() as unknown as { shard: string; offset: number; length: number }[]
+    const sizes = new Map<string, number>()
+    let unreadable = 0
+    for (const r of rows) {
+      let size = sizes.get(r.shard)
+      if (size === undefined) {
+        const path = join(this.dir, r.shard)
+        size = existsSync(path) ? statSync(path).size : 0
+        sizes.set(r.shard, size)
+      }
+      if (r.offset + r.length > size) unreadable++
+    }
+    return { rows: rows.length, unreadable }
   }
 
   hydrate(id: string): HydratedTrace | undefined {

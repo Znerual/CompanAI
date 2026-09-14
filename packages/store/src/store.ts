@@ -174,6 +174,8 @@ export class CompanaiStore {
     for (const repo of [this.projects, this.personas, this.runs, this.stageRuns, this.stepRuns, this.proposals, this.artefacts, this.meetings, this.turns, this.deltas, this.jobs, this.modelRequests, this.topologies, this.messages, this.guidelines, this.templates, this.writeRequests, this.processRecords, this.decisionRepo] as unknown as JsonRepo<{ id: string }>[]) {
       const r = repo.doctor(); tables[repo.table] = r; total += r.unreadable
     }
+    // Traces are not a JsonRepo: their rows point at bytes in a shard, and those bytes can go missing under them.
+    if (this.traces) { const r = this.traces.doctor(); tables['traces'] = r; total += r.unreadable }
     return { tables, unreadable_total: total }
   }
 

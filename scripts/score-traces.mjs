@@ -65,13 +65,19 @@ const blob = hash => {
 }
 
 async function score(trace) {
-  const refusal = unscorable(trace)
-  if (refusal) return { skipped: refusal }
-  const body = scoringRequest(trace, {
+  // Resolve first, refuse second: a blob that is gone means the prompt cannot be rebuilt, and a score against a
+  // prompt we could not rebuild looks exactly like a good one.
+  const rawMessages = blob(trace.request.messages_hash)
+  let messages
+  try { messages = rawMessages === undefined ? undefined : JSON.parse(rawMessages) } catch { messages = undefined }
+  const resolved = {
     system: trace.request.system_hash ? blob(trace.request.system_hash) : undefined,
-    messages: JSON.parse(blob(trace.request.messages_hash) ?? '[]'),
-    tools: trace.request.tools_hash ? toOpenAiTools(blob(trace.request.tools_hash)) : [],
-  })
+    messages,
+    tools: trace.request.tools_hash ? toOpenAiTools(blob(trace.request.tools_hash)) : undefined,
+  }
+  const refusal = unscorable(trace, resolved)
+  if (refusal) return { skipped: refusal }
+  const body = scoringRequest(trace, resolved)
   const res = await fetch(`${base}/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },

@@ -17,7 +17,7 @@
  *
  * @module @companai/runtime/reward
  */
-import { ratingProvenance, type Rating, type DecisionRecord, type StepRun } from '@companai/domain'
+import { ratingProvenance, type Rating, type DecisionRecord, type StageRun, type StepRun } from '@companai/domain'
 import type { TraceRecord } from '@companai/store'
 import type { Companai } from './core.ts'
 
@@ -77,23 +77,40 @@ export interface TrajectoryPosition {
   supersedes?: string
 }
 
-/** Human, jury, the company's own rule, or a role deciding on its own. */
+/**
+ * Human, jury, the company's own rule, or a role deciding on its own.
+ *
+ * A jury never signs as `jury`: `DecisionChain.juryDecide` decides in the name of an authorized juror, so
+ * `decided_by` is that juror's instance id or role. What marks a jury decision is that the votes are on the
+ * record. A human or a policy override still wins, because those name who actually decided.
+ */
 function provenanceOf(decision: DecisionRecord): LabelProvenance {
   if (decision.decided_by === 'human' || decision.decided_by.startsWith('human:')) return 'human'
   if (decision.decided_by === 'policy' || decision.decided_by.startsWith('policy:')) return 'policy'
-  if (decision.jury !== undefined && decision.decided_by === 'jury') return 'jury'
+  if (decision.jury !== undefined) return 'jury'
   return 'role'
 }
 
 /**
  * The decision that judged this Attempt, rather than any decision about this stage. A `DecisionRecord` carries
  * `run_id` and `stage_id` but no `stage_run_id`, so the Attempt's own window in time is what separates the gate
- * that blocked the first pass from the one that approved the rework: the earliest decision at or after the
- * Attempt started.
+ * that blocked the first pass from the one that approved the rework: the earliest decision inside the window.
+ *
+ * The window is closed at the far end, not open. An Attempt that failed or was cancelled without ever reaching a
+ * gate would otherwise inherit the *next* Attempt's decision and be exported as approved work — an invented
+ * outcome, which is the one thing this module must not produce.
+ *
+ * The far end is the start of the next Attempt at this stage, because a rework only begins once the previous
+ * Attempt has been judged. It is deliberately not the Attempt's own `ended_at`: a stage finishes executing and is
+ * judged afterwards, so `ended_at` falls before its own gate speaks and would exclude nearly every decision.
  */
-function decisionFor(core: Companai, attempt: { run_id: string; stage_id: string; started_at: number }): DecisionRecord | undefined {
+function decisionFor(core: Companai, attempt: StageRun): DecisionRecord | undefined {
+  const later = core.store.stageRuns.list({ run_id: attempt.run_id })
+    .filter(r => r.stage_id === attempt.stage_id && r.attempt > attempt.attempt)
+    .sort((a, b) => a.started_at - b.started_at)[0]
+  const until = later?.started_at ?? Number.MAX_SAFE_INTEGER
   return core.store.decisions.list({ run_id: attempt.run_id })
-    .filter(d => d.stage_id === attempt.stage_id && d.created_at >= attempt.started_at)
+    .filter(d => d.stage_id === attempt.stage_id && d.created_at >= attempt.started_at && d.created_at <= until)
     .sort((a, b) => a.created_at - b.created_at)[0]
 }
 
@@ -121,11 +138,12 @@ export function attemptLabel(core: Companai, stageRunId: string): AttemptLabel |
   const stageRun = core.store.stageRuns.get(stageRunId)
   if (!stageRun) return undefined
   const decision = decisionFor(core, stageRun)
+  // A Rating names artefacts, so an Attempt's ratings are the ones about what this Attempt published. An Attempt
+  // that published nothing has no ratings — not every rating on the stage, which is what a wider net would give it
+  // and which would hand a failed Attempt the praise another one earned.
   const artefacts = new Set(stageRun.artefact_ids)
-  const ratings = core.store.ratings.list({ run_id: stageRun.run_id })
-    .filter(r => r.stage_id === undefined || r.stage_id === stageRun.stage_id)
-    // A Rating names artefacts; when the Attempt published some, only ratings about those belong to it.
-    .filter(r => artefacts.size === 0 || artefacts.has(r.preferred_id) || (r.rejected_id !== undefined && artefacts.has(r.rejected_id)))
+  const ratings = artefacts.size === 0 ? [] : core.store.ratings.list({ run_id: stageRun.run_id })
+    .filter(r => artefacts.has(r.preferred_id) || (r.rejected_id !== undefined && artefacts.has(r.rejected_id)))
   return {
     run_id: stageRun.run_id, stage_id: stageRun.stage_id, stage_run_id: stageRun.id,
     attempt: stageRun.attempt, state: stageRun.state,
@@ -178,23 +196,25 @@ export function trajectories(core: Companai, records: TraceRecord[]): Map<string
  * engine already writes `process/step-retried` with the id of the run that failed, so the link exists; nothing
  * needs to be written twice for Export to find it.
  *
- * A retry is recorded before the repeat runs, so the repeat is the next step run of the same stage run to start
- * after the retry was recorded.
+ * A retry is recorded before the repeat runs, so the repeat is the next run *of that same step* to start after the
+ * retry was recorded. Both conditions matter: the steps of a `parallel_group` run concurrently, so the next step
+ * run to start is very often an unrelated step, and hanging the link on it would mark one step as superseding
+ * another — the opposite of what the field is for.
  */
 function supersedeLinks(core: Companai, stageRunIds: string[]): Map<string, string> {
   const out = new Map<string, string>()
   if (!stageRunIds.length) return out
   const retries = core.store.audit.list({ type: 'process/step-retried', limit: 1000 })
-    .map(row => ({ at: row.ts, payload: row.payload as { failed_step_run_id?: string } }))
-    .filter(r => typeof r.payload.failed_step_run_id === 'string')
+    .map(row => ({ at: row.ts, failed: (row.payload as { failed_step_run_id?: string }).failed_step_run_id }))
+    .filter((r): r is { at: number; failed: string } => typeof r.failed === 'string')
   if (!retries.length) return out
   for (const stageRunId of stageRunIds) {
     const steps = core.store.stepRuns.list({ stage_run_id: stageRunId }).sort((a, b) => a.started_at - b.started_at)
     for (const retry of retries) {
-      const failedIndex = steps.findIndex(s => s.id === retry.payload.failed_step_run_id)
-      if (failedIndex < 0) continue
-      const repeat = steps[failedIndex + 1]
-      if (repeat) out.set(repeat.id, steps[failedIndex]!.id)
+      const failed = steps.find(s => s.id === retry.failed)
+      if (!failed) continue
+      const repeat = steps.find(s => s.step_id === failed.step_id && s.id !== failed.id && s.started_at >= retry.at)
+      if (repeat) out.set(repeat.id, failed.id)
     }
   }
   return out

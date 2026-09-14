@@ -92,6 +92,38 @@ describe('what an Attempt was worth as a lesson', () => {
     expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
   })
 
+  it('does not hand a failed attempt the next attempt’s verdict', () => {
+    const c = core()
+    // Attempt 1 fell over without ever reaching a gate; attempt 2 was approved an hour later.
+    const first = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 1 })
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(first.stageRunId)!, state: 'failed', ended_at: 1500 } as never)
+    const second = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 2 })
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(second.stageRunId)!, started_at: 5000 } as never)
+    decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'approved', decided_by: 'human', reason: 'the rework is good' })
+    expect(attemptLabel(c, first.stageRunId)!.outcome).toBeUndefined()
+    expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
+  })
+
+  it('calls a jury decision a jury’s, though a jury never signs its own name', () => {
+    const c = core()
+    const { stageRunId } = attempt(c, { run_id: 'run_j', stage_id: 'draft', attempt: 1 })
+    // `juryDecide` decides in the name of an authorized juror; what marks it is that the votes are on the record.
+    c.store.decisions.append({
+      proposal_id: 'prop_j', run_id: 'run_j', process_id: 'proc', stage_id: 'draft',
+      outcome: 'approved', decided_by: 'scientific:p:default', reason: 'jury unanimous: …', delta: [],
+      jury: { votes: [{ vote: 'approve', role: 'scientific', rationale: 'sound' }] },
+    } as never)
+    expect(attemptLabel(c, stageRunId)!.provenance).toBe('jury')
+  })
+
+  it('gives a failed attempt no ratings rather than every rating on the stage', () => {
+    const c = core()
+    const { stageRunId } = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 1 })
+    // This attempt published nothing; the rating is about what a later attempt produced.
+    c.store.ratings.put({ id: 'rat_1', preferred_id: 'art_from_attempt_2', reason: 'good', rated_by: 'human', provenance: 'human', run_id: 'run_1', stage_id: 'draft', created_at: 5 } as never)
+    expect(attemptLabel(c, stageRunId)!.ratings).toEqual([])
+  })
+
   it('says an attempt nobody judged is unjudged rather than inventing an outcome for it', () => {
     const c = core()
     const { stageRunId } = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 1 })
@@ -104,6 +136,7 @@ describe('what an Attempt was worth as a lesson', () => {
   it('carries what a person said about the artefacts, as an order rather than a score', () => {
     const c = core()
     const { stageRunId } = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 1 })
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(stageRunId)!, artefact_ids: ['art_2'] } as never)
     c.store.ratings.put({ id: 'rat_1', preferred_id: 'art_2', rejected_id: 'art_1', reason: 'clearer', rated_by: 'human', provenance: 'human', run_id: 'run_1', stage_id: 'draft', created_at: 5 } as never)
     expect(attemptLabel(c, stageRunId)!.ratings).toHaveLength(1)
     expect(attemptLabel(c, stageRunId)!.ratings[0]!.preferred_id).toBe('art_2')
@@ -138,7 +171,9 @@ describe('the trajectory an Attempt left behind', () => {
     const failed = c.store.stepRuns.list({ stage_run_id: stageRunId })[0]!
     // The engine writes this when it runs a step again after a transient provider failure.
     c.record('process/step-retried', 'scientific:p:default', { run_id: 'run_1', stage_id: 'draft', step_id: 'draft', failed_step_run_id: failed.id, retry: 1, of: 2, error: 'socket hang up' }, { kind: 'run', id: 'run_1' })
-    const repeat = c.store.stepRuns.put({ ...failed, id: 'stp_repeat' } as never)
+    // A repeat starts after the retry was recorded; that ordering is what identifies it.
+    const retriedAt = c.store.audit.list({ type: 'process/step-retried' })[0]!.ts
+    const repeat = c.store.stepRuns.put({ ...failed, id: 'stp_repeat', started_at: retriedAt + 1 } as never)
     c.store.traces!.append({
       at: 9000, request: { provider: 'ait-internal', model: 'm', messages_hash: c.store.traces!.intern('messages', '[]') },
       parts: [{ type: 'text', text: 'the second try' }], finish: 'stop', agent_loop: true, seq: 0,
@@ -151,6 +186,30 @@ describe('the trajectory an Attempt left behind', () => {
     // And the superseded one is still there: a failure is a thing worth learning from.
     expect(grouped.get(records[0]!.id)!.supersedes).toBeUndefined()
     expect(records).toHaveLength(2)
+  })
+
+  it('hangs a repeat on the step it repeats, not on whatever started next', () => {
+    const c = core()
+    const { stageRunId } = attempt(c, { run_id: 'run_p', stage_id: 'draft', attempt: 1, traces: 0 })
+    const base = c.store.stepRuns.list({ stage_run_id: stageRunId })[0]!
+    // A parallel group: step A fails, unrelated step B starts next, and only then does A run again.
+    const a = c.store.stepRuns.put({ ...base, id: 'stp_a', step_id: 'a', started_at: 1, state: 'failed' } as never)
+    c.record('process/step-retried', 'scientific:p:default', { run_id: 'run_p', stage_id: 'draft', step_id: 'a', failed_step_run_id: a.id, retry: 1, of: 2, error: 'socket hang up' }, { kind: 'run', id: 'run_p' })
+    const retriedAt = c.store.audit.list({ type: 'process/step-retried' })[0]!.ts
+    const b = c.store.stepRuns.put({ ...base, id: 'stp_b', step_id: 'b', started_at: retriedAt + 1 } as never)
+    const aAgain = c.store.stepRuns.put({ ...base, id: 'stp_a2', step_id: 'a', started_at: retriedAt + 2 } as never)
+    for (const step of [b, aAgain]) {
+      c.store.traces!.append({
+        at: step.started_at, request: { provider: 'p', model: 'm', messages_hash: c.store.traces!.intern('messages', step.id) },
+        parts: [{ type: 'text', text: step.id }], finish: 'stop', agent_loop: true, seq: 0,
+        run_id: 'run_p', stage_id: 'draft', stage_run_id: stageRunId, step_run_id: step.id,
+      } as Omit<Trace, 'id' | 'at'>)
+    }
+    const records = c.store.traces!.list({ stage_run_id: stageRunId })
+    const grouped = trajectories(c, records)
+    const byStep = new Map(records.map(r => [r.step_run_id, grouped.get(r.id)!]))
+    expect(byStep.get('stp_a2')!.supersedes).toBe('stp_a')
+    expect(byStep.get('stp_b')!.supersedes).toBeUndefined()
   })
 
   it('leaves a call that belonged to no attempt out of every trajectory', () => {

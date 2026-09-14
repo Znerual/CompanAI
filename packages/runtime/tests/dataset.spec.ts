@@ -91,6 +91,19 @@ describe('Export carries what the Attempt was worth', () => {
     expect(manifest.unjudged).toBe(0)
   })
 
+  it('describes a trajectory the file actually holds, when a limit cuts the set short', () => {
+    const { core, dir } = services()
+    const stageRun = core.store.stageRuns.put({ id: 'stg_l', run_id: 'run_l', stage_id: 'draft', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+    for (let i = 0; i < 5; i++) put(core as never, { at: 10 + i, seq: i, run_id: 'run_l', stage_id: 'draft', stage_run_id: stageRun.id } as Partial<Trace>)
+    const out = join(dir, 'export')
+    const manifest = new TraceExport(core).run(out, { limit: 2 })
+    const rows = execFileSync('zstd', ['-d', '-c', join(out, manifest.file)], { encoding: 'utf8' }).trim().split('\n').map(l => JSON.parse(l))
+    expect(rows).toHaveLength(2)
+    // `of` counts what is in the file, not what the selection matched before the limit cut it.
+    expect(rows.map(r => r.position.of)).toEqual([2, 2])
+    expect(rows.map(r => r.position.index)).toEqual([0, 1])
+  })
+
   it('exports an Attempt nobody judged, with no outcome invented for it', () => {
     const { core, dir } = services()
     const stageRun = core.store.stageRuns.put({ id: 'stg_u', run_id: 'run_u', stage_id: 'draft', attempt: 1, state: 'running', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
