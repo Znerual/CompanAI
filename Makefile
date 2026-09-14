@@ -219,7 +219,7 @@ remote-provision:
 	@ssh $(REMOTE) 'sudo -n true 2>/dev/null || echo ">> you will be asked for your sudo password on the box"'
 	@ssh $(REMOTE) 'mkdir -p ~/companai-stage/companai ~/companai-stage/deepseek-harness'
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
-	@rsync -a --delete --exclude node_modules --exclude .git $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
+	@rsync -a --delete --exclude node_modules --exclude .git --exclude packages/companai-bridge $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
 	@commit=$$(git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo 0000000)
 	ssh -t $(REMOTE) "sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) DSH_CLIENT_COMMIT_HASH=$$commit bash /srv/companai/deploy/provision.sh"
 

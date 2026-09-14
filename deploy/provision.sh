@@ -107,6 +107,10 @@ YML
 fi
 
 say "build"
+# The harness checkout carries an untracked leftover from the Python-era bridge (`@companai/dsh-bridge`). It has no
+# lib/, nothing loads it, and tsdown stops the whole build on it. The copy on this machine is derived, never edited,
+# so removing it here is safe and keeps the box building when a development checkout happens to hold one.
+rm -rf "$HARNESS/packages/companai-bridge"
 chown -R companai:companai "$SRV" "$HARNESS"
 # COREPACK_ENABLE_DOWNLOAD_PROMPT=0 is not optional here: corepack asks before fetching the pinned pnpm, and there is
 # no terminal to answer it, so the first build died at that prompt and took the rest of the provisioning with it.
