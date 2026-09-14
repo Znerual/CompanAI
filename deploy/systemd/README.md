@@ -1,7 +1,8 @@
 # The always-on machine
 
-Three units, all native rather than containerised: the personas' bash tool runs under a Landlock sandbox binary
-(`scripts/sandbox.sh`) that a container would complicate for no gain here.
+One unit and two containers. The harness is native, because the personas' bash tool runs under a Landlock sandbox
+binary built for this host (`scripts/sandbox.sh`) that a container would complicate for no gain; Caddy and Authelia
+are containers, because neither ships with Ubuntu and their configuration is the same file here and in development.
 
 ```
 /srv/companai            the checkout (git clone + make setup + pnpm build:ui)
@@ -11,17 +12,12 @@ Three units, all native rather than containerised: the personas' bash tool runs 
 
 ## Install
 
+`deploy/provision.sh` does all of it, idempotently — packages, Node 24, the `companai` account, the directories,
+`/etc/companai/env`, the Authelia secrets, the first admin account, the build, the unit and the containers:
+
 ```bash
-sudo useradd --system --home-dir /var/lib/companai --shell /usr/sbin/nologin companai
-sudo install -d -o companai -g companai -m 700 /var/lib/companai
-sudo chown -R companai:companai /srv/companai
-sudo cp deploy/systemd/companai.service /etc/systemd/system/
-sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
-sudo install -d -m 700 /etc/authelia /var/lib/authelia
-sudo cp deploy/authelia/configuration.yml /etc/authelia/
-sudo cp deploy/authelia/users.yml.example /etc/authelia/users.yml && sudo chmod 600 /etc/authelia/users.yml
-sudo systemctl daemon-reload
-sudo systemctl enable --now companai caddy authelia
+make remote-provision REMOTE=user@host    # from a development machine
+sudo bash /srv/companai/deploy/provision.sh    # or on the box itself
 ```
 
 Give the machine a DHCP reservation and the name `companai.lan` in the router's DNS, then install Caddy's root

@@ -1,6 +1,6 @@
 [Unit]
 Description=CompanAI (DeepSeek Harness web profile)
-After=network-online.target
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
@@ -8,22 +8,23 @@ Type=simple
 # Never root: the personas' bash tool runs under this account, and Landlock confines paths, not privilege.
 User=companai
 Group=companai
+WorkingDirectory=/srv/companai
+# Data lives apart from the code: the checkout is replaceable, this is the company.
+Environment=DSH_HOME=/var/lib/companai
+Environment=HOME=/var/lib/companai
+Environment=COMPANAI_ROOT=/srv/companai
+Environment=COMPANAI_HARNESS_DIR=/srv/deepseek-harness
+Environment=NO_OPEN=1
+# Identity, the LAN name and the model keys. Written by deploy/provision.sh, mode 600.
+EnvironmentFile=/etc/companai/env
+ExecStart=/bin/bash /srv/companai/scripts/dsh.sh -- --port 3080 --no-open
+Restart=on-failure
+RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/companai /srv/companai
-WorkingDirectory=/srv/companai
-# Data lives apart from the code: the checkout is replaceable, this is the company.
-Environment=DSH_HOME=/var/lib/companai
-Environment=COMPANAI_ROOT=/srv/companai
-Environment=NO_OPEN=1
-EnvironmentFile=-/etc/companai/env
-ExecStart=/usr/bin/pnpm dsh --patch /srv/companai/companai.dev.patch.yml --patch /srv/companai/deploy/companai.lan.patch.yml
-Restart=on-failure
-RestartSec=5
-# The harness carries no TLS and no authentication of its own; the proxy in front is what makes this safe (ADR 0017).
-# Keep it on loopback.
+ReadWritePaths=/var/lib/companai /srv/companai /srv/deepseek-harness
 StandardOutput=journal
 StandardError=journal
 

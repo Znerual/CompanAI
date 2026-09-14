@@ -22,7 +22,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-stop stack-status stack-logs stack-trust remote-start remote-stop remote-status remote-logs remote-deploy remote-console
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-stop stack-status stack-logs stack-trust remote-provision remote-start remote-stop remote-status remote-logs remote-deploy remote-console
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -198,9 +198,20 @@ stack-logs:
 # REMOTE is the host to reach over SSH; it is the same name the console is served under unless you say otherwise.
 #   make remote-start REMOTE=companai.lan
 
-## remote-deploy: pull the current main on the box, rebuild it, and restart the harness there
+## remote-provision: copy both checkouts to the box and install everything there. Asks for the box's sudo password.
+##   make remote-provision REMOTE=ruzickal@192.0.2.30
+remote-provision:
+	@echo ">> copying the checkouts to $(REMOTE)"
+	@ssh $(REMOTE) 'sudo -n true 2>/dev/null || echo ">> you will be asked for your sudo password on the box"'
+	@ssh $(REMOTE) 'mkdir -p ~/companai-stage/companai ~/companai-stage/deepseek-harness'
+	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@rsync -a --delete --exclude node_modules --exclude .git $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
+	@ssh -t $(REMOTE) 'sudo install -d -o $$USER -g $$USER /srv/companai /srv/deepseek-harness 	  && rsync -a --delete --exclude deploy/local ~/companai-stage/companai/ /srv/companai/ 	  && rsync -a --delete ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ 	  && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/provision.sh'
+
+## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there
 remote-deploy:
-	@ssh $(REMOTE) 'set -e; cd /srv/companai && git pull --ff-only && make deps ui && sudo systemctl restart companai'
+	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@ssh -t $(REMOTE) 'set -e; rsync -a --delete --exclude deploy/local ~/companai-stage/companai/ /srv/companai/ 	  && cd /srv/companai && corepack pnpm install && corepack pnpm build:ui && sudo systemctl restart companai'
 	@$(MAKE) --no-print-directory remote-status
 
 ## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd
