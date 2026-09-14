@@ -152,17 +152,28 @@ else
 fi
 
 say "signing in once is enough"
-# The secret is created by the harness on its first boot, so this can only be minted after it has run.
-for i in $(seq 1 60); do
-  [ -n "$(grep -l 'client-connection/browser-session' "$DATA/.credentials.yaml" 2>/dev/null)" ] && break
+# The secret is created by the harness on its first successful boot and loaded into memory at activation. Minting
+# against a file written by a process that then failed produces a cookie signed with a secret nothing is using, and
+# the only symptom is the login working and the console still asking for a launch token. So: wait for the harness to
+# actually answer, then mint, then check the cookie against it.
+for i in $(seq 1 90); do
+  curl -fsS -o /dev/null "http://127.0.0.1:3080/companai/" 2>/dev/null && break
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:3080/companai/" 2>/dev/null)" = "401" ] && break
   sleep 1
 done
 if COOKIE=$(node "$SRV/deploy/mint-harness-cookie.mjs" "$DATA/.credentials.yaml" "$HOSTNAME_FQDN" 3650 2>/dev/null); then
   umask 077
   echo "DSH_COOKIE=$COOKIE" > "$SRV/deploy/local/caddy.env"
   chown companai:companai "$SRV/deploy/local/caddy.env"
-  (cd "$SRV" && docker compose -f deploy/docker-compose.yml up -d caddy)
-  echo "the proxy now carries the harness cookie; no launch token to paste"
+  (cd "$SRV" && docker compose -f deploy/docker-compose.yml up -d --force-recreate caddy)
+  # Prove it: the harness must accept this cookie, or the proxy is carrying a key to a lock that has been changed.
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $HOSTNAME_FQDN" -H "Cookie: $COOKIE" "http://127.0.0.1:3080/companai/")
+  if [ "$code" = "401" ]; then
+    echo "WARNING: the harness rejected the cookie just minted for it (401)."
+    echo "         Its signing secret is in $DATA/.credentials.yaml; run this again once it has booted cleanly."
+  else
+    echo "the proxy now carries the harness cookie ($code); no launch token to paste"
+  fi
 else
   echo "could not mint the harness cookie yet — people will need the launch token once per browser."
   echo "run this again once the harness has booted: sudo bash $SRV/deploy/provision.sh"
