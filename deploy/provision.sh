@@ -110,9 +110,14 @@ say "build"
 chown -R companai:companai "$SRV" "$HARNESS"
 # COREPACK_ENABLE_DOWNLOAD_PROMPT=0 is not optional here: corepack asks before fetching the pinned pnpm, and there is
 # no terminal to answer it, so the first build died at that prompt and took the rest of the provisioning with it.
+# The harness stamps its browser build with the source commit, read from `git rev-parse HEAD`. The checkout here is
+# a copy without its .git — history belongs on the machine the code is written on — so the hash is passed in, which
+# is what DSH_CLIENT_COMMIT_HASH exists for. `make remote-provision` sends the real one.
+COMMIT="${DSH_CLIENT_COMMIT_HASH:-$(git -C "$HARNESS" rev-parse HEAD 2>/dev/null || echo 0000000)}"
 as_companai() {
   sudo -u companai env HOME="$DATA" XDG_CACHE_HOME="$DATA/.cache" PNPM_HOME="$DATA/.pnpm" \
-    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 COMPANAI_HARNESS_DIR="$HARNESS" bash -c "$1"
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 DSH_CLIENT_COMMIT_HASH="$COMMIT" \
+    COMPANAI_HARNESS_DIR="$HARNESS" bash -c "$1"
 }
 install -d -o companai -g companai -m 0700 "$DATA/.cache" "$DATA/.pnpm"
 BUILD_LOG=/var/log/companai-provision-build.log

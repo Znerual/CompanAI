@@ -220,7 +220,8 @@ remote-provision:
 	@ssh $(REMOTE) 'mkdir -p ~/companai-stage/companai ~/companai-stage/deepseek-harness'
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@rsync -a --delete --exclude node_modules --exclude .git $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
-	@ssh -t $(REMOTE) 'sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/provision.sh'
+	@commit=$$(git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo 0000000)
+	ssh -t $(REMOTE) "sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) DSH_CLIENT_COMMIT_HASH=$$commit bash /srv/companai/deploy/provision.sh"
 
 ## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there
 remote-deploy:
