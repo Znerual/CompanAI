@@ -11,7 +11,8 @@ are containers, because neither ships with Ubuntu and their configuration is the
 /etc/dnsmasq.d           companai.conf — one A record, on tailscale0 only
 ```
 
-Tailscale is native too, and installed by the same script. It gives the box a second way in from outside the LAN and
+Tailscale is native too, installed by `deploy/tailscale/setup.sh`, which `provision.sh` calls and which is also the
+thing to run on its own when only remote access changes. It gives the box a second way in from outside the LAN and
 changes nothing about who may use the console: see `deploy/README.md` and
 `docs/adr/0023-a-tailnet-grants-reachability-not-identity.md`.
 

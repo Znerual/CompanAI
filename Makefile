@@ -24,7 +24,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-start remote-stop remote-status remote-logs remote-deploy remote-console
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-console
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -222,6 +222,14 @@ remote-provision:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude packages/companai-bridge $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
 	@commit=$$(git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo 0000000)
 	ssh -t $(REMOTE) "sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) DSH_CLIENT_COMMIT_HASH=$$commit bash /srv/companai/deploy/provision.sh"
+
+## remote-tailscale: install and configure remote access on the box — Tailscale, the DNS name, the firewall.
+## Copies the current tree first, then runs deploy/tailscale/setup.sh there. `ssh -t` because joining the tailnet
+## is interactive: it prints a URL and waits.
+##   make remote-tailscale REMOTE=ruzickal@192.0.2.30
+remote-tailscale:
+	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@ssh -t $(REMOTE) "sudo install -d /srv/companai && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/tailscale/setup.sh"
 
 ## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there
 remote-deploy:

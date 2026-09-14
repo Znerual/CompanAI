@@ -14,6 +14,7 @@ See `docs/adr/0017-authentication-sits-in-front-of-the-harness.md` for why, and
 | `authelia/users.yml.example` | the roster; `companai-admins` is what makes an Operator an Admin |
 | `companai.lan.patch.yml` | not a patch — the three environment variables that turn identity on, and why |
 | `systemd/` | the unit for the harness, plus backups |
+| `tailscale/setup.sh` | remote access on its own: Tailscale, the DNS record for the name, the firewall |
 | `tailscale/policy.hujson` | the tailnet access policy, kept here to be reviewed and pasted; nothing on the box reads it |
 
 The harness runs natively under systemd and only the proxy pair is containerised: the personas' bash tool is confined
@@ -45,22 +46,31 @@ legacy actor `human` on every record, and no admin distinction.
 Remote access is a Tailscale node on the box: WireGuard between peers, a hosted control plane that holds device keys
 and machine names and never sees traffic. It grants reachability and nothing else — Authelia still authenticates the
 person and the harness still wants its cookie, for the reasons in
-`docs/adr/0023-a-tailnet-grants-reachability-not-identity.md`. `provision.sh` installs and configures all of it; what
-is left is the part that lives in Tailscale's admin console rather than on the machine.
+`docs/adr/0023-a-tailnet-grants-reachability-not-identity.md`.
 
-The order matters. `tag:server` does not exist until something says who may own it, and `tailscale up` refuses a tag
-the tailnet has never heard of, so the policy is pasted before the box is joined.
+`deploy/tailscale/setup.sh` does the machine's half — install Tailscale, join, write the DNS record, write the
+firewall — and `provision.sh` calls it, so a full provision covers it too. Run it on its own from here:
 
-1. **Access controls** → paste `deploy/tailscale/policy.hujson`. This also defines `tag:server`. Without it a new
-   tailnet accepts everything from everything, which is fine for a laptop and not for the machine holding the
-   company.
-2. On the box: `sudo tailscale up --advertise-tags=tag:server`. It prints a URL to authenticate.
-3. **Machines** → this box → turn **key expiry off**. A tagged always-on server whose key expires after 180 days
+```bash
+make remote-tailscale REMOTE=user@host          # or, on the box itself:
+sudo bash /srv/companai/deploy/tailscale/setup.sh
+```
+
+One thing has to happen before it, in Tailscale's admin console, because `tag:server` does not exist until
+something says who may own it and `tailscale up` refuses a tag the tailnet has never heard of:
+
+1. **Access controls** → paste `deploy/tailscale/policy.hujson`. This defines `tag:server`. Without it a new tailnet
+   accepts everything from everything, which is fine for a laptop and not for the machine holding the company.
+
+The script then installs, asks before joining, prints the URL Tailscale wants you to open, and writes the rest. Two
+settings are left, and it prints them again with the real address filled in:
+
+2. **Machines** → this box → turn **key expiry off**. A tagged always-on server whose key expires after 180 days
    fails while nobody is watching.
-4. **DNS** → add a nameserver with the box's tailnet address (`tailscale ip -4`), **restricted to** `companai.lan`.
+3. **DNS** → add a nameserver with the box's tailnet address (`tailscale ip -4`), **restricted to** `companai.lan`.
    That, and not the whole `.lan` TLD: the router owns names in `.lan` that this box cannot answer.
-5. On the box again, now that it has a tailnet address: `sudo bash /srv/companai/deploy/provision.sh`. That is what
-   writes the `dnsmasq` record.
+
+Then install Tailscale on the laptop and the phone and join the same tailnet.
 
 After that `https://companai.lan/companai/` opens from anywhere the device has Tailscale on, with the certificate and
 the cookie it already trusts. On the LAN the name now resolves to the tailnet address for anything running Tailscale,
@@ -97,7 +107,7 @@ make remote-deploy REMOTE=user@companai-box.<tailnet>.ts.net
 
 ### The firewall
 
-`provision.sh` writes a `ufw` policy: deny incoming, deny routed, allow `22`, `80` and `443` from the LAN subnet and
+`deploy/tailscale/setup.sh` writes a `ufw` policy: deny incoming, deny routed, allow `22`, `80` and `443` from the LAN subnet and
 from both tailnet ranges (`100.64.0.0/10` and `fd7a:115c:a1e0::/48` — MagicDNS publishes an AAAA too, and ssh
 prefers it), allow `53` from the tailnet only (that is `dnsmasq`, answering `companai.lan` and refusing everything
 else), allow `41641/udp` so the other end of a connection can punch back. Port 80 is open because Caddy listens

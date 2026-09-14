@@ -2,7 +2,8 @@
 
 Reaching the console from outside the house is a Tailscale node on the always-on box: a WireGuard mesh with a hosted
 control plane that holds device keys and machine names and never carries traffic. It is installed by
-`deploy/provision.sh` like everything else on that machine, the box is tagged `tag:server` so its key belongs to the
+`deploy/tailscale/setup.sh`, which `deploy/provision.sh` calls and which is also what to run when only reachability
+changes, the box is tagged `tag:server` so its key belongs to the
 tailnet rather than to whoever last signed in on it, and a tailnet policy (`deploy/tailscale/policy.hujson`) admits
 members to four ports: 443 for the console, 80 for the redirect that reaches it, 22 for ssh, and 53 for the one
 DNS name. Nothing about authentication
