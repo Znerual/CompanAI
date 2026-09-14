@@ -15,7 +15,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -104,6 +104,22 @@ test: deps
 
 typecheck: deps
 	@pnpm typecheck
+
+## score-traces: ask the model that answered how likely its own answer was (Scoring). DRY=1 to see what would be scored.
+##   Watch the reproduction rate it prints: a score whose `reproduced` is false must never be trained on.
+score-traces: deps
+	@node scripts/score-traces.mjs $(if $(DRY),--dry-run,) $(if $(LIMIT),--limit $(LIMIT),) $(if $(MODEL),--model $(MODEL),)
+
+## parquet: pack an export into columns for training. OUT is a directory `traces.export` already wrote (the export
+##   itself is the redaction boundary and is a deliberate act from the console — ADR 0014). Needs pyarrow.
+##   WITH_TOKEN_IDS=1 only for a set staying on this machine: token ids decode back to the UNREDACTED prompt.
+OUT ?= $(DSH_HOME)/exports
+parquet:
+	@python3 scripts/export-parquet.py $(OUT) --db $(DSH_HOME)/companai/companai.sqlite $(if $(WITH_TOKEN_IDS),--with-token-ids,)
+
+## rework-pairs: preference pairs from blocked attempts that were reworked and then approved.
+rework-pairs:
+	@node scripts/rework-pairs.mjs
 
 clean:
 	@rm -rf packages/*/lib ui/dist
