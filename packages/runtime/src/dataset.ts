@@ -19,9 +19,22 @@ import { traceProducedAnswer, traceTruncated, type Trace } from '@companai/domai
 import type { HydratedTrace, TraceRecord } from '@companai/store'
 import type { Companai } from './core.ts'
 import { ProcessError } from './engine.ts'
+import { attemptLabel, trajectories, type AttemptLabel, type TrajectoryPosition } from './reward.ts'
 
-/** What one exported row is: a `HydratedTrace` whose every text has been through `redact`. */
-export type ExportRow = HydratedTrace
+/**
+ * What one exported row is: a `HydratedTrace` whose every text has been through `redact`, plus what the company
+ * later learned about the `Attempt` it belonged to and where it stood in that Attempt's `Trajectory`.
+ *
+ * The label is on every row of the Attempt rather than on one of them, and it is the Attempt's label rather than
+ * a number derived from it. Which turn of an Attempt deserves the credit is a weighing, the weighing changes, and
+ * the facts do not — so the facts go out and the weighing happens where the learning does.
+ */
+export interface ExportRow extends HydratedTrace {
+  /** What the Attempt this call belonged to was worth as a lesson. Absent for a call that belonged to no Attempt. */
+  attempt?: AttemptLabel
+  /** Where this call stood in its Attempt's Trajectory. Absent for the same reason. */
+  position?: TrajectoryPosition
+}
 
 export interface ExportSelection {
   since?: number
@@ -48,6 +61,13 @@ export interface ExportManifest {
   rows: number
   /** Traces the selection matched but the answer-quality filters removed, by reason. */
   excluded: Record<string, number>
+  /** Rows carrying an `Attempt` the company judged, and rows carrying an Attempt nobody judged. */
+  judged: number
+  unjudged: number
+  /** Rows belonging to no Attempt at all — a facilitator decision, a meeting turn. Still work, never a Reward. */
+  unattached: number
+  /** Distinct Attempts the set covers: how many whole `Trajectory`s a reader actually has. */
+  attempts: number
   /** How many times each redaction rule fired across the whole export. */
   redactions: Record<string, number>
   models: string[]
@@ -114,20 +134,41 @@ export class TraceExport {
     const excluded: Record<string, number> = {}
     const models = new Set<string>()
     const versions = new Set<string>()
+    const attempts = new Set<string>()
     let rows = 0
+    let judged = 0
+    let unjudged = 0
+    let unattached = 0
 
-    for (const record of this.select(traces.list(this.query(selection)), selection, excluded)) {
-      const row = this.row(record, redactions)
+    // The selection first, then the trajectories over exactly what survived it: an index that counted rows the
+    // export left behind would describe a Trajectory nobody receives.
+    const selected = [...this.select(traces.list(this.query(selection)), selection, excluded)]
+    const positions = trajectories(this.core, selected)
+    const labels = new Map<string, AttemptLabel | undefined>()
+
+    for (const record of selected) {
+      const position = positions.get(record.id)
+      const stageRunId = position?.stage_run_id
+      if (stageRunId !== undefined && !labels.has(stageRunId)) labels.set(stageRunId, attemptLabel(this.core, stageRunId))
+      const label = stageRunId !== undefined ? labels.get(stageRunId) : undefined
+      const row = this.row(record, redactions, label, position)
       if (!row) { excluded['unreadable'] = (excluded['unreadable'] ?? 0) + 1; continue }
       appendFileSync(path, zstdCompressSync(Buffer.from(JSON.stringify(row) + '\n', 'utf8')))
       models.add(`${row.trace.request.provider}/${row.trace.request.model}`)
       if (row.trace.guidelines_version) versions.add(row.trace.guidelines_version)
+      if (!row.attempt) unattached++
+      else {
+        attempts.add(row.attempt.stage_run_id)
+        if (row.attempt.outcome) judged++
+        else unjudged++
+      }
       rows++
       if (selection.limit !== undefined && rows >= selection.limit) break
     }
 
     const manifest: ExportManifest = {
       at, selection, rows, excluded, redactions,
+      judged, unjudged, unattached, attempts: attempts.size,
       models: [...models].sort(), guidelines_versions: [...versions].sort(),
       mixed_models: models.size > 1, mixed_guidelines: versions.size > 1, file,
     }
@@ -166,11 +207,13 @@ export class TraceExport {
     }
   }
 
-  private row(record: TraceRecord, redactions: Record<string, number>): ExportRow | undefined {
+  private row(record: TraceRecord, redactions: Record<string, number>, label?: AttemptLabel, position?: TrajectoryPosition): ExportRow | undefined {
     const traces = this.core.store.traces!
     const hydrated = traces.hydrate(record.id)
     if (!hydrated) return undefined
     return {
+      ...(label ? { attempt: label } : {}),
+      ...(position ? { position } : {}),
       trace: {
         ...hydrated.trace,
         parts: hydrated.trace.parts.map(p => ({ ...p, text: redact(p.text, redactions), ...(p.arguments ? { arguments: redact(p.arguments, redactions) } : {}) })),

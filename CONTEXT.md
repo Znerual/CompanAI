@@ -306,10 +306,24 @@ _Avoid_: Logprob pass, evaluation, grading
 Asking the same question again, several times, to see the spread of answers one persona gives. Unlike `Scoring` the model writes every time, so a Re-roll costs as many answers as it asks for. It is what the company falls back to when an `Endpoint` will not answer a `Scoring` question.
 _Avoid_: Resample, replay, retry
 
+## Operators
+
+**Operator**:
+A person who signs in to the console. An Operator is not a `Persona`: personas are staffed on roles and do the work, while an Operator watches that work, decides what `decided_by: human` reserves for a person, and is named on whatever they decide. Who an Operator is comes from outside the company, which never holds a password of its own; what the company keeps is an identifier nothing outside it may rename.
+_Avoid_: User, account, login, the human
+
+**Admin**:
+An Operator who may change what the company's work costs and where it runs: `Endpoint`s, credentials, caps, `Guidelines`, and the roster of Operators. Every other Operator may do everything else, deciding `Gate`s included. Admin says nothing about standing inside the company, which is what a persona's role says.
+_Avoid_: Owner, superuser, root, role
+
+**Watching**:
+An Operator's own statement that a `Project` is theirs to follow. Watching decides what reaches that Operator's `Inbox`, calendar and channels, and decides nothing else: it hides, it never forbids, and any Operator may open any project by asking for it. An Operator begins Watching by subscribing or by acting in the project, and ends it by unsubscribing.
+_Avoid_: Membership, assignment, access, permission
+
 ## The console
 
 **Inbox**:
-The human's single list of what needs a person: gates to decide, requirements to supply, meetings ready or live, questions asked, writes and model requests to approve, runs that fell over. It is derived from live state and holds nothing of its own — an entry is there exactly as long as the thing behind it still needs the human. A `Parked message` is not an Inbox entry: it belongs to a step and no human reads it.
+An `Operator`'s list of what needs a person: gates to decide, requirements to supply, meetings ready or live, questions asked, writes and model requests to approve, runs that fell over. It is derived from live state and holds nothing of its own — an entry is there exactly as long as the thing behind it still needs a person. An entry that names a `Project` reaches the `Operator`s Watching it; an entry that names none is the company's own and reaches every Operator. A `Parked message` is not an Inbox entry: it belongs to a step and no human reads it.
 _Avoid_: Notifications, alerts, task list, todo, feed
 
 **Tab**:

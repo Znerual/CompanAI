@@ -7,6 +7,7 @@ import { newId } from '@companai/domain'
 import type { Trace } from '@companai/domain'
 import { TraceExport, pruneTraces, redact } from '../src/dataset.ts'
 import { makeServices } from './harness.ts'
+import type { Companai } from '../src/core.ts'
 
 const DAY = 86_400_000
 
@@ -47,6 +48,60 @@ describe('redact', () => {
     const text = 'The feasibility memo cites four publications and one dataset.'
     expect(redact(text, counts)).toBe(text)
     expect(counts).toEqual({})
+  })
+})
+
+describe('Export carries what the Attempt was worth', () => {
+  /** A judged Attempt: a stage run, a step run under it, two Traces, and a gate that spoke. */
+  function judged(core: Companai, over: { run_id: string; outcome: string; decided_by: string }) {
+    const stageRun = core.store.stageRuns.put({ id: `stg_${over.run_id}`, run_id: over.run_id, stage_id: 'draft', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+    const stepRun = core.store.stepRuns.put({ id: `stp_${over.run_id}`, stage_run_id: stageRun.id, run_id: over.run_id, step_id: 'draft', actor: 'scientific:p:default', state: 'done', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 3, tools_used: {}, tool_errors: 2, tools_failed: { search: 2 }, tool_refusals: 0, started_at: 1 } as never)
+    for (let i = 0; i < 2; i++) put(core as never, { at: 10 + i, seq: i, agent_loop: true, run_id: over.run_id, stage_id: 'draft', stage_run_id: stageRun.id, step_run_id: stepRun.id } as Partial<Trace>)
+    core.store.decisions.append({ proposal_id: `prop_${over.run_id}`, run_id: over.run_id, process_id: 'proc', stage_id: 'draft', outcome: over.outcome as never, decided_by: over.decided_by, reason: 'said so', delta: [] } as never)
+    return stageRun.id
+  }
+
+  it('puts the Attempt’s label and the call’s place in its trajectory on every row', () => {
+    const { core, dir } = services()
+    const stageRunId = judged(core, { run_id: 'run_1', outcome: 'approved', decided_by: 'human' })
+    const out = join(dir, 'export')
+    const manifest = new TraceExport(core).run(out, {})
+    const rows = execFileSync('zstd', ['-d', '-c', join(out, manifest.file)], { encoding: 'utf8' }).trim().split('\n').map(l => JSON.parse(l))
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(row.attempt.stage_run_id).toBe(stageRunId)
+      expect(row.attempt.outcome).toBe('approved')
+      expect(row.attempt.provenance).toBe('human')
+      expect(row.attempt.execution).toMatchObject({ tool_calls: 3, tool_errors: 2 })
+      expect(row.position.of).toBe(2)
+    }
+    expect(rows.map(r => r.position.index)).toEqual([0, 1])
+    expect(manifest.judged).toBe(2)
+    expect(manifest.attempts).toBe(1)
+  })
+
+  it('counts what it could not label, rather than leaving a reader to find out by reading rows', () => {
+    const { core, dir } = services()
+    judged(core, { run_id: 'run_1', outcome: 'blocked', decided_by: 'human' })
+    // A facilitator decision: the company's work, no Attempt behind it.
+    put(core as never, { at: 50 })
+    const manifest = new TraceExport(core).run(join(dir, 'export'), {})
+    expect(manifest.judged).toBe(2)
+    expect(manifest.unattached).toBe(1)
+    expect(manifest.unjudged).toBe(0)
+  })
+
+  it('exports an Attempt nobody judged, with no outcome invented for it', () => {
+    const { core, dir } = services()
+    const stageRun = core.store.stageRuns.put({ id: 'stg_u', run_id: 'run_u', stage_id: 'draft', attempt: 1, state: 'running', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+    put(core as never, { at: 10, seq: 0, run_id: 'run_u', stage_id: 'draft', stage_run_id: stageRun.id } as Partial<Trace>)
+    const out = join(dir, 'export')
+    const manifest = new TraceExport(core).run(out, {})
+    const row = JSON.parse(execFileSync('zstd', ['-d', '-c', join(out, manifest.file)], { encoding: 'utf8' }).trim())
+    expect(row.attempt.attempt).toBe(1)
+    expect(row.attempt.outcome).toBeUndefined()
+    expect(manifest.unjudged).toBe(1)
+    expect(manifest.judged).toBe(0)
   })
 })
 

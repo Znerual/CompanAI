@@ -75,7 +75,16 @@ def to_table(rows: list[dict], score_by_trace: dict[str, dict], with_token_ids: 
         "answer_text": [part_texts(r, "text") for r in rows],
         "reasoning_text": [part_texts(r, "reasoning") for r in rows],
         "finish": [r["trace"]["finish"] for r in rows],
+        # The shape the record was written in. Without it a missing top_p means either "this model had none" or
+        # "we were not recording it yet", and nothing can tell the two apart.
+        "schema_version": [r["trace"].get("schema_version", 0) for r in rows],
         "temperature": [r["trace"]["request"].get("temperature") for r in rows],
+        "top_p": [r["trace"]["request"].get("top_p") for r in rows],
+        "top_k": [r["trace"]["request"].get("top_k") for r in rows],
+        "seed": [r["trace"]["request"].get("seed") for r in rows],
+        # Whether the company chose the sampler or left it to the server. False means these rows may come from
+        # different distributions with nothing else on the record to say so.
+        "sampler_pinned": [bool(r["trace"]["request"].get("sampler_pinned")) for r in rows],
         "max_tokens": [r["trace"]["request"].get("max_tokens") for r in rows],
         "input_tokens": [(r["trace"].get("usage") or {}).get("input_tokens") for r in rows],
         "output_tokens": [(r["trace"].get("usage") or {}).get("output_tokens") for r in rows],
@@ -90,20 +99,47 @@ def to_table(rows: list[dict], score_by_trace: dict[str, dict], with_token_ids: 
         "guidelines_version": [r["trace"].get("guidelines_version") for r in rows],
         "priority": [r["trace"].get("priority") for r in rows],
         "agent_loop": [bool(r["trace"].get("agent_loop")) for r in rows],
+        # Where the call stood in its turn, and where its turn stood in the Attempt's Trajectory. Wall-clock time
+        # cannot order either: turns of one loop land in the same millisecond and parallel steps interleave.
+        "seq": [r["trace"].get("seq") for r in rows],
+        "stage_run_id": [r["trace"].get("stage_run_id") for r in rows],
+        "trajectory_index": [(r.get("position") or {}).get("index") for r in rows],
+        "trajectory_of": [(r.get("position") or {}).get("of") for r in rows],
+        # The step run this one repeats. A repeat is not a second answer to the same question.
+        "supersedes": [(r.get("position") or {}).get("supersedes") for r in rows],
+        # What the Attempt was worth as a lesson. Not a scalar on purpose: the weighing changes, the facts do not.
+        "attempt": [(r.get("attempt") or {}).get("attempt") for r in rows],
+        "outcome": [(r.get("attempt") or {}).get("outcome") for r in rows],
+        "decided_by": [(r.get("attempt") or {}).get("decided_by") for r in rows],
+        "label_provenance": [(r.get("attempt") or {}).get("provenance") for r in rows],
+        "decision_reason": [(r.get("attempt") or {}).get("reason") for r in rows],
+        "decision_delta": [json.dumps((r.get("attempt") or {}).get("delta")) if (r.get("attempt") or {}).get("delta") else None for r in rows],
+        "jury": [json.dumps((r.get("attempt") or {}).get("jury")) if (r.get("attempt") or {}).get("jury") is not None else None for r in rows],
+        "ratings": [json.dumps((r.get("attempt") or {}).get("ratings")) if (r.get("attempt") or {}).get("ratings") else None for r in rows],
+        "execution": [json.dumps((r.get("attempt") or {}).get("execution")) if (r.get("attempt") or {}).get("execution") else None for r in rows],
     }
     schema_fields = [
         pa.field("id", pa.string()), pa.field("at", pa.float64()),
         pa.field("provider", pa.string()), pa.field("model", pa.string()),
         pa.field("system", pa.string()), pa.field("tools", pa.string()), pa.field("messages", pa.string()),
         pa.field("parts", pa.string()), pa.field("answer_text", pa.string()), pa.field("reasoning_text", pa.string()),
-        pa.field("finish", pa.string()),
-        pa.field("temperature", pa.float32()), pa.field("max_tokens", pa.int32()),
+        pa.field("finish", pa.string()), pa.field("schema_version", pa.int32()),
+        pa.field("temperature", pa.float32()), pa.field("top_p", pa.float32()), pa.field("top_k", pa.int32()),
+        pa.field("seed", pa.int64()), pa.field("sampler_pinned", pa.bool_()),
+        pa.field("max_tokens", pa.int32()),
         pa.field("input_tokens", pa.int32()), pa.field("output_tokens", pa.int32()),
         pa.field("run_id", pa.string()), pa.field("stage_id", pa.string()), pa.field("step_run_id", pa.string()),
         pa.field("meeting_id", pa.string()), pa.field("project_id", pa.string()), pa.field("actor", pa.string()),
         pa.field("role", pa.string()), pa.field("tier", pa.string()),
         pa.field("guidelines_version", pa.string()), pa.field("priority", pa.string()),
         pa.field("agent_loop", pa.bool_()),
+        pa.field("seq", pa.int32()), pa.field("stage_run_id", pa.string()),
+        pa.field("trajectory_index", pa.int32()), pa.field("trajectory_of", pa.int32()),
+        pa.field("supersedes", pa.string()),
+        pa.field("attempt", pa.int32()), pa.field("outcome", pa.string()), pa.field("decided_by", pa.string()),
+        pa.field("label_provenance", pa.string()), pa.field("decision_reason", pa.string()),
+        pa.field("decision_delta", pa.string()), pa.field("jury", pa.string()),
+        pa.field("ratings", pa.string()), pa.field("execution", pa.string()),
     ]
 
     if score_by_trace:
@@ -170,7 +206,8 @@ def main() -> int:
     pq.write_table(
         table, out,
         compression="zstd", compression_level=10,
-        use_dictionary=["provider", "model", "finish", "role", "tier", "priority", "guidelines_version"],
+        use_dictionary=["provider", "model", "finish", "role", "tier", "priority", "guidelines_version",
+                        "outcome", "decided_by", "label_provenance", "stage_run_id"],
         use_byte_stream_split=float_columns or None,
         version="2.6",
     )

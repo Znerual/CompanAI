@@ -1,0 +1,9 @@
+# The human is one seat, however many Operators there are
+
+Personas address a single human counterparty. The actor `human` remains one member of a channel and one seat in a meeting no matter how many `Operator`s the company has; any Operator may speak from it, and the turn records which one did. Operators do not appear individually in participant lists, channel rosters or addressee choices.
+
+The alternative is to seat each Operator as a distinct participant. It reads as the more truthful model and is worse in practice, because it pushes the company's staffing arrangements into every persona's prompt and every meeting's roster. A persona would have to choose which human to address and would be wrong whenever the answer is whichever one is looking; rosters would grow with people who are not staff; and a process written when one person was watching would name a participant who has since stopped. The company hired personas, not the household of the person running it.
+
+Attribution answers the question that seating was supposed to answer. The console already records who acted as whom on every write, so a turn spoken from the human seat names the Operator who spoke it, and a gate decided by a person names the person. What is lost is the ability for a persona to address one Operator specifically, which is a real limitation and the thing to point at if this decision is ever reversed.
+
+Because the seat is shared, two Operators can act on the same thing at the same moment. A gate decision is settled by the first write, which is conditional on the proposal still being pending; the second Operator is told the decision was already made and by whom. A claim or lock would be the right shape for something with a long edit, and is the wrong shape for a button press where the loser only needs to be told what happened.
