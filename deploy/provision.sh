@@ -107,16 +107,39 @@ fi
 
 say "build"
 chown -R companai:companai "$SRV" "$HARNESS"
-sudo -u companai env HOME="$DATA" COMPANAI_HARNESS_DIR="$HARNESS" bash -lc "cd $HARNESS && corepack pnpm install --frozen-lockfile && corepack pnpm build" || \
-  echo "harness build reported a problem — check it before starting the service"
-sudo -u companai env HOME="$DATA" COMPANAI_HARNESS_DIR="$HARNESS" bash -lc "cd $SRV && corepack pnpm install && corepack pnpm build:ui"
+# COREPACK_ENABLE_DOWNLOAD_PROMPT=0 is not optional here: corepack asks before fetching the pinned pnpm, and there is
+# no terminal to answer it, so the first build died at that prompt and took the rest of the provisioning with it.
+as_companai() {
+  sudo -u companai env HOME="$DATA" XDG_CACHE_HOME="$DATA/.cache" PNPM_HOME="$DATA/.pnpm" \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 COMPANAI_HARNESS_DIR="$HARNESS" bash -c "$1"
+}
+install -d -o companai -g companai -m 0700 "$DATA/.cache" "$DATA/.pnpm"
+BUILD_LOG=/var/log/companai-provision-build.log
+: > "$BUILD_LOG"
+build_ok=1
+for step in "cd $HARNESS && corepack pnpm install --frozen-lockfile && corepack pnpm build" \
+            "cd $SRV && corepack pnpm install && corepack pnpm build:ui"; do
+  echo "--- $step" >> "$BUILD_LOG"
+  if ! as_companai "$step" >> "$BUILD_LOG" 2>&1; then
+    build_ok=0
+    echo "BUILD FAILED: $step"
+    tail -40 "$BUILD_LOG"
+    break
+  fi
+done
 
 say "services"
 install -m 0644 "$SRV/deploy/systemd/companai.service" /etc/systemd/system/companai.service
 systemctl daemon-reload
 systemctl enable companai >/dev/null
 (cd "$SRV" && docker compose -f deploy/docker-compose.yml up -d)
-systemctl restart companai
+if [ "$build_ok" = 1 ]; then
+  systemctl restart companai
+else
+  # The proxy is up either way, so signing in works and the console says what is wrong behind it.
+  echo "not starting the harness: the build failed. Full output in $BUILD_LOG"
+  echo "fix it, then: sudo systemctl start companai"
+fi
 
 say "done"
 echo "console:  https://$HOSTNAME_FQDN/companai/"
