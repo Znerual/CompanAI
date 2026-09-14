@@ -19,6 +19,13 @@ export class DirectLlm {
    * carries keys it does not carry itself would break the one-to-one join ADR 0013 rests on.
    */
   attribute?: <T>(attribution: Attribution, fn: () => Promise<T>) => Promise<T>
+  /**
+   * Set by the core from `agents.temperature`: the sampling temperature the company chooses for its own direct
+   * calls. Unset means the Endpoint's own default answers, which is a setting nobody here chose and nobody here
+   * records a change to — a `Trace` says which of the two it was (`sampler_pinned`) rather than implying either.
+   * The agent loop cannot be pinned the same way: the harness's `AgentOptions` carries no sampling settings.
+   */
+  temperature?: number
 
   /**
    * Every call goes through here, so naming the attribution books the tokens and keys the Trace in one place. A
@@ -35,13 +42,15 @@ export class DirectLlm {
 
   private async textNow(route: ModelRoute, system: string, user: string, opts: { maxTokens?: number; temperature?: number; signal?: AbortSignal; timeoutMs?: number; attribution?: Attribution }): Promise<DirectCallResult> {
     const messages: Message[] = [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })]
+    // What the caller asked for, else what the company chose, else the Endpoint's own default.
+    const temperature = opts.temperature ?? this.temperature
     const ac = new AbortController()
     const timer = setTimeout(() => ac.abort(new Error('direct llm call timed out')), opts.timeoutMs ?? 120_000)
     const onAbort = () => ac.abort(opts.signal?.reason)
     opts.signal?.addEventListener('abort', onAbort, { once: true })
     const assembler = new BlockAssembler()
     try {
-      for await (const chunk of this.ctx.llm.stream({ provider: route.provider, model: route.model, messages, system, maxTokens: opts.maxTokens ?? 2048, ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}), signal: ac.signal })) {
+      for await (const chunk of this.ctx.llm.stream({ provider: route.provider, model: route.model, messages, system, maxTokens: opts.maxTokens ?? 2048, ...(temperature !== undefined ? { temperature } : {}), signal: ac.signal })) {
         assembler.push(chunk)
       }
     } finally {

@@ -1,4 +1,4 @@
-/** Scheduling: who is Busy, what the Endpoints make turns wait, and what the drain cap is holding back. */
+/** Scheduling: who is Busy, what the Endpoints make turns wait, what the drain cap holds back, and whether the company is still writing down how it works. */
 import { call, fmtWait } from './api.ts'
 import { useAsync } from './App.tsx'
 
@@ -14,8 +14,11 @@ interface Load {
   measured_steps: number
 }
 
+interface CaptureHealth { capturing: boolean; failures: number; unplaced: number; traces: number }
+
 export function Scheduling({ tick }: { tick: number }) {
   const load = useAsync(() => call<Load>('schedule.load'), [tick])
+  const capture = useAsync(() => call<CaptureHealth>('traces.health'), [tick])
   const d = load.data
   if (!d) return <div className="empty">{load.error ? String(load.error) : 'Reading the schedule…'}</div>
   const parked = Object.entries(d.parked)
@@ -52,6 +55,17 @@ export function Scheduling({ tick }: { tick: number }) {
           <td>{p.queued_steps ? fmtWait(p.queued_ms) : '—'}</td>
           <td className="muted">{p.last_at ? `${fmtWait(Date.now() - p.last_at)} ago` : '—'}</td>
         </tr>)}</tbody></table>}
+
+    <h3>Trace capture</h3>
+    {!capture.data ? <div className="muted small">Reading capture…</div>
+      : !capture.data.capturing
+        ? <div className="warn small">No model call is being recorded. This company cannot learn from its own work until a traces directory is configured.</div>
+        : <table><thead><tr><th>Traces kept</th><th>Writes that failed</th><th>Calls with no work behind them</th></tr></thead>
+          <tbody><tr>
+            <td>{capture.data.traces}</td>
+            <td className={capture.data.failures ? 'warn' : 'muted'}>{capture.data.failures}</td>
+            <td className="muted">{capture.data.unplaced}</td>
+          </tr></tbody></table>}
 
     {parked.length ? <><h3>Parked by the drain cap</h3>
       <table><thead><tr><th>Persona</th><th>Messages waiting for the next gap</th></tr></thead>

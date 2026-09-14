@@ -2,39 +2,39 @@ import { describe, expect, it } from 'vitest'
 import * as policy from '../src/steppolicy.ts'
 import { clampCeiling, grantCeiling, wrapUpCeiling } from '../src/agents.ts'
 
-const failed = (error: string, over: Partial<policy.Attempt> = {}): policy.Attempt => ({ state: 'failed', error, artefacts: 0, toolCalls: 0, ...over })
-const done = (over: Partial<policy.Attempt> = {}): policy.Attempt => ({ state: 'done', artefacts: 1, toolCalls: 3, ...over })
+const failed = (error: string, over: Partial<policy.StepOutcome> = {}): policy.StepOutcome => ({ state: 'failed', error, artefacts: 0, toolCalls: 0, ...over })
+const done = (over: Partial<policy.StepOutcome> = {}): policy.StepOutcome => ({ state: 'done', artefacts: 1, toolCalls: 3, ...over })
 
 describe('step policy', () => {
   describe('retrying an attempt', () => {
     it('retries a transient provider failure that produced nothing, twice', () => {
       const a = failed('LM Studio returned HTTP 500')
-      expect(policy.retryAttempt(a, 1)).toBe(true)
-      expect(policy.retryAttempt(a, 2)).toBe(true)
-      expect(policy.retryAttempt(a, 3)).toBe(false)
+      expect(policy.retryStep(a, 1)).toBe(true)
+      expect(policy.retryStep(a, 2)).toBe(true)
+      expect(policy.retryStep(a, 3)).toBe(false)
     })
 
     it('retries a context window blown by the turn\'s own tool calls, on a fresh agent', () => {
       // The prompt fits; the conversation the tool calls grew does not. A new agent starts from a short context.
       const grown = failed('CONTEXT_WINDOW_EXCEEDED: 400 status code (no body)', { toolCalls: 42 })
-      expect(policy.retryAttempt(grown, 1)).toBe(true)
-      expect(policy.retryAttempt(grown, 3)).toBe(false)
+      expect(policy.retryStep(grown, 1)).toBe(true)
+      expect(policy.retryStep(grown, 3)).toBe(false)
       // Nothing was looked up, so the request itself is too big: repeating it changes nothing.
-      expect(policy.retryAttempt(failed('CONTEXT_WINDOW_EXCEEDED: 400 status code (no body)'), 1)).toBe(false)
-      expect(policy.retryAttempt(failed('CONTEXT_WINDOW_EXCEEDED', { toolCalls: 9, artefacts: 1 }), 1)).toBe(false)
+      expect(policy.retryStep(failed('CONTEXT_WINDOW_EXCEEDED: 400 status code (no body)'), 1)).toBe(false)
+      expect(policy.retryStep(failed('CONTEXT_WINDOW_EXCEEDED', { toolCalls: 9, artefacts: 1 }), 1)).toBe(false)
     })
 
     it('never repeats an attempt that already published: the work would be duplicated', () => {
-      expect(policy.retryAttempt(failed('fetch failed', { artefacts: 1 }), 1)).toBe(false)
+      expect(policy.retryStep(failed('fetch failed', { artefacts: 1 }), 1)).toBe(false)
     })
 
     it('leaves a real failure to the human', () => {
-      expect(policy.retryAttempt(failed('the artefact contradicts the template'), 1)).toBe(false)
-      expect(policy.retryAttempt(done(), 1)).toBe(false)
+      expect(policy.retryStep(failed('the artefact contradicts the template'), 1)).toBe(false)
+      expect(policy.retryStep(done(), 1)).toBe(false)
     })
 
     it('stops on an interrupt', () => {
-      expect(policy.retryAttempt(failed('socket hang up'), 1, true)).toBe(false)
+      expect(policy.retryStep(failed('socket hang up'), 1, true)).toBe(false)
     })
 
     it('backs off between attempts', () => {

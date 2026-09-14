@@ -23,7 +23,7 @@ import type { OpenQuestion } from './runcontext.ts'
 export { STEP_TRANSIENT_RETRIES, transientError } from './steppolicy.ts'
 
 /** A step run as the policy sees it. */
-function asAttempt(r: StepRun): policy.Attempt {
+function asStepOutcome(r: StepRun): policy.StepOutcome {
   return { state: r.state, ...(r.error ? { error: r.error } : {}), artefacts: r.artefact_ids.length, toolCalls: r.tool_calls }
 }
 
@@ -573,7 +573,7 @@ export class ProcessEngine {
   }
 
   /**
-   * Run one step until the tool sets say it is done: one attempt, a bounded retry of a transient provider failure
+   * Run one step until the tool sets say it is done: one run of it, a bounded retry of a transient provider failure
    * that produced nothing, and continuations while a check still reports work outstanding. Every one of those
    * decisions is `steppolicy`'s; this method does the I/O around them. The actor arrives resolved, because the
    * caller needed it to take the persona's lock.
@@ -595,38 +595,40 @@ export class ProcessEngine {
       let before = check()
       // A provider hiccup (LM Studio 500 on a malformed tool call, a dropped stream, an idle timeout) before any progress
       // is retried with a fresh agent a bounded number of times; the human is asked only when the error persists.
-      const attempts = async (prior: string[], continuation?: { n: number; reason: string }): Promise<StepRun> => {
-        let out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation, continuation ? 0 : waitedMs)
-        for (let attempt = 1; policy.retryAttempt(asAttempt(out), attempt, signal?.aborted); attempt++) {
-          this.core.record('process/step-retried', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, failed_step_run_id: out.id, attempt, of: policy.STEP_TRANSIENT_RETRIES, error: out.error }, { kind: 'run', id: run.id })
-          await this.sleep(policy.retryDelayMs(attempt))
+      const withRetries = async (prior: string[], continuation?: { n: number; reason: string }): Promise<StepRun> => {
+        let out = await this.runStepTurn(run, proc, stage, stageRun, step, prior, actor, signal, continuation, continuation ? 0 : waitedMs)
+        for (let retry = 1; policy.retryStep(asStepOutcome(out), retry, signal?.aborted); retry++) {
+          // `failed_step_run_id` is what ties the repeat to the run of the step it repeats: each try writes its own
+          // StepRun and its own Traces, so without this link a retried step reads as several independent tries.
+          this.core.record('process/step-retried', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, failed_step_run_id: out.id, retry, of: policy.STEP_TRANSIENT_RETRIES, error: out.error }, { kind: 'run', id: run.id })
+          await this.sleep(policy.retryDelayMs(retry))
           run = this.store.runs.get(run.id) ?? run
-          out = await this.stepAttempt(run, proc, stage, stageRun, step, prior, actor, signal, continuation, 0)
+          out = await this.runStepTurn(run, proc, stage, stageRun, step, prior, actor, signal, continuation, 0)
         }
         return out
       }
-      let done = await attempts(priorInStage)
+      let done = await withRetries(priorInStage)
       for (let n = 1; !signal?.aborted; n++) {
         const after = check()
         // Any failure after real progress (no artefact, a model or provider error mid-way) keeps what was done and continues;
         // a failure with no progress stays a failure for the human to resume. Progress is judged only where a tool set can
         // judge it (a check exists): the check moved, or the agent worked the tools.
-        if (policy.progressDespiteFailure(asAttempt(done), { has: hasCheck, before, after })) {
+        if (policy.progressDespiteFailure(asStepOutcome(done), { has: hasCheck, before, after })) {
           done = this.store.stepRuns.put({ ...done, state: 'done', error: undefined as never, summary: `${done.summary ? `${done.summary} ` : ''}(progress despite: ${done.error ?? 'no artefact'}; ${after ?? 'the tool set reports the work complete'})` })
           this.core.record('process/step-progress', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: done.id, before, after: after ?? null, error: done.error ?? null }, { kind: 'run', id: run.id })
         }
-        if (!after || !policy.continues(asAttempt(done), { after, n, maxContinuations: step.max_continuations })) break
+        if (!after || !policy.continues(asStepOutcome(done), { after, n, maxContinuations: step.max_continuations })) break
         this.core.record('process/step-continued', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, previous_step_run_id: done.id, continuation: n, reason: after }, { kind: 'run', id: run.id })
         run = this.store.runs.get(run.id) ?? run
         before = after
-        done = await attempts([...priorInStage, ...done.artefact_ids], { n, reason: after })
+        done = await withRetries([...priorInStage, ...done.artefact_ids], { n, reason: after })
       }
       return done
     } finally { this.core.scheduler.endStep(actor.actor) }
   }
 
-  /** One attempt: this persona, this prompt, one agent turn, whatever it published. */
-  private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }, waitedMs = 0): Promise<StepRun> {
+  /** One turn of one step: this persona, this prompt, one agent turn, whatever it published. */
+  private async runStepTurn(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }, waitedMs = 0): Promise<StepRun> {
     const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, tool_errors: 0, tools_failed: {}, tool_refusals: 0, waited_ms: waitedMs, max_tokens: this.core.maxTokensFor(this.core.specialists.routeFor(actor, this.core.route())), started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
@@ -1403,7 +1405,7 @@ function groupSteps(steps: Step[]): Step[][] {
 function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
   if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer (they declined, or nobody was scheduled): take your recommended answer and record the assumption in your artefact.`, '')
-  if (continuation) lines.push(`## Continuation ${continuation.n} of ${step.max_continuations}: the work is not finished`, `A check after your previous attempt found: ${continuation.reason}`, 'Continue exactly there. Do not repeat what is done; publish a short artefact for this part when you finish.', '')
+  if (continuation) lines.push(`## Continuation ${continuation.n} of ${step.max_continuations}: the work is not finished`, `A check after your previous turn found: ${continuation.reason}`, 'Continue exactly there. Do not repeat what is done; publish a short artefact for this part when you finish.', '')
   if (step.description) lines.push(step.description, '')
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
   const topic = run.run_context.topic ?? run.run_context.prompt ?? run.run_context.goal

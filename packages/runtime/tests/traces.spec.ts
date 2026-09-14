@@ -6,6 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { CompanaiStore } from '@companai/store'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Traces, toParts } from '../src/traces.ts'
+import { Trace, TRACE_SCHEMA_VERSION } from '@companai/domain'
 import { Companai } from '../src/core.ts'
 import { makeServices } from './harness.ts'
 
@@ -250,5 +251,109 @@ describe('binding a turn to its session', () => {
 describe('toParts', () => {
   it('keeps an unknown block type so a reader knows something stood there', () => {
     expect(toParts([{ type: 'image' } as never])).toEqual([{ type: 'image', text: '' }])
+  })
+})
+
+describe('whether capture is alive', () => {
+  it('says what it has kept and what it has lost', async () => {
+    const { store, traces, call } = setup()
+    await traces.within({ run_id: 'run_1' }, () => call(request, answer({ text: 'company work' })))
+    await call(request, answer({ text: 'somebody else’s call' }))
+    expect(traces.health()).toEqual({ capturing: true, failures: 0, unplaced: 1, traces: 2 })
+    store.close()
+  })
+
+  it('says it is not capturing at all, rather than reading like a company that has nothing to show yet', () => {
+    const store = CompanaiStore.memory()
+    const traces = new Traces(new Context(), store)
+    traces.install()
+    expect(traces.health().capturing).toBe(false)
+    store.close()
+  })
+
+  it('counts a write it could not make, without failing the turn', async () => {
+    const { store, traces, call } = setup()
+    store.close()
+    await traces.within({}, () => call(request, answer({ text: 'still answers' })))
+    expect(traces.captureFailures).toBe(1)
+  })
+})
+
+describe('the shape a Trace was written in', () => {
+  it('stamps every record with the schema version capture is writing', async () => {
+    const { store, traces, call } = setup()
+    await traces.within({}, () => call(request, answer({ text: 'hello' })))
+    const trace = store.traces!.get(store.traces!.list()[0]!.id)!
+    expect(trace.schema_version).toBe(TRACE_SCHEMA_VERSION)
+    store.close()
+  })
+
+  it('reads a record written before capture recorded its own shape as version 0', () => {
+    // What a shard written by an earlier build holds: no `schema_version`, so absence has to mean something.
+    const parsed = Trace.parse({ id: 'trc_old', at: 1, request: { provider: 'p', model: 'm', messages_hash: 'h' }, finish: 'stop' })
+    expect(parsed.schema_version).toBe(0)
+    expect(parsed.request.sampler_pinned).toBe(false)
+  })
+})
+
+describe('the sampler that produced the answer', () => {
+  it('records the settings the call was made with, and says the company chose them', async () => {
+    const { store, traces, call } = setup()
+    await traces.within({}, () => call({ ...request, temperature: 0.3, topP: 0.95, topK: 40, seed: 7 }, answer({ text: 'hello' })))
+    const trace = store.traces!.get(store.traces!.list()[0]!.id)!
+    expect(trace.request.temperature).toBe(0.3)
+    expect(trace.request.top_p).toBe(0.95)
+    expect(trace.request.top_k).toBe(40)
+    expect(trace.request.seed).toBe(7)
+    expect(trace.request.sampler_pinned).toBe(true)
+    store.close()
+  })
+
+  it('says so when the sampler was left to whatever the server was configured with', async () => {
+    const { store, traces, call } = setup()
+    const { temperature: _omitted, ...unpinned } = request
+    await traces.within({}, () => call(unpinned, answer({ text: 'hello' })))
+    const trace = store.traces!.get(store.traces!.list()[0]!.id)!
+    expect(trace.request.sampler_pinned).toBe(false)
+    expect(trace.request.temperature).toBeUndefined()
+    store.close()
+  })
+})
+
+describe('where a call stands in its turn', () => {
+  it('counts the calls of one turn in the order they were made', async () => {
+    const { store, traces, call } = setup()
+    const context = {}
+    await traces.within(context, async () => {
+      await call(request, answer({ text: 'first, calling a tool' }))
+      await call(request, answer({ text: 'second' }))
+      await call(request, answer({ text: 'third' }))
+    })
+    expect(store.traces!.list().map(r => store.traces!.get(r.id)!.seq)).toEqual([0, 1, 2])
+    store.close()
+  })
+
+  it('counts each turn from zero, so one turn never reads as a continuation of another', async () => {
+    const { store, traces, call } = setup()
+    await traces.within({ run_id: 'run_1' }, () => call(request, answer({ text: 'turn one' })))
+    await traces.within({ run_id: 'run_1' }, () => call(request, answer({ text: 'turn two' })))
+    expect(store.traces!.list().map(r => store.traces!.get(r.id)!.seq)).toEqual([0, 0])
+    store.close()
+  })
+
+  it('counts a bound session the same way, however the call found its keys', async () => {
+    const { store, traces, call } = setup()
+    traces.bind('ses_seq', { run_id: 'run_1' })
+    await call({ ...request, sessionId: 'ses_seq' }, answer({ text: 'first' }))
+    await call({ ...request, sessionId: 'ses_seq' }, answer({ text: 'second' }))
+    expect(store.traces!.list().map(r => store.traces!.get(r.id)!.seq)).toEqual([0, 1])
+    store.close()
+  })
+
+  it('leaves a call nobody opened a turn for without a place in one', async () => {
+    const { store, call } = setup()
+    await call(request, answer({ text: 'the person’s own chat' }))
+    expect(store.traces!.get(store.traces!.list()[0]!.id)!.seq).toBeUndefined()
+    store.close()
   })
 })

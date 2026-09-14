@@ -267,8 +267,16 @@ One model request and the answer it got, kept whole: what the persona was asked,
 _Avoid_: Log line, sample, transcript, rollout
 
 **Attempt**:
-One pass a stage made at its own work, from the first step to the `Gate` that judged it. A stage that is reworked has several Attempts, and the one that was approved is the one that stands. An Attempt is what a `Reward` is about, because it is the smallest piece of work the company actually judges.
-_Avoid_: Try, iteration, episode, run
+One pass a stage made at its own work, from the first step to the `Gate` that judged it. A stage that is reworked has several Attempts, and the one that was approved is the one that stands. An Attempt is what a `Reward` is about, because it is the smallest piece of work the company actually judges. A step run again after a transient provider failure is not a second Attempt, and neither is a step that continues: both happen inside one.
+_Avoid_: Try, iteration, episode, run, retry, turn
+
+**Trajectory**:
+Every `Trace` one `Attempt` produced, in the order the calls were made — several steps, each of them an agent loop of several turns. It is the shape an Attempt leaves behind, and the shape `Export` writes it in, because a `Reward` is about the Attempt and not about any one of its turns. What each turn was worth is decided when the company learns, never when it is written down.
+_Avoid_: Episode, rollout, session, conversation
+
+**Sampler**:
+The settings that decide how a model picks its next word — temperature and what else the Endpoint accepts. A `Trace` records whether the company chose them or left them to the Endpoint's own configuration, because two answers produced under different settings are answers from two different distributions, and nothing else on the record would say so.
+_Avoid_: Generation config, model settings, params
 
 **Reward**:
 What an `Attempt` is worth as a lesson: the gate's outcome, what the human said about the artefact, whether the persona reported its result the way it was told to, and what went wrong on the way. A Reward is never stored as a single number — the company keeps the facts and decides what they are worth when it learns, because the weighing changes and the facts do not.
@@ -281,6 +289,10 @@ _Avoid_: Thumbs, score, stars, feedback
 **Label provenance**:
 Who decided a `Reward`: a person, a jury, the `Final authority`, or a rule the company can check for itself. It matters because a gate the company decided in a person's absence is the company's own opinion, and a company that learns from its own opinions only becomes more sure of them.
 _Avoid_: Source, author, origin
+
+**Supersede**:
+What a repeat says about what it repeats: a step run again after a transient failure supersedes the run that failed, and an approved `Attempt` supersedes the one that was reworked. A superseded `Trace` is never dropped — it is the record of a failure, which is a thing worth learning from — but nothing that counts samples may read it as an independent answer to the same question.
+_Avoid_: Replace, overwrite, invalidate, retry
 
 **Export**:
 The deliberate act of turning `Trace`s into a set that may leave the machine. It is where what must not go out is taken out, and where what left is written down. Nothing else moves a Trace off the company's own disk.

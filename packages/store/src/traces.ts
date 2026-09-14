@@ -25,6 +25,10 @@ export type BlobKind = 'system' | 'tools' | 'messages'
 export interface TraceRecord {
   id: string
   at: number
+  /** The shape this record was written in; 0 is a row written before capture recorded its own shape. */
+  schema_version: number
+  /** Where the call stood in its turn, counted from 0. Null for a call nobody opened a turn for. */
+  seq: number | null
   /** Shard file name, relative to the traces directory. */
   shard: string
   offset: number
@@ -96,7 +100,8 @@ export class TraceStore {
       provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'company',
       run_id TEXT, stage_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
       actor TEXT, agent_session_id TEXT, guidelines_version TEXT, priority TEXT, agent_loop INTEGER NOT NULL DEFAULT 0,
-      system_hash TEXT, tools_hash TEXT, messages_hash TEXT);
+      system_hash TEXT, tools_hash TEXT, messages_hash TEXT,
+      schema_version INTEGER NOT NULL DEFAULT 0, seq INTEGER);
       CREATE TABLE IF NOT EXISTS trace_blobs (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL, length INTEGER NOT NULL, created_at REAL NOT NULL);
       CREATE TABLE IF NOT EXISTS trace_scores (trace_id TEXT PRIMARY KEY, at REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, answer_logprob REAL NOT NULL, reproduced INTEGER, data BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_traces_at ON traces(at);
@@ -118,6 +123,8 @@ export class TraceStore {
     const added: [string, string][] = [
       ['origin', "TEXT NOT NULL DEFAULT 'company'"], ['stage_id', 'TEXT'],
       ['system_hash', 'TEXT'], ['tools_hash', 'TEXT'], ['messages_hash', 'TEXT'],
+      // A row written before capture stamped its own shape is version 0, and stood in no turn anyone counted.
+      ['schema_version', 'INTEGER NOT NULL DEFAULT 0'], ['seq', 'INTEGER'],
     ]
     for (const [name, type] of added) if (!have.has(name)) this.db.exec(`ALTER TABLE traces ADD COLUMN ${name} ${type}`)
   }
@@ -161,10 +168,11 @@ export class TraceStore {
       agent_loop: trace.agent_loop ? 1 : 0,
       system_hash: trace.request.system_hash ?? null, tools_hash: trace.request.tools_hash ?? null,
       messages_hash: trace.request.messages_hash,
+      schema_version: trace.schema_version, seq: trace.seq ?? null,
     }
-    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash)
+    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash, schema_version, seq)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash, rec.schema_version, rec.seq)
     return rec
   }
 
@@ -227,7 +235,9 @@ export class TraceStore {
   /** Pointer rows only: a listing never decompresses a shard, which is why the query columns are on the row. */
   list(query: TraceQuery = {}): TraceRecord[] {
     const { sql, params } = this.where(query)
-    return this.db.prepare(`SELECT * FROM traces${sql} ORDER BY at ASC LIMIT ?`).all(...params, query.limit ?? 1000) as unknown as TraceRecord[]
+    // `seq` breaks the tie: two calls of one agent loop can land in the same millisecond, and the order they were
+    // made in is the order a trajectory is assembled in.
+    return this.db.prepare(`SELECT * FROM traces${sql} ORDER BY at ASC, seq ASC LIMIT ?`).all(...params, query.limit ?? 1000) as unknown as TraceRecord[]
   }
 
   count(query: TraceQuery = {}): number {
@@ -259,7 +269,7 @@ export class TraceStore {
   unscored(query: TraceQuery = {}): TraceRecord[] {
     const { sql, params } = this.where(query)
     const clause = sql ? `${sql} AND` : ' WHERE'
-    return this.db.prepare(`SELECT * FROM traces${clause} id NOT IN (SELECT trace_id FROM trace_scores) ORDER BY at ASC LIMIT ?`)
+    return this.db.prepare(`SELECT * FROM traces${clause} id NOT IN (SELECT trace_id FROM trace_scores) ORDER BY at ASC, seq ASC LIMIT ?`)
       .all(...params, query.limit ?? 1000) as unknown as TraceRecord[]
   }
 

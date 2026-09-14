@@ -169,6 +169,43 @@ describe('TraceStore', () => {
     s.close()
   })
 
+  it('keeps the shape a trace was written in on the pointer row, so a reader need not decompress to know', () => {
+    const { s } = store()
+    const written = s.traces.append(trace({ schema_version: 1, seq: 3 } as Partial<Trace>))
+    const row = s.traces.record(written.id)!
+    expect(row.schema_version).toBe(1)
+    expect(row.seq).toBe(3)
+    expect(s.traces.get(written.id)!.seq).toBe(3)
+    s.close()
+  })
+
+  it('reads a row an earlier version wrote as schema version 0, with no place in a turn', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companai-traces-v0-'))
+    const dbPath = join(dir, 'companai.sqlite')
+    const old = new DatabaseSync(dbPath)
+    old.exec(`CREATE TABLE traces (
+      id TEXT PRIMARY KEY, at REAL NOT NULL, shard TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
+      provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL,
+      run_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
+      actor TEXT, agent_session_id TEXT, guidelines_version TEXT, priority TEXT, agent_loop INTEGER NOT NULL DEFAULT 0)`)
+    old.exec("INSERT INTO traces (id, at, shard, offset, length, provider, model, finish) VALUES ('trc_v0', 1, 's', 0, 1, 'p', 'm', 'stop')")
+    old.close()
+    const s = new CompanaiStore({ path: dbPath, tracesDir: join(dir, 'traces') })
+    const row = s.traces!.record('trc_v0')!
+    expect(row.schema_version).toBe(0)
+    expect(row.seq).toBeNull()
+    s.close()
+  })
+
+  it('orders the calls of one turn by where they stood in it, not by the clock they landed on', () => {
+    const { s } = store()
+    // Two calls of one agent loop, written in order but stamped with the same millisecond.
+    s.traces.append(trace({ at: 1000, seq: 1, stage_run_id: 'stg_1', parts: [{ type: 'text', text: 'second' }] } as Partial<Trace>))
+    s.traces.append(trace({ at: 1000, seq: 0, stage_run_id: 'stg_1', parts: [{ type: 'text', text: 'first' }] } as Partial<Trace>))
+    expect(s.traces.list({ stage_run_id: 'stg_1' }).map(r => r.seq)).toEqual([0, 1])
+    s.close()
+  })
+
   it('is absent, not broken, when no traces directory is configured', () => {
     const s = CompanaiStore.memory()
     expect(s.traces).toBeUndefined()

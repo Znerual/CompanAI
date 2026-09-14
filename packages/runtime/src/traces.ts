@@ -27,7 +27,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, isAgentLoopRequest, type ContentBlock, type GenerateOptions, type StreamChunk, type ToolSchema } from '@deepseek-ai/dsh-llm'
-import { strip, type TracePart, type TraceFinish, type TraceUsage } from '@companai/domain'
+import { strip, TRACE_SCHEMA_VERSION, type TracePart, type TraceFinish, type TraceRequest, type TraceUsage } from '@companai/domain'
 import type { CompanaiStore } from '@companai/store'
 import type { Attribution } from './core.ts'
 import type { Priority } from '@companai/domain'
@@ -46,6 +46,31 @@ export interface TraceContext extends Attribution {
   wrap_up?: 'context' | 'time' | 'usage'
   ceiling_raised?: boolean
   failover?: boolean
+  /**
+   * How many calls this turn has already made. Kept on the context rather than in a map beside it, because the
+   * context is already the one object per turn that every call of the turn finds — through its session or through
+   * the async context — and a counter that lives anywhere else has to be cleaned up when a turn ends.
+   */
+  calls?: number
+}
+
+/**
+ * The sampling settings a request may carry. `GenerateOptions` today names only `temperature`; the rest are read
+ * defensively so that the day the harness passes a `top_p` through, capture records it instead of dropping it
+ * silently. Everything absent here was left to whatever the server was configured with.
+ */
+type SamplerOptions = { temperature?: number; topP?: number; topK?: number; seed?: number }
+
+/** What the company chose, as opposed to what the provider defaulted to. `max_tokens` is a ceiling, not a sampler. */
+function sampler(options: GenerateOptions): Pick<TraceRequest, 'temperature' | 'top_p' | 'top_k' | 'seed' | 'sampler_pinned'> {
+  const o = options as GenerateOptions & SamplerOptions
+  const fields = {
+    ...(o.temperature !== undefined ? { temperature: o.temperature } : {}),
+    ...(o.topP !== undefined ? { top_p: o.topP } : {}),
+    ...(o.topK !== undefined ? { top_k: o.topK } : {}),
+    ...(o.seed !== undefined ? { seed: o.seed } : {}),
+  }
+  return { ...fields, sampler_pinned: Object.keys(fields).length > 0 }
 }
 
 const FINISH: Record<string, TraceFinish> = { 'stop': 'stop', 'tool-calls': 'tool-calls', 'max-tokens': 'max-tokens', 'aborted': 'aborted', 'error': 'error' }
@@ -98,6 +123,19 @@ export class Traces {
   get unplacedCalls(): number { return this.unplaced }
 
   /**
+   * Whether the company is actually keeping Traces, and what capture has lost. Counters alone are invisible: a
+   * company can install nothing, or swallow every write, and read exactly like one that is collecting — which is
+   * the difference between "we have three months of data" and finding out that we have none.
+   */
+  health(): { capturing: boolean; failures: number; unplaced: number; traces: number } {
+    return {
+      capturing: this.store.traces !== undefined,
+      failures: this.failures, unplaced: this.unplaced,
+      traces: this.store.traces?.count() ?? 0,
+    }
+  }
+
+  /**
    * Whose call this is: its session's keys, else the async context it was made in. `undefined` means nobody could
    * place it, which is either another part of the harness or company work whose keys did not reach this depth.
    */
@@ -108,7 +146,12 @@ export class Traces {
 
   /** Install the waterfall. Returns the disposer; a company with no traces directory installs nothing. */
   install(): () => void {
-    if (!this.store.traces) return () => {}
+    if (!this.store.traces) {
+      // Said out loud, once: a company that keeps no Traces cannot learn from its own work, and the only way to
+      // find that out otherwise is to go looking for data that was never written.
+      this.ctx.logger.warn('companai: no traces directory is configured, so no model call is being recorded — this company cannot learn from its own work')
+      return () => {}
+    }
     return this.ctx.on('llm/stream', (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => this.capture(options, next), { global: true })
   }
 
@@ -143,12 +186,17 @@ export class Traces {
     const messagesHash = traces.intern('messages', JSON.stringify(options.messages))
     const systemHash = options.system ? traces.intern('system', options.system) : undefined
     const toolsHash = options.tools?.length ? traces.intern('tools', JSON.stringify(options.tools as ToolSchema[])) : undefined
+    // The turn's own counter, read and advanced here so it counts calls that were made rather than calls that
+    // were started: a call is written once, in the order it finished passing through the waterfall.
+    const seq = found ? (context.calls ?? 0) : undefined
+    if (found) context.calls = seq! + 1
     traces.append({
+      schema_version: TRACE_SCHEMA_VERSION,
       request: {
         provider: options.provider, model: options.model, messages_hash: messagesHash,
         ...(systemHash ? { system_hash: systemHash } : {}),
         ...(toolsHash ? { tools_hash: toolsHash } : {}),
-        ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+        ...sampler(options),
         ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
         ...(options.stop?.length ? { stop: [...options.stop] } : {}),
         ...(options.reasoningEffort ? { reasoning_effort: String(options.reasoningEffort) } : {}),
@@ -160,6 +208,7 @@ export class Traces {
       duration_ms: Date.now() - started,
       ...(options.sessionId ? { agent_session_id: String(options.sessionId) } : {}),
       agent_loop: isAgentLoopRequest(options),
+      ...(seq !== undefined ? { seq } : {}),
       origin: found ? 'company' : 'unknown',
       ...strip({
         run_id: context.run_id, stage_id: context.stage_id, stage_run_id: context.stage_run_id,

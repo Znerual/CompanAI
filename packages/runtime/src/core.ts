@@ -138,6 +138,9 @@ export class Companai extends Service {
     // A direct call names no session, so it books by attribution alone. Callers that know what the call was for pass it.
     this.llm.book = (usage, route, attribution) => { this.meter({ provider: route.provider, model: route.model, usage, sessionId: '' }, attribution) }
     this.llm.attribute = (attribution, fn) => this.traces.within(this.traceContext({}, attribution), fn)
+    // A sampler the company chose rather than one the server happened to hold that day: what a Trace records as
+    // pinned. Only the direct calls can be pinned from here (see `DirectLlm.temperature`).
+    if (config.agents.temperature !== undefined) this.llm.temperature = config.agents.temperature
     // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013).
     this.traces = new Traces(ctx, this.store)
     ctx.effect(() => this.traces.install(), 'companai: trace capture')

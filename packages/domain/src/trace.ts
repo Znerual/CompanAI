@@ -13,6 +13,17 @@
 import { z } from 'zod'
 
 /**
+ * The shape of the records capture is writing now. A shard is append-only and a Trace written last year is read
+ * by this year's code, so absence has to be readable: without a version, a missing `top_p` means either "this
+ * model had none" or "we were not recording it yet", and nothing can tell a reader which. Bump it whenever a
+ * field is added, removed or given a new meaning, and never reuse a number.
+ *
+ * 0 — everything written before capture recorded its own shape.
+ * 1 — the sampler is recorded in full and said to be pinned or not; a call carries its place in its turn (`seq`).
+ */
+export const TRACE_SCHEMA_VERSION = 1
+
+/**
  * One piece of an answer, as the model emitted it. `reasoning` is the thinking a model returns beside its text
  * rather than inside it; keeping it in the same ordered list is what makes the answer reconstructable.
  */
@@ -43,6 +54,17 @@ export const TraceRequest = z.object({
   stop: z.array(z.string()).optional(),
   /** Reasoning effort the adapter selected for this exact model, when it selects one. */
   reasoning_effort: z.string().optional(),
+  top_p: z.number().optional(),
+  top_k: z.number().optional(),
+  /** The sampler's seed, when the request named one. A seed is what makes an answer reproducible at all. */
+  seed: z.number().optional(),
+  /**
+   * Whether the company chose the sampling settings for this call, or left them to whatever the server was
+   * configured with that day. An unpinned sampler means two Traces with identical fields may have been produced
+   * by different distributions with nothing on the record to say so, which is exactly the ambiguity that makes an
+   * off-policy correction unsound. Recorded rather than assumed, because it is a fact about the call.
+   */
+  sampler_pinned: z.boolean().default(false),
 })
 export type TraceRequest = z.infer<typeof TraceRequest>
 
@@ -69,6 +91,8 @@ export type TraceFinish = z.infer<typeof TraceFinish>
 export const Trace = z.object({
   id: z.string(),
   at: z.number(),
+  /** Which shape this record was written in. 0 is everything written before capture recorded its own shape. */
+  schema_version: z.number().int().default(0),
   request: TraceRequest,
   /** The answer in emitted order. Empty when the call failed before producing anything. */
   parts: z.array(TracePart).default([]),
@@ -89,6 +113,13 @@ export const Trace = z.object({
   project_id: z.string().optional(),
   actor: z.string().optional(),
   agent_session_id: z.string().optional(),
+  /**
+   * Where this call stands in the turn it belongs to, counted from 0 as the calls were made. An agent loop makes
+   * many calls for one turn and `at` cannot order them: it is a wall clock, two calls of one loop can land in the
+   * same millisecond, and parallel steps of a stage interleave in it. A trajectory is assembled from this, so a
+   * Trace with no `seq` is a call nobody opened a turn for.
+   */
+  seq: z.number().int().optional(),
 
   // --- what the persona was told, and under which doctrine ---
   /** The `Guidelines version` in force, which is the key a training set partitions on and never mixes across. */
