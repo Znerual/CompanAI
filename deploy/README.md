@@ -48,6 +48,11 @@ and machine names and never sees traffic. It grants reachability and nothing els
 person and the harness still wants its cookie, for the reasons in
 `docs/adr/0023-a-tailnet-grants-reachability-not-identity.md`.
 
+The name is answered by a dnsmasq of our own — `/etc/dnsmasq-companai.conf` and `companai-dns.service`, bound to
+`tailscale0` alone — and deliberately not by a file in `/etc/dnsmasq.d`. Debian's packaged dnsmasq loads that whole
+directory into one process, and Ubuntu ships `ubuntu-fan` in it with `bind-interfaces`, which cannot coexist with
+the `bind-dynamic` that lets a resolver start before the VPN interface exists.
+
 `deploy/tailscale/setup.sh` does the machine's half — install Tailscale, join, write the DNS record, write the
 firewall — and `provision.sh` calls it, so a full provision covers it too. Run it on its own from here:
 

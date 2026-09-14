@@ -66,27 +66,57 @@ say "$HOSTNAME_FQDN, from outside the LAN"
 # for that name and nothing else. On the LAN the answer becomes the tailnet address too, for anything with Tailscale
 # running: one name, one answer, everywhere.
 #
+# Its own instance, its own unit, and deliberately NOT a file in /etc/dnsmasq.d. Debian's packaged dnsmasq loads
+# every file in that directory into one shared process, and Ubuntu ships /etc/dnsmasq.d/ubuntu-fan there with
+# `bind-interfaces` in it — which is mutually exclusive with the `bind-dynamic` this needs, so the service died with
+# "cannot set --bind-interfaces and --bind-dynamic" and answered nothing. A second instance cannot be argued with by
+# a package, and it can be ordered after tailscaled, which the packaged unit is not.
+#
 # bind-dynamic rather than bind-interfaces: tailscale0 does not exist until tailscaled is up, and a resolver that
 # refuses to start before the VPN does is a resolver that fails on every reboot. Binding that one interface also
 # keeps port 53 clear of systemd-resolved, which owns 127.0.0.53 on this host and stays the box's own resolver.
-install -d -m 0755 /etc/dnsmasq.d
+apt-get install -y -qq dnsmasq-base
+# An earlier version of this script dropped a file in the shared directory and installed the packaged service.
+# Both have to go, or two processes fight over tailscale0:53.
+rm -f /etc/dnsmasq.d/companai.conf
+if systemctl list-unit-files dnsmasq.service >/dev/null 2>&1 && systemctl cat dnsmasq.service >/dev/null 2>&1; then
+  systemctl disable --now dnsmasq >/dev/null 2>&1 || true
+  echo "the packaged dnsmasq.service is stopped and disabled; this box uses companai-dns.service instead"
+fi
 {
   echo "# written by deploy/tailscale/setup.sh — edit there, not here"
   echo "interface=tailscale0"
   echo "bind-dynamic"
   echo "no-resolv"
   echo "no-hosts"
+  echo "no-poll"
   # `[ -n ... ] && echo` would be the last command in this group, so an empty TS_IP would make the group fail and
   # `set -e` would end the script here, before the firewall is ever written.
   if [ -n "$TS_IP" ]; then echo "address=/$HOSTNAME_FQDN/$TS_IP"; fi
-} > /etc/dnsmasq.d/companai.conf
-# `command -v dnsmasq` is the wrong question: dnsmasq-base ships the binary and no service, and libvirt or
-# NetworkManager drag it in, so the check passed on a box with no dnsmasq.service and the restart then failed with
-# "Unit dnsmasq.service not found". Ask about the package that owns the unit.
-dpkg -s dnsmasq >/dev/null 2>&1 || apt-get install -y -qq dnsmasq
-systemctl restart dnsmasq || echo "WARNING: dnsmasq did not start — systemctl status dnsmasq"
+} > /etc/dnsmasq-companai.conf
+cat > /etc/systemd/system/companai-dns.service <<'UNIT'
+# Answers one name for tailnet peers, and nothing else. Written by deploy/tailscale/setup.sh.
+[Unit]
+Description=companai.lan, for tailnet peers
+Documentation=file:///srv/companai/deploy/README.md
+After=network-online.target tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/dnsmasq-companai.conf --pid-file=
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable companai-dns >/dev/null
+systemctl restart companai-dns || echo "WARNING: companai-dns did not start — systemctl status companai-dns"
 if [ -n "$TS_IP" ]; then
   echo "answering $HOSTNAME_FQDN with $TS_IP, on tailscale0 only"
+  # Prove it rather than claim it: a resolver that starts and answers nothing looks identical from here.
+  command -v dig >/dev/null && dig +short +time=2 +tries=1 "@$TS_IP" "$HOSTNAME_FQDN" | sed 's/^/  dig says: /'
 else
   echo "no address record yet — run this again once the box has joined"
 fi
