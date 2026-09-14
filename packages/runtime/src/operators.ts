@@ -28,11 +28,14 @@ export interface IdentityConfig {
  * What only an `Admin` may do: change what the company's work costs, where it runs, what it is told, and who may
  * sign in. Everything else — starting runs, deciding Gates, speaking in meetings — is every Operator's.
  */
-export const ADMIN_OPS = /^(endpoints\.(save|delete|test)|credentials\.[a-z_]+|settings\.mutate|models\.set_tier|guidelines\.(set|retire)|templates\.set|runs\.(set_budget|set_usage_cap|set_stage_usage_cap)|traces\.(prune|export)|operators\.(rebind|set_disabled))$/
+export const ADMIN_OPS = /^(endpoints\.(save|delete|test)|credentials\.[a-z_]+|settings\.mutate|models\.set_tier|guidelines\.(set|retire)|templates\.set|processes\.(register|reload)|workspace\.set_protected_dirs|runs\.(set_budget|set_usage_cap|set_stage_usage_cap)|traces\.(prune|export)|operators\.(rebind|set_disabled))$/
 
 export function requiresAdmin(op: string): boolean {
   return ADMIN_OPS.test(op)
 }
+
+/** How stale `last_seen_at` may get before a request writes it. */
+const SEEN_INTERVAL_MS = 60_000
 
 const CURRENT = new AsyncLocalStorage<Operator>()
 
@@ -53,9 +56,12 @@ export class Operators {
     const existing = this.store.operators.list({ external_name: external }, { limit: 1 })[0]
     if (existing) {
       if (existing.disabled) throw new ProcessError(`${existing.display_name} is deactivated`, 'FORBIDDEN')
-      // The proxy is the authority on level and display name, so both are re-read on every request rather than stored once.
-      const next = { ...existing, display_name: display, level, last_seen_at: nowMs() }
-      this.store.operators.put(next)
+      // The proxy is the authority on level and display name, so both are re-read on every request rather than stored
+      // once. The row is only written when something actually changed: the console polls several ops a second per
+      // tab, and a timestamp refreshed on every read is a write per read.
+      const now = nowMs()
+      const next = { ...existing, display_name: display, level, last_seen_at: now }
+      if (existing.display_name !== display || existing.level !== level || now - existing.last_seen_at > SEEN_INTERVAL_MS) this.store.operators.put(next)
       return next
     }
     const taken = new Set(this.store.operators.list({}, { limit: 10_000 }).map(o => o.id))
@@ -108,7 +114,14 @@ export class Operators {
 
   /** Deactivate, never delete: hashed decision and audit rows name this Operator and cannot be rewritten (ADR 0018). */
   setDisabled(id: string, disabled: boolean): Operator {
-    const next = { ...this.require(id), disabled }
+    const target = this.require(id)
+    if (disabled) {
+      const current = CURRENT.getStore()
+      if (current?.id === id) throw new ProcessError('an admin cannot deactivate themselves', 'BAD_REQUEST')
+      const admins = this.list().filter(o => o.level === 'admin' && !o.disabled)
+      if (admins.length <= 1 && admins[0]?.id === id) throw new ProcessError(`${target.display_name} is the only admin left; make someone else an admin first`, 'BAD_REQUEST')
+    }
+    const next = { ...target, disabled }
     this.store.operators.put(next)
     return next
   }

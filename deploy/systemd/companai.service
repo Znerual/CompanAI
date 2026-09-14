@@ -5,6 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Never root: the personas' bash tool runs under this account, and Landlock confines paths, not privilege.
+User=companai
+Group=companai
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/companai /srv/companai
 WorkingDirectory=/srv/companai
 # Data lives apart from the code: the checkout is replaceable, this is the company.
 Environment=DSH_HOME=/var/lib/companai

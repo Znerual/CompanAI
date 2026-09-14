@@ -4,7 +4,9 @@
 # account with a throwaway password, hand it over, and let them enrol a passkey in the portal themselves.
 theme: light
 server:
-  address: 'tcp://127.0.0.1:9091'
+  # The path is part of the address: Caddy serves the portal under /authelia and forwards it unstripped, so Authelia
+  # has to generate its own URLs under that prefix.
+  address: 'tcp://127.0.0.1:9091/authelia'
 
 log:
   level: info

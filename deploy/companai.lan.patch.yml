@@ -19,4 +19,5 @@
       displayHeader: remote-name
       groupsHeader: remote-groups
       adminGroup: companai-admins
-      logoutUrl: https://companai.lan/logout
+      # Signing out is Authelia's, not the console's — the harness has no /logout route.
+      logoutUrl: https://companai.lan/authelia/logout

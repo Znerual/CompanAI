@@ -8,9 +8,10 @@
 companai.lan {
 	tls internal
 
-	# The Authelia portal itself must be reachable without being authenticated.
+	# The Authelia portal itself must be reachable without being authenticated. No strip_prefix: Authelia is told
+	# its own base path in `server.address`, because the asset and redirect URLs it emits are root-relative and a
+	# proxy-side rewrite would leave them pointing outside this handler.
 	handle /authelia/* {
-		uri strip_prefix /authelia
 		reverse_proxy 127.0.0.1:9091
 	}
 

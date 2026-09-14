@@ -10,10 +10,15 @@
  * would be a patch against a dependency we do not own (ADR 0013). Nothing here writes to a shard; a score is its
  * own record, because a shard is append-only and a score arrives long after the answer did.
  *
- * What it does NOT do yet: a Trace that used tools is refused rather than scored, because rebuilding the tool
- * halves of the template is not something this script can do faithfully, and a wrong logprob does not look wrong.
- * `Re-roll` — asking for k fresh answers where Scoring is impossible — is likewise not built: every Endpoint the
- * company uses today answers a Scoring question, so the fallback has no caller.
+ * A turn that used tools is scored, which matters because nearly every turn this company takes ends in a tool
+ * call: a step runs until its tool sets say it is done. The tool halves of the template are not rebuilt here —
+ * they are handed back to the server as tool schemas, tool calls and tool messages, and the server renders them
+ * with the same template it used the first time. What cannot be verified is caught instead of assumed: every
+ * score carries `reproduced`, and a score whose `reproduced` is false must never be trained on. The reconstruction
+ * itself lives in `scripts/lib/scoring.mjs`, where it is unit-tested, because a wrong logprob does not look wrong.
+ *
+ * `Re-roll` — asking for k fresh answers where Scoring is impossible — is still not built: it is what to fall back
+ * to if the reproduction rate here turns out to be poor.
  *
  * It also does not import `@companai/store`, so it runs against a database with plain `node` and no build step.
  * The price is that the frame read and the score upsert are written twice; if either changes, change both.
@@ -26,6 +31,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { openSync, readSync, closeSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import { answerText, scoringRequest, toOpenAiTools, toScore, unscorable } from './lib/scoring.mjs'
 
 const argv = process.argv.slice(2)
 const flag = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : fallback }
@@ -58,62 +64,14 @@ const blob = hash => {
   return row ? zstdDecompressSync(row.bytes).toString('utf8') : undefined
 }
 
-/**
- * The answer as the model wrote it, thinking included. A completion rebuilt from the visible text alone is not
- * the sequence that was sampled, and every logprob taken against it would be wrong without looking wrong.
- */
-function answerText(trace) {
-  return trace.parts
-    .filter(p => p.type === 'text' || p.type === 'reasoning')
-    .map(p => p.text)
-    .join('')
-}
-
-/**
- * Whether this Trace can be scored honestly at all.
- *
- * A tool call is not text: the server renders it into the template in a shape this script does not reproduce, so
- * a Trace whose answer called a tool, or whose conversation carries tool traffic, would be scored against a
- * sequence the model never saw. The logprobs would come back looking perfectly reasonable. Refusing is the only
- * safe answer until the reconstruction handles tools properly.
- */
-function unscorable(trace, messages) {
-  if (trace.parts.some(p => p.type === 'tool-call')) return 'the answer called a tool, which this reconstruction does not rebuild'
-  if (trace.finish === 'tool-calls') return 'the turn ended in a tool call, which this reconstruction does not rebuild'
-  if (messages.some(m => hasToolBlock(m))) return 'the conversation carries tool traffic, which this reconstruction does not rebuild'
-  if (trace.request.tools_hash) return 'the request offered tool schemas, which the rendered template includes and this one does not'
-  return null
-}
-
-const hasToolBlock = m => Array.isArray(m?.content) && m.content.some(b => b?.type === 'tool-call' || b?.type === 'tool-result')
-
-/** The harness stores messages in its own block shape; the OpenAI-compatible endpoint wants flat content. */
-function flatten(messages) {
-  return messages.map(m => ({
-    role: m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user',
-    content: Array.isArray(m.content)
-      ? m.content.map(b => (typeof b?.text === 'string' ? b.text : '')).filter(Boolean).join('\n')
-      : String(m.content ?? ''),
-  })).filter(m => m.content.length > 0)
-}
-
 async function score(trace) {
-  const raw = JSON.parse(blob(trace.request.messages_hash) ?? '[]')
-  const refusal = unscorable(trace, raw)
+  const refusal = unscorable(trace)
   if (refusal) return { skipped: refusal }
-  const messages = flatten(raw)
-  const system = trace.request.system_hash ? blob(trace.request.system_hash) : undefined
-  const answer = answerText(trace)
-  if (!answer.trim()) return { skipped: 'the trace has no answer to score' }
-  const body = {
-    model: trace.request.model,
-    messages: [...(system ? [{ role: 'system', content: system }] : []), ...messages, { role: 'assistant', content: answer }],
-    max_tokens: 1,
-    temperature: 0,
-    prompt_logprobs: 0,
-    continue_final_message: true,
-    add_generation_prompt: false,
-  }
+  const body = scoringRequest(trace, {
+    system: trace.request.system_hash ? blob(trace.request.system_hash) : undefined,
+    messages: JSON.parse(blob(trace.request.messages_hash) ?? '[]'),
+    tools: trace.request.tools_hash ? toOpenAiTools(blob(trace.request.tools_hash)) : [],
+  })
   const res = await fetch(`${base}/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
@@ -121,32 +79,8 @@ async function score(trace) {
   })
   if (!res.ok) return { skipped: `HTTP ${res.status}: ${(await res.text()).slice(0, 200)}` }
   const json = await res.json()
-  const promptLogprobs = json.prompt_logprobs
-  if (!Array.isArray(promptLogprobs)) return { skipped: 'the endpoint returned no prompt_logprobs' }
-
-  const tokenIds = []
-  const logprobs = []
-  const decoded = []
-  for (const entry of promptLogprobs) {
-    if (!entry) { tokenIds.push(-1); logprobs.push(0); decoded.push(''); continue }
-    const [id, info] = Object.entries(entry)[0]
-    tokenIds.push(Number(id))
-    logprobs.push(info.logprob ?? 0)
-    decoded.push(info.decoded_token ?? '')
-  }
-
-  // Where the answer starts: the shortest tail of decoded tokens whose text ends with the answer.
-  let answerFrom = decoded.length
-  let tail = ''
-  while (answerFrom > 0 && !tail.endsWith(answer)) { answerFrom--; tail = decoded[answerFrom] + tail }
-  const reproduced = tail.endsWith(answer)
-  const answerLogprob = logprobs.slice(answerFrom).reduce((a, b) => a + b, 0)
-  return {
-    score: {
-      trace_id: trace.id, at: Date.now(), provider: trace.request.provider, model: trace.request.model,
-      token_ids: tokenIds, logprobs, answer_from: answerFrom, answer_logprob: answerLogprob, reproduced,
-    },
-  }
+  if (!Array.isArray(json.prompt_logprobs)) return { skipped: 'the endpoint returned no prompt_logprobs' }
+  return { score: toScore(trace, json.prompt_logprobs) }
 }
 
 const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name))
@@ -183,6 +117,15 @@ for (const rec of rows) {
 
 if (!dryRun) {
   console.log(`\nscored ${done}, skipped ${skipped}`)
-  // A mismatch is not a failure of the model: it says the prompt we rebuilt is not the prompt it answered.
-  if (mismatched) console.log(`${mismatched} scored sequence(s) did not contain the stored answer — the reconstruction is wrong for those`)
+  // The reproduction rate is the only thing that says whether these numbers mean anything. A mismatch is not the
+  // model failing: it says the sequence we rebuilt is not the one it answered, so the logprobs describe a
+  // conversation that never happened. They look perfectly reasonable either way, which is why this is printed
+  // every run rather than only when it is bad.
+  const reproduced = done - mismatched
+  console.log(`reproduced ${reproduced}/${done}${done ? ` (${((reproduced / done) * 100).toFixed(0)}%)` : ''}`)
+  if (mismatched) {
+    console.log(`${mismatched} scored sequence(s) did not contain the stored answer. Do not train on those: filter`)
+    console.log('on `reproduced` (it is a column in the parquet export). A low rate here is the signal to fall back')
+    console.log('to `Re-roll` rather than to trust the reconstruction.')
+  }
 }

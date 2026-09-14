@@ -4,10 +4,23 @@ import { call } from './api.ts'
 
 type Me = { operator: { id: string; display_name: string; level: 'member' | 'admin' } | null; identity_enabled: boolean; logout_url: string }
 
-export function OperatorMenu(): JSX.Element | null {
+/** The person at this console, once. Undefined while it loads, and when identity is off. */
+export function useMe(): Me | undefined {
   const [me, setMe] = useState<Me | undefined>()
-  const [open, setOpen] = useState(false)
   useEffect(() => { call('operators.me').then(v => setMe(v as Me)).catch(() => setMe(undefined)) }, [])
+  return me
+}
+
+/** Whether an actor reference is this Operator's own. A person's own answer reads differently from a colleague's. */
+export function isMe(ref: string | undefined, me: Me | undefined): boolean {
+  if (!ref) return false
+  if (!me?.operator) return ref === 'human'
+  return ref === `human:${me.operator.id}` || ref === 'human'
+}
+
+export function OperatorMenu(): JSX.Element | null {
+  const me = useMe()
+  const [open, setOpen] = useState(false)
   // One unnamed seat: nothing to show and nowhere to sign out to.
   if (!me || !me.identity_enabled || !me.operator) return null
   const op = me.operator

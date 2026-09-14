@@ -12,6 +12,9 @@ Three units, all native rather than containerised: the personas' bash tool runs 
 ## Install
 
 ```bash
+sudo useradd --system --home-dir /var/lib/companai --shell /usr/sbin/nologin companai
+sudo install -d -o companai -g companai -m 700 /var/lib/companai
+sudo chown -R companai:companai /srv/companai
 sudo cp deploy/systemd/companai.service /etc/systemd/system/
 sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
 sudo install -d -m 700 /etc/authelia /var/lib/authelia
