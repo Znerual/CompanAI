@@ -1,6 +1,6 @@
 # Caddy in front of the harness. Terminates TLS with Caddy's own internal CA (install the root once per device:
-# `caddy trust`, or copy the root from /var/lib/caddy), authenticates every request through Authelia, and forwards
-# the authenticated identity to CompanAI.
+# `make stack-trust`), authenticates every request through Authelia, and forwards the authenticated identity to
+# CompanAI.
 #
 # The harness stays on 127.0.0.1. Nothing else may reach it: anything that can talk to it directly can set
 # Remote-User and be anyone, including an admin (ADR 0017).
@@ -8,18 +8,20 @@
 companai.lan {
 	tls internal
 
-	# The Authelia portal itself must be reachable without being authenticated. No strip_prefix: Authelia is told
-	# its own base path in `server.address`, because the asset and redirect URLs it emits are root-relative and a
-	# proxy-side rewrite would leave them pointing outside this handler.
+	# Both branches are `handle` blocks on purpose. `handle` is mutually exclusive with other `handle` blocks and
+	# with nothing else, so a bare `forward_auth` here would also guard the portal — and a login page that demands
+	# a login redirects to itself, nesting the return URL each time until the request is too large to send and the
+	# browser reports 431 rather than a loop.
 	handle /authelia/* {
 		reverse_proxy 127.0.0.1:9091
 	}
 
-	# Every other path is authenticated first. Authelia answers 200 with the identity headers, or redirects to the portal.
-	forward_auth 127.0.0.1:9091 {
-		uri /api/authz/forward-auth
-		copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
+	handle {
+		# Authelia answers 200 with the identity headers, or 302 to the portal.
+		forward_auth 127.0.0.1:9091 {
+			uri /api/authz/forward-auth
+			copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
+		}
+		reverse_proxy 127.0.0.1:3080
 	}
-
-	reverse_proxy 127.0.0.1:3080
 }
