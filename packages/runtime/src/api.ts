@@ -385,7 +385,7 @@ export class CompanaiApi {
     o('tools.available', () => ({ tools: this.ctx.tools.schemas().map(t => t.name).sort(), roles: core.specialists.listRoles().map(r => ({ role: r.role, tools: r.tools, missing: r.tools.filter(t => !this.ctx.tools.get(t)) })) }))
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
-    o('operators.me', () => ({ operator: core.operators.current() ?? null, identity_enabled: core.config.identity.enabled, logout_url: core.operators.logoutUrl() }))
+    o('operators.me', () => { const me = core.operators.current(); return { operator: me ?? null, identity_enabled: core.config.identity.enabled, logout_url: core.operators.logoutUrl(), ...(me?.level === 'admin' ? { admin_group: core.config.identity.adminGroup } : {}) } })
     // The roster is everyone's; the sign-in name behind it is not, so a member sees names and levels only.
     o('operators.list', () => { const me = core.operators.current(); return core.operators.list().map(op => op.id === me?.id || me?.level === 'admin' ? op : { ...op, external_name: undefined, watching: undefined }) })
     const self = () => { const op = core.operators.current(); if (!op) throw new ProcessError('watching is an Operator\'s own; identity is off', 'BAD_REQUEST'); return op.id }

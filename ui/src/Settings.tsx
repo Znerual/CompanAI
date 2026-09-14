@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { call } from './api.ts'
-import { useAction, useAsync } from './App.tsx'
+import { SubNav, useAction, useAsync } from './App.tsx'
+import { useMe } from './Operator.tsx'
+import { Operators } from './Operators.tsx'
 
 type Any = Record<string, any>
 
@@ -47,6 +49,10 @@ const slugify = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, '-').repla
 
 const LLM = 'llm-pi-ai'
 
+/**
+ * The pages of the Settings tab. Each is addressable (`settings/tiers`), so one can be linked to — they were a
+ * local `useState` before, which made every settings screen unreachable except by clicking.
+ */
 const SECTIONS = [
   { id: 'endpoints', label: 'Endpoints', hint: 'where models are called' },
   { id: 'tiers', label: 'Tiers', hint: 'model sizes and their fallbacks' },
@@ -57,11 +63,29 @@ const SECTIONS = [
   { id: 'other', label: 'Everything else', hint: 'memory, gates, roles, jury' },
   { id: 'paths', label: 'Paths', hint: 'resolved at boot, read-only' },
 ]
+/** The roster is an admin's screen. With identity off it is shown to everyone, because then there is no member to hide it from. */
+const OPERATORS_PAGE = { id: 'operators', label: 'Operators', hint: 'who has signed in, and who may act' }
 
 /** Settings: endpoints, tiers, and the rest of this plugin's configuration. Sections left, fields right. */
-export function Settings({ tick }: { tick: number }) {
+export function Settings({ tick, page }: { tick: number; page: string }) {
   const q = useAsync(() => call<SettingsView>('settings.describe'), [tick])
-  const [section, setSection] = useState('endpoints')
+  const meq = useMe()
+  const me = meq.data
+  // Only an admin is offered the roster; the server refuses its writes to anyone else either way (ADR 0022).
+  const sections = me && (!me.identity_enabled || me.operator?.level === 'admin') ? [...SECTIONS, OPERATORS_PAGE] : SECTIONS
+  // A link straight to the roster arrives before `operators.me` does; without this it renders Endpoints and jumps.
+  // A failure has to say so and leave the nav on screen, or the page is a dead end with no way off it.
+  if (page === 'operators' && !me) return <div>
+    <div className="header"><div><div className="title">Settings</div></div></div>
+    <SubNav tab="settings" pages={[...SECTIONS, OPERATORS_PAGE]} active="operators" />
+    {meq.error ? <div className="error">{meq.error}</div> : <div className="muted">Loading…</div>}
+  </div>
+  const section = sections.some(s => s.id === page) ? page : 'endpoints'
+  if (section === 'operators') return <div>
+    <div className="header"><div><div className="title">Settings</div></div></div>
+    <SubNav tab="settings" pages={sections} active={section} />
+    <Operators tick={tick} />
+  </div>
   const v = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!v) return <div className="muted">Loading…</div>
@@ -72,11 +96,12 @@ export function Settings({ tick }: { tick: number }) {
       Endpoint fields live in the harness <code>{LLM}</code> section, credential values in the harness credential store; this console writes both and stores neither.
       {v.available ? null : ' The harness settings service is not mounted in this profile, so everything here is read-only.'}
     </div></div></div>
+    <SubNav tab="settings" pages={sections} active={section} />
     <div className="split">
       <div className="list">
-        {SECTIONS.map(s => <div key={s.id} className={`item ${section === s.id ? 'active' : ''}`} onClick={() => setSection(s.id)}>
+        {sections.map(s => <a key={s.id} href={`#/settings/${s.id}`} className={`item ${section === s.id ? 'active' : ''}`}>
           <div className="t">{s.label}</div><div className="d small muted">{s.hint}</div>
-        </div>)}
+        </a>)}
       </div>
       <div>
         {section === 'endpoints' ? <EndpointsSection view={v} llm={llm} companai={companai} reload={q.reload} /> : null}

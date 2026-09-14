@@ -59,3 +59,18 @@ describe('admin ops', () => {
     expect(READ_OPS.test('operators.rebind')).toBe(false)
   })
 })
+
+describe('what the console needs to explain itself', () => {
+  it('names the group that makes an Operator an admin, because the console cannot guess it', async () => {
+    // The roster screen renders a users.yml block for a new person; a hardcoded group name would silently make
+    // nobody an admin in a company that renamed it.
+    const { call, core, as } = api()
+    core.config.identity.adminGroup = 'companai-bosses'
+    const me = await core.operators.run(as('root', 'companai-bosses'), () => call('operators.me')) as { admin_group?: string; operator: { level: string } }
+    expect(me.admin_group).toBe('companai-bosses')
+    expect(me.operator.level).toBe('admin')
+    // A member never learns it: naming that group is exactly what a forged identity header would want to say.
+    const theirs = await core.operators.run(as('anna'), () => call('operators.me')) as { admin_group?: string }
+    expect(theirs.admin_group).toBeUndefined()
+  })
+})

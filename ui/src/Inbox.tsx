@@ -5,7 +5,7 @@ import { useMe } from './Operator.tsx'
 type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string }
 
 export function Inbox({ tick }: { tick: number }) {
-  const me = useMe()
+  const me = useMe().data
   // Which projects this Operator follows. Per-Operator, so it is the server's, not this browser's; the toggle below
   // is the opposite — a view preference that belongs to the device (ADR 0019).
   const [all, setAll] = usePersisted('inbox.all', false)

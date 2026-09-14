@@ -316,6 +316,18 @@ _Avoid_: User, account, login, the human
 An Operator who may change what the company's work costs and where it runs: `Endpoint`s, credentials, caps, `Guidelines`, and the roster of Operators. Every other Operator may do everything else, deciding `Gate`s included. Admin says nothing about standing inside the company, which is what a persona's role says.
 _Avoid_: Owner, superuser, root, role
 
+**Roster**:
+The `Operator`s the company has seen. A person joins it the first time they sign in and never before, because who may sign in at all is decided outside the company. So the Roster answers who has arrived, not who is allowed: a colleague who was given an account this morning is absent from it until they open the console.
+_Avoid_: User list, accounts, directory, team, members
+
+**Deactivated**:
+An `Operator` the company will no longer act for. They keep every decision they made — the record of who decided is hashed and cannot be rewritten — and they are refused before anything they ask for is done. It says nothing about whether they can still sign in, which is `Locked out`.
+_Avoid_: Disabled, removed, revoked, suspended
+
+**Locked out**:
+A person who can no longer sign in at all. It is decided where accounts are, outside the company, so CompanAI can neither see it nor set it. `Deactivated` and Locked out are the same person judged in two places and they can disagree: one stops you entering, the other stops you acting.
+_Avoid_: Disabled, banned, blocked
+
 **Watching**:
 An Operator's own statement that a `Project` is theirs to follow. Watching decides what reaches that Operator's `Inbox`, calendar and channels, and decides nothing else: it hides, it never forbids, and any Operator may open any project by asking for it. An Operator begins Watching by subscribing or by acting in the project, and ends it by unsubscribing.
 _Avoid_: Membership, assignment, access, permission

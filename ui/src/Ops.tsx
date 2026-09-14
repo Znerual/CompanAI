@@ -32,7 +32,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'meetings') return <Meetings tick={tick} />
   if (top === 'usage') return <Usage tick={tick} />
   if (top === 'audit') return <AuditTab page={id ?? 'log'} tick={tick} onEvent={onEvent} {...(route.query.run ? { runId: route.query.run } : {})} />
-  if (top === 'settings') return <Settings tick={tick} />
+  if (top === 'settings') return <Settings page={id ?? 'endpoints'} tick={tick} />
   if (top === 'communication') return <Communication tick={tick} query={route.query} />
   if (top === 'project' && id) return <Project id={id} tick={tick} {...(route.query.write ? { focusWrite: route.query.write } : {})} />
   if (top === 'claim' && id) return <ClaimChatPage id={id} tick={tick} />
@@ -116,7 +116,7 @@ function Projects({ tick }: { tick: number }) {
   const [filter, setFilter] = useState('')
   const [showNew, setShowNew] = useState<'' | 'run' | 'leit'>('')
   // Watching is the Operator's own; the list shows every project either way, because it hides and never forbids (ADR 0019).
-  const me = useMe()
+  const me = useMe().data
   const watching = useAsync(() => call<string[]>('projects.watching'), [tick])
   const watch = useAction()
   const follows = watching.data ?? []

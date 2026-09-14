@@ -158,6 +158,17 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .topbar .brand { font-weight: 600; font-size: 15px; margin-right: 6px; }
 .topbar a { color: var(--ink-2); } .topbar a.active { color: var(--ink); font-weight: 500; }
 .topbar .right { margin-left: auto; display: flex; gap: 16px; color: var(--ink-2); align-items: center; }
+.rowitem.static { cursor: default; }
+/* A roster row opens nothing, so it must not underline its title the way a row that does opens does. */
+.rowitem.static:hover .t { text-decoration: none; }
+/* The settings sections became links so they can be addressed; they still have to read as list items, not as prose links. */
+.list a.item { color: inherit; text-decoration: none; display: block; }
+.list a.item:hover { text-decoration: none; }
+.rebind { grid-column: 1 / -1; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--rule); display: flex; flex-direction: column; gap: 8px; }
+.rebind input { flex: 1; }
+.addsomeone { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--rule); display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.addsomeone .row { gap: 8px; align-items: center; }
+.snippet { margin: 0; padding: 10px 12px; background: var(--paper-2); border: 1px solid var(--rule); overflow-x: auto; white-space: pre; font-size: 12px; }
 .watchempty { margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--rule); display: flex; flex-direction: column; gap: 6px; }
 .operator { position: relative; }
 .operator .linkish { background: none; border: 0; padding: 0; font: inherit; color: var(--ink-2); cursor: pointer; }
