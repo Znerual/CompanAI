@@ -25,7 +25,9 @@
  *
  * Usage:
  *   AIT_INTERN_LLM_API_KEY=... node scripts/score-traces.mjs [--db <path>] [--traces <dir>] \
- *     [--base <url>] [--model <id>] [--limit <n>] [--dry-run]
+ *     [--base <url>] [--provider <endpoint>] [--model <id>] [--limit <n>] [--dry-run]
+ *
+ * `--base` and `--provider` travel together: the URL to ask, and the Endpoint whose Traces may be asked of it.
  */
 import { DatabaseSync } from 'node:sqlite'
 import { openSync, readSync, closeSync } from 'node:fs'
@@ -39,6 +41,10 @@ const dbPath = resolve(flag('--db', 'dsh_home/companai/companai.sqlite'))
 const tracesDir = resolve(flag('--traces', 'dsh_home/companai/traces'))
 const base = flag('--base', 'http://192.0.2.20:3001/api').replace(/\/$/, '')
 const onlyModel = flag('--model', null)
+// A score is the probability THIS model gave its own answer, so it is only meaningful from the endpoint that
+// produced it. `--base` serves one Endpoint; a Trace from another is skipped rather than scored against whatever
+// that endpoint happens to call by the same name — two endpoints serving one model id are two sets of weights.
+const onlyProvider = flag('--provider', 'ait-internal')
 const limit = Number(flag('--limit', '50'))
 const dryRun = argv.includes('--dry-run')
 const apiKey = process.env.AIT_INTERN_LLM_API_KEY
@@ -65,6 +71,9 @@ const blob = hash => {
 }
 
 async function score(trace) {
+  if (onlyProvider && trace.request.provider !== onlyProvider) {
+    return { skipped: `answered by ${trace.request.provider}, and this pass asks ${onlyProvider} (pass --provider/--base to score it)` }
+  }
   // Resolve first, refuse second: a blob that is gone means the prompt cannot be rebuilt, and a score against a
   // prompt we could not rebuild looks exactly like a good one.
   const rawMessages = blob(trace.request.messages_hash)
@@ -95,11 +104,18 @@ if (!tables.has('traces')) {
   process.exit(1)
 }
 
-const scored = new Set(db.prepare('SELECT trace_id FROM trace_scores').all().map(r => r.trace_id))
-const where = onlyModel ? ' WHERE model = ?' : ''
-const rows = db.prepare(`SELECT * FROM traces${where} ORDER BY at DESC LIMIT ?`).all(...(onlyModel ? [onlyModel] : []), limit * 4)
-  .filter(r => !scored.has(r.id))
-  .slice(0, limit)
+
+// The Endpoint filter belongs in the query, not after it: selecting Traces this pass cannot ask about would spend
+// the limit on rows it then skips, and a pass that reports "skipped 21" while never reaching a scorable Trace
+// looks like a broken reconstruction rather than a filter doing its job.
+// Already-scored Traces are excluded in the query rather than after it. Taking the newest N and then dropping the
+// scored ones means that once the newest N are done the pass finds nothing more to do, however many unscored
+// Traces sit behind them — which is the same mistake `TraceStore.unscored` documents not making.
+const clauses = [...(onlyModel ? ['model = ?'] : []), ...(onlyProvider ? ['provider = ?'] : [])]
+const where = clauses.length ? `${clauses.join(' AND ')} AND ` : ''
+const params = [...(onlyModel ? [onlyModel] : []), ...(onlyProvider ? [onlyProvider] : [])]
+const rows = db.prepare(`SELECT * FROM traces WHERE ${where}id NOT IN (SELECT trace_id FROM trace_scores) ORDER BY at DESC LIMIT ?`)
+  .all(...params, limit)
 
 console.log(`db      ${dbPath}`)
 console.log(`traces  ${tracesDir}`)
