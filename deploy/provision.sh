@@ -179,8 +179,124 @@ else
   echo "run this again once the harness has booted: sudo bash $SRV/deploy/provision.sh"
 fi
 
+say "the tailnet"
+# Remote access is a Tailscale node on this box: WireGuard between peers, and a hosted control plane that holds
+# keys and machine names and never sees traffic. It grants reachability and nothing else — the console still wants
+# Authelia and the harness still wants its cookie (ADR 0023).
+if ! command -v tailscale >/dev/null; then
+  . /etc/os-release
+  install -d -m 0755 /usr/share/keyrings
+  curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+  curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+  apt-get update -qq
+  apt-get install -y -qq tailscale
+fi
+systemctl enable --now tailscaled >/dev/null
+# No auth key is stored on the box. A reusable key that can add machines to the tailnet, left on the machine it
+# already joined, buys an unattended rebuild and costs a credential worth stealing; joining is interactive, once.
+TS_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+if [ -n "$TS_IP" ]; then
+  echo "this box is on the tailnet at $TS_IP"
+else
+  echo "not joined yet. Paste deploy/tailscale/policy.hujson into the admin console first — tag:server does not"
+  echo "exist until its tagOwners do, and tailscale up refuses a tag the tailnet has never heard of. Then:"
+  echo "    sudo tailscale up --advertise-tags=tag:server"
+  echo "and run this script again."
+fi
+
+say "companai.lan, from outside the LAN"
+# The router answers companai.lan on the LAN and nowhere else, and no subnet is routed over the tailnet, so a device
+# away from home cannot resolve the name that the certificate and the session cookie are both bound to. dnsmasq
+# answers that one name with this box's tailnet address, and the tailnet's DNS settings are told to send it queries
+# for companai.lan and nothing else (deploy/README.md). On the LAN the answer becomes the tailnet address too, for
+# anything with Tailscale running: one name, one answer, everywhere.
+#
+# bind-dynamic rather than bind-interfaces: tailscale0 does not exist until tailscaled is up, and a resolver that
+# refuses to start before the VPN does is a resolver that fails on every reboot. Binding that one interface also
+# keeps port 53 clear of systemd-resolved, which owns 127.0.0.53 on this host and stays the box's own resolver.
+install -d -m 0755 /etc/dnsmasq.d
+{
+  echo "# written by deploy/provision.sh — edit there, not here"
+  echo "interface=tailscale0"
+  echo "bind-dynamic"
+  echo "no-resolv"
+  echo "no-hosts"
+  # `[ -n ... ] && echo` would be the last command in this group, so an empty TS_IP would make the group fail and
+  # `set -e` would end the script here, on the first provision, before the firewall is ever written.
+  if [ -n "$TS_IP" ]; then echo "address=/$HOSTNAME_FQDN/$TS_IP"; fi
+} > /etc/dnsmasq.d/companai.conf
+command -v dnsmasq >/dev/null || apt-get install -y -qq dnsmasq
+systemctl restart dnsmasq || echo "WARNING: dnsmasq did not start — systemctl status dnsmasq"
+if [ -z "$TS_IP" ]; then echo "no address record yet — rerun this script after joining the tailnet"; fi
+
+say "firewall"
+# A second way in is the moment to say who may use either. The box answered :443 to the whole LAN and nothing wrote
+# that down; now it is written down. Routed traffic stays denied: this node advertises no subnets and is not an exit
+# node, and turning it into one means poking a hole in exactly this policy (deploy/README.md).
+#
+# `|| true` on both reads is load-bearing. Under `set -euo pipefail` a failing `ip` inside a command substitution
+# ends the script, and with stderr swallowed it ends it silently — after the "firewall" heading, before any rule is
+# written and before anything is printed about what to do next.
+# The field `dev` sits in is not fixed: `default via 10.0.0.1 dev eth0 ...` puts it fifth, `default dev ppp0 ...`
+# second. Find the word, take what follows it.
+LAN_IF=$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}' || true)
+LAN_NET=""
+LAN_IP=""
+if [ -n "$LAN_IF" ]; then
+  LAN_NET=$(ip -4 route show dev "$LAN_IF" proto kernel scope link 2>/dev/null | awk '{print $1; exit}' || true)
+  LAN_IP=$(ip -4 -o addr show dev "$LAN_IF" scope global 2>/dev/null | awk '{print $4; exit}' || true)
+  LAN_IP="${LAN_IP%%/*}"
+fi
+# Whoever is running this over ssh right now. Their address is added explicitly, because provisioning from another
+# subnet is normal — `make remote-provision REMOTE=user@192.0.2.30` — and the LAN rule below would not cover it.
+ADMIN_IP=""
+[ -n "${SSH_CLIENT:-}" ] && ADMIN_IP=$(echo "$SSH_CLIENT" | awk '{print $1}')
+
+if [ "${COMPANAI_FIREWALL:-1}" != 1 ]; then
+  echo "COMPANAI_FIREWALL=0 — the firewall is left exactly as it is"
+elif [ -z "$LAN_NET" ] && [ -z "$ADMIN_IP" ] && [ -z "$TS_IP" ]; then
+  # Enabling `deny incoming` with no rule that admits anybody is not a firewall, it is a drive to wherever the box
+  # is plugged in. Write nothing, say so, let the operator decide.
+  echo "NOT touching the firewall: no LAN subnet, no ssh client and no tailnet address could be determined,"
+  echo "so every rule would admit nobody. Sort out the network, then run this again."
+else
+  apt-get install -y -qq ufw
+  ufw --force default deny incoming >/dev/null
+  ufw --force default allow outgoing >/dev/null
+  ufw --force default deny routed >/dev/null
+  # ssh first, always, and the admin's own address before anything that might be wrong about the subnet.
+  [ -n "$ADMIN_IP" ] && ufw allow from "$ADMIN_IP" to any port 22 proto tcp >/dev/null
+  # Both tailnet ranges. Tailscale gives every node a 100.64.0.0/10 address and a fd7a:115c:a1e0::/48 one, and
+  # MagicDNS publishes both — ssh prefers the AAAA, so allowing only the v4 range makes the name time out.
+  for net in ${LAN_NET:-} 100.64.0.0/10 fd7a:115c:a1e0::/48; do
+    ufw allow from "$net" to any port 22 proto tcp >/dev/null
+    ufw allow from "$net" to any port 443 proto tcp >/dev/null
+    # Caddy listens on 80 only to redirect to 443. Closing it does not close a door, it swallows every bookmark
+    # and every address typed without a scheme, with a timeout rather than a redirect.
+    ufw allow from "$net" to any port 80 proto tcp >/dev/null
+  done
+  # dnsmasq answers companai.lan for tailnet peers only; the LAN has the router for that.
+  ufw allow from 100.64.0.0/10 to any port 53 >/dev/null
+  ufw allow from fd7a:115c:a1e0::/48 to any port 53 >/dev/null
+  # WireGuard's own port. Tailscale works without it by punching outward, and falls back to a relay when that fails;
+  # opening it is what lets the other side punch back, which is the difference between `direct` and `relay` in
+  # `tailscale status`.
+  ufw allow 41641/udp >/dev/null
+  ufw --force enable >/dev/null
+  ufw status verbose | sed 's/^/  /'
+fi
+
 say "done"
 echo "console:  https://$HOSTNAME_FQDN/companai/"
-echo "next:     point $HOSTNAME_FQDN at $(hostname -I | awk '{print $1}') in the router's DNS, and trust Caddy's root on each device:"
+# Not `hostname -I`: that lists every address, tailscale0's 100.x among them since tailscaled starts above, in an
+# order nothing guarantees. A CGNAT address in the router's DNS is a name no LAN device can reach.
+echo "next:     point $HOSTNAME_FQDN at ${LAN_IP:-the LAN address of this box} in the router's DNS, and trust Caddy's root on each device:"
 echo "          docker compose -f $SRV/deploy/docker-compose.yml cp caddy:/data/caddy/pki/authorities/local/root.crt ./companai-root.crt"
 echo "logs:     journalctl -u companai -f"
+echo
+echo "from outside the LAN, the parts that are not this machine's to do (deploy/README.md):"
+echo "  1. admin console, Access controls: paste deploy/tailscale/policy.hujson (do this before joining:"
+echo "     tag:server has to exist before the box can claim it)"
+echo "  2. admin console, Machines, this box: turn key expiry OFF"
+echo "  3. admin console, DNS: add nameserver ${TS_IP:-<the tailnet IP of this box>}, restricted to $HOSTNAME_FQDN"
+echo "  4. on a phone or laptop, off the LAN: https://$HOSTNAME_FQDN/companai/"

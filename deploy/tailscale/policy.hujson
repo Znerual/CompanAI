@@ -1,0 +1,39 @@
+// Tailnet access policy for the always-on box.
+//
+// This file is not read by anything on the machine: Tailscale's policy lives in the admin console
+// (https://login.tailscale.com/admin/acls). It is kept here so the policy that guards the box is
+// reviewed like the rest of the box's configuration, and so a rebuild has something to paste.
+//
+// The default policy a new tailnet starts with accepts everything from everything. That is fine for
+// a laptop and a phone; it is not fine once a machine carrying the company's database is on the
+// tailnet. Every port opened here has a reason written next to it.
+{
+  // tag:server is what makes the box owned by the tailnet rather than by the person who ran
+  // `tailscale up` on it. A tagged node's key does not expire with its owner's session, which is the
+  // point: an always-on machine that logs itself out after 180 days fails while nobody is watching.
+  "tagOwners": {
+    "tag:server": ["autogroup:admin"],
+  },
+
+  "acls": [
+    // People reach the box on four ports and no others.
+    //   443 — the console, behind Caddy and Authelia. The only door to CompanAI.
+    //   80  — Caddy listens there only to redirect to 443; without it, a name typed without a scheme hangs.
+    //   22  — ssh, for operating the machine.
+    //   53  — dnsmasq, which answers companai.lan and nothing else (deploy/provision.sh).
+    // The harness on 3080 is not here and never should be: it binds loopback, and anything that can
+    // reach it directly can set Remote-User and be any Operator, including an admin (ADR 0017).
+    {
+      "action": "accept",
+      "src": ["autogroup:member"],
+      "dst": ["tag:server:22,53,80,443"],
+    },
+
+    // Your own devices may talk to each other. Drop this if that stops being true.
+    {
+      "action": "accept",
+      "src": ["autogroup:member"],
+      "dst": ["autogroup:self:*"],
+    },
+  ],
+}

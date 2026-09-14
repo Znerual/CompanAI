@@ -8,7 +8,12 @@ are containers, because neither ships with Ubuntu and their configuration is the
 /srv/companai            the checkout (git clone + make setup + pnpm build:ui)
 /var/lib/companai        DSH_HOME — companai.sqlite, artefacts/, traces/, settings.yaml, .credentials.yaml
 /etc/authelia            configuration.yml, users.yml (0600)
+/etc/dnsmasq.d           companai.conf — one A record, on tailscale0 only
 ```
+
+Tailscale is native too, and installed by the same script. It gives the box a second way in from outside the LAN and
+changes nothing about who may use the console: see `deploy/README.md` and
+`docs/adr/0023-a-tailnet-grants-reachability-not-identity.md`.
 
 ## Install
 
