@@ -80,7 +80,10 @@ install -d -m 0755 /etc/dnsmasq.d
   # `set -e` would end the script here, before the firewall is ever written.
   if [ -n "$TS_IP" ]; then echo "address=/$HOSTNAME_FQDN/$TS_IP"; fi
 } > /etc/dnsmasq.d/companai.conf
-command -v dnsmasq >/dev/null || apt-get install -y -qq dnsmasq
+# `command -v dnsmasq` is the wrong question: dnsmasq-base ships the binary and no service, and libvirt or
+# NetworkManager drag it in, so the check passed on a box with no dnsmasq.service and the restart then failed with
+# "Unit dnsmasq.service not found". Ask about the package that owns the unit.
+dpkg -s dnsmasq >/dev/null 2>&1 || apt-get install -y -qq dnsmasq
 systemctl restart dnsmasq || echo "WARNING: dnsmasq did not start — systemctl status dnsmasq"
 if [ -n "$TS_IP" ]; then
   echo "answering $HOSTNAME_FQDN with $TS_IP, on tailscale0 only"
