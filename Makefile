@@ -10,12 +10,19 @@ PORT      ?= 3080
 OPEN      ?= 1
 BROWSER   ?= $(shell command -v xdg-open || command -v open || command -v sensible-browser)
 DSH_HOME  ?= $(ROOT)/dsh_home
+COMPANAI_PATCH ?=
+export COMPANAI_PATCH
+# The authenticated console: the name devices open, and the machine that answers for it.
+HOSTNAME  ?= companai.lan
+REMOTE    ?= companai.lan
+COMPOSE   ?= docker compose -f $(ROOT)/deploy/docker-compose.yml
+LOCAL     := $(ROOT)/deploy/local
 LOG       := $(DSH_HOME)/dsh.log
 PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-stop stack-status stack-logs stack-trust remote-start remote-stop remote-status remote-logs remote-deploy remote-console
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -68,6 +75,7 @@ ui:
 	@if [ ! -f ui/dist/index.html ] || [ -n "$$(find ui/src -newer ui/dist/index.html -type f 2>/dev/null | head -1)" ]; then echo ">> building console"; pnpm build:ui; fi
 
 check-env:
+	@if [ -z "$$AIT_INTERN_LLM_API_KEY" ] && ! grep -qE '^export AIT_INTERN_LLM_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^AIT_INTERN_LLM_API_KEY=.+' .env 2>/dev/null; then echo "warning: AIT_INTERN_LLM_API_KEY not found (env, ~/.bashrc or .env) — ait-internal is the first Candidate of every tier, and it is the endpoint 'make score-traces' asks for logprobs"; fi
 	@if [ -z "$$LM_STUDIO_API_KEY" ] && ! grep -qE '^export LM_STUDIO_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^LM_STUDIO_API_KEY=.+' .env 2>/dev/null; then echo "warning: LM_STUDIO_API_KEY not found (env, ~/.bashrc or .env) — LM Studio route will fail, runs fall back to Mistral"; fi
 	@if [ -z "$$OPENROUTER_API_KEY" ] && ! grep -qE '^OPENROUTER_API_KEY=.+' .env 2>/dev/null; then echo "note: OPENROUTER_API_KEY not set — companai_web_search (Sonar) will fail; LLM routes do not use it"; fi
 	@if [ -z "$$MISTRAL_API_KEY" ] && ! grep -qE '^export MISTRAL_API_KEY=' "$$HOME/.bashrc" 2>/dev/null && ! grep -qE '^MISTRAL_API_KEY=.+' .env 2>/dev/null; then echo "note: MISTRAL_API_KEY not set — large tier (Mistral Medium on Mistral) unavailable, large personas fall back to LM Studio"; fi
@@ -108,7 +116,8 @@ typecheck: deps
 ## score-traces: ask the model that answered how likely its own answer was (Scoring). DRY=1 to see what would be scored.
 ##   Watch the reproduction rate it prints: a score whose `reproduced` is false must never be trained on.
 score-traces: deps
-	@node scripts/score-traces.mjs $(if $(DRY),--dry-run,) $(if $(LIMIT),--limit $(LIMIT),) $(if $(MODEL),--model $(MODEL),)
+	@eval "$$(grep -E '^export AIT_INTERN_LLM_API_KEY=' $$HOME/.bashrc 2>/dev/null | tail -1)"; [ -f .env ] && set -a && . ./.env && set +a; \
+	  node scripts/score-traces.mjs $(if $(DRY),--dry-run,) $(if $(LIMIT),--limit $(LIMIT),) $(if $(MODEL),--model $(MODEL),)
 
 ## parquet: pack an export into columns for training. OUT is a directory `traces.export` already wrote (the export
 ##   itself is the redaction boundary and is a deliberate act from the console — ADR 0014). Needs pyarrow.
@@ -127,3 +136,90 @@ clean:
 ## reset-data: wipe CompanAI runtime data (SQLite, artefacts, agent sessions) — keeps profiles/settings
 reset-data: stop
 	@rm -rf $(DSH_HOME)/companai $(DSH_HOME)/sessions && echo ">> data wiped"
+
+# ---- the authenticated console -------------------------------------------------------------------
+# `make start` is the console with no login: identity is off, one unnamed seat, everything done by `human`.
+# `make stack` is the console as people will actually meet it — Caddy terminating TLS, Authelia asking who you are,
+# and the harness on loopback behind both (ADR 0017). Same three pieces here and on the always-on machine.
+
+## stack: bring up Caddy + Authelia + the harness, and open the console at https://$(HOSTNAME)/companai/
+stack: stack-init build
+	@$(MAKE) --no-print-directory start-bg OPEN=0 COMPANAI_PATCH=$(ROOT)/deploy/companai.lan.patch.yml
+	@$(COMPOSE) up -d
+	@echo ">> waiting for the proxy"
+	@for i in $$(seq 1 60); do c=$$(curl -sk -o /dev/null -w '%{http_code}' https://$(HOSTNAME)/companai/ 2>/dev/null); case "$$c" in 200|302|303) break;; esac; sleep 1; done
+	@echo ">> console: https://$(HOSTNAME)/companai/   (sign in, then once per browser open the harness token URL below)"
+	@t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) | head -1); echo ">> harness handshake (once per browser): https://$(HOSTNAME)/?$$t"
+	@if [ "$(OPEN)" != "0" ]; then $(BROWSER) "https://$(HOSTNAME)/companai/" >/dev/null 2>&1 || true; fi
+
+## stack-init: generate the secrets and the first account, once. Never overwrites what is already there.
+stack-init:
+	@mkdir -p $(LOCAL)
+	@if [ ! -f $(LOCAL)/secrets.env ]; then
+		umask 077
+		{ echo "AUTHELIA_SESSION_SECRET=$$(openssl rand -hex 32)"
+		  echo "AUTHELIA_STORAGE_ENCRYPTION_KEY=$$(openssl rand -hex 32)"
+		  echo "AUTHELIA_IDENTITY_VALIDATION_RESET_PASSWORD_JWT_SECRET=$$(openssl rand -hex 32)"; } > $(LOCAL)/secrets.env
+		echo ">> generated $(LOCAL)/secrets.env"
+	fi
+	@if [ ! -f $(LOCAL)/users.yml ]; then
+		umask 077
+		pw=$$(openssl rand -base64 18 | tr -d '+/=' | cut -c1-20)
+		hash=$$(docker run --rm authelia/authelia:4 authelia crypto hash generate argon2 --password "$$pw" | sed 's/^Digest: //')
+		user=$${ADMIN:-$$USER}
+		printf "users:\n  %s:\n    disabled: false\n    displayname: '%s'\n    password: '%s'\n    email: '%s@%s'\n    groups:\n      - 'companai-admins'\n" "$$user" "$$user" "$$hash" "$$user" "$(HOSTNAME)" > $(LOCAL)/users.yml
+		echo ">> created the first admin in $(LOCAL)/users.yml"
+		echo ">>   sign in as: $$user"
+		echo ">>   password:   $$pw      (use it once, then enrol a passkey)"
+	fi
+	@grep -q " $(HOSTNAME)\b" /etc/hosts || { echo ">> $(HOSTNAME) does not resolve. Add it:"; echo "     echo '127.0.0.1 $(HOSTNAME)' | sudo tee -a /etc/hosts"; exit 1; }
+
+## stack-trust: install Caddy's internal CA root, so the browser stops warning (once per device)
+stack-trust:
+	@$(COMPOSE) cp caddy:/data/caddy/pki/authorities/local/root.crt $(LOCAL)/caddy-root.crt
+	@echo ">> saved $(LOCAL)/caddy-root.crt — install it with:"
+	@echo "     sudo cp $(LOCAL)/caddy-root.crt /usr/local/share/ca-certificates/companai-caddy.crt && sudo update-ca-certificates"
+	@echo "   Firefox keeps its own store: Settings > Privacy > Certificates > View Certificates > Authorities > Import."
+
+## stack-stop: stop the proxy and the harness
+stack-stop:
+	@$(COMPOSE) down
+	@$(MAKE) --no-print-directory stop
+
+stack-status:
+	@$(COMPOSE) ps
+	@$(MAKE) --no-print-directory status
+
+stack-logs:
+	@$(COMPOSE) logs -f --tail=50 &
+	@tail -f $(LOG)
+
+# ---- the always-on machine -----------------------------------------------------------------------
+# REMOTE is the host to reach over SSH; it is the same name the console is served under unless you say otherwise.
+#   make remote-start REMOTE=companai.lan
+
+## remote-deploy: pull the current main on the box, rebuild it, and restart the harness there
+remote-deploy:
+	@ssh $(REMOTE) 'set -e; cd /srv/companai && git pull --ff-only && make deps ui && sudo systemctl restart companai'
+	@$(MAKE) --no-print-directory remote-status
+
+## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd
+remote-start:
+	@ssh $(REMOTE) 'set -e; cd /srv/companai && docker compose -f deploy/docker-compose.yml up -d && sudo systemctl start companai'
+	@$(MAKE) --no-print-directory remote-status
+	@echo ">> console: https://$(HOSTNAME)/companai/"
+	@if [ "$(OPEN)" != "0" ]; then $(BROWSER) "https://$(HOSTNAME)/companai/" >/dev/null 2>&1 || true; fi
+
+## remote-stop: stop the harness and the proxy on the box
+remote-stop:
+	@ssh $(REMOTE) 'set -e; cd /srv/companai && sudo systemctl stop companai && docker compose -f deploy/docker-compose.yml down'
+
+remote-status:
+	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps'
+
+remote-logs:
+	@ssh $(REMOTE) 'sudo journalctl -u companai -f -n 50'
+
+## remote-console: the harness handshake URL for a new browser (once per device, see ADR 0017)
+remote-console:
+	@t=$$(ssh $(REMOTE) 'sudo journalctl -u companai | grep -ao "token=[A-Za-z0-9_-]*" | tail -1'); echo "https://$(HOSTNAME)/?$$t"

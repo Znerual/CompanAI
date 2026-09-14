@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 // The scoring pass runs against a database with plain node and no build step, so its pure half is a .mjs module.
-import { answerText, answerToolCalls, locateAnswer, scoringRequest, toOpenAiMessages, toOpenAiTools, toScore, unscorable } from '../../../scripts/lib/scoring.mjs'
+import { answerNeedles, answerText, answerToolCalls, locateAnswer, scoringRequest, toOpenAiMessages, toOpenAiTools, toScore, unscorable } from '../../../scripts/lib/scoring.mjs'
 
 type Any = Record<string, unknown>
 
@@ -124,11 +124,15 @@ describe('the request that asks for the logprobs', () => {
     expect(body.tools).toBeUndefined()
   })
 
-  it('puts the answer’s own tool calls in the final message, so the template renders what the model emitted', () => {
+  it('keeps a tool-calling answer out of last place, or the template renders the words and drops the call', () => {
     const t = trace({ finish: 'tool-calls', parts: [{ type: 'text', text: 'searching' }, { type: 'tool-call', name: 'search', arguments: '{"q":"x"}', tool_call_id: 'c1' }] })
     const body = scoringRequest(t, { messages: [], tools: toOpenAiTools('[{"name":"search"}]') })
-    const last = body.messages[body.messages.length - 1] as Any
-    expect((last.tool_calls as Any[])[0]).toMatchObject({ id: 'c1', function: { name: 'search', arguments: '{"q":"x"}' } })
+    const answer = body.messages[body.messages.length - 2] as Any
+    expect((answer.tool_calls as Any[])[0]).toMatchObject({ id: 'c1', function: { name: 'search', arguments: '{"q":"x"}' } })
+    // One empty tool message behind it, so the call is rendered as history rather than dropped.
+    expect(body.messages[body.messages.length - 1]).toEqual({ role: 'tool', tool_call_id: 'c1', content: '' })
+    // And no continuation: the answer is no longer the last message, so there is nothing to continue.
+    expect(body.continue_final_message).toBeUndefined()
     expect(body.tools).toHaveLength(1)
   })
 })
@@ -136,7 +140,7 @@ describe('the request that asks for the logprobs', () => {
 describe('finding the answer in what came back', () => {
   it('finds where a written answer starts, exactly', () => {
     const decoded = ['You', ' are', ' brief', 'weighing it', 'the answer']
-    expect(locateAnswer(decoded, trace())).toEqual({ answer_from: 3, reproduced: true })
+    expect(locateAnswer(decoded, trace())).toEqual({ answer_from: 3, answer_to: 5, reproduced: true })
   })
 
   it('reports an answer it cannot find as not reproduced, rather than scoring the wrong tokens', () => {
@@ -144,19 +148,40 @@ describe('finding the answer in what came back', () => {
     expect(locateAnswer(['a', 'different', 'answer'], trace())).toMatchObject({ reproduced: false })
   })
 
-  it('finds a tool-calling answer by its words, its tool name and its arguments together', () => {
-    const t = trace({ finish: 'tool-calls', parts: [{ type: 'text', text: 'searching' }, { type: 'tool-call', name: 'search', arguments: '{"q":"x"}', tool_call_id: 'c1' }] })
-    const decoded = ['prompt', 'searching', '<tool_call>', 'search', '{"q":"x"}', '</tool_call>']
-    expect(locateAnswer(decoded, t)).toEqual({ answer_from: 1, reproduced: true })
+  it('finds a tool call in the server’s own syntax, by the values the model chose', () => {
+    const t = trace({ finish: 'tool-calls', parts: [{ type: 'text', text: 'searching' }, { type: 'tool-call', name: 'search', arguments: '{"q":"needle"}', tool_call_id: 'c1' }] })
+    // What the endpoint actually renders: XML, not the JSON the Trace stores.
+    const decoded = ['prompt', 'searching', '<tool_call>\n<function=', 'search', '>\n<parameter=q>\n', 'needle', '\n</parameter>\n</function>\n</tool_call>', '<|im_end|>', '<|im_start|>user']
+    expect(locateAnswer(decoded, t)).toMatchObject({ answer_from: 1, reproduced: true })
   })
 
-  it('does not call a tool-calling answer reproduced when the arguments are not in the sequence', () => {
-    const t = trace({ finish: 'tool-calls', parts: [{ type: 'tool-call', name: 'search', arguments: '{"q":"x"}', tool_call_id: 'c1' }] })
-    expect(locateAnswer(['prompt', 'search', '{"q":"something else"}'], t)).toMatchObject({ reproduced: false })
+  it('leaves the trailing message that exists only to render the call out of the answer', () => {
+    const t = trace({ finish: 'tool-calls', parts: [{ type: 'tool-call', name: 'search', arguments: '{"q":"needle"}', tool_call_id: 'c1' }] })
+    const decoded = ['prompt', '<function=', 'search', '>', 'needle', '</tool_call>', '<|im_end|>', '<|im_start|>user', '<tool_response>']
+    const at = locateAnswer(decoded, t)
+    expect(at.reproduced).toBe(true)
+    // The window stops at the last thing the answer contained, not at the end of what was sent.
+    expect(at.answer_to).toBe(5)
+  })
+
+  it('does not call a tool-calling answer reproduced when the values are not in the sequence', () => {
+    const t = trace({ finish: 'tool-calls', parts: [{ type: 'tool-call', name: 'search', arguments: '{"q":"needle"}', tool_call_id: 'c1' }] })
+    expect(locateAnswer(['prompt', 'search', 'something else'], t)).toMatchObject({ reproduced: false })
+  })
+
+  it('reads the values out of a call, because the JSON around them is never what was rendered', () => {
+    const t = trace({ parts: [{ type: 'text', text: 'go' }, { type: 'tool-call', name: 'glob', arguments: '{"pattern":"**/x.yaml","limit":5,"deep":true,"opts":{"a":1}}', tool_call_id: 'c1' }] })
+    expect(answerNeedles(t)).toEqual(['go', 'glob', '**/x.yaml', '5', 'true'])
   })
 })
 
 describe('the score', () => {
+  it('sums nothing when the answer was not found, rather than summing the whole prompt', () => {
+    const score = toScore(trace(), promptLogprobs(['a', 'different', 'answer']))
+    expect(score.reproduced).toBe(false)
+    expect(score.answer_logprob).toBe(0)
+  })
+
   it('sums the logprobs over the answer only, never over the prompt', () => {
     const score = toScore(trace(), promptLogprobs(['You', ' are', ' brief', 'weighing it', 'the answer']))
     expect(score.reproduced).toBe(true)

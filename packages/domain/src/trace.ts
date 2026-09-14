@@ -181,6 +181,12 @@ export const TraceScore = z.object({
   logprobs: z.array(z.number()),
   /** Index in `token_ids` where the answer begins; everything before it is the prompt. */
   answer_from: z.number().int(),
+  /**
+   * Index in `token_ids` just past the answer's last token. Not always the end of the sequence: a tool-calling
+   * answer is scored with one trailing message after it, because the template renders a call only when the
+   * assistant message is not the last one.
+   */
+  answer_to: z.number().int().optional(),
   /** Sum of `logprobs` over the answer only — the number a preference method actually compares. */
   answer_logprob: z.number(),
   /** True when replaying the request reproduced the stored answer; false means the reconstruction is wrong. */

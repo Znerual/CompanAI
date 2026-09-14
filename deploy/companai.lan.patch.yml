@@ -1,23 +1,12 @@
-# LAN overlay: the always-on machine, reached through the authenticating proxy (ADR 0017).
+# The LAN configuration is environment, not an overlay.
 #
-# Apply it AFTER the dev overlay:
-#   pnpm dsh --patch companai.dev.patch.yml --patch deploy/companai.lan.patch.yml
+# A cordis patch replaces the targeted row's whole `config` rather than merging into it, so an overlay that set only
+# `identity` on the `companai` row would silently drop `dataDir`, the tiers, the endpoints and everything else the
+# dev overlay puts there. Both settings therefore live in `companai.dev.patch.yml`, switched by these variables:
 #
-# It changes two things and nothing else. The harness keeps binding loopback — the proxy is the only listener, which
-# is what makes the identity header trustworthy — and `trustedHosts` admits requests the proxy forwards under the
-# LAN name, which the connection plugin's origin fence would otherwise refuse with 403.
-- id: client-connection
-  config:
-    trustedHosts:
-      - companai.lan
-    cookieMaxAgeDays: 30
-- id: companai
-  config:
-    identity:
-      enabled: true
-      userHeader: remote-user
-      displayHeader: remote-name
-      groupsHeader: remote-groups
-      adminGroup: companai-admins
-      # Signing out is Authelia's, not the console's — the harness has no /logout route.
-      logoutUrl: https://companai.lan/authelia/logout
+#   COMPANAI_IDENTITY=1                     turn identity on: read the Operator from the proxy's header (ADR 0017)
+#   COMPANAI_HOSTNAME=companai.lan          the name devices open; also the logout URL and the trusted origin
+#   COMPANAI_ADMIN_GROUP=companai-admins    the group in users.yml that makes an Operator an Admin
+#
+# `make stack` sets them for you. On the always-on machine they belong in /etc/companai/env, which the systemd unit
+# reads. This file is kept as the place people look for the answer.

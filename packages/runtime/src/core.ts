@@ -22,6 +22,7 @@ import { DirectLlm } from './llm.ts'
 // back at a module that imports this one; it is referenced inside a method body, never while either is evaluating.
 import { ProcessError } from './engine.ts'
 import { Traces, type TraceContext } from './traces.ts'
+import { Sampler } from './sampler.ts'
 import { Specialists } from './specialists.ts'
 import { Staffing } from './staffing.ts'
 import { Collaboration } from './collaboration.ts'
@@ -87,6 +88,8 @@ export class Companai extends Service {
   readonly llm: DirectLlm
   /** Trace capture: every model call the company makes, kept so it can learn from its own work. */
   readonly traces: Traces
+  /** The sampling settings the company puts on a call that names none. */
+  readonly sampler: Sampler
   readonly runner: AgentRunner
   readonly embeddings: Embeddings
   readonly specialists: Specialists
@@ -145,9 +148,17 @@ export class Companai extends Service {
     // A sampler the company chose rather than one the server happened to hold that day: what a Trace records as
     // pinned. Only the direct calls can be pinned from here (see `DirectLlm.temperature`).
     if (config.agents.temperature !== undefined) this.llm.temperature = config.agents.temperature
-    // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013).
+    // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013), and
+    // answered under the sampler the company chose rather than whatever its endpoint held that day.
     this.traces = new Traces(ctx, this.store)
     ctx.effect(() => this.traces.install(), 'companai: trace capture')
+    this.sampler = new Sampler(ctx, () => ({
+      ...(this.config.agents.temperature !== undefined ? { temperature: this.config.agents.temperature } : {}),
+      ...(this.config.agents.topP !== undefined ? { top_p: this.config.agents.topP } : {}),
+      ...(this.config.agents.topK !== undefined ? { top_k: this.config.agents.topK } : {}),
+      ...(this.config.agents.seed !== undefined ? { seed: this.config.agents.seed } : {}),
+    }))
+    ctx.effect(() => this.sampler.install(), 'companai: the sampler the company chose')
     this.embeddings = createEmbeddings(ctx, config.embeddings)
     this.specialists = new Specialists(this.store, this.embeddings, { specialistsDir: this.paths.specialistsDir, guidelinesDir: this.paths.guidelinesDir })
     this.specialists.audit = (type, actor, payload, ref) => this.record(type, actor, payload, ref)

@@ -28,12 +28,20 @@ function attempt(c: Companai, over: { run_id: string; stage_id: string; attempt:
   return { stageRunId: stageRun.id, stepRunId: stepRun.id }
 }
 
-function decide(c: Companai, over: { run_id: string; stage_id: string; outcome: string; decided_by: string; reason?: string }) {
-  return c.store.decisions.append({
+/**
+ * A gate speaking. `at` is set explicitly where a test depends on the order of two decisions: `append` stamps the
+ * wall clock, and two decisions written in the same millisecond make the window that separates one Attempt's gate
+ * from the next Attempt's ambiguous — which is a flaky test, not a flaky rule.
+ */
+function decide(c: Companai, over: { run_id: string; stage_id: string; outcome: string; decided_by: string; reason?: string; at?: number }) {
+  const record = c.store.decisions.append({
     proposal_id: `prop_${over.run_id}`, run_id: over.run_id, process_id: 'proc', stage_id: over.stage_id,
     outcome: over.outcome as never, decided_by: over.decided_by, reason: over.reason ?? 'because',
     delta: [{ op: 'replace', path: '/title', value: 'A better title', old: 'A title' }],
   } as never)
+  if (over.at === undefined) return record
+  c.store.db.prepare("UPDATE decisions SET data = json_set(data, '$.created_at', ?), created_at = ? WHERE id = ?").run(over.at, over.at, record.id)
+  return { ...record, created_at: over.at }
 }
 
 describe('what an Attempt was worth as a lesson', () => {
@@ -82,12 +90,12 @@ describe('what an Attempt was worth as a lesson', () => {
   it('gives the second attempt the decision that judged it, not the one that blocked the first', () => {
     const c = core()
     const first = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 1 })
-    const blocked = decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'blocked', decided_by: 'human', reason: 'thin' })
-    // The rework happens after the block, and is judged by its own gate.
-    c.store.stageRuns.put({ ...c.store.stageRuns.get(first.stageRunId)!, ended_at: blocked.created_at - 1 } as never)
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(first.stageRunId)!, started_at: 1_000 } as never)
+    decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'blocked', decided_by: 'human', reason: 'thin', at: 2_000 })
+    // The rework starts after the block, and is judged by its own gate.
     const second = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 2 })
-    c.store.stageRuns.put({ ...c.store.stageRuns.get(second.stageRunId)!, started_at: blocked.created_at + 1 } as never)
-    decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'approved', decided_by: 'human', reason: 'better' })
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(second.stageRunId)!, started_at: 3_000 } as never)
+    decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'approved', decided_by: 'human', reason: 'better', at: 4_000 })
     expect(attemptLabel(c, first.stageRunId)!.outcome).toBe('blocked')
     expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
   })
@@ -96,10 +104,10 @@ describe('what an Attempt was worth as a lesson', () => {
     const c = core()
     // Attempt 1 fell over without ever reaching a gate; attempt 2 was approved an hour later.
     const first = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 1 })
-    c.store.stageRuns.put({ ...c.store.stageRuns.get(first.stageRunId)!, state: 'failed', ended_at: 1500 } as never)
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(first.stageRunId)!, started_at: 1_000, state: 'failed', ended_at: 1_500 } as never)
     const second = attempt(c, { run_id: 'run_1', stage_id: 'draft', attempt: 2 })
-    c.store.stageRuns.put({ ...c.store.stageRuns.get(second.stageRunId)!, started_at: 5000 } as never)
-    decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'approved', decided_by: 'human', reason: 'the rework is good' })
+    c.store.stageRuns.put({ ...c.store.stageRuns.get(second.stageRunId)!, started_at: 5_000 } as never)
+    decide(c, { run_id: 'run_1', stage_id: 'draft', outcome: 'approved', decided_by: 'human', reason: 'the rework is good', at: 6_000 })
     expect(attemptLabel(c, first.stageRunId)!.outcome).toBeUndefined()
     expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
   })

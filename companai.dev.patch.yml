@@ -103,6 +103,13 @@
         apiKey: !!js process.env.OPENROUTER_API_KEY || ''
         baseURL: https://openrouter.ai/api/v1
         model: perplexity/sonar
+# The authenticated console (ADR 0017). Off unless COMPANAI_IDENTITY=1, which `make stack` sets: a dev checkout is
+# one unnamed seat. `trustedHosts` is what lets the connection plugin's origin fence admit a request the proxy
+# forwarded under the LAN name — without it every call through Caddy is refused 403, whoever signed in.
+- id: client-connection
+  config:
+    trustedHosts: !!js [...(ctx.webRuntime?.trustedHosts ?? []), process.env.COMPANAI_HOSTNAME || 'companai.lan']
+    cookieMaxAgeDays: 30
 - id: agent-default-model
   config:
     provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
@@ -170,6 +177,20 @@
           # Multilingual (the library holds German and English): 384 dims, ~120 MB, no query/passage prefixes.
           model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
           cacheDir: !!js dshHomePath('models')
+        agents:
+          # The `Sampler` the company chooses, put on every call that names none of its own — agent turns included,
+          # because the harness takes no sampling settings for a session (see packages/runtime/src/sampler.ts).
+          # Pinned rather than left open: an endpoint's own default is a setting nobody here chose and nobody here
+          # records a change to, so two answers produced under different server configurations would be
+          # indistinguishable in the training set. A `Trace` records which of the two it was (`sampler_pinned`).
+          # 0.7 is the value this company runs at; change it here and every turn changes with it, on the record.
+          temperature: !!js Number(process.env.COMPANAI_TEMPERATURE ?? 0.7)
         budget:
           defaultRunCapUsd: 10
         slaTickSeconds: 60
+        # Who is at the console. A patch replaces a row's whole config, so this cannot live in an overlay of its own
+        # without restating every field above it; it is switched by environment instead. `make stack` sets both.
+        identity:
+          enabled: !!js process.env.COMPANAI_IDENTITY === '1'
+          adminGroup: !!js process.env.COMPANAI_ADMIN_GROUP || 'companai-admins'
+          logoutUrl: !!js 'https://' + (process.env.COMPANAI_HOSTNAME || 'companai.lan') + '/authelia/logout'

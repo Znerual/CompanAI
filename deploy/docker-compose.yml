@@ -1,0 +1,34 @@
+# Caddy and Authelia, the two things in front of the harness (ADR 0017).
+#
+# `network_mode: host` on purpose: Caddy has to reach the harness on 127.0.0.1:3080, which is the whole point —
+# the harness never listens on anything else, and the identity header is trustworthy only because of that. Host
+# networking also means the Caddyfile is the same file here and on the always-on machine.
+#
+# The harness itself is NOT here. It runs natively, because the personas' bash tool is confined by a Landlock
+# binary built for this host (scripts/sandbox.sh), and containerising that buys nothing.
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: companai-caddy
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data       # the internal CA lives here; losing it means every device trusts a stale root
+      - caddy-config:/config
+
+  authelia:
+    image: authelia/authelia:4
+    container_name: companai-authelia
+    network_mode: host
+    restart: unless-stopped
+    env_file: ./local/secrets.env
+    volumes:
+      - ./authelia/configuration.yml:/config/configuration.yml:ro
+      - ./local/users.yml:/etc/authelia/users.yml
+      - authelia-data:/var/lib/authelia
+
+volumes:
+  caddy-data:
+  caddy-config:
+  authelia-data:

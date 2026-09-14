@@ -125,12 +125,18 @@ export interface Config {
     /** How many messages a persona may answer in one gap between step groups. The rest wait for the next gap; the step prompt shows them in its inbox anyway. */
     replyDrainPerGap: number
     /**
-     * The sampling temperature the company sets for its own direct calls (facilitator decisions, summaries, JSON
-     * extraction). Unset leaves it to whatever the Endpoint was configured with, which is a setting nobody here
-     * chose and nobody here records a change to — a `Trace` says which of the two produced it. The agent loop is
-     * not covered: the harness takes no sampling settings for a session.
+     * The `Sampler` the company chooses for every model call that names none of its own — agent turns included,
+     * applied at the `llm/stream` waterfall because the harness takes no sampling settings for a session. Unset
+     * leaves it to whatever the Endpoint was configured with, which is a setting nobody here chose and nobody
+     * here records a change to; a `Trace` says which of the two produced it (`sampler_pinned`).
+     *
+     * Only `temperature` reaches the wire today — `GenerateOptions` carries no `top_p`, `top_k` or `seed` — but
+     * the others are set and recorded already, so they start working the day the harness passes them through.
      */
     temperature?: number
+    topP?: number
+    topK?: number
+    seed?: number
   }
   /** Gate types: default jury, who may decide, risk. Keys are the DSL gate types; values override the domain defaults. */
   gates: Record<string, { jury: string[]; deciders: string[]; risk: string }>
@@ -289,6 +295,9 @@ export const Config: z<Config> = z.object({
     answerSoftFraction: z.number().min(0.1).max(0.99).default(0.9),
     answerCeilingRaiseMax: z.number().min(1).default(4),
     temperature: z.number(),
+    topP: z.number(),
+    topK: z.number(),
+    seed: z.number(),
   }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
   /**
