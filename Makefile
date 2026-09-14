@@ -16,6 +16,8 @@ export COMPANAI_PATCH
 HOSTNAME  ?= companai.lan
 REMOTE    ?= companai.lan
 COMPOSE   ?= docker compose -f $(ROOT)/deploy/docker-compose.yml
+# What a copy onto the box must never touch: its own build, its own data, and the secrets that live only there.
+KEEP      := --exclude node_modules --exclude dsh_home --exclude ui/dist --exclude deploy/local --exclude .git
 LOCAL     := $(ROOT)/deploy/local
 LOG       := $(DSH_HOME)/dsh.log
 PIDFILE   := $(DSH_HOME)/dsh.pid
@@ -218,12 +220,12 @@ remote-provision:
 	@ssh $(REMOTE) 'mkdir -p ~/companai-stage/companai ~/companai-stage/deepseek-harness'
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@rsync -a --delete --exclude node_modules --exclude .git $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
-	@ssh -t $(REMOTE) 'sudo install -d -o $$USER -g $$USER /srv/companai /srv/deepseek-harness 	  && rsync -a --delete --exclude deploy/local ~/companai-stage/companai/ /srv/companai/ 	  && rsync -a --delete ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ 	  && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/provision.sh'
+	@ssh -t $(REMOTE) 'sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/provision.sh'
 
 ## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there
 remote-deploy:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
-	@ssh -t $(REMOTE) 'set -e; rsync -a --delete --exclude deploy/local ~/companai-stage/companai/ /srv/companai/ 	  && cd /srv/companai && corepack pnpm install && corepack pnpm build:ui && sudo systemctl restart companai'
+	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui" && sudo systemctl restart companai'
 	@$(MAKE) --no-print-directory remote-status
 
 ## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd
