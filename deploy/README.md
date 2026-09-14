@@ -14,6 +14,7 @@ See `docs/adr/0017-authentication-sits-in-front-of-the-harness.md` for why, and
 | `authelia/users.yml.example` | the roster; `companai-admins` is what makes an Operator an Admin |
 | `companai.lan.patch.yml` | not a patch — the three environment variables that turn identity on, and why |
 | `systemd/` | the unit for the harness, plus backups |
+| `tailscale/README.md` | reaching the console from outside the LAN: how it is set up, how to use it, what went wrong on the way |
 | `tailscale/setup.sh` | remote access on its own: Tailscale, the DNS record for the name, the firewall |
 | `tailscale/policy.hujson` | the tailnet access policy, kept here to be reviewed and pasted; nothing on the box reads it |
 
@@ -42,6 +43,9 @@ Identity is off by default (`COMPANAI_IDENTITY` unset), which is what a plain `m
 legacy actor `human` on every record, and no admin distinction.
 
 ## From outside the LAN
+
+`deploy/tailscale/README.md` is the full account — setup, daily use, verification, and every failure met on the way
+there. The short version:
 
 Remote access is a Tailscale node on the box: WireGuard between peers, a hosted control plane that holds device keys
 and machine names and never sees traffic. It grants reachability and nothing else — Authelia still authenticates the
