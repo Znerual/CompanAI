@@ -158,6 +158,10 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .topbar .brand { font-weight: 600; font-size: 15px; margin-right: 6px; }
 .topbar a { color: var(--ink-2); } .topbar a.active { color: var(--ink); font-weight: 500; }
 .topbar .right { margin-left: auto; display: flex; gap: 16px; color: var(--ink-2); align-items: center; }
+.operator { position: relative; }
+.operator .linkish { background: none; border: 0; padding: 0; font: inherit; color: var(--ink-2); cursor: pointer; }
+.operator .linkish:hover { color: var(--ink); }
+.operatormenu { position: absolute; right: 0; top: 22px; z-index: 20; display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; white-space: nowrap; background: var(--paper-2); border: 1px solid var(--rule); }
 .halves { display: grid; min-height: 0; }
 /* Meeting views take the whole window below the top bar; the inbox and calendar come back when the meeting route is left. */
 .focus { min-height: 0; overflow: auto; display: flex; justify-content: center; }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLayout } from './layout.ts'
 import { subscribe, type CompanaiEvent } from './api.ts'
 import { Inbox } from './Inbox.tsx'
+import { OperatorMenu } from './Operator.tsx'
 import { Calendar } from './Calendar.tsx'
 import { Ops } from './Ops.tsx'
 
@@ -94,6 +95,7 @@ export function App() {
         <div className="right">
           <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
           <a href="/">Harness chat</a>
+          <OperatorMenu />
         </div>
       </header>
       {full ? <div className="focus"><div className="ops focusops">

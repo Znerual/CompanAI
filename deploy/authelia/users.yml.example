@@ -1,0 +1,13 @@
+# The roster. Copy to /etc/authelia/users.yml, `chmod 600`, and edit to add a person.
+#
+# A hash: `docker run --rm authelia/authelia:latest authelia crypto hash generate argon2 --password '<throwaway>'`
+# Membership of `companai-admins` is what makes an Operator an Admin in CompanAI: Endpoints, credentials, caps,
+# Guidelines and the Operator roster. Everyone else decides Gates and runs work like any Operator.
+users:
+  laurenz:
+    disabled: false
+    displayname: 'Laurenz Ruzicka'
+    password: '$argon2id$v=19$m=65536,t=3,p=4$REPLACE'
+    email: 'laurenz@companai.lan'
+    groups:
+      - 'companai-admins'

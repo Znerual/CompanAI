@@ -38,6 +38,9 @@ export class CompanaiApi {
     const opt = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
     const num = (v: unknown): number | undefined => { const n = typeof v === 'number' ? v : typeof v === 'string' && v !== '' ? Number(v) : undefined; return n !== undefined && Number.isFinite(n) ? n : undefined }
     const o = (name: string, fn: Op) => this.ops.set(name, fn)
+    // The console is a person's seat. Who is in it comes from the request being served (ADR 0017); with identity
+    // off there is one unnamed seat and this is the bare legacy actor.
+    const actor = () => core.operators.actor()
 
     o('state', () => core.snapshot())
     o('processes.list', () => engine.listProcesses())
@@ -55,42 +58,42 @@ export class CompanaiApi {
       return { from: a?.version ?? null, to: b.version, lines: lineDiff((a?.yaml ?? '').split('\n'), b.yaml.split('\n')) }
     })
     o('processes.reload', () => engine.loadProcessDir())
-    o('processes.register', p => engine.registerProcess(s(p.yaml, 'yaml'), opt(p.source) ?? 'api', opt(p.actor) ?? 'human'))
+    o('processes.register', p => engine.registerProcess(s(p.yaml, 'yaml'), opt(p.source) ?? 'api', opt(p.actor) ?? actor()))
     o('runs.list', p => engine.listRuns({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }))
-    o('runs.create', p => { const proc = engine.listProcesses().find(x => x.id === s(p.process_id, 'process_id')); if (proc && proc.human_start === false && !opt(p.initiator)) throw new ProcessError(`${proc.id} is started by the company itself (${proc.kind} process, human_start: false), not from the console`, 'NOT_ALLOWED'); return engine.createRun({ process_id: s(p.process_id, 'process_id'), ...(opt(p.initiator) ? { initiator: opt(p.initiator)! } : { initiator: 'human' }), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), run_context: (p.run_context as Params | undefined) ?? (opt(p.brief) ? { topic: opt(p.brief) } : {}), ...(num(p.budget_cap_usd) !== undefined ? { budget_cap_usd: num(p.budget_cap_usd)! } : {}) }) })
+    o('runs.create', p => { const proc = engine.listProcesses().find(x => x.id === s(p.process_id, 'process_id')); if (proc && proc.human_start === false && !opt(p.initiator)) throw new ProcessError(`${proc.id} is started by the company itself (${proc.kind} process, human_start: false), not from the console`, 'NOT_ALLOWED'); return engine.createRun({ process_id: s(p.process_id, 'process_id'), ...(opt(p.initiator) ? { initiator: opt(p.initiator)! } : { initiator: actor() }), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), run_context: (p.run_context as Params | undefined) ?? (opt(p.brief) ? { topic: opt(p.brief) } : {}), ...(num(p.budget_cap_usd) !== undefined ? { budget_cap_usd: num(p.budget_cap_usd)! } : {}) }) })
     // Artefact bodies are not part of the run view: the console fetches one with `artefacts.get` when its row is opened.
     o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, artefacts: d.artefacts.map(({ content, ...a }) => ({ ...a, chars: content.length })), proposals: (d.proposals as Proposal[]).map(p => viewProposal(core, p)) } })
-    o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
+    o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? actor()); return { job } })
     o('runs.propose', async p => ({ proposal: await engine.proposeGate(s(p.id, 'id'), { ...(num(p.confidence) !== undefined ? { confidence: num(p.confidence)! } : {}), ...(opt(p.notes) ? { notes: opt(p.notes)! } : {}) }), run: engine.run(s(p.id, 'id')) }))
-    o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? 'human'))
-    o('runs.forward_question', p => engine.forwardQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.to, 'to'), opt(p.note) ?? '', opt(p.actor) ?? 'human'))
-    o('runs.steer', p => engine.steer(s(p.id, 'id'), s(p.instruction, 'instruction'), opt(p.actor) ?? 'human'))
-    o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? 'human'))
-    o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? 'human'))
+    o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? actor()))
+    o('runs.forward_question', p => engine.forwardQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.to, 'to'), opt(p.note) ?? '', opt(p.actor) ?? actor()))
+    o('runs.steer', p => engine.steer(s(p.id, 'id'), s(p.instruction, 'instruction'), opt(p.actor) ?? actor()))
+    o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? actor()))
+    o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? actor()))
     o('runs.supply_artefact', p => engine.supplyArtefact(s(p.id, 'id'), { artefact_type: s(p.artefact_type, 'artefact_type'), title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! as never } : {}), ...(opt(p.actor) ? { actor: opt(p.actor)! } : {}) }))
     // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
     // back as `confirm`, as with a project: the rows go for good, and only the audit, the decisions and the ledger stay.
-    o('runs.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the run id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeRun(id, 'human', opt(p.reason) ?? '') })
+    o('runs.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the run id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeRun(id, actor(), opt(p.reason) ?? '') })
     o('runs.set_priority', p => {
       const raw = opt(p.priority)
       const v = raw === undefined ? undefined : Priority.safeParse(raw)
       if (v && !v.success) throw new ProcessError(`priority must be foreground or background, not "${raw}"`, 'BAD_REQUEST')
-      return engine.setPriority(s(p.id, 'id'), v?.data, opt(p.actor) ?? 'human')
+      return engine.setPriority(s(p.id, 'id'), v?.data, opt(p.actor) ?? actor())
     })
-    o('runs.set_usage_cap', p => engine.setUsageCap(s(p.id, 'id'), num(p.cap_tokens) ?? core.config.budget.defaultRunUsageTokens, opt(p.actor) ?? 'human'))
-    o('runs.set_stage_usage_cap', p => engine.setStageUsageCap(s(p.id, 'id'), s(p.stage_id, 'stage_id'), p.cap_tokens === null ? undefined : num(p.cap_tokens), opt(p.actor) ?? 'human'))
-    o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? 'human'))
+    o('runs.set_usage_cap', p => engine.setUsageCap(s(p.id, 'id'), num(p.cap_tokens) ?? core.config.budget.defaultRunUsageTokens, opt(p.actor) ?? actor()))
+    o('runs.set_stage_usage_cap', p => engine.setStageUsageCap(s(p.id, 'id'), s(p.stage_id, 'stage_id'), p.cap_tokens === null ? undefined : num(p.cap_tokens), opt(p.actor) ?? actor()))
+    o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? actor()))
     o('proposals.pending', () => decisions.pending().map(p => viewProposal(core, p)))
     o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))
     o('proposals.list', p => core.store.proposals.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     // The console is the human's seat: a decision with no `decided_by` is the human's own, not a role's. Deciding as
     // `roles.humanDecidesAs` (chairman) made the human indistinguishable from the chairman persona, and author≠reviewer
     // then refused the click on every gate that persona had proposed.
-    o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? 'human', opt(p.reason) ?? '', p.amended_payload as Params | undefined))
+    o('proposals.decide', p => decisions.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as never, opt(p.decided_by) ?? actor(), opt(p.reason) ?? '', p.amended_payload as Params | undefined))
     // Without actors: the gate's own jury votes and the verdict is applied (same path as the automatic jury). With actors: an ad hoc poll that only records votes.
-    o('proposals.jury', async p => { const id = s(p.id, 'id'); if (Array.isArray(p.actors) && p.actors.length) return decisions.runJury(id, p.actors as string[], opt(p.actor) ?? 'human'); await decisions.juryDecide(id); return viewProposal(core, decisions.proposal(id)) })
+    o('proposals.jury', async p => { const id = s(p.id, 'id'); if (Array.isArray(p.actors) && p.actors.length) return decisions.runJury(id, p.actors as string[], opt(p.actor) ?? actor()); await decisions.juryDecide(id); return viewProposal(core, decisions.proposal(id)) })
     o('proposals.ask', p => decisions.ask(s(p.id, 'id'), s(p.question, 'question'), opt(p.to) ?? core.config.roles.defaultAddressee, { from: opt(p.from) ?? 'human', ...(opt(p.spawn_worker) ? { spawnWorker: opt(p.spawn_worker) as never } : {}) }))
-    o('proposals.withdraw', p => decisions.withdraw(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
+    o('proposals.withdraw', p => decisions.withdraw(s(p.id, 'id'), opt(p.actor) ?? actor(), opt(p.reason) ?? ''))
     o('proposals.tick', () => decisions.tick())
     // -- inspecting a gate: what happened in the stage, the actual turn of a step, what changed between artefact versions --
     o('runs.stage_timeline', p => stageTimeline(core, engine, s(p.run_id, 'run_id'), s(p.stage_id, 'stage_id')))
@@ -146,30 +149,30 @@ export class CompanaiApi {
     o('knowledge.search', async p => core.store.knowledge.search(await core.embeddings.embed(s(p.query, 'query')), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 8))
     o('knowledge.list', p => core.store.knowledge.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.limit) ?? 100))
     o('projects.list', () => { const spend = new Map(core.store.ledger.byProject().map(r => [r.project_id, r.cost_usd])); const month = new Map(core.store.ledger.byProject(Companai.monthStart()).map(r => [r.project_id, r.cost_usd])); return core.store.projects.list().map(p => ({ ...p, spent_usd: spend.get(p.id) ?? 0, month_spent_usd: month.get(p.id) ?? 0 })) })
-    o('projects.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the project id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeProject(id, 'human', opt(p.reason) ?? '') })
-    o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [], ...(Array.isArray(p.protected_dirs) ? { protected_dirs: p.protected_dirs as { path: string; jury?: string[]; reason?: string }[] } : {}),
+    o('projects.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the project id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeProject(id, actor(), opt(p.reason) ?? '') })
+    o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), created_by: opt(p.actor) ?? actor(), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [], ...(Array.isArray(p.protected_dirs) ? { protected_dirs: p.protected_dirs as { path: string; jury?: string[]; reason?: string }[] } : {}),
       ...(opt(p.kind) ? { kind: opt(p.kind) as 'delivery' | 'leit' } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }))
-    o('projects.update', p => core.specialists.updateProject(s(p.id, 'id'), { ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(typeof p.description === 'string' ? { description: p.description } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(p.monthly_cap_usd === null ? { monthly_cap_usd: null } : num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}), ...(p.goal === null ? { goal: null } : typeof p.goal === 'string' ? { goal: p.goal } : {}), ...(p.autonomy === null ? { autonomy: null } : typeof p.autonomy === 'boolean' ? { autonomy: p.autonomy } : {}) }, opt(p.actor) ?? 'human'))
+    o('projects.update', p => core.specialists.updateProject(s(p.id, 'id'), { ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(typeof p.description === 'string' ? { description: p.description } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(p.monthly_cap_usd === null ? { monthly_cap_usd: null } : num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}), ...(p.goal === null ? { goal: null } : typeof p.goal === 'string' ? { goal: p.goal } : {}), ...(p.autonomy === null ? { autonomy: null } : typeof p.autonomy === 'boolean' ? { autonomy: p.autonomy } : {}) }, opt(p.actor) ?? actor()))
     // -- catalogue (the company library, maintained by Leitprojekte) ----------------------------------------------------
     o('catalogue.search', p => core.catalogue.search(s(p.query, 'query'), { ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 20))
     o('catalogue.list', p => ({ total: core.store.catalogue.count({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }), entries: core.store.catalogue.list({ ...(opt(p.kind) ? { kind: opt(p.kind) as never } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(typeof p.annotated === 'boolean' ? { annotated: p.annotated } : {}), ...(opt(p.path_prefix) ? { path_prefix: opt(p.path_prefix)! } : {}) }, num(p.limit) ?? 100, num(p.offset) ?? 0) }))
     o('catalogue.get', p => { const e = core.store.catalogue.get(s(p.id, 'id')); if (!e) throw new ProcessError(`catalogue entry ${p.id} not found`, 'NOT_FOUND'); return e })
     o('catalogue.stats', () => core.store.catalogue.stats())
-    o('catalogue.scan', p => core.catalogue.scan(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human', Array.isArray(p.roots) ? (p.roots as string[]) : undefined, num(p.max_depth) !== undefined ? { maxDepth: num(p.max_depth)! } : {}))
-    o('catalogue.write_index', p => core.catalogue.writeIndex(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human'))
+    o('catalogue.scan', p => core.catalogue.scan(s(p.project_id, 'project_id'), opt(p.actor) ?? actor(), Array.isArray(p.roots) ? (p.roots as string[]) : undefined, num(p.max_depth) !== undefined ? { maxDepth: num(p.max_depth)! } : {}))
+    o('catalogue.write_index', p => core.catalogue.writeIndex(s(p.project_id, 'project_id'), opt(p.actor) ?? actor()))
     o('roles.list', () => core.specialists.listRoles())
     o('roles.reload', () => core.specialists.reload())
     o('roles.get', p => { const r = core.specialists.role(s(p.role, 'role')); return { ...r, prompt: core.specialists.rolePrompt(r.role), guideline_hash: core.specialists.guidelineHash(), instances: core.specialists.listInstances({ role: r.role }).map(i => ({ id: i.id, display_name: i.display_name, project_id: i.project_id, tier: i.tier ?? null })) } })
     o('personas.prompt', p => ({ id: s(p.id, 'id'), prompt: core.specialists.personaPrompt(s(p.id, 'id')) }))
     o('personas.list', p => core.specialists.listInstances({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.role) ? { role: opt(p.role)! } : {}) }))
-    o('personas.create', p => core.specialists.createInstance({ role: s(p.role, 'role'), project_id: s(p.project_id, 'project_id'), character_id: s(p.character_id, 'character_id'), ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(num(p.seniority) !== undefined ? { seniority: num(p.seniority)! } : {}), ...(opt(p.character_md) ? { character_md: opt(p.character_md)! } : {}), ...(opt(p.provider) ? { provider: opt(p.provider)! } : {}), ...(opt(p.model) ? { model: opt(p.model)! } : {}) }))
+    o('personas.create', p => core.specialists.createInstance({ created_by: opt(p.actor) ?? actor(), role: s(p.role, 'role'), project_id: s(p.project_id, 'project_id'), character_id: s(p.character_id, 'character_id'), ...(opt(p.display_name) ? { display_name: opt(p.display_name)! } : {}), ...(num(p.seniority) !== undefined ? { seniority: num(p.seniority)! } : {}), ...(opt(p.character_md) ? { character_md: opt(p.character_md)! } : {}), ...(opt(p.provider) ? { provider: opt(p.provider)! } : {}), ...(opt(p.model) ? { model: opt(p.model)! } : {}) }))
     o('personas.get', p => core.store.personas.require(s(p.id, 'id')))
     o('personas.peers', p => core.specialists.peers(s(p.id, 'id')))
     o('personas.recall', p => core.specialists.recall(s(p.id, 'id'), s(p.query, 'query'), num(p.top_k) ?? 5))
     o('personas.remember', p => core.specialists.remember(s(p.id, 'id'), { title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! } : {}), tags: Array.isArray(p.tags) ? (p.tags as string[]) : [] }))
     o('collab.topology', p => { const pid = s(p.project_id, 'project_id'); return { topology: core.collaboration.ensureTopology(pid) ?? null, versions: core.collaboration.versions(pid).map(v => ({ id: v.id, version: v.version, source: v.source, created_by: v.created_by, created_at: v.created_at, active: v.active, rationale: v.rationale, channels: v.channels, run_id: v.run_id ?? null })), runs: [...core.store.runs.list({ process_id: engine.companyProcessId('project_start'), project_id: pid }), ...core.store.runs.list({ process_id: engine.companyProcessId('topology_change'), project_id: pid })].sort((a, b) => b.created_at - a.created_at) } })
     o('collab.start_project', p => engine.ensureProjectStart(s(p.project_id, 'project_id')))
-    o('collab.set', p => core.collaboration.set(s(p.project_id, 'project_id'), p.channels as never, opt(p.actor) ?? 'human', opt(p.rationale) ?? 'set by the human'))
+    o('collab.set', p => core.collaboration.set(s(p.project_id, 'project_id'), p.channels as never, opt(p.actor) ?? actor(), opt(p.rationale) ?? 'set by the human'))
     o('collab.messages', p => core.collaboration.messages(s(p.project_id, 'project_id'), { ...(opt(p.channel_id) ? { channel_id: opt(p.channel_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}) }))
     o('collab.send', p => core.collaboration.send({ project_id: s(p.project_id, 'project_id'), from: opt(p.from) ?? 'human', text: s(p.text, 'text'), kind: (opt(p.kind) as never) ?? 'info', ...(opt(p.to) ? { to: opt(p.to)! } : {}), ...(opt(p.channel_id) ? { channel_id: opt(p.channel_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.in_reply_to) ? { in_reply_to: opt(p.in_reply_to)! } : {}) }))
     // One message with the thread it sits in: what a page about a single message needs, without reading a project's whole log.
@@ -182,7 +185,7 @@ export class CompanaiApi {
       // `topology`, not `ensureTopology`: this op is polled, and a read must not mint a default topology as a side effect.
       const topology = core.collaboration.topology(msg.project_id)
       const channel = topology?.channels.find(c => c.id === msg.channel_id)
-      const name = (actor: string) => actor === 'human' ? 'the human' : core.specialists.getInstance(actor)?.display_name ?? actor
+      const name = (ref: string) => core.operators.displayName(ref) ?? core.specialists.getInstance(ref)?.display_name ?? ref
       const people = [...new Set([msg.from, ...(msg.to ? [msg.to] : []), ...parents.flatMap(m => [m.from, ...(m.to ? [m.to] : [])]), ...replies.flatMap(m => [m.from, ...(m.to ? [m.to] : [])]), ...(channel?.members ?? [])])]
       return {
         message: msg, parents, replies,
@@ -201,24 +204,24 @@ export class CompanaiApi {
         human_can_reach: msg.from === 'human' || core.collaboration.contacts(msg.project_id, 'human').some(c => c.actor === msg.from),
       }
     })
-    o('collab.request_change', p => core.collaboration.requestChange({ project_id: s(p.project_id, 'project_id'), requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), channels: p.channels as never }))
+    o('collab.request_change', p => core.collaboration.requestChange({ project_id: s(p.project_id, 'project_id'), requested_by: opt(p.actor) ?? actor(), rationale: s(p.rationale, 'rationale'), channels: p.channels as never }))
     o('collab.messages_all', p => { const stage = opt(p.stage_id); const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 500 }).reverse(); return stage ? list.filter(m => m.stage_id === stage) : list })
     o('collab.topologies_all', () => { for (const pr of core.store.projects.list()) core.collaboration.ensureTopology(pr.id); return core.store.topologies.list({ active: 1 }) })
     o('collab.workers', p => core.collaboration.workers(s(p.run_id, 'run_id')))
     o('guidelines.list', () => core.guidelines.listAll().map(g => ({ ...g, body_md: undefined, references: core.guidelines.references(g.guideline_id) })))
     o('guidelines.get', p => { if (opt(p.hash) && !opt(p.id)) { const snap = core.specialists.guidelineSnapshot(opt(p.hash)); if (!snap) throw new ProcessError(`no guideline snapshot for hash ${opt(p.hash)}`, 'NOT_FOUND'); return snap } const g = core.guidelines.get(s(p.id, 'id'), opt(p.version)); if (!g) throw new ProcessError(`guideline ${p.id} not found`, 'NOT_FOUND'); return { ...g, versions: core.guidelines.versions(g.guideline_id).map(v => ({ version: v.version, current: v.current, status: v.status, created_at: v.created_at, created_by: v.created_by, change_summary: v.change_summary, source: v.source, run_id: v.run_id ?? null })), references: core.guidelines.references(g.guideline_id) } })
     o('guidelines.diff', p => { const a = core.guidelines.get(s(p.id, 'id'), s(p.from, 'from')); const b = core.guidelines.get(s(p.id, 'id'), s(p.to, 'to')); if (!a || !b) throw new ProcessError('version not found', 'NOT_FOUND'); return { from: a.version, to: b.version, lines: lineDiff(a.body_md.split('\n'), b.body_md.split('\n')), applies_from: a.applies_to, applies_to: b.applies_to } })
-    o('guidelines.request_change', p => core.guidelines.requestChange({ requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.guideline_id) ? { guideline_id: opt(p.guideline_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
-    o('guidelines.retire', p => core.guidelines.requestRetire({ guideline_id: s(p.guideline_id, 'guideline_id'), requested_by: opt(p.actor) ?? 'human', reason: s(p.reason, 'reason') }))
-    o('guidelines.set', p => core.guidelines.put({ guideline_id: s(p.guideline_id, 'guideline_id'), version: s(p.version, 'version'), title: s(p.title, 'title'), body_md: s(p.body_md, 'body_md'), applies_to: (p.applies_to as never) ?? { roles: [], processes: [], stages: [] }, ...(p.on_demand !== undefined ? { on_demand: Boolean(p.on_demand) } : {}), ...(Array.isArray(p.tags) ? { tags: p.tags as string[] } : {}), source: 'human', created_by: opt(p.actor) ?? 'human', change_summary: opt(p.change_summary) ?? 'edited by the human' }))
-    o('templates.set', p => core.templates.put({ template_id: s(p.template_id, 'template_id'), version: s(p.version, 'version'), title: s(p.title, 'title'), body_md: s(p.body_md, 'body_md'), applies_to: (p.applies_to as never) ?? { artefact_kinds: [], processes: [], stages: [], steps: [] }, ...(opt(p.kind) ? { kind: opt(p.kind)! } : {}), ...(opt(p.purpose) !== undefined ? { purpose: String(p.purpose) } : {}), scope: opt(p.project_id) ? 'project' : 'company', ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), source: 'human', created_by: opt(p.actor) ?? 'human', change_summary: opt(p.change_summary) ?? 'edited by the human' }))
+    o('guidelines.request_change', p => core.guidelines.requestChange({ requested_by: opt(p.actor) ?? actor(), rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.guideline_id) ? { guideline_id: opt(p.guideline_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
+    o('guidelines.retire', p => core.guidelines.requestRetire({ guideline_id: s(p.guideline_id, 'guideline_id'), requested_by: opt(p.actor) ?? actor(), reason: s(p.reason, 'reason') }))
+    o('guidelines.set', p => core.guidelines.put({ guideline_id: s(p.guideline_id, 'guideline_id'), version: s(p.version, 'version'), title: s(p.title, 'title'), body_md: s(p.body_md, 'body_md'), applies_to: (p.applies_to as never) ?? { roles: [], processes: [], stages: [] }, ...(p.on_demand !== undefined ? { on_demand: Boolean(p.on_demand) } : {}), ...(Array.isArray(p.tags) ? { tags: p.tags as string[] } : {}), source: 'human', created_by: opt(p.actor) ?? actor(), change_summary: opt(p.change_summary) ?? 'edited by the human' }))
+    o('templates.set', p => core.templates.put({ template_id: s(p.template_id, 'template_id'), version: s(p.version, 'version'), title: s(p.title, 'title'), body_md: s(p.body_md, 'body_md'), applies_to: (p.applies_to as never) ?? { artefact_kinds: [], processes: [], stages: [], steps: [] }, ...(opt(p.kind) ? { kind: opt(p.kind)! } : {}), ...(opt(p.purpose) !== undefined ? { purpose: String(p.purpose) } : {}), scope: opt(p.project_id) ? 'project' : 'company', ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), source: 'human', created_by: opt(p.actor) ?? actor(), change_summary: opt(p.change_summary) ?? 'edited by the human' }))
     o('templates.list', p => (opt(p.project_id) ? core.templates.resolved(opt(p.project_id)!) : core.templates.listAll()).map(t => ({ ...t, body_md: undefined })))
     o('templates.get', p => { const t = opt(p.version) ? core.store.templates.get(`${s(p.id, 'id')}@${opt(p.project_id) ?? 'company'}@${opt(p.version)}`) : core.templates.current(s(p.id, 'id'), opt(p.project_id), Boolean(opt(p.strict))); if (!t) throw new ProcessError(`template ${p.id} not found`, 'NOT_FOUND'); return { ...t, versions: core.templates.versions(t.template_id, t.scope === 'project' ? t.project_id : undefined).map(v => ({ version: v.version, current: v.current, status: v.status, created_at: v.created_at, created_by: v.created_by, change_summary: v.change_summary, source: v.source, run_id: v.run_id ?? null })), company: t.scope === 'project' ? core.templates.current(t.template_id) ?? null : null, adaptations: core.store.templates.list({ template_id: t.template_id, current: 1, status: 'active' }).filter(x => x.scope === 'project').map(x => ({ project_id: x.project_id, version: x.version })) } })
     o('templates.diff', p => { const a = core.store.templates.get(s(p.from, 'from')); const b = core.store.templates.get(s(p.to, 'to')); if (!a || !b) throw new ProcessError('template version not found', 'NOT_FOUND'); return { from: a.id, to: b.id, lines: lineDiff(a.body_md.split('\n'), b.body_md.split('\n')) } })
-    o('templates.request_change', p => core.templates.requestChange({ requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.template_id) ? { template_id: opt(p.template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
+    o('templates.request_change', p => core.templates.requestChange({ requested_by: opt(p.actor) ?? actor(), rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.template_id) ? { template_id: opt(p.template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
     o('workspace.check', p => ({ ...core.workspace.check(s(p.project_id, 'project_id')), tree: core.workspace.tree(s(p.project_id, 'project_id')), requests: core.workspace.requests(s(p.project_id, 'project_id')) }))
-    o('workspace.init', p => core.workspace.init(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human'))
-    o('workspace.commit', p => core.workspace.commit(s(p.project_id, 'project_id'), opt(p.message) ?? 'manual commit from the console', opt(p.actor) ?? 'human'))
+    o('workspace.init', p => core.workspace.init(s(p.project_id, 'project_id'), opt(p.actor) ?? actor()))
+    o('workspace.commit', p => core.workspace.commit(s(p.project_id, 'project_id'), opt(p.message) ?? 'manual commit from the console', opt(p.actor) ?? actor()))
     // One held write, with the project folder it wants to leave and the run that asked: what the decision needs, on its own page.
     o('workspace.request', p => {
       const rec = core.store.writeRequests.get(s(p.id, 'id'))
@@ -230,7 +233,7 @@ export class CompanaiApi {
     // persona's own step: what it says here never returns to the work it is parked in.
     // Unprotecting is a person's alone from here; the company changes the list through a `Protection proposal`.
     o('workspace.protected_dirs', p => core.workspace.protectedDirs(s(p.project_id, 'project_id')).map(d => ({ path: d.path, jury: d.jury, reason: d.reason })))
-    o('workspace.set_protected_dirs', p => core.workspace.setProtectedDirs(s(p.project_id, 'project_id'), (Array.isArray(p.dirs) ? p.dirs : []) as { path: string; jury?: string[]; reason?: string }[], opt(p.actor) ?? 'human').protected_dirs)
+    o('workspace.set_protected_dirs', p => core.workspace.setProtectedDirs(s(p.project_id, 'project_id'), (Array.isArray(p.dirs) ? p.dirs : []) as { path: string; jury?: string[]; reason?: string }[], opt(p.actor) ?? actor()).protected_dirs)
     // A claim carries a stated intent, so it needs no "ask why" — but a person may still want to ask, and a blocked
     // claim's interesting question belongs to whoever blocked it.
     o('workspace.claim', p => {
@@ -241,14 +244,14 @@ export class CompanaiApi {
     o('workspace.chat_claim', p => core.workspace.chatClaim(s(p.id, 'id'), s(p.to, 'to'), s(p.text, 'text')))
     o('workspace.explain_write', p => core.workspace.explainWrite(s(p.id, 'id')))
     o('workspace.chat_write', p => core.workspace.chatWrite(s(p.id, 'id'), s(p.text, 'text')))
-    o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? 'human', opt(p.reason) ?? '', opt(p.scope) === 'subtree' ? 'subtree' : 'path'))
+    o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? actor(), opt(p.reason) ?? '', opt(p.scope) === 'subtree' ? 'subtree' : 'path'))
     o('memory.list', p => core.memory.list({ ...(opt(p.owner) ? { owner: opt(p.owner)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(opt(p.status) ? { status: opt(p.status) as never } : {}), ...(opt(p.created_by) ? { created_by: opt(p.created_by)! } : {}) }, num(p.limit) ?? 200))
     o('memory.cohort', p => core.memory.cohortMemories(s(p.project_id, 'project_id')))
-    o('memory.act', p => core.memory.act(opt(p.actor) ?? 'human', { action: s(p.action, 'action') as never, reason: opt(p.reason) ?? 'human', ...(opt(p.memory_id) ? { memory_id: opt(p.memory_id)! } : {}), ...(Array.isArray(p.memory_ids) ? { memory_ids: p.memory_ids as string[] } : {}), ...(opt(p.title) ? { title: opt(p.title)! } : {}), ...(opt(p.content) ? { content: opt(p.content)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(num(p.significance) !== undefined ? { significance: num(p.significance)! } : {}) }))
-    o('memory.promote', p => { const m = core.store.knowledge.get(s(p.id, 'id')); if (!m) throw new ProcessError(`memory ${p.id} not found`, 'NOT_FOUND'); const next = core.store.knowledge.save({ ...m, scope: 'global', owner: undefined as never, specificity: 'general', stage_id: undefined as never, process_id: undefined as never, significance: Math.max(0.9, num(p.significance) ?? m.significance), source: 'promotion', tags: m.tags.filter(t => t !== 'global_candidate'), origin: { ...m.origin, promoted_by: opt(p.actor) ?? 'human', promoted_from: m.scope } }); core.record('memory/promoted-global', opt(p.actor) ?? 'human', { memory_id: m.id, title: m.title, from_scope: m.scope, significance: next.significance, reason: opt(p.reason) ?? '' }, { kind: 'persona', id: m.owner ?? m.created_by }); return next })
-    o('memory.review', p => core.memory.startReview(s(p.project_id, 'project_id'), opt(p.actor) ?? 'human', [opt(p.reason) ?? 'requested by the human']))
+    o('memory.act', p => core.memory.act(opt(p.actor) ?? actor(), { action: s(p.action, 'action') as never, reason: opt(p.reason) ?? actor(), ...(opt(p.memory_id) ? { memory_id: opt(p.memory_id)! } : {}), ...(Array.isArray(p.memory_ids) ? { memory_ids: p.memory_ids as string[] } : {}), ...(opt(p.title) ? { title: opt(p.title)! } : {}), ...(opt(p.content) ? { content: opt(p.content)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(num(p.significance) !== undefined ? { significance: num(p.significance)! } : {}) }))
+    o('memory.promote', p => { const m = core.store.knowledge.get(s(p.id, 'id')); if (!m) throw new ProcessError(`memory ${p.id} not found`, 'NOT_FOUND'); const next = core.store.knowledge.save({ ...m, scope: 'global', owner: undefined as never, specificity: 'general', stage_id: undefined as never, process_id: undefined as never, significance: Math.max(0.9, num(p.significance) ?? m.significance), source: 'promotion', tags: m.tags.filter(t => t !== 'global_candidate'), origin: { ...m.origin, promoted_by: opt(p.actor) ?? actor(), promoted_from: m.scope } }); core.record('memory/promoted-global', opt(p.actor) ?? actor(), { memory_id: m.id, title: m.title, from_scope: m.scope, significance: next.significance, reason: opt(p.reason) ?? '' }, { kind: 'persona', id: m.owner ?? m.created_by }); return next })
+    o('memory.review', p => core.memory.startReview(s(p.project_id, 'project_id'), opt(p.actor) ?? actor(), [opt(p.reason) ?? 'requested by the human']))
     o('memory.due', () => core.memory.due())
-    o('processes.request_change', p => core.memory.proposeProcessChange({ process_id: s(p.process_id, 'process_id'), requested_by: opt(p.actor) ?? 'human', rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
+    o('processes.request_change', p => core.memory.proposeProcessChange({ process_id: s(p.process_id, 'process_id'), requested_by: opt(p.actor) ?? actor(), rationale: s(p.rationale, 'rationale'), change: s(p.change, 'change'), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }))
     o('models.tiers', () => ({ tiers: core.models.tiers, primary: core.models.primary, fallback: core.models.fallback ?? null, utility: core.models.utility ?? null, pending: core.staffing.pending() }))
     // -- settings ------------------------------------------------------------------------
     // The console's write surface. Endpoint fields live in the harness `llm-pi-ai` section and credential values in
@@ -287,7 +290,7 @@ export class CompanaiApi {
         if (ns === COMPANAI_NS && (BOOT_ONLY_FIELDS as readonly string[]).includes(op.path[0]!)) throw new ProcessError(`${op.path[0]} is resolved at boot and cannot be changed from the console`, 'NOT_ALLOWED')
       }
       await core.backends.mutate(ns, ops.map(op => (op.op === 'set' ? { op: 'set', path: op.path, value: op.value } : { op: 'unset', path: op.path })), num(p.revision))
-      core.record('settings/changed', opt(p.actor) ?? 'human', { ns, paths: ops.map(op => `${op.op} ${op.path.join('.')}`) })
+      core.record('settings/changed', opt(p.actor) ?? actor(), { ns, paths: ops.map(op => `${op.op} ${op.path.join('.')}`) })
       return { ok: true }
     })
     o('endpoints.list', () => ({ endpoints: core.endpoints.list(), profiles: core.backends.profiles() }))
@@ -297,14 +300,14 @@ export class CompanaiApi {
       const profile = p.profile && typeof p.profile === 'object' ? p.profile as Record<string, unknown> : undefined
       if (!profile) throw new ProcessError('profile required', 'BAD_REQUEST')
       await core.backends.writeProfile(route, profile, num(p.revision))
-      core.record('settings/changed', opt(p.actor) ?? 'human', { ns: LLM_NS, paths: [`set providers.${route}`], fields: Object.keys(profile) })
+      core.record('settings/changed', opt(p.actor) ?? actor(), { ns: LLM_NS, paths: [`set providers.${route}`], fields: Object.keys(profile) })
       return { ok: true }
     })
     o('endpoints.delete', async p => {
       const route = s(p.route, 'route')
       for (const tier of core.models.tiers) if (tier.candidates.some(c => c.provider === route)) throw new ProcessError(`endpoint ${route} is still a candidate of tier ${tier.name}`, 'NOT_ALLOWED')
       await core.backends.writeProfile(route, undefined, num(p.revision))
-      core.record('settings/changed', opt(p.actor) ?? 'human', { ns: LLM_NS, paths: [`unset providers.${route}`] })
+      core.record('settings/changed', opt(p.actor) ?? actor(), { ns: LLM_NS, paths: [`unset providers.${route}`] })
       return { ok: true }
     })
     // Either an endpoint that already has a profile (`route`), or the fields typed into the console before the
@@ -333,39 +336,39 @@ export class CompanaiApi {
     o('credentials.set', async p => {
       const ref = s(p.ref, 'ref')
       await core.backends.setCredential(ref, s(p.value, 'value'))
-      core.record('credentials/changed', opt(p.actor) ?? 'human', { ref, action: 'set' })
+      core.record('credentials/changed', opt(p.actor) ?? actor(), { ref, action: 'set' })
       return core.backends.credentialState(ref)
     })
     o('credentials.unset', async p => {
       const ref = s(p.ref, 'ref')
       await core.backends.unsetCredential(ref)
-      core.record('credentials/changed', opt(p.actor) ?? 'human', { ref, action: 'unset' })
+      core.record('credentials/changed', opt(p.actor) ?? actor(), { ref, action: 'unset' })
       return core.backends.credentialState(ref)
     })
-    o('models.set_tier', p => core.staffing.set(s(p.id, 'id'), s(p.tier, 'tier'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
-    o('models.request', p => core.staffing.request(s(p.id, 'id'), s(p.direction, 'direction') as 'up' | 'down', opt(p.reason) ?? '', opt(p.actor) ?? 'human', opt(p.run_id)))
-    o('models.decide', p => core.staffing.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.decided_by) ?? 'human', opt(p.reason) ?? ''))
+    o('models.set_tier', p => core.staffing.set(s(p.id, 'id'), s(p.tier, 'tier'), opt(p.actor) ?? actor(), opt(p.reason) ?? ''))
+    o('models.request', p => core.staffing.request(s(p.id, 'id'), s(p.direction, 'direction') as 'up' | 'down', opt(p.reason) ?? '', opt(p.actor) ?? actor(), opt(p.run_id)))
+    o('models.decide', p => core.staffing.decide(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.decided_by) ?? actor(), opt(p.reason) ?? ''))
     o('models.requests', p => core.store.modelRequests.list({ ...(opt(p.instance_id) ? { instance_id: opt(p.instance_id)! } : {}), ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 100 }))
     o('personas.promote', p => core.specialists.promote(s(p.knowledge_id, 'knowledge_id'), opt(p.actor) ?? core.config.roles.defaultAddressee))
     o('meetings.list', p => meetings.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }))
     o('meetings.get', p => ({ meeting: meetings.meeting(s(p.id, 'id')), turns: meetings.turns(s(p.id, 'id')), working: meetings.workingOn(s(p.id, 'id')), deltas: meetings.deltas(s(p.id, 'id')), artefacts: core.store.artefacts.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at ASC' }).map(({ content, ...a }) => ({ ...a, chars: content.length })), jobs: core.store.jobs.list({ meeting_id: s(p.id, 'id') }, { orderBy: 'created_at DESC' }) }))
-    o('meetings.meet_now', p => meetings.meetNow({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}) }))
-    o('meetings.schedule', p => meetings.schedule({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(p.contributors ? { contributors: Array.isArray(p.contributors) ? (p.contributors as string[]) : String(p.contributors).split(',') } : {}), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? 'human', ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}), ...(num(p.scheduled_at) !== undefined ? { scheduled_at: num(p.scheduled_at)! } : {}), ...(p.settings ? { settings: p.settings as never } : {}), ...(p.prepare === false ? { prepare: false } : {}) }))
-    o('meetings.prepare', p => { const { job } = meetings.prepare(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
-    o('meetings.prep_round', p => { const { job } = meetings.runRound(s(p.id, 'id'), opt(p.actor) ?? 'human'); return { job } })
-    o('meetings.start', p => meetings.start(s(p.id, 'id'), opt(p.actor) ?? 'human'))
-    o('meetings.invite', p => meetings.invite(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? 'human'))
-    o('meetings.remove', p => meetings.remove(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? 'human'))
+    o('meetings.meet_now', p => meetings.meetNow({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? actor(), ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}) }))
+    o('meetings.schedule', p => meetings.schedule({ agenda_md: s(p.agenda_md, 'agenda_md'), participants: Array.isArray(p.participants) ? (p.participants as string[]) : s(p.participants, 'participants').split(','), ...(p.contributors ? { contributors: Array.isArray(p.contributors) ? (p.contributors as string[]) : String(p.contributors).split(',') } : {}), ...(opt(p.title) ? { title: opt(p.title)! } : {}), created_by: opt(p.created_by) ?? actor(), ...(opt(p.linked_run_id) ? { linked_run_id: opt(p.linked_run_id)! } : {}), ...(opt(p.linked_proposal_id) ? { linked_proposal_id: opt(p.linked_proposal_id)! } : {}), ...(opt(p.linked_process_id) ? { linked_process_id: opt(p.linked_process_id)! } : {}), ...(opt(p.linked_guideline_id) ? { linked_guideline_id: opt(p.linked_guideline_id)! } : {}), ...(opt(p.linked_template_id) ? { linked_template_id: opt(p.linked_template_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.purpose) ? { purpose: opt(p.purpose) as never } : {}), ...(num(p.scheduled_at) !== undefined ? { scheduled_at: num(p.scheduled_at)! } : {}), ...(p.settings ? { settings: p.settings as never } : {}), ...(p.prepare === false ? { prepare: false } : {}) }))
+    o('meetings.prepare', p => { const { job } = meetings.prepare(s(p.id, 'id'), opt(p.actor) ?? actor()); return { job } })
+    o('meetings.prep_round', p => { const { job } = meetings.runRound(s(p.id, 'id'), opt(p.actor) ?? actor()); return { job } })
+    o('meetings.start', p => meetings.start(s(p.id, 'id'), opt(p.actor) ?? actor()))
+    o('meetings.invite', p => meetings.invite(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? actor()))
+    o('meetings.remove', p => meetings.remove(s(p.id, 'id'), s(p.participant, 'participant'), opt(p.actor) ?? actor()))
     o('meetings.dm', p => { const { turn } = meetings.dm(s(p.id, 'id'), s(p.to, 'to'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn } })
     o('meetings.people', p => meetings.people(s(p.id, 'id')))
     o('meetings.say', p => { const { turn, round } = meetings.say(s(p.id, 'id'), s(p.text, 'text'), opt(p.speaker) ?? 'human'); return { turn, round } })
     o('meetings.turns', p => meetings.turns(s(p.id, 'id'), num(p.since_seq) ?? 0))
-    o('meetings.derive_goal', p => meetings.deriveGoal(s(p.id, 'id'), opt(p.actor) ?? 'human'))
-    o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? 'human'))
-    o('meetings.delete', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the meeting id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeMeeting(id, 'human', opt(p.reason) ?? '') })
-    o('meetings.reopen', p => meetings.reopen(s(p.id, 'id'), opt(p.actor) ?? 'human'))
-    o('meetings.cancel', p => meetings.cancel(s(p.id, 'id'), opt(p.actor) ?? 'human', opt(p.reason) ?? ''))
-    o('deltas.reject', p => meetings.rejectDelta(s(p.id, 'id'), opt(p.actor) ?? 'human'))
+    o('meetings.derive_goal', p => meetings.deriveGoal(s(p.id, 'id'), opt(p.actor) ?? actor()))
+    o('meetings.close', p => meetings.close(s(p.id, 'id'), opt(p.actor) ?? actor()))
+    o('meetings.delete', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the meeting id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeMeeting(id, actor(), opt(p.reason) ?? '') })
+    o('meetings.reopen', p => meetings.reopen(s(p.id, 'id'), opt(p.actor) ?? actor()))
+    o('meetings.cancel', p => meetings.cancel(s(p.id, 'id'), opt(p.actor) ?? actor(), opt(p.reason) ?? ''))
+    o('deltas.reject', p => meetings.rejectDelta(s(p.id, 'id'), opt(p.actor) ?? actor()))
     o('deltas.list', p => core.store.deltas.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 200 }))
     o('jobs.list', p => core.store.jobs.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('jobs.get', p => core.store.jobs.require(s(p.id, 'id')))
@@ -381,6 +384,10 @@ export class CompanaiApi {
     o('tools.available', () => ({ tools: this.ctx.tools.schemas().map(t => t.name).sort(), roles: core.specialists.listRoles().map(r => ({ role: r.role, tools: r.tools, missing: r.tools.filter(t => !this.ctx.tools.get(t)) })) }))
     o('store.doctor', () => ({ ...core.store.doctor(), pools: core.runner.poolStats(), activity: Object.fromEntries(core.scheduler.activity) }))
     // -- console composites ------------------------------------------------------------------
+    o('operators.me', () => ({ operator: core.operators.current() ?? null, identity_enabled: core.config.identity.enabled, logout_url: core.operators.logoutUrl() }))
+    o('operators.list', () => core.operators.list())
+    o('operators.rebind', p => core.operators.rebind(s(p.id, 'id'), s(p.external_name, 'external_name')))
+    o('operators.set_disabled', p => core.operators.setDisabled(s(p.id, 'id'), Boolean(p.disabled)))
     o('inbox.list', () => inbox(core, engine, decisions, meetings))
     o('timeline.list', p => timeline(core, num(p.from), num(p.to), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }))
     o('projects.overview', p => {
@@ -489,6 +496,14 @@ export class CompanaiApi {
   private async rpc(req: IncomingMessage, res: ServerResponse, op: string, url: URL): Promise<void> {
     const rejection = this.ctx.connection.requestRejection(req)
     if (rejection !== undefined) return json(res, rejection, { ok: false, error: { code: rejection === 401 ? 'UNAUTHENTICATED' : 'FORBIDDEN', message: 'open the console through the harness URL first' } })
+    // Who is at the console, from the header the authenticating proxy set (ADR 0017). Held for the whole request, so
+    // every op below writes that Operator without being handed it.
+    let operator
+    try { operator = this.core.operators.identify(req.headers) } catch (error) { return json(res, identityStatus(error), { ok: false, error: { code: error instanceof ProcessError ? error.code : 'INTERNAL', message: error instanceof Error ? error.message : String(error) } }) }
+    return this.core.operators.run(operator, () => this.serve(req, res, op, url))
+  }
+
+  private async serve(req: IncomingMessage, res: ServerResponse, op: string, url: URL): Promise<void> {
     // `batch`: several ops in one HTTP request. Browsers allow six connections per host and every console tab holds
     // one for the event stream, so a page that fires five reads at once would otherwise queue behind other tabs.
     if (op === 'batch' && req.method === 'POST') {
@@ -508,18 +523,22 @@ export class CompanaiApi {
     const fn = this.ops.get(op)
     if (!fn) return { status: 404, body: { ok: false, error: { code: 'UNKNOWN_OP', message: `unknown op ${op}`, ops: [...this.ops.keys()] } } }
     try {
+      // Admin is checked here rather than on the route, because a batch packs up to 50 ops into one request:
+      // a route-level check would be bypassed by packing an admin op into a batch.
+      this.core.operators.assertAllowed(op)
       // Every mutating console action is audited as a user action (in addition to the domain events it causes).
       // Reads must stay out of it: a polled read that writes an audit row emits an event, which wakes the console,
       // which polls again — the audit pane's own `llm.sessions` refresh looped that way until it was allowlisted.
       // The console is the human. Whoever the call names (actor, decided_by, rated_by, speaker, from) is recorded as acting_as, never as the actor.
       if (!READ_OPS.test(op)) {
-        const named = [params.actor, params.decided_by, params.rated_by, params.speaker, params.from].find(v => typeof v === 'string' && v && v !== 'human') as string | undefined
-        this.core.record('user/action', 'human', { op, params: truncateParams(params), ...(named ? { acting_as: named } : {}) }, refOf(params))
+        const self = this.core.operators.actor()
+        const named = [params.actor, params.decided_by, params.rated_by, params.speaker, params.from].find(v => typeof v === 'string' && v && v !== self && v !== 'human') as string | undefined
+        this.core.record('user/action', self, { op, params: truncateParams(params), ...(named ? { acting_as: named } : {}) }, refOf(params))
       }
       const value = await fn(params)
       return { status: 200, body: { ok: true, value: value ?? null } }
     } catch (error) {
-      const status = error instanceof NotFoundError ? 404 : error instanceof ProcessError ? (error.code === 'BAD_REQUEST' ? 400 : 409) : 500
+      const status = error instanceof NotFoundError ? 404 : error instanceof ProcessError ? (error.code === 'BAD_REQUEST' ? 400 : error.code === 'UNAUTHENTICATED' ? 401 : error.code === 'FORBIDDEN' ? 403 : 409) : 500
       const code = error instanceof ProcessError ? error.code : error instanceof NotFoundError ? 'NOT_FOUND' : 'INTERNAL'
       if (status === 500) this.ctx.logger.warn('companai api %s failed: %o', op, error)
       return { status, body: { ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } } }
@@ -528,6 +547,8 @@ export class CompanaiApi {
 
   private sse(req: IncomingMessage, res: ServerResponse): void {
     if (this.ctx.connection.requestRejection(req) !== undefined) { res.writeHead(401); res.end(); return }
+    // The stream is not filtered by who is watching what (ADR 0019), but it is still refused to an unidentified caller.
+    try { this.core.operators.identify(req.headers) } catch { res.writeHead(401); res.end(); return }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' })
     res.write(`retry: 2000\n\n`)
     const since = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('since') ?? '')
@@ -577,13 +598,18 @@ export class CompanaiApi {
   }
 }
 
+/** An unidentified caller is 401 and a deactivated one 403; neither is a conflict. */
+function identityStatus(error: unknown): number {
+  return error instanceof ProcessError && error.code === 'UNAUTHENTICATED' ? 401 : error instanceof ProcessError && error.code === 'FORBIDDEN' ? 403 : 500
+}
+
 type Json = Record<string, unknown>
 /**
  * Ops the console may poll. A read that is not here writes a `user/action` audit row, the row is an event, the
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

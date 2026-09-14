@@ -119,6 +119,12 @@ export class Traces {
   release(sessionId: string): void { this.bySession.delete(sessionId) }
   /** Run `fn` with these keys in scope; a direct model call inside it, which has no session, is attributed to them. */
   within<T>(context: TraceContext, fn: () => T): T { return this.als.run(context, fn) }
+  /**
+   * Whose work the code calling this is doing, if anyone opened a context for it. A caller that has to book its
+   * own tokens reads it here rather than being passed the keys through every layer between — and booking to these
+   * is what keeps a usage row and the Trace of the same call joinable one to one (ADR 0013).
+   */
+  current(): TraceContext | undefined { return this.als.getStore() }
   get captureFailures(): number { return this.failures }
   get unplacedCalls(): number { return this.unplaced }
 

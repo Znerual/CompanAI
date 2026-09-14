@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
@@ -1495,8 +1496,9 @@ describe('web search provider (OpenRouter Sonar)', () => {
     expect(r.sources.map(s => s.url)).toEqual(['https://eic.ec.europa.eu/pathfinder', 'https://ffg.at/kpass', 'https://example.org/x'])
     expect(r.sources[0]!.title).toBe('EIC Pathfinder')
     expect(r.sources[1]!.publishedAt).toBe('2026-08-01')
-    expect(new SonarSearchProvider({ id: 'openrouter-sonar', apiKey: '', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024 }).available()).toBe(false)
-    expect(new SonarSearchProvider({ id: 'openrouter-sonar', apiKey: 'k', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024 }).available()).toBe(true)
+    const ctx = new Context() as never
+    expect(new SonarSearchProvider(ctx, { id: 'openrouter-sonar', apiKey: '', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024, retries: 2, retryBackoffMs: 1500 }).available()).toBe(false)
+    expect(new SonarSearchProvider(ctx, { id: 'openrouter-sonar', apiKey: 'k', baseURL: 'https://openrouter.ai/api/v1', model: 'perplexity/sonar', maxTokens: 1024, retries: 2, retryBackoffMs: 1500 }).available()).toBe(true)
   })
 })
 

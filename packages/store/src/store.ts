@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, Guideline, Rating, GuidelineDelta, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
+  Artefact, DecisionRecord, Operator, Guideline, Rating, GuidelineDelta, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
@@ -90,6 +90,7 @@ export class CompanaiStore {
   readonly templates: JsonRepo<Template>
   readonly writeRequests: JsonRepo<WriteRequest>
   readonly ratings: JsonRepo<Rating>
+  readonly operators: JsonRepo<Operator>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
   /** Undefined when no `tracesDir` was configured: a company that keeps no Traces is a company that cannot learn, not a broken one. */
@@ -129,6 +130,8 @@ export class CompanaiStore {
     this.templates = new JsonRepo(this.db, { table: 'templates', schema: Template, indexes: { template_id: r => r.template_id, scope_key: r => r.scope === 'company' ? 'company' : r.project_id ?? 'company', version: r => r.version, current: r => r.current ? 1 : 0, status: r => r.status } })
     this.writeRequests = new JsonRepo(this.db, { table: 'write_requests', schema: WriteRequest, indexes: { project_id: r => r.project_id, status: r => r.status, actor: r => r.actor } })
     this.ratings = new JsonRepo(this.db, { table: 'ratings', schema: Rating, indexes: { preferred_id: r => r.preferred_id, rejected_id: r => r.rejected_id ?? null, rated_by: r => r.rated_by, provenance: r => r.provenance, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
+    // Operators are looked up by the name the proxy presents, which an admin may rebind; the id is never re-derived.
+    this.operators = new JsonRepo(this.db, { table: 'operators', schema: Operator, indexes: { external_name: r => r.external_name, level: r => r.level, disabled: r => r.disabled ? 1 : 0 } })
     this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
       ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);

@@ -143,6 +143,8 @@ export interface Config {
    */
   roles: { humanDecidesAs: string; defaultAddressee: string; staffer: string }
   /** After a restart, re-fire pending jury decisions and re-execute autonomous runs the restart interrupted. `COMPANAI_RESUME_ON_RESTART=0` overrides (dev restarts). */
+  /** Who is at the console: the headers the authenticating proxy sets, and the group that makes an Operator an Admin. */
+  identity: { enabled: boolean; userHeader: string; displayHeader: string; groupsHeader: string; adminGroup: string; logoutUrl: string }
   resumeOnRestart: boolean
   /** Legacy list of free provider names; migrated into `endpoints.<route>.free` on read. */
   freeProviders: string[]
@@ -287,6 +289,19 @@ export const Config: z<Config> = z.object({
     answerSoftFraction: z.number().min(0.1).max(0.99).default(0.9),
     answerCeilingRaiseMax: z.number().min(1).default(4),
     temperature: z.number(),
+  }).default({} as never),
+  /**
+   * Who is at the console. Authentication happens in front of the harness (ADR 0017); these are the headers the
+   * authenticating proxy is trusted to set, which is safe only while nothing but the proxy can reach the port.
+   * Off — the default, and what a dev checkout runs — means one unnamed seat and no admin distinction.
+   */
+  identity: z.object({
+    enabled: z.boolean().default(false),
+    userHeader: z.string().default('remote-user'),
+    displayHeader: z.string().default('remote-name'),
+    groupsHeader: z.string().default('remote-groups'),
+    adminGroup: z.string().default('companai-admins'),
+    logoutUrl: z.string().default('/logout'),
   }).default({} as never),
   resumeOnRestart: z.boolean().default(true),
   gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),

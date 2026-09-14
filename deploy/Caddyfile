@@ -1,0 +1,24 @@
+# Caddy in front of the harness. Terminates TLS with Caddy's own internal CA (install the root once per device:
+# `caddy trust`, or copy the root from /var/lib/caddy), authenticates every request through Authelia, and forwards
+# the authenticated identity to CompanAI.
+#
+# The harness stays on 127.0.0.1. Nothing else may reach it: anything that can talk to it directly can set
+# Remote-User and be anyone, including an admin (ADR 0017).
+
+companai.lan {
+	tls internal
+
+	# The Authelia portal itself must be reachable without being authenticated.
+	handle /authelia/* {
+		uri strip_prefix /authelia
+		reverse_proxy 127.0.0.1:9091
+	}
+
+	# Every other path is authenticated first. Authelia answers 200 with the identity headers, or redirects to the portal.
+	forward_auth 127.0.0.1:9091 {
+		uri /api/authz/forward-auth
+		copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
+	}
+
+	reverse_proxy 127.0.0.1:3080
+}

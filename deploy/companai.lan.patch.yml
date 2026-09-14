@@ -1,0 +1,22 @@
+# LAN overlay: the always-on machine, reached through the authenticating proxy (ADR 0017).
+#
+# Apply it AFTER the dev overlay:
+#   pnpm dsh --patch companai.dev.patch.yml --patch deploy/companai.lan.patch.yml
+#
+# It changes two things and nothing else. The harness keeps binding loopback — the proxy is the only listener, which
+# is what makes the identity header trustworthy — and `trustedHosts` admits requests the proxy forwards under the
+# LAN name, which the connection plugin's origin fence would otherwise refuse with 403.
+- id: client-connection
+  config:
+    trustedHosts:
+      - companai.lan
+    cookieMaxAgeDays: 30
+- id: companai
+  config:
+    identity:
+      enabled: true
+      userHeader: remote-user
+      displayHeader: remote-name
+      groupsHeader: remote-groups
+      adminGroup: companai-admins
+      logoutUrl: https://companai.lan/logout

@@ -1,0 +1,23 @@
+[Unit]
+Description=CompanAI (DeepSeek Harness web profile)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/companai
+# Data lives apart from the code: the checkout is replaceable, this is the company.
+Environment=DSH_HOME=/var/lib/companai
+Environment=COMPANAI_ROOT=/srv/companai
+Environment=NO_OPEN=1
+EnvironmentFile=-/etc/companai/env
+ExecStart=/usr/bin/pnpm dsh --patch /srv/companai/companai.dev.patch.yml --patch /srv/companai/deploy/companai.lan.patch.yml
+Restart=on-failure
+RestartSec=5
+# The harness carries no TLS and no authentication of its own; the proxy in front is what makes this safe (ADR 0017).
+# Keep it on loopback.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

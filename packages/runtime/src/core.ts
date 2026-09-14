@@ -13,6 +13,7 @@ import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, typ
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
 import { Backends } from './backends.ts'
 import { Endpoints } from './endpoints.ts'
+import { Operators } from './operators.ts'
 import type { AllowanceReason } from './allowance.ts'
 import { createEmbeddings, type Embeddings } from './embeddings.ts'
 import { EventHub, type CompanaiEvent } from './events.ts'
@@ -104,6 +105,8 @@ export class Companai extends Service {
   readonly backends: Backends
   /** Endpoint policy, health and the Candidate chain a failing turn walks. */
   readonly endpoints: Endpoints
+  /** Who is at the console, and what that person may change (ADR 0017). */
+  readonly operators: Operators
 
   /** The host logger, for the modules that hang off this service (re-embedding, recovery). */
   get logger(): Context['logger'] { return this.ctx.logger }
@@ -132,6 +135,7 @@ export class Companai extends Service {
     this.backends = new Backends()
     this.endpoints = new Endpoints(this, this.backends)
     this.store = new CompanaiStore({ path: this.paths.dbPath, tracesDir: this.paths.tracesDir })
+    this.operators = new Operators(this.store, () => this.config.identity)
     this.pricing = existsSync(this.paths.pricingPath) ? parsePricingYaml(readFileSync(this.paths.pricingPath, 'utf8')) : DEFAULT_PRICING
     this.hub = new EventHub(ctx)
     this.llm = new DirectLlm(ctx)

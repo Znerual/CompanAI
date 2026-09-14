@@ -1,0 +1,55 @@
+# Authelia for one small company on one LAN. File-backed users, passkey login as the first factor.
+#
+# Adding a person is editing users.yml (ADR 0017): there is no invite flow and no admin UI in this backend. Create the
+# account with a throwaway password, hand it over, and let them enrol a passkey in the portal themselves.
+theme: light
+server:
+  address: 'tcp://127.0.0.1:9091'
+
+log:
+  level: info
+
+authentication_backend:
+  file:
+    path: /etc/authelia/users.yml
+    watch: true # so adding a person does not need a restart
+    password:
+      algorithm: argon2
+      argon2:
+        variant: argon2id
+
+webauthn:
+  # Passkeys as the first factor, not as a second one. Needs HTTPS: the browser exposes the API only in a secure
+  # context, which is why Caddy terminates TLS even on a LAN.
+  enable_passkey_login: true
+  display_name: CompanAI
+  attestation_conveyance_preference: indirect
+
+identity_validation:
+  reset_password:
+    # No SMTP on this machine. An admin resets a password by editing users.yml; there is no self-service path.
+    jwt_secret: 'replace-me-with-64-random-characters'
+
+access_control:
+  default_policy: one_factor
+
+session:
+  name: authelia_session
+  secret: 'replace-me-with-64-random-characters'
+  cookies:
+    - domain: companai.lan
+      authelia_url: https://companai.lan/authelia
+      default_redirection_url: https://companai.lan/companai/
+      expiration: 12h
+      inactivity: 4h
+      remember_me: 30d
+
+storage:
+  encryption_key: 'replace-me-with-64-random-characters'
+  local:
+    path: /var/lib/authelia/db.sqlite3
+
+notifier:
+  # Nothing is delivered anywhere; password-reset and enrolment notices land in this file for an admin to read.
+  filesystem:
+    filename: /var/lib/authelia/notification.txt
