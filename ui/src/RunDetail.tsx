@@ -6,6 +6,7 @@ import { StageGraph, type Selection } from './StageGraph.tsx'
 import { Diff } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Calendar } from './Calendar.tsx'
+import { isMe, useMe } from './Operator.tsx'
 
 type Any = Record<string, any>
 
@@ -277,6 +278,7 @@ function Questions({ run, buckets, reload, focus }: { run: Any; buckets: Buckets
   useEffect(() => { if (focus && ref.current) { ref.current.open = true; ref.current.scrollIntoView({ behavior: 'smooth', block: 'start' }) } }, [focus, run.id])
   const { open, forwarded, triage, done } = buckets
   const who = (a: string) => a === 'unknown' ? 'an agent' : a.includes(':') ? <a href={`#/persona/${a}`}>{a.split(':')[0]}</a> : a
+  const me = useMe()
   const candidates = (q: OpenQ) => (people.data ?? []).filter(p => p.id !== q.actor)
   const row = (q: OpenQ) => {
     const f = fwd[q.id]

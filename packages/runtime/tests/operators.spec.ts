@@ -42,6 +42,28 @@ describe('identifying the Operator behind a request', () => {
     expect(() => ops.identify({ 'remote-user': 'bob' })).toThrow(/deactivated/i)
   })
 
+  it('refuses to deactivate the last admin, which nobody could undo', () => {
+    const ops = make()
+    const admin = ops.identify({ 'remote-user': 'root', 'remote-groups': 'companai-admins' })!
+    ops.identify({ 'remote-user': 'anna' })
+    // identify() refuses a disabled Operator before it reads their group, so re-enabling is not reachable from the console.
+    expect(() => ops.setDisabled(admin.id, true)).toThrow(/only admin/i)
+  })
+
+  it('refuses to deactivate yourself', () => {
+    const ops = make()
+    const admin = ops.identify({ 'remote-user': 'root', 'remote-groups': 'companai-admins' })!
+    ops.identify({ 'remote-user': 'second', 'remote-groups': 'companai-admins' })
+    expect(() => ops.run(admin, () => ops.setDisabled(admin.id, true))).toThrow(/themselves/i)
+  })
+
+  it('does not write a row on every read', () => {
+    const ops = make()
+    const first = ops.identify({ 'remote-user': 'anna', 'remote-name': 'Anna' })!
+    const again = ops.identify({ 'remote-user': 'anna', 'remote-name': 'Anna' })!
+    expect(again.last_seen_at).toBe(first.last_seen_at)
+  })
+
   it('keeps the id when a sign-in name is rebound, so decided history still resolves', () => {
     const ops = make()
     const op = ops.identify({ 'remote-user': 'bob' })!

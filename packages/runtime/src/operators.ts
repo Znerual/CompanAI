@@ -60,8 +60,9 @@ export class Operators {
       // once. The row is only written when something actually changed: the console polls several ops a second per
       // tab, and a timestamp refreshed on every read is a write per read.
       const now = nowMs()
+      if (existing.display_name === display && existing.level === level && now - existing.last_seen_at <= SEEN_INTERVAL_MS) return existing
       const next = { ...existing, display_name: display, level, last_seen_at: now }
-      if (existing.display_name !== display || existing.level !== level || now - existing.last_seen_at > SEEN_INTERVAL_MS) this.store.operators.put(next)
+      this.store.operators.put(next)
       return next
     }
     const taken = new Set(this.store.operators.list({}, { limit: 10_000 }).map(o => o.id))
