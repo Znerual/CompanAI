@@ -26,6 +26,11 @@ export const Operator = z.object({
   level: OperatorLevel.default('member'),
   /** Deactivated Operators keep their history and may not sign in. Deleting one would orphan hashed rows (ADR 0018). */
   disabled: z.boolean().default(false),
+  /**
+   * The `Project`s this Operator follows. It decides what reaches their Inbox and calendar and decides nothing else:
+   * Watching hides, it never forbids, and any Operator may open any project (ADR 0019).
+   */
+  watching: z.array(z.string()).default([]),
   created_at: z.number(),
   last_seen_at: z.number(),
 })

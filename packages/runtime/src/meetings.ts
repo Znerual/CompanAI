@@ -139,6 +139,8 @@ export class MeetingEngine {
 
   private get store() { return this.core.store }
   meeting(id: string): Meeting { return this.store.meetings.require(id) }
+  /** A meeting's project, its own or the one its linked run belongs to — what a job of this meeting is booked to. */
+  private projectOf(m: Meeting): string | undefined { return projectOfMeeting(this.core, m) }
   list(filter: { status?: string } = {}): Meeting[] { return this.store.meetings.list(filter, { orderBy: 'created_at DESC' }) }
   turns(meetingId: string, sinceSeq = 0): MeetingTurn[] { return this.store.turns.list({ meeting_id: meetingId }, { orderBy: 'seq ASC' }).filter(t => t.seq > sinceSeq) }
   /** The shared conversation: everything except direct messages. */
@@ -254,7 +256,7 @@ export class MeetingEngine {
     const roundNo = (planned?.round ?? 0) + 1
     // Its own lock, not the meeting's: a round may take an hour and must never keep the human from starting the
     // meeting, but two rounds (the armed timer and a forced one) must not run against the same counter.
-    return this.core.startJob('meeting-prepare', `Prepare ${this.meeting(meetingId).title} (round ${opts.refresh ? 'refresh' : `${roundNo}/${planned?.rounds ?? 1}`})`, requestedBy, { meeting_id: meetingId, round: roundNo, refresh: opts.refresh ?? false }, job => this.locks.run(`prep:${meetingId}`, async () => {
+    return this.core.startJob('meeting-prepare', `Prepare ${this.meeting(meetingId).title} (round ${opts.refresh ? 'refresh' : `${roundNo}/${planned?.rounds ?? 1}`})`, requestedBy, { meeting_id: meetingId, ...(this.projectOf(this.meeting(meetingId)) ? { project_id: this.projectOf(this.meeting(meetingId)) } : {}), round: roundNo, refresh: opts.refresh ?? false }, job => this.locks.run(`prep:${meetingId}`, async () => {
       const m = this.meeting(meetingId)
       const prep: MeetingPrep = m.prep ?? { round: 0, rounds: 1, spend_usd: 0, turns: 0, no_change: {}, converged: [], refreshes: 0 }
       const now = Date.now()
@@ -1018,7 +1020,7 @@ export class MeetingEngine {
       core.record('meeting/worker-duplicate', requestedBy, { meeting_id: m.id, actor, job_id: running.id, task }, { kind: 'meeting', id: m.id })
       return { job: running, done: Promise.resolve(running), duplicate: true }
     }
-    return core.startJob('meeting-worker', task.slice(0, 80), requestedBy, { meeting_id: m.id, actor, task, ...extraRef }, async job => {
+    return core.startJob('meeting-worker', task.slice(0, 80), requestedBy, { meeting_id: m.id, ...(projectOfMeeting(core, m) ? { project_id: projectOfMeeting(core, m) } : {}), actor, task, ...extraRef }, async job => {
             const a = core.specialists.resolveActor(actor, m.project_id)
             const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
             const proc = run ? engine.process(run.process_id, run.process_version) : undefined
@@ -1591,4 +1593,9 @@ function clampSentences(text: string, max: number): string {
   const sentences = splitSentences(text)
   if (sentences.length <= max) return text
   return sentences.slice(0, max).join('').trim()
+}
+
+/** A meeting's project, its own or the one its linked run belongs to (ADR 0019: an item with no project reaches everyone). */
+function projectOfMeeting(core: Companai, m: Meeting): string | undefined {
+  return m.project_id ?? (m.linked_run_id ? core.store.runs.get(m.linked_run_id)?.project_id : undefined)
 }

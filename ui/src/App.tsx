@@ -110,12 +110,26 @@ export function App() {
   )
 }
 
-/** A toggle that survives a reload, per browser (never read back by the server). */
+/**
+ * A toggle that survives a reload, per browser (never read back by the server). Every holder of the same key moves
+ * together: the two halves of Home read the same "show all" flag, and without this the one that was not clicked kept
+ * its mount-time value until the page was reloaded.
+ */
+const PERSISTED_EVENT = 'companai:persisted'
 export function usePersisted<T>(key: string, initial: T): [T, (next: T) => void] {
   const [value, setValue] = useState<T>(() => {
     try { const raw = localStorage.getItem(key); return raw === null ? initial : JSON.parse(raw) as T } catch { return initial }
   })
-  return [value, (next: T) => { setValue(next); try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* private window */ } }]
+  useEffect(() => {
+    const on = (e: Event) => { const d = (e as CustomEvent<{ key: string; value: unknown }>).detail; if (d && d.key === key) setValue(d.value as T) }
+    window.addEventListener(PERSISTED_EVENT, on)
+    return () => window.removeEventListener(PERSISTED_EVENT, on)
+  }, [key])
+  return [value, (next: T) => {
+    setValue(next)
+    try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* private window */ }
+    window.dispatchEvent(new CustomEvent(PERSISTED_EVENT, { detail: { key, value: next } }))
+  }]
 }
 
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): { data: T | undefined; error: string; reload: () => void; loading: boolean } {

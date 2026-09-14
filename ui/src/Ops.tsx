@@ -10,6 +10,7 @@ import { Collaboration, Memories, MessagePage } from './Collaboration.tsx'
 import { ClaimChatPage, GuidelineList, GuidelineView, TemplateList, TemplateView, WorkspacePanel, WriteChatPage, WriteRequestPage } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
 import { ago } from './Inbox.tsx'
+import { useMe } from './Operator.tsx'
 import { Index, LeitPanel, NewLeitprojekt } from './Index.tsx'
 import { Settings } from './Settings.tsx'
 import { Usage } from './Usage.tsx'
@@ -114,12 +115,17 @@ function Projects({ tick }: { tick: number }) {
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
   const [filter, setFilter] = useState('')
   const [showNew, setShowNew] = useState<'' | 'run' | 'leit'>('')
+  // Watching is the Operator's own; the list shows every project either way, because it hides and never forbids (ADR 0019).
+  const me = useMe()
+  const watching = useAsync(() => call<string[]>('projects.watching'), [tick])
+  const watch = useAction()
+  const follows = watching.data ?? []
   const all = runs.data ?? []
   const orphanRuns = all.filter(r => !r.project_id)
   const list = (projects.data ?? []).filter(p => !filter || p.id.includes(filter) || p.display_name.toLowerCase().includes(filter.toLowerCase()))
   // `housekeeping` and `finished` come with the row: reflection and question triage are not "work in progress" to a
   // human reading the list, and what counts as either is the company's rule, not the console's.
-  const row = (p: Any) => { const pr = all.filter(r => r.project_id === p.id && !r.housekeeping); const active = pr.filter(r => !r.finished); return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}{p.kind === 'leit' ? <span className="state" style={{ marginLeft: 6 }}>Leitprojekt{p.default_booking ? ' · default booking' : ''}</span> : null}</div><div className="d">{active.length} active run{active.length === 1 ? '' : 's'} · {pr.length} total{p.spent_usd ? ` · spent ${fmtUsd(p.spent_usd)}` : ''}{p.kind === 'leit' && p.monthly_cap_usd !== undefined ? ` · this month ${fmtUsd(p.month_spent_usd)} of ${fmtUsd(p.monthly_cap_usd)}` : ''}{p.description ? ` · ${p.description}` : p.charter?.mission ? ` · ${p.charter.mission}` : ''}</div></div><div className="small muted">{active.map(r => r.current_stage_id).filter(Boolean).slice(0, 2).join(', ')}</div></div> }
+  const row = (p: Any) => { const pr = all.filter(r => r.project_id === p.id && !r.housekeeping); const active = pr.filter(r => !r.finished); return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}{p.kind === 'leit' ? <span className="state" style={{ marginLeft: 6 }}>Leitprojekt{p.default_booking ? ' · default booking' : ''}</span> : null}</div><div className="d">{active.length} active run{active.length === 1 ? '' : 's'} · {pr.length} total{p.spent_usd ? ` · spent ${fmtUsd(p.spent_usd)}` : ''}{p.kind === 'leit' && p.monthly_cap_usd !== undefined ? ` · this month ${fmtUsd(p.month_spent_usd)} of ${fmtUsd(p.monthly_cap_usd)}` : ''}{p.description ? ` · ${p.description}` : p.charter?.mission ? ` · ${p.charter.mission}` : ''}</div></div><div className="small muted">{active.map(r => r.current_stage_id).filter(Boolean).slice(0, 2).join(', ')}</div>{me?.identity_enabled && me.operator ? <button className="quiet small" disabled={watch.busy} title={follows.includes(p.id) ? 'Stop following this project' : 'Follow this project in your inbox and calendar'} onClick={e => { e.stopPropagation(); watch.run(() => call(follows.includes(p.id) ? 'operators.unwatch' : 'operators.watch', { project_id: p.id }), () => watching.reload()) }}>{follows.includes(p.id) ? 'Watching' : 'Watch'}</button> : null}</div> }
   const leit = list.filter(p => p.kind === 'leit')
   const delivery = list.filter(p => p.kind !== 'leit')
   return <div>

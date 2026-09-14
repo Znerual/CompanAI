@@ -1,12 +1,21 @@
 import { call } from './api.ts'
-import { go, useAsync } from './App.tsx'
+import { go, useAsync, useAction, usePersisted } from './App.tsx'
+import { useMe } from './Operator.tsx'
 
 type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string }
 
 export function Inbox({ tick }: { tick: number }) {
-  const q = useAsync(() => call<Task[]>('inbox.list'), [tick])
+  const me = useMe()
+  // Which projects this Operator follows. Per-Operator, so it is the server's, not this browser's; the toggle below
+  // is the opposite — a view preference that belongs to the device (ADR 0019).
+  const [all, setAll] = usePersisted('inbox.all', false)
+  const q = useAsync(() => call<Task[]>('inbox.list', all ? { all: true } : {}), [tick, all])
   const projects = useAsync(() => call<{ id: string; display_name: string }[]>('projects.list'), [tick])
+  const watching = useAsync(() => call<string[]>('projects.watching'), [tick])
+  const act = useAction()
   const items = q.data ?? []
+  const identified = Boolean(me?.identity_enabled && me.operator)
+  const follows = watching.data ?? []
   const name = (id: string | undefined) => id ? projects.data?.find(p => p.id === id)?.display_name ?? id : 'Company'
   // Grouped by project, groups ordered by their most urgent item; inside a group the order stays priority, due, recency.
   const groups: { project_id: string | undefined; items: Task[] }[] = []
@@ -28,7 +37,17 @@ export function Inbox({ tick }: { tick: number }) {
   }
   return (
     <section className="inbox">
-      <div className="pane-head"><h2 style={{ margin: 0 }}>Inbox <span className="count">{items.length ? `${items.length} item${items.length === 1 ? '' : 's'} need you` : 'nothing needs you right now'}</span></h2></div>
+      <div className="pane-head">
+        <h2 style={{ margin: 0 }}>Inbox <span className="count">{items.length ? `${items.length} item${items.length === 1 ? '' : 's'} need you` : 'nothing needs you right now'}</span></h2>
+        {identified ? <button className="quiet small" onClick={() => setAll(!all)} title={all ? 'Show only the projects you watch' : 'Show every project, watched or not'}>{all ? 'Watched only' : 'Show all'}</button> : null}
+      </div>
+      {identified && !all && watching.data !== undefined && !follows.length ? <div className="watchempty">
+        <div className="small muted">You are not watching any project yet, so this list holds only what belongs to the whole company. Follow one, or act in it and it follows you.</div>
+        {(projects.data ?? []).map(p => <div key={p.id} className="row between">
+          <a onClick={() => go(`project/${p.id}`)}>{p.display_name}</a>
+          <button className="quiet small" disabled={act.busy} onClick={() => act.run(() => call('operators.watch', { project_id: p.id }), () => watching.reload())}>Watch</button>
+        </div>)}
+      </div> : null}
       {groups.map(g => <div key={g.project_id ?? '-'} className="taskgroup">
         {groups.length > 1 || g.project_id ? <div className="taskgroup-head"><a onClick={() => g.project_id && go(`project/${g.project_id}`)}>{name(g.project_id)}</a><span className="faint"> · {g.items.length}</span></div> : null}
         {g.items.map(t => (

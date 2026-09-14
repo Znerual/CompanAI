@@ -194,7 +194,25 @@ export class Companai extends Service {
   /** Durable event: written to the audit chain, then fanned out to Cordis + UI subscribers. */
   record(type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }, sessionId?: string): CompanaiEvent {
     const ev = this.store.audit.append({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}) })
-    return this.hub.publish({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}), seq: ev.seq })
+    const project = this.projectOf(payload, ref)
+    return this.hub.publish({ type, actor, payload, ...(ref ? { ref_kind: ref.kind, ref_id: ref.id } : {}), ...(sessionId ? { session_id: sessionId } : {}), ...(project ? { project_id: project } : {}), seq: ev.seq })
+  }
+
+  /**
+   * Which project an event is about, where that is cheap to know. The stream is never filtered by it — a console
+   * uses it to skip a refresh it does not need, and an event with no project simply refreshes everything (ADR 0019).
+   */
+  private projectOf(payload: Record<string, unknown>, ref?: { kind: string; id: string }): string | undefined {
+    const direct = payload.project_id
+    if (typeof direct === 'string' && direct) return direct
+    if (ref?.kind === 'project') return ref.id
+    // `get` parses, and a row written by an older schema throws rather than returning undefined. Every durable event
+    // goes through here, so a single drifted run would otherwise turn `job/failed` into a 500. A tag is a nicety.
+    try {
+      if (ref?.kind === 'run') return this.store.runs.get(ref.id)?.project_id
+      if (ref?.kind === 'meeting') { const m = this.store.meetings.get(ref.id); return m?.project_id ?? (m?.linked_run_id ? this.store.runs.get(m.linked_run_id)?.project_id : undefined) }
+    } catch { return undefined }
+    return undefined
   }
   /** Ephemeral event (stream deltas, progress): UI only, no audit row. */
   emitEphemeral(type: string, actor: string, payload: Record<string, unknown>, ref?: { kind: string; id: string }): void {
@@ -247,7 +265,13 @@ export class Companai extends Service {
   async runAgent(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
     // A turn's model calls are made deep inside the agent loop, where nothing knows whose work they are. Running
     // the whole turn in the trace context is what lets a Trace carry the same keys as the ledger row beside it.
-    return this.traces.within(this.traceContext(spec, attribution), () => this.runAgentTraced(spec, prompt, attribution, hooks))
+    //
+    // One object, used both as the scope here and as the session's binding below. Two would be worse than
+    // redundant: the context carries what happened to the turn while it ran and the counter that orders its
+    // calls, so a loop call placed by session and a direct call placed by this scope would count from 0
+    // independently and two calls of one turn would claim the same place in it.
+    const context = this.traceContext(spec, attribution)
+    return this.traces.within(context, () => this.runAgentTraced(spec, prompt, attribution, hooks, context))
   }
 
   /** Whose work a turn is, in the words a `Trace` stores it in. */
@@ -262,8 +286,7 @@ export class Companai extends Service {
     }
   }
 
-  private async runAgentTraced(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}): Promise<TurnResult> {
-    const context = this.traceContext(spec, attribution)
+  private async runAgentTraced(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}, context: TraceContext = this.traceContext(spec, attribution)): Promise<TurnResult> {
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
     const attempt = async (route: ModelRoute): Promise<TurnResult> => {
       const bound: string[] = []

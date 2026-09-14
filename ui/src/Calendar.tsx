@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { call } from './api.ts'
-import { go, projectColor, useAsync } from './App.tsx'
+import { go, projectColor, useAsync, usePersisted } from './App.tsx'
 
 type Any = Record<string, any>
 interface Timeline { from: number; to: number; now: number; projects: Any[]; lanes: Any[]; meetings: Any[] }
@@ -24,7 +24,10 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
   // Fetch for a debounced copy of the window so dragging and wheel zooming do not fire a request per frame.
   const [qwin, setQwin] = useState(win)
   useEffect(() => { const h = setTimeout(() => setQwin(win), 120); return () => clearTimeout(h) }, [win.from, win.to])
-  const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to, ...(scope?.project_id ? { project_id: scope.project_id } : {}), ...(scope?.run_id ? { run_id: scope.run_id } : {}) }), [tick, qwin.from, qwin.to, scope?.project_id, scope?.run_id])
+  // Unscoped, the calendar shows the projects this Operator watches — the same toggle the Inbox uses, so the two
+  // halves of Home never disagree about what "yours" means. A calendar already scoped to a project ignores it.
+  const [all] = usePersisted('inbox.all', false)
+  const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to, ...(scope?.project_id ? { project_id: scope.project_id } : {}), ...(scope?.run_id ? { run_id: scope.run_id } : {}), ...(all ? { all: true } : {}) }), [tick, qwin.from, qwin.to, scope?.project_id, scope?.run_id, all])
   // Drag to pan. A pointer that moves more than a few pixels becomes a drag and swallows the click that would otherwise open a mark.
   const svgRef = useRef<SVGSVGElement>(null)
   const drag = useRef<{ x0: number; from: number; to: number; moved: boolean } | null>(null)

@@ -5,7 +5,12 @@ import { Operators, requiresAdmin } from '../src/operators.ts'
 const enabled = { enabled: true, userHeader: 'remote-user', displayHeader: 'remote-name', groupsHeader: 'remote-groups', adminGroup: 'companai-admins', logoutUrl: '/logout' }
 const disabled = { ...enabled, enabled: false }
 
-const make = (identity = enabled) => new Operators(CompanaiStore.memory(), () => identity)
+const make = (identity = enabled) => {
+  const store = CompanaiStore.memory()
+  // Watching only ever names a project the company has; the service ignores anything else.
+  for (const id of ['atlas', 'beta']) store.projects.put({ id, display_name: id, kind: 'delivery', process_ids: [], protected_dirs: [], template_review: {}, default_booking: false, created_by: 'human', created_at: 1 } as never)
+  return new Operators(store, () => identity)
+}
 
 describe('identifying the Operator behind a request', () => {
   it('names nobody when identity is off, and the company writes the legacy actor', () => {
@@ -100,5 +105,49 @@ describe('admin ops', () => {
   it('lets a single-seat company through when identity is off', () => {
     const ops = make(disabled)
     expect(() => ops.assertAllowed('endpoints.save')).not.toThrow()
+  })
+})
+
+describe('watching a project', () => {
+  it('starts empty, and is the Operator\'s own to change', () => {
+    const ops = make()
+    const anna = ops.identify({ 'remote-user': 'anna' })!
+    expect(ops.watching(anna.id)).toEqual([])
+    ops.watch(anna.id, 'atlas')
+    expect(ops.watching(anna.id)).toEqual(['atlas'])
+    ops.unwatch(anna.id, 'atlas')
+    expect(ops.watching(anna.id)).toEqual([])
+  })
+
+  it('is idempotent, so acting twice in a project does not list it twice', () => {
+    const ops = make()
+    const anna = ops.identify({ 'remote-user': 'anna' })!
+    ops.watch(anna.id, 'atlas')
+    ops.watch(anna.id, 'atlas')
+    expect(ops.watching(anna.id)).toEqual(['atlas'])
+  })
+
+  it('is one Operator\'s attention, not another\'s', () => {
+    const ops = make()
+    const anna = ops.identify({ 'remote-user': 'anna' })!
+    const bob = ops.identify({ 'remote-user': 'bob' })!
+    ops.watch(anna.id, 'atlas')
+    expect(ops.watching(bob.id)).toEqual([])
+  })
+
+  it('keeps work with no project visible to everyone (ADR 0019)', () => {
+    const ops = make()
+    ops.watch(ops.identify({ 'remote-user': 'anna' })!.id, 'atlas')
+    // The seat carries the watch list, and `identify` re-reads the row on every request — so a request started after
+    // the change sees it.
+    const anna = ops.identify({ 'remote-user': 'anna' })!
+    const items = [{ project_id: 'atlas' }, { project_id: 'beta' }, {}]
+    expect(ops.run(anna, () => items.filter(i => ops.reaches(i.project_id)))).toEqual([{ project_id: 'atlas' }, {}])
+  })
+
+  it('reaches everything when nobody is identified, so a dev checkout sees its whole company', () => {
+    const ops = make(disabled)
+    expect(ops.reaches('atlas')).toBe(true)
+    expect(ops.reaches(undefined)).toBe(true)
   })
 })

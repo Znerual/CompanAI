@@ -148,6 +148,7 @@ export class CompanaiApi {
     o('traces.prune', p => pruneTraces(core, { keepUnjudgedDays: num(p.keep_unjudged_days) ?? 90, keepBackgroundDays: num(p.keep_background_days) ?? 7 }))
     o('knowledge.search', async p => core.store.knowledge.search(await core.embeddings.embed(s(p.query, 'query')), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 8))
     o('knowledge.list', p => core.store.knowledge.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.limit) ?? 100))
+    o('projects.watching', () => core.operators.current()?.watching ?? [])
     o('projects.list', () => { const spend = new Map(core.store.ledger.byProject().map(r => [r.project_id, r.cost_usd])); const month = new Map(core.store.ledger.byProject(Companai.monthStart()).map(r => [r.project_id, r.cost_usd])); return core.store.projects.list().map(p => ({ ...p, spent_usd: spend.get(p.id) ?? 0, month_spent_usd: month.get(p.id) ?? 0 })) })
     o('projects.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the project id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeProject(id, actor(), opt(p.reason) ?? '') })
     o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), created_by: opt(p.actor) ?? actor(), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [], ...(Array.isArray(p.protected_dirs) ? { protected_dirs: p.protected_dirs as { path: string; jury?: string[]; reason?: string }[] } : {}),
@@ -205,7 +206,7 @@ export class CompanaiApi {
       }
     })
     o('collab.request_change', p => core.collaboration.requestChange({ project_id: s(p.project_id, 'project_id'), requested_by: opt(p.actor) ?? actor(), rationale: s(p.rationale, 'rationale'), channels: p.channels as never }))
-    o('collab.messages_all', p => { const stage = opt(p.stage_id); const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 500 }).reverse(); return stage ? list.filter(m => m.stage_id === stage) : list })
+    o('collab.messages_all', p => { const stage = opt(p.stage_id); const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: (num(p.limit) ?? 500) * 4 }).filter(m => p.all === true || opt(p.project_id) || core.operators.reaches(m.project_id)).slice(0, num(p.limit) ?? 500).reverse(); return stage ? list.filter(m => m.stage_id === stage) : list })
     o('collab.topologies_all', () => { for (const pr of core.store.projects.list()) core.collaboration.ensureTopology(pr.id); return core.store.topologies.list({ active: 1 }) })
     o('collab.workers', p => core.collaboration.workers(s(p.run_id, 'run_id')))
     o('guidelines.list', () => core.guidelines.listAll().map(g => ({ ...g, body_md: undefined, references: core.guidelines.references(g.guideline_id) })))
@@ -386,11 +387,14 @@ export class CompanaiApi {
     // -- console composites ------------------------------------------------------------------
     o('operators.me', () => ({ operator: core.operators.current() ?? null, identity_enabled: core.config.identity.enabled, logout_url: core.operators.logoutUrl() }))
     // The roster is everyone's; the sign-in name behind it is not, so a member sees names and levels only.
-    o('operators.list', () => core.operators.list().map(op => core.operators.current()?.level === 'admin' ? op : { ...op, external_name: undefined }))
+    o('operators.list', () => { const me = core.operators.current(); return core.operators.list().map(op => op.id === me?.id || me?.level === 'admin' ? op : { ...op, external_name: undefined, watching: undefined }) })
+    const self = () => { const op = core.operators.current(); if (!op) throw new ProcessError('watching is an Operator\'s own; identity is off', 'BAD_REQUEST'); return op.id }
+    o('operators.watch', p => core.operators.watch(self(), s(p.project_id, 'project_id')))
+    o('operators.unwatch', p => core.operators.unwatch(self(), s(p.project_id, 'project_id')))
     o('operators.rebind', p => core.operators.rebind(s(p.id, 'id'), s(p.external_name, 'external_name')))
     o('operators.set_disabled', p => core.operators.setDisabled(s(p.id, 'id'), Boolean(p.disabled)))
-    o('inbox.list', () => inbox(core, engine, decisions, meetings))
-    o('timeline.list', p => timeline(core, num(p.from), num(p.to), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }))
+    o('inbox.list', p => inbox(core, engine, decisions, meetings).filter(i => p.all === true || core.operators.reaches(i.project_id)))
+    o('timeline.list', p => timeline(core, num(p.from), num(p.to), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(p.all === true || opt(p.project_id) || opt(p.run_id) ? {} : { watched: (id?: string) => core.operators.reaches(id) }) }))
     o('projects.overview', p => {
       const id = s(p.id, 'id')
       const runs = engine.listRuns({ project_id: id })
@@ -537,6 +541,7 @@ export class CompanaiApi {
         this.core.record('user/action', self, { op, params: truncateParams(params), ...(named ? { acting_as: named } : {}) }, refOf(params))
       }
       const value = await fn(params)
+      if (!READ_OPS.test(op)) this.enrol(op, params, value)
       return { status: 200, body: { ok: true, value: value ?? null } }
     } catch (error) {
       const status = error instanceof NotFoundError ? 404 : error instanceof ProcessError ? (error.code === 'BAD_REQUEST' ? 400 : error.code === 'UNAUTHENTICATED' ? 401 : error.code === 'FORBIDDEN' ? 403 : 409) : 500
@@ -544,6 +549,21 @@ export class CompanaiApi {
       if (status === 500) this.ctx.logger.warn('companai api %s failed: %o', op, error)
       return { status, body: { ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } } }
     }
+  }
+
+  /**
+   * Start watching the project this call acted in. The project comes from the call's own `project_id`, or from the
+   * record it produced — which is what covers creating a project and starting a run in one.
+   */
+  private enrol(op: string, params: Params, value: unknown): void {
+    const current = this.core.operators.current()
+    if (!current || op.startsWith('operators.')) return
+    const ids = new Set<string>()
+    const add = (v: unknown) => { if (typeof v === 'string' && v) ids.add(v) }
+    add(params.project_id)
+    if (op === 'projects.create') add(params.id)
+    if (value && typeof value === 'object') add((value as { project_id?: unknown }).project_id)
+    for (const id of ids) this.core.operators.watch(current.id, id)
   }
 
   private sse(req: IncomingMessage, res: ServerResponse): void {
@@ -610,7 +630,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -694,6 +714,11 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     })
   }
   for (const it of items) {
+    if (!it.project_id && it.ref_kind === 'meeting') {
+      const linked = core.store.meetings.get(it.ref_id)?.linked_run_id
+      const project = linked ? core.store.runs.get(linked)?.project_id : undefined
+      if (project) it.project_id = project
+    }
     const runId = it.ref_kind === 'run' ? it.ref_id : it.ref_kind === 'proposal' ? core.store.proposals.get(it.ref_id)?.run_id : undefined
     const run = runId ? core.store.runs.get(runId) : undefined
     if (!run) continue
@@ -709,7 +734,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
  * project or one run, and then the window no longer hides anything: a page about a run shows that run's whole life, however
  * long ago it ran, and fits its own axis around what comes back.
  */
-export function timeline(core: Companai, from?: number, to?: number, scope?: { project_id?: string; run_id?: string }) {
+export function timeline(core: Companai, from?: number, to?: number, scope?: { project_id?: string; run_id?: string; watched?: (projectId?: string) => boolean }) {
   const lo = from ?? Date.now() - 14 * 86400_000
   const hi = to ?? Date.now() + 14 * 86400_000
   const scoped = Boolean(scope?.project_id || scope?.run_id)
@@ -722,6 +747,8 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
   const runs = all
     .filter(r => scoped || (r.created_at <= hi && (r.state !== 'completed' || r.updated_at >= lo)))
     .filter(r => !scope?.project_id || r.project_id === scope.project_id)
+    // Unscoped, the calendar shows the projects this Operator watches, plus everything that belongs to none (ADR 0019).
+    .filter(r => !scope?.watched || scope.watched(r.project_id))
     .filter(r => !scopeRoot || rootOf(r) === scopeRoot)
   // Unscoped, the head slice bounds what the company-wide calendar reads. Scoped, the slice would be the wrong end of the
   // table — a recent run's gates sit past the oldest 2000 — so the rows are read per run instead.
@@ -752,6 +779,7 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
   const meetingsList = core.store.meetings.list({}, { orderBy: 'created_at ASC' })
     .filter(m => scoped || ((m.scheduled_at ?? m.created_at) >= lo - 30 * 86400_000 && (m.scheduled_at ?? m.created_at) <= hi))
     .filter(m => !scope?.project_id || m.project_id === scope.project_id)
+    .filter(m => !scope?.watched || scope.watched(m.project_id ?? (m.linked_run_id ? runOf(m.linked_run_id)?.project_id : undefined)))
     .filter(m => !scopeRoot || (m.linked_run_id ? (run => run ? rootOf(run) === scopeRoot : m.linked_run_id === scopeRoot)(runOf(m.linked_run_id)) : false))
     .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null, lane_run_id: laneOf(m) }))
   return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }

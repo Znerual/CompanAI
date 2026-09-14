@@ -66,7 +66,7 @@ export class Operators {
       return next
     }
     const taken = new Set(this.store.operators.list({}, { limit: 10_000 }).map(o => o.id))
-    const created: Operator = { id: mintOperatorId(external, id => taken.has(id)), external_name: external, display_name: display, level, disabled: false, created_at: nowMs(), last_seen_at: nowMs() }
+    const created: Operator = { id: mintOperatorId(external, id => taken.has(id)), external_name: external, display_name: display, level, disabled: false, watching: [], created_at: nowMs(), last_seen_at: nowMs() }
     this.store.operators.put(created)
     return created
   }
@@ -132,6 +132,38 @@ export class Operators {
     const id = operatorIdFromRef(ref)
     if (id) return this.store.operators.get(id)?.display_name ?? id
     return ref === LEGACY_ACTOR ? 'the human' : undefined
+  }
+
+  /** The projects one Operator follows. */
+  watching(id: string): string[] {
+    return this.require(id).watching
+  }
+
+  /** Follow a project. Unknown ids are ignored rather than stored, so a typo never becomes a phantom subscription. */
+  watch(id: string, projectId: string): Operator {
+    const op = this.require(id)
+    if (op.watching.includes(projectId) || !this.store.projects.get(projectId)) return op
+    const next = { ...op, watching: [...op.watching, projectId] }
+    this.store.operators.put(next)
+    return next
+  }
+
+  unwatch(id: string, projectId: string): Operator {
+    const op = this.require(id)
+    if (!op.watching.includes(projectId)) return op
+    const next = { ...op, watching: op.watching.filter(p => p !== projectId) }
+    this.store.operators.put(next)
+    return next
+  }
+
+  /**
+   * Whether work belonging to this project reaches the Operator now at the console. Work with no project is the
+   * company's own and reaches everyone; with nobody identified, everything does.
+   */
+  reaches(projectId: string | undefined): boolean {
+    const current = CURRENT.getStore()
+    if (!current || !projectId) return true
+    return current.watching.includes(projectId)
   }
 
   logoutUrl(): string {

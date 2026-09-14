@@ -158,6 +158,7 @@ details summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .topbar .brand { font-weight: 600; font-size: 15px; margin-right: 6px; }
 .topbar a { color: var(--ink-2); } .topbar a.active { color: var(--ink); font-weight: 500; }
 .topbar .right { margin-left: auto; display: flex; gap: 16px; color: var(--ink-2); align-items: center; }
+.watchempty { margin: 8px 0 12px; padding: 10px 12px; border: 1px solid var(--rule); display: flex; flex-direction: column; gap: 6px; }
 .operator { position: relative; }
 .operator .linkish { background: none; border: 0; padding: 0; font: inherit; color: var(--ink-2); cursor: pointer; }
 .operator .linkish:hover { color: var(--ink); }
