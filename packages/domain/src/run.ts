@@ -16,7 +16,7 @@ export type Priority = z.infer<typeof Priority>
  * (it is asked for, and the wait is bounded). It is not `failed`: nothing broke, and the run continues the moment the
  * requirement is met.
  */
-export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'waiting_requirements', 'blocked_budget', 'failed', 'completed', 'interrupted', 'aborted'])
+export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'waiting_requirements', 'blocked_budget', 'blocked_usage', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
 
 /** One question a persona could not answer for itself, carried in the run context until someone answers it. */
@@ -78,8 +78,10 @@ export interface RunContext {
   base_version?: string | number | null
   /** `for_each: participants` fans a stage out over these actors. */
   participants?: string[]
-  /** stage id → the answer ceiling this run gives that stage, in tokens. Overrides the stage definition for this run only. */
-  stage_max_tokens?: Record<string, number> | undefined
+  /** stage id → the `Stage split`: the share of this run's `Usage cap` reserved for that stage, in tokens. */
+  stage_usage_caps?: Record<string, number> | undefined
+  /** Which bound stopped the run at `blocked_usage`: the run's own cap, or the `Stage split` of the stage named here. */
+  usage_block?: { scope: 'run' | 'stage'; stage_id?: string; used_tokens: number; cap_tokens: number } | undefined
   /** Human override of the Priority this run's process implies (a company process that must run now); `undefined` clears it. */
   priority?: Priority | undefined
 
@@ -136,6 +138,11 @@ export const ProcessRun = z.object({
   run_context: z.record(z.string(), z.unknown()).default({}),
   /** Budget cap for this run in USD (falls back to the global default). */
   budget_cap_usd: z.number().optional(),
+  /**
+   * `Usage cap`: the tokens this run may spend before it stops, counted as `Usage` (input, output, cache read,
+   * cache write) over every turn attributed to it. Unset falls back to `budget.defaultRunUsageTokens`; 0 is unlimited.
+   */
+  usage_cap_tokens: z.number().min(0).optional(),
   stage_attempt: z.record(z.string(), z.number()).default({}),
   last_error: z.string().optional(),
   created_at: z.number(),
@@ -225,4 +232,4 @@ export function canExecute(run: ProcessRun): boolean {
 }
 
 /** States a human steer may unblock back to `running`. */
-export const STEERABLE_STATES: ReadonlySet<RunState> = new Set(['failed', 'blocked_budget', 'interrupted'])
+export const STEERABLE_STATES: ReadonlySet<RunState> = new Set(['failed', 'blocked_budget', 'blocked_usage', 'interrupted'])

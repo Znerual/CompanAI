@@ -43,7 +43,7 @@ export interface TraceContext extends Attribution {
    * What happened to the turn while it was running. These are set on the bound context as they happen, so every
    * answer written after the event carries it and the ones written before it do not.
    */
-  wrap_up?: 'context' | 'time'
+  wrap_up?: 'context' | 'time' | 'usage'
   ceiling_raised?: boolean
   failover?: boolean
 }

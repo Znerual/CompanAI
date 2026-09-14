@@ -48,6 +48,14 @@ export class BudgetExceededError extends Error {
   constructor(message: string, readonly details: Record<string, unknown>) { super(message); this.name = 'BudgetExceededError' }
 }
 
+/**
+ * A run reached its `Usage cap`, or the `Stage split` in force. Distinct from `BudgetExceededError` because the two
+ * are raised differently: adding dollars to a run that never lacked dollars would leave it exactly as stuck.
+ */
+export class UsageExceededError extends Error {
+  constructor(message: string, readonly details: { scope: 'run' | 'stage'; stage_id?: string; used_tokens: number; cap_tokens: number } & Record<string, unknown>) { super(message); this.name = 'UsageExceededError' }
+}
+
 export interface JobTrace {
   /** Streamed assistant text per agent label. */
   streams: Record<string, string>
@@ -433,13 +441,19 @@ export class Companai extends Service {
   isFree(endpoint: string): boolean { return this.endpoints.isFree(endpoint) }
   tokenPrice(route: ModelRoute): number { if (this.isFree(route.provider)) return 0; const p = this.pricing.models[`${route.provider}/${route.model}`] ?? this.pricing.models[route.model] ?? this.pricing.default; return p.input_per_1k + p.output_per_1k }
   /**
-   * Output cap per turn: local models cost nothing, so they get the large cap; paid routes keep the budgeted one.
-   * Never more than the model itself can write in one answer, where its Endpoint reports that: staffing a persona at
-   * 131k on a model that stops at 32k is a ceiling that only exists in this process.
+   * The `Answer ceiling` for a turn on this route: what the model itself can write in one answer, as its `Endpoint`
+   * reports it. Nobody staffs this. A human sizing an answer is guessing at a number the Endpoint already knows, and
+   * every guess in the safe direction cuts a turn off mid-sentence; what a person sizes instead is the work, with a
+   * `Usage cap` (`docs/adr/0016-a-usage-cap-bounds-the-work-the-endpoint-bounds-the-answer.md`). The configured
+   * number is the fallback for an Endpoint that reports nothing at all.
    */
   maxTokensFor(route: ModelRoute): number {
-    const configured = this.isFree(route.provider) ? this.config.agents.maxTokensFree : this.config.agents.maxTokens
-    return this.clampCeiling(route, configured)
+    // Deliberately not `ceilingCapFor`: that falls back to the context window, which is the right *clamp* (a request
+    // above it is refused) and the wrong ceiling. An Endpoint that reports a context length and no output maximum —
+    // Ollama, LM Studio, an OpenRouter row with no `max_completion_tokens` — would otherwise have every turn ask to
+    // write the whole window, which some providers refuse outright and which reserves the window per turn against
+    // the Endpoint's `Allowance`. Where the model's own output maximum is unknown, the configured fallback stands.
+    return this.modelProfile(route)?.maxTokens ?? this.config.agents.maxTokens
   }
   /** The model behind a route, as its Endpoint describes it. */
   private modelProfile(route: ModelRoute): { maxTokens?: number; contextWindow?: number } | undefined {
@@ -480,6 +494,35 @@ export class Companai extends Service {
   }
   runSpend(runId: string): number { return this.store.ledger.sum({ run_id: runId }).cost_usd }
   runCap(runId: string): number { return this.store.runs.get(runId)?.budget_cap_usd ?? this.config.budget.defaultRunCapUsd }
+
+  // -- Usage caps -----------------------------------------------------------------------
+  /** `Usage` booked to a run: every turn that carries it — steps, workers, jury votes, gate assessments. */
+  runUsage(runId: string): number { return this.store.ledger.sum({ run_id: runId }).usage_tokens }
+  /** The run's `Usage cap`, or the company default. 0 means unlimited, as it does in an `Allowance`. */
+  runUsageCap(runId: string): number {
+    const run = this.store.runs.get(runId)
+    return run?.usage_cap_tokens ?? this.config.budget.defaultRunUsageTokens
+  }
+  /**
+   * What the run has left, or `Infinity` when it is unbounded. Read before the *next* turn is admitted rather than
+   * reserved in advance: a run overshoots by at most one turn, itself bounded by the `Answer ceiling`, and the
+   * pessimistic pre-flight `Spend` takes exists because money commits hard in a way owned hardware does not.
+   */
+  usageRemaining(runId: string): number {
+    const cap = this.runUsageCap(runId)
+    return cap <= 0 ? Infinity : cap - this.runUsage(runId)
+  }
+  /**
+   * What a turn of this run is told when the run has nothing left; `undefined` while it has.
+   *
+   * Every turn that carries a run *counts* against its `Usage cap` — a juror and a worker as much as a step. Only
+   * the engine's own step turns are told to wrap up, because only they have somewhere to stop: a jury turn whose
+   * tools closed would vote on artefacts it could not open, and nothing would say why.
+   */
+  runOutOfTokens(runId: string): string | undefined {
+    if (this.usageRemaining(runId) > 0) return undefined
+    return `run ${runId} has spent its Usage cap of ${this.runUsageCap(runId).toLocaleString()} tokens`
+  }
   /** Pessimistic pre-flight: throws BudgetExceededError when the worst-case stage cost cannot fit the remaining run budget. */
   preflight(runId: string, route: ModelRoute, workers: number, promptChars: number, stageId: string): { worst_case_usd: number; remaining_usd: number } {
     const worst = preflightEstimateUsd(this.pricing, route.provider, route.model, workers, promptChars)

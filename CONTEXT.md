@@ -31,7 +31,7 @@ Whether an Endpoint may serve inference at all. A disabled Endpoint is skipped i
 _Avoid_: Active, on, available
 
 **Free Endpoint**:
-An Endpoint whose tokens cost nothing, because it runs on hardware the company already owns. Its usage is not metered against a run's budget and it may answer at full context width.
+An Endpoint whose tokens cost nothing, because it runs on hardware the company already owns. It produces `Usage` and no `Spend`, so a `Spend cap` never stops it and a `Usage cap` is the only bound that does. Free says something about money and nothing about size: what one of its answers may be long is read off the model, exactly as it is everywhere else.
 _Avoid_: Local provider, self-hosted
 
 **Down**:
@@ -90,12 +90,24 @@ _Avoid_: Consumption, traffic, load
 The list-price cost of `Usage`. A `Free Endpoint` produces Usage and no Spend, so Spend answers what the month costs and Usage answers what the company actually asked models to do.
 _Avoid_: Cost, budget, burn
 
+**Usage cap**:
+The tokens one run may spend before it stops — every turn that carries the run, including workers, jury votes and gate assessments, counted as `Usage` is counted. It is the company default unless the run was started with its own, and zero means unlimited, as it does in an `Allowance`. A `Spend cap` and a Usage cap bound the same run for different reasons and neither replaces the other: Spend answers what the month costs, Usage answers what the hardware was asked to do, and on a `Free Endpoint` only the second one ever binds.
+_Avoid_: Token budget, quota, limit
+
+**Stage split**:
+A share of a run's `Usage cap` reserved for one stage. A run need not have any: without a split, a stage draws on whatever the run has left. A stage that spends its split stops even though the run has tokens elsewhere, because a split that could borrow would never bind before the cap it belongs to.
+_Avoid_: Stage budget, allocation, sub-cap
+
+**Out of tokens**:
+Where a run waits when its `Usage cap`, or the `Stage split` in force, is spent. The turn that hit it is given a `Wrap-up` first, so the stage stops with its work published rather than with a step half-done, and the run then waits for a raise — the company's own bounded one, or a person's. It is not where a run waits when it runs out of money: that is the `Spend` cap, and telling them apart is what keeps a raise from adding dollars to a run that never lacked them.
+_Avoid_: Blocked, exhausted, over budget
+
 **Answer ceiling**:
-How many tokens one turn may write. A turn that reaches it is cut off mid-sentence and publishes nothing, so the ceiling — not the `Spend` cap — is what a long write-up runs into. It is set per stage: the run's own override, else the stage definition, else the company default for the `Endpoint` that answers (a `Free Endpoint` gets the wide one), and never more than the model can write in one answer. A persona that comes within reach of it is told so before the next answer, and may `Raise` it once it knows the work needs it.
-_Avoid_: Max tokens, context limit, output cap
+How many tokens one turn may write. A turn that reaches it is cut off mid-sentence and publishes nothing. It is the model's own maximum, as the `Endpoint` serving it reports that model, and nobody staffs it: a company default applies only where an Endpoint reports no maximum at all. A persona that comes within reach of it is told so before the next answer, and may `Raise` it once it knows the work needs it. The ceiling bounds one answer; what bounds the work is the `Usage cap`.
+_Avoid_: Max tokens, context limit, output cap, answer length
 
 **Raise**:
-A persona lifting its own `Answer ceiling`, up to a bounded multiple of what it was staffed with and never past what its model can write. The new ceiling applies from its very next answer and belongs to the stage, so a retry or a continuation writes under it too. A persona that may not raise any further writes its work in several shorter artefacts instead.
+A persona lifting its own `Answer ceiling`, up to a bounded multiple of what it started the turn with and never past what its model can write. The new ceiling applies from its very next answer and lasts as long as that turn. It is only ever offered where the `Endpoint` reports no maximum of its own: where one is reported, the persona already writes at the model's ceiling and writes its work in several shorter artefacts instead.
 _Avoid_: Bump, extend, override
 
 **Wrap-up**:
@@ -147,7 +159,7 @@ A role on call for a meeting it does not attend. A contributor writes no `Pre-re
 _Avoid_: Guest, observer, advisor
 
 **Preparation budget**:
-What bounds a `Preparation window`: the window itself, a `Spend` ceiling per meeting, and a ceiling on turns. A `Free Endpoint` produces no Spend, so on a local company the turn ceiling is the bound that bites. An exhausted budget stops the next round and keeps everything already prepared; it never fails a meeting.
+What bounds a `Preparation window`: the window itself, a `Spend` ceiling per meeting, and a ceiling on turns. A `Free Endpoint` produces no Spend, so on a local company the turn ceiling is the bound that bites — the meeting-shaped answer to the question a `Usage cap` answers for a run, and one of the two should eventually absorb the other. An exhausted budget stops the next round and keeps everything already prepared; it never fails a meeting.
 _Avoid_: Cap, quota, limit
 
 ## Collaboration
@@ -213,7 +225,7 @@ The role that decides a gate the jury left open, when there is no human to ask. 
 _Avoid_: Override, veto, tie-breaker
 
 **Unstick**:
-What the company does to its own runs rather than waiting: a failed run is resumed, a run that spent its cap gets one raise. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
+What the company does to its own runs rather than waiting: a failed run is resumed, and a run that spent its `Spend` cap or its `Usage cap` gets one raise of whichever it spent. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
 _Avoid_: Retry, heal, recover
 
 ## Library

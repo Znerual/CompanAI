@@ -7,7 +7,7 @@ export function StageGraph({ process, run, proposals = [], selected, onSelect }:
   const stages: Any[] = process.stages
   const W = 176, H = 58, G = 28, GAP = 70, X0 = 12, Y = 22
   const width = X0 * 2 + stages.length * W + (stages.length - 1) * GAP + 110 // room for the last gate diamond and its label
-  const stageState = (s: Any) => !run ? '' : run.completed_stages.includes(s.id) ? 'done' : s.id === run.current_stage_id ? (['failed', 'aborted'].includes(run.state) ? 'failed' : ['blocked_budget', 'interrupted'].includes(run.state) ? 'blocked' : 'current') : ''
+  const stageState = (s: Any) => !run ? '' : run.completed_stages.includes(s.id) ? 'done' : s.id === run.current_stage_id ? (['failed', 'aborted'].includes(run.state) ? 'failed' : ['blocked_budget', 'blocked_usage', 'interrupted'].includes(run.state) ? 'blocked' : 'current') : ''
   const latestProposal = (stageId: string) => [...proposals].reverse().find(p => p.stage_id === stageId)
   const gateState = (s: Any) => { if (!run) return ''; const p = latestProposal(s.id); if (run.completed_stages.includes(s.id)) return 'approved'; if (!p) return ''; return p.status === 'pending' ? 'pending' : ['rejected', 'auto_rejected'].includes(p.status) ? 'rejected' : p.status === 'blocked' ? 'blocked' : p.status === 'withdrawn' ? '' : 'approved' }
   return (

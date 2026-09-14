@@ -40,7 +40,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
   }), [id, onEvent])
   if (d.error) return <div className="error">{d.error}</div>
   if (!d.data) return <div className="muted">Loading…</div>
-  const { run, process, stage, management_card, requirements, step_runs, artefacts, proposals, budget, jobs, by_stage, questions } = d.data
+  const { run, process, stage, management_card, requirements, step_runs, artefacts, proposals, budget, usage, jobs, by_stage, questions } = d.data
   const selection: Selection = sel ?? (run.state === 'waiting_gate' && run.current_stage_id ? { kind: 'gate', id: run.current_stage_id } : { kind: 'stage', id: run.current_stage_id ?? process.stages[process.stages.length - 1].id })
   const selStage: Any = process.stages.find((s: Any) => s.id === selection.id)
   // The gate shows one proposal: the one asked for in the URL, else the latest of the selected stage.
@@ -58,7 +58,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
     <div>
       <div className="header" style={{ marginBottom: 6 }}>
         <div><div className="title">{process.display_name}</div><div className="meta">{run.topic ? `“${String(run.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings.data ?? []} /></div></div>
-        <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></div>
+        <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div><UsageCap runId={id} usage={usage} state={run.state} reload={refresh} /></div>
       </div>
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
       {/* A run parked on a requirement explains itself in the block below; its `last_error` is the machinery talking. */}
@@ -67,12 +67,12 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
       <div className="toolbar" style={{ margin: '4px 0 10px' }}>
         {activeJob ? <span className="state running">agents working</span> : run.state === 'running' ? <span className="state running">runs on its own</span> : <State v={run.state} />}
         <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
-        {['interrupted', 'failed', 'blocked_budget'].includes(run.state) ? <button disabled={act.busy} title={run.state === 'failed' ? 'Runs the current stage again; the gate feedback stays in the prompt' : run.state === 'blocked_budget' ? 'Continues with the budget as set now' : 'Continues where it was interrupted'} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>{run.state === 'failed' ? 'Retry the stage' : 'Continue'}</button> : null}
+        {['interrupted', 'failed', 'blocked_budget', 'blocked_usage'].includes(run.state) ? <button disabled={act.busy} title={run.state === 'failed' ? 'Runs the current stage again; the gate feedback stays in the prompt' : run.state === 'blocked_budget' ? 'Continues with the budget as set now' : run.state === 'blocked_usage' ? 'Continues with the tokens as set now' : 'Continues where it was interrupted'} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>{run.state === 'failed' ? 'Retry the stage' : 'Continue'}</button> : null}
         {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
         <button className="quiet" title={run.run_context?.priority ? 'Back to the Priority this process implies' : 'Run this ahead of the project work it would otherwise yield to'} onClick={() => act.run(() => call('runs.set_priority', { id, ...(run.run_context?.priority ? {} : { priority: 'foreground' }) }), refresh)}>{run.run_context?.priority ? 'Drop the priority override' : 'Run in the foreground'}</button>
         <button className="quiet" onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
         <button className="quiet" title="Every model call this run made, as the harness logged it" onClick={() => go('audit', { run: id })}>LLM traffic</button>
-        {['completed', 'aborted', 'failed', 'interrupted', 'blocked_budget'].includes(run.state) ? <button className="quiet" title="Deletes the run, its stages, its proposals and its artefacts; it leaves the inbox and the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the run ${id} (${run.process_id}) for good? Its stages, proposals and artefacts go with it. What it cost stays counted.`)) act.run(() => call('runs.remove', { id, confirm: id }), () => { location.hash = '#/runs' }) }}>Remove run</button> : null}
+        {['completed', 'aborted', 'failed', 'interrupted', 'blocked_budget', 'blocked_usage'].includes(run.state) ? <button className="quiet" title="Deletes the run, its stages, its proposals and its artefacts; it leaves the inbox and the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the run ${id} (${run.process_id}) for good? Its stages, proposals and artefacts go with it. What it cost stays counted.`)) act.run(() => call('runs.remove', { id, confirm: id }), () => { location.hash = '#/runs' }) }}>Remove run</button> : null}
         <input style={{ flex: 1, minWidth: 200 }} placeholder="Steer the agents (Enter to send)" value={steer} onChange={e => setSteer(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && steer) act.run(() => call('runs.steer', { id, instruction: steer }), () => { setSteer(''); refresh() }) }} />
       </div>
       {/* This run's own axis: its stages, gates, meetings and housekeeping over time, without the rest of the company on it.
@@ -92,7 +92,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>
         <p className="muted">{selStage.metadata.description} <span className="faint">— {summary}</span></p>
         <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
-        <TokenBudget runId={id} stageId={selection.id} tokens={view.tokens} reload={d.reload} />
+        <TokenBudget tokens={view.tokens} />
         {(((run.run_context.gate_feedback as Any) ?? {})[selection.id] as Any[] | undefined)?.length ? <details className="disclosure"><summary>Gate feedback being worked in <span className="faint">{(run.run_context.gate_feedback as Any)[selection.id].length} rework{(run.run_context.gate_feedback as Any)[selection.id].length > 1 ? 's' : ''} · latest first</span></summary><div className="small"><Decisions decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id && ['blocked', 'rejected'].includes(x.outcome))} proposals={proposals} /></div></details> : null}
         <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
         <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts versions={view.versions} byId={byId} /></div></details>
@@ -128,44 +128,67 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
 
 
 /**
- * What this stage's turns may write, and how close they came. The bar is the longest answer any turn produced
- * against the ceiling — the number that decides whether the next one is cut off mid-sentence — and the buttons
- * change the ceiling for this run without touching the process definition.
+ * The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money. A run that reaches it
+ * stops with its work published and waits here for someone to give it more (ADR 0016).
  */
-function TokenBudget({ runId, stageId, tokens, reload }: { runId: string; stageId: string; tokens?: Any; reload: () => void }) {
+function UsageCap({ runId, usage, state, reload }: { runId: string; usage?: Any; state: string; reload: () => void }) {
   const act = useAction()
-  if (!tokens?.max_tokens) return null
-  const limit: number = tokens.max_tokens
+  if (!usage) return null
+  const cap: number = usage.cap_tokens ?? 0
+  const used: number = usage.used_tokens ?? 0
+  const blocked = state === 'blocked_usage'
+  const block = usage.block as { scope: 'run' | 'stage'; stage_id?: string; cap_tokens: number } | undefined
+  const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0
+  const raise = () => act.run(() => block?.scope === 'stage' && block.stage_id
+    ? call('runs.set_stage_usage_cap', { id: runId, stage_id: block.stage_id, cap_tokens: block.cap_tokens * 2 })
+    : call('runs.set_usage_cap', { id: runId, cap_tokens: (cap || 2_000_000) * 2 }), reload)
+  return <>
+    <span className="small muted" title={cap > 0 ? 'Tokens this run may spend — input, output and cache — before it stops' : 'This run has no Usage cap: nothing bounds its tokens'}>
+      {fmtTokens(used)}{cap > 0 ? ` / ${fmtTokens(cap)}` : ''} tokens
+    </span>
+    {cap > 0 ? <div className="bar" style={{ width: 70 }}><div style={{ width: `${Math.max(2, pct)}%`, background: blocked || pct >= 100 ? 'var(--bad)' : pct > 80 ? 'var(--warn)' : 'var(--accent)' }} /></div> : null}
+    {blocked ? <button className="quiet" disabled={act.busy} title={block?.scope === 'stage' ? `Doubles the split reserved for ${block.stage_id}; the run's own cap is untouched` : 'Doubles the tokens this run may spend'} onClick={raise}>
+      {block?.scope === 'stage' ? `Double the ${block.stage_id} split` : 'Double the tokens'}
+    </button> : null}
+    {act.error ? <span className="error small">{act.error}</span> : null}
+  </>
+}
+
+/** 2,000,000 → "2.0M". A cap is read at a glance; the exact number belongs in the title attribute. */
+function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`
+  return String(n)
+}
+
+/**
+ * What this stage wrote, and what it spent. Nothing here is a dial: how long one answer may be is the model's own
+ * maximum (ADR 0016), and what bounds the work is the run's `Usage cap` above. It is still worth seeing — a stage
+ * whose longest answer sat at the ceiling, or was cut off by it, is a stage on an Endpoint too narrow for the work.
+ */
+function TokenBudget({ tokens }: { tokens?: Any }) {
+  const split: number | undefined = tokens?.usage_cap_tokens
+  // A stage that has not run has no ceiling to show — but a split someone just set on it has to be visible, or
+  // there is no way to confirm what was reserved.
+  if (!tokens || (!tokens.max_tokens && split === undefined)) return null
+  const limit: number = tokens.max_tokens ?? 0
   const peak: number = tokens.peak_output_tokens ?? 0
   const pct = Math.min(100, Math.round((peak / limit) * 100))
   const hit = Boolean(tokens.truncated)
   const colour = hit ? 'var(--bad, #c2410c)' : pct >= 80 ? 'var(--warn, #b7791f)' : 'var(--ok, #2f7d4f)'
-  const set = (v: number | null) => act.run(() => call('runs.set_stage_tokens', { id: runId, stage_id: stageId, max_tokens: v }), reload)
-  // What the model behind this stage can write in one answer. Asking for more is a rejected request, not a longer
-  // answer, so the raise stops here and says why.
-  const cap: number | undefined = tokens.cap
-  const asked: number | undefined = tokens.asked
-  const atCap = cap !== undefined && limit >= cap
+  const spent: number = tokens.usage_tokens ?? 0
   return <div className="small" style={{ margin: '6px 0 10px' }}>
     <div className="row between" style={{ alignItems: 'baseline' }}>
       <span>
-        Answer limit <b>{limit.toLocaleString()}</b> tokens
-        <span className="faint"> · {tokens.source === 'run' ? 'set for this run' : tokens.source === 'process' ? 'from the process' : 'company default'}{atCap ? ' · the model\u2019s own maximum' : ''}</span>
-        {peak ? <> · longest answer so far <b>{peak.toLocaleString()}</b> ({pct}%)</> : <> · nothing written yet</>}
-        {tokens.total_tokens ? <span className="faint"> · {tokens.total_tokens.toLocaleString()} tokens in and out</span> : null}
+        {limit ? <>Answer ceiling <b>{limit.toLocaleString()}</b> tokens <span className="faint">· what this model writes in one answer</span></> : <span className="faint">This stage has not run yet.</span>}
+        {limit ? peak ? <> · longest answer so far <b>{peak.toLocaleString()}</b> ({pct}%)</> : <> · nothing written yet</> : null}
       </span>
-      <span className="row">
-        <button className="quiet" disabled={act.busy} title="Halve what a turn of this stage may write" onClick={() => set(Math.max(256, Math.round(limit / 2)))}>−</button>
-        <button className="quiet" disabled={act.busy || atCap} title={atCap ? `The model writes at most ${cap!.toLocaleString()} tokens in one answer; more is a rejected request, not a longer answer.` : 'Double what a turn of this stage may write'} onClick={() => set(cap !== undefined ? Math.min(limit * 2, cap) : limit * 2)}>+</button>
-        {tokens.source === 'run' ? <button className="quiet" disabled={act.busy} title="Back to what the process (or the company) says" onClick={() => set(null)}>reset</button> : null}
-      </span>
+      <span className="faint">{spent.toLocaleString()} tokens spent{split !== undefined ? ` of the ${split.toLocaleString()} reserved for this stage` : ''}</span>
     </div>
-    <div style={{ height: 6, background: 'var(--rule-2)', borderRadius: 3, overflow: 'hidden', marginTop: 4 }}>
+    {limit ? <div style={{ height: 6, background: 'var(--rule-2)', borderRadius: 3, overflow: 'hidden', marginTop: 4 }}>
       <div style={{ width: `${Math.max(2, pct)}%`, height: '100%', background: colour }} />
-    </div>
-    {asked !== undefined ? <div className="small muted" style={{ marginTop: 4 }}>Set to {asked.toLocaleString()}, held at {limit.toLocaleString()}: that is what this model writes in one answer. A higher number is refused by the endpoint, so every turn of the stage would fail instead of writing more.</div> : null}
-    {hit ? <div className="error" style={{ marginTop: 4 }}>A turn ran into this limit and was cut off before it could publish. {atCap ? 'It is already at the model\u2019s maximum, so the work has to come out in parts \u2014 or on a wider model.' : 'Raise it and run the stage again.'}</div> : null}
-    {act.error ? <div className="error">{act.error}</div> : null}
+    </div> : null}
+    {hit ? <div className="error" style={{ marginTop: 4 }}>A turn ran into this ceiling and was cut off before it could publish. It is the model’s own maximum, so the work has to come out in parts — or on a wider model.</div> : null}
   </div>
 }
 

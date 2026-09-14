@@ -12,7 +12,8 @@
  * - **A stage that cannot propose its gate.** A blocking requirement it has not satisfied means the company owes itself
  *   evidence, so the stage reworks, bounded like a resume. The one requirement rework cannot fix is a document only a
  *   person can hand over: that waits for the grace and is then interrupted with a reason, never parked forever.
- * - **A run that fell over.** `failed` is resumed and `blocked_budget` gets one cap raise at a time, both bounded and
+ * - **A run that fell over.** `failed` is resumed; `blocked_budget` gets one cap raise and `blocked_usage` one
+ *   doubling of the bound that stopped it, all bounded and
  *   both recorded, so a crash loop costs a few attempts rather than a night of tokens.
  * - **A question waiting for a human who is not coming.** Triage marks what it cannot answer inside the company and
  *   escalates it; with nobody there it sits open while the work goes on around it, on stated assumptions nobody ever
@@ -41,7 +42,7 @@ export interface AutonomyAction {
   project_id?: string
   run_id?: string
   proposal_id?: string
-  action: 'gate-decided' | 'gate-blocked' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered' | 'tokens-raised'
+  action: 'gate-decided' | 'gate-blocked' | 'gate-undecidable' | 'run-resumed' | 'cap-raised' | 'run-started' | 'goal-reached' | 'stopped' | 'question-answered' | 'usage-raised'
   detail: string
 }
 
@@ -259,8 +260,6 @@ export class Autonomy {
       if (run.state === 'failed' || run.state === 'interrupted') {
         // A turn cut off at the answer ceiling fails the same way however often it is resumed: the stage needs more
         // room, not another attempt. One doubling, bounded, then the ordinary resume path.
-        const raised = this.raiseStageTokens(run)
-        if (raised) { out.push({ project_id: project.id, run_id: run.id, action: 'tokens-raised', detail: raised }); continue }
         const tries = Number(run.run_context.autonomy_resumes ?? 0)
         if (tries >= this.cfg.maxRunResumes) continue
         runctx.patch(this.store, run.id, { autonomy_resumes: tries + 1 })
@@ -268,6 +267,15 @@ export class Autonomy {
           this.engine.resume(run.id, 'policy:autonomy')
           out.push({ project_id: project.id, run_id: run.id, action: 'run-resumed', detail: `resume ${tries + 1}/${this.cfg.maxRunResumes} after: ${(run.last_error ?? run.state).slice(0, 160)}` })
         } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error) }
+        continue
+      }
+      if (run.state === 'blocked_usage') {
+        const raised = this.raiseUsageCap(run)
+        if (raised) { out.push({ project_id: project.id, run_id: run.id, action: 'usage-raised', detail: raised }) }
+        else if (!run.run_context.autonomy_stopped) {
+          runctx.patch(this.store, run.id, { autonomy_stopped: true })
+          out.push({ project_id: project.id, run_id: run.id, action: 'stopped', detail: `the run has had its ${Number(run.run_context.autonomy_usage_raises ?? 0)} usage raises` })
+        }
         continue
       }
       if (run.state === 'blocked_budget') {
@@ -336,26 +344,27 @@ export class Autonomy {
   }
 
   /**
-   * The run died because a turn hit the answer ceiling. Resuming into the same wall produces the same cut-off answer,
-   * so the stage gets one doubling first — capped, counted, and only for the stage that actually ran into it.
+   * The run stopped because it spent its tokens: its `Usage cap`, or the `Stage split` in force. Resuming changes
+   * nothing until the bound that stopped it is raised, so the company doubles that one — bounded, counted, and only
+   * the one that actually bit (ADR 0016).
    */
-  private raiseStageTokens(run: ProcessRun): string | undefined {
-    const stage = run.current_stage_id
-    if (!stage || !/max-?tokens/i.test(run.last_error ?? '')) return undefined
-    const truncated = this.store.stepRuns.list({ run_id: run.id }).some(st => st.truncated)
-    if (!truncated) return undefined
-    const raises = Number(run.run_context.autonomy_token_raises ?? 0)
-    if (raises >= this.cfg.maxTokenRaises) return undefined
-    const proc = this.store.processes.get(run.process_id, run.process_version)
-    const current = this.store.stepRuns.list({ run_id: run.id }).filter(st => st.truncated).map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0]
-      ?? proc?.stages.find(x => x.id === stage)?.max_tokens ?? this.core.config.agents.maxTokens
-    // Never past what the model can write: a doubling the Endpoint rejects would fail the stage instead of freeing it.
-    const next = this.core.clampCeiling(this.core.route(), Math.min(current * 2, this.cfg.maxTokensCeiling))
+  private raiseUsageCap(run: ProcessRun): string | undefined {
+    const block = run.run_context.usage_block
+    const raises = Number(run.run_context.autonomy_usage_raises ?? 0)
+    if (raises >= this.cfg.maxUsageRaises) return undefined
+    // A split a person dropped in the meantime is not the bound any more: the run's own cap is, and raising that is
+    // what gets the work moving again. Abandoning a run over a bound that no longer exists is the worse error.
+    const split = block?.scope === 'stage' && block.stage_id !== undefined ? (run.run_context.stage_usage_caps ?? {})[block.stage_id] : undefined
+    const stage = split !== undefined ? block!.stage_id : undefined
+    const current = stage !== undefined ? split! : this.core.runUsageCap(run.id)
+    if (current <= 0) return undefined
+    const next = Math.min(current * 2, this.cfg.usageCeilingTokens)
     if (next <= current) return undefined
-    runctx.patch(this.store, run.id, { autonomy_token_raises: raises + 1 })
-    this.engine.setStageMaxTokens(run.id, stage, next, 'policy:autonomy')
+    runctx.patch(this.store, run.id, { autonomy_usage_raises: raises + 1, usage_block: undefined })
+    if (stage !== undefined) this.engine.setStageUsageCap(run.id, stage, next, 'policy:autonomy')
+    else this.engine.setUsageCap(run.id, next, 'policy:autonomy')
     this.engine.resume(run.id, 'policy:autonomy')
-    return `stage ${stage}: ${current} → ${next} tokens (raise ${raises + 1}/${this.cfg.maxTokenRaises}), then resumed`
+    return `${stage !== undefined ? `stage ${stage} split` : 'usage cap'}: ${current.toLocaleString()} → ${next.toLocaleString()} tokens (raise ${raises + 1}/${this.cfg.maxUsageRaises}), then resumed`
   }
 
   // -- questions nobody is coming to answer ----------------------------------------------------

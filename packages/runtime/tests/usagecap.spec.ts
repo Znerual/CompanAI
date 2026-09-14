@@ -1,0 +1,158 @@
+/**
+ * The `Usage cap`: the tokens a run may spend, the `Stage split` that reserves part of it for one stage, and what
+ * happens to a run that spends either (ADR 0016).
+ */
+import { describe, expect, it } from 'vitest'
+import { makeServices, type Script } from './harness.ts'
+
+/** Publishes one artefact per step, so a stage that is allowed to run produces something. */
+const writes: Script = async (call, tools) => {
+  if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.8, missing: [] } }
+  if (tools.has('companai_publish_artefact')) {
+    const tool = tools.get('companai_publish_artefact')!
+    await (tool as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }).execute({ kind: 'markdown', title: `Work of ${call.spec.label}`, content: '# Work\n\nDone.' }, {})
+  }
+  return { structured: { summary: 'did the work', artefacts: [] }, text: 'done' }
+}
+
+/** The scripted runner books 1,200 tokens of `Usage` per turn (1,000 in, 200 out). */
+const PER_TURN = 1_200
+
+describe('the Usage cap', () => {
+  it('is the company default until the run is given one, and 0 means unlimited', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    expect(core.runUsageCap(run.id)).toBe(core.config.budget.defaultRunUsageTokens)
+    expect(core.usageRemaining(run.id)).toBe(core.config.budget.defaultRunUsageTokens)
+    engine.setUsageCap(run.id, 0, 'human')
+    expect(core.usageRemaining(run.id), 'an unlimited run is never out of tokens').toBe(Infinity)
+    expect(core.runOutOfTokens(run.id)).toBeUndefined()
+  })
+
+  it('counts cache reads and writes, not only the tokens that were sent', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    core.store.ledger.add({ kind: 'actual', run_id: run.id, provider: 'test', model: 'fake-model', input_tokens: 100, output_tokens: 10, cache_read_tokens: 4_000, cache_write_tokens: 50, cost_usd: 0 })
+    // A cache read still occupies the hardware that has to prefill it, which is what the cap rations.
+    expect(core.runUsage(run.id)).toBe(4_160)
+  })
+
+  it('counts what was spent, not what was held: a reserve row is not Usage', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    core.store.ledger.add({ kind: 'reserve', run_id: run.id, provider: 'test', model: 'fake-model', input_tokens: 500_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    expect(core.runUsage(run.id), 'a budget hold is not tokens the hardware ever saw').toBe(0)
+  })
+
+  it('leaves a stage it stopped cancelled, never done: the later steps never ran', async () => {
+    const { services } = makeServices(writes)
+    const { engine } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, 1, 'human')
+    const stopped = await engine.executeStageNow(run.id)
+    // `done` is what tells a restart the stage may propose its gate; a stage cut off has not finished its work.
+    expect(stopped.state).toBe('cancelled')
+  })
+
+  it('clears the bound that stopped it when a person continues the run', async () => {
+    const { services } = makeServices(writes)
+    const { engine } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, 1, 'human')
+    await engine.executeStageNow(run.id)
+    expect(engine.run(run.id).run_context.usage_block).toBeDefined()
+    engine.setUsageCap(run.id, 1_000_000, 'human')
+    engine.resume(run.id, 'human')
+    expect(engine.run(run.id).run_context.usage_block, 'a resumed run carries no bound it is no longer stopped by').toBeUndefined()
+  })
+
+  it('stops the run when the cap is spent, and says so where a person can see it', async () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, PER_TURN, 'human')
+    // The first stage runs (there is room), spends the cap, and the run stops before the next stage.
+    const first = await engine.executeStageNow(run.id)
+    // Cut off, not finished — but what its turns published before the wrap-up is kept.
+    expect(first.state).toBe('cancelled')
+    expect(first.artefact_ids.length).toBeGreaterThan(0)
+    expect(engine.run(run.id).state).toBe('blocked_usage')
+    const block = engine.run(run.id).run_context.usage_block
+    expect(block).toMatchObject({ scope: 'run', cap_tokens: PER_TURN })
+    expect(core.store.audit.list({ type: 'process/blocked-usage' }).length).toBe(1)
+    expect(engine.runDetail(run.id).usage).toMatchObject({ cap_tokens: PER_TURN })
+  })
+
+  it('is not the Spend cap: a run out of tokens is blocked_usage, never blocked_budget', async () => {
+    const { services } = makeServices(writes)
+    const { engine } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, 1, 'human')
+    await engine.executeStageNow(run.id)
+    expect(engine.run(run.id).state).toBe('blocked_usage')
+    expect(engine.run(run.id).last_error).toMatch(/Usage cap/)
+  })
+
+  it('tells a turn in flight to wrap up once the work has run out of tokens', async () => {
+    const { services, calls } = makeServices(writes)
+    const { engine } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, PER_TURN, 'human')
+    await engine.executeStageNow(run.id)
+    const step = calls.find(c => c.attribution.run_id === run.id && c.spec.outOfTokens)!
+    expect(step, 'every step turn carries the watch').toBeDefined()
+    // Only turns the engine can stop carry it: a juror whose tools closed would vote on artefacts it cannot open,
+    // and nothing about a gate turn reaches `blocked_usage`.
+    expect(calls.filter(c => c.spec.label.startsWith('jury/') && c.spec.outOfTokens)).toHaveLength(0)
+    // The turn's own usage is booked by then, so the watch answers with the sentence that closes its tools.
+    expect(step.spec.outOfTokens!()).toMatch(/Usage cap/)
+  })
+})
+
+describe('a Stage split', () => {
+  it('binds before the run cap, and names itself rather than the cap that did not bite', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, 1_000_000, 'human')
+    engine.setStageUsageCap(run.id, 'ideation', 500, 'human')
+    const stageRun = core.store.stageRuns.put({ id: 'stg_split', run_id: run.id, stage_id: 'ideation', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+    core.store.ledger.add({ kind: 'actual', run_id: run.id, stage_run_id: stageRun.id, provider: 'test', model: 'fake-model', input_tokens: 600, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    const blocked = engine.usageBlock(engine.run(run.id), 'ideation')!
+    expect(blocked.details).toMatchObject({ scope: 'stage', stage_id: 'ideation', cap_tokens: 500, used_tokens: 600 })
+    // Another stage of the same run is untouched: the split belongs to the stage that has one.
+    expect(engine.usageBlock(engine.run(run.id), 'experiment')).toBeUndefined()
+  })
+
+  it('is shown for a stage that has not run yet', () => {
+    const { services } = makeServices(writes)
+    const { engine } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setStageUsageCap(run.id, 'validation', 40_000, 'human')
+    expect(engine.runDetail(run.id).by_stage.validation!.tokens).toMatchObject({ max_tokens: null, usage_cap_tokens: 40_000 })
+  })
+
+  it('adds up the attempts at a stage, not one try at it', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    for (const [i, tokens] of [300, 400].entries()) {
+      const sr = core.store.stageRuns.put({ id: `stg_try${i}`, run_id: run.id, stage_id: 'ideation', attempt: i + 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+      core.store.ledger.add({ kind: 'actual', run_id: run.id, stage_run_id: sr.id, provider: 'test', model: 'fake-model', input_tokens: tokens, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    }
+    expect(engine.stageUsage(run.id, 'ideation')).toBe(700)
+  })
+})
+
+describe('the Answer ceiling', () => {
+  it('is the model’s own output maximum, and the configured fallback when the Endpoint reports none', () => {
+    const { services } = makeServices(writes)
+    const { core } = services
+    // A route whose Endpoint reports nothing: the fallback, never the context window — asking to write a whole
+    // 262k window is a refused request on some providers and a window-sized Allowance reservation on the rest.
+    expect(core.maxTokensFor({ provider: 'test', model: 'fake-model' })).toBe(core.config.agents.maxTokens)
+  })
+})

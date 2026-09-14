@@ -12,12 +12,11 @@ import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
   renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
 import type { Job } from '@companai/store'
-import { BudgetExceededError, type Companai } from './core.ts'
+import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 import * as read from './readmodels.ts'
 import * as runctx from './runcontext.ts'
-import type { ModelRoute } from './config.ts'
 import * as policy from './steppolicy.ts'
 import type { OpenQuestion } from './runcontext.ts'
 
@@ -498,6 +497,10 @@ export class ProcessEngine {
 
     const abort = new AbortController()
     this.aborts.set(runId, abort)
+    // Declared out here so the catch below can keep them: a stage stopped by a Usage cap published its work before
+    // it stopped, and a stage run that forgot the artefacts would throw that away (ADR 0016).
+    const produced: string[] = []
+    let cost = 0
     try {
       // Budget bites first: pessimistic pre-flight for the whole worker batch.
       const promptChars = renderManagementCard(stage).length + (proc.global_context?.length ?? 0) + 4000
@@ -505,6 +508,10 @@ export class ProcessEngine {
       const routes = (stage.steps.length ? stage.steps : [{ agent_role: stage.owner }]).map(st => this.core.specialists.routeFor(this.core.specialists.resolveActor((st as Step).agent_role ?? stage.owner, run.project_id), this.core.route()))
       const dearest = routes.sort((a, b) => this.core.tokenPrice(b) - this.core.tokenPrice(a))[0] ?? this.core.route()
       this.core.preflight(run.id, dearest, Math.max(1, stage.steps.length), promptChars, stage.id)
+      // And the tokens. Unlike Spend this is read, not reserved: what the stage already spent is known exactly, and
+      // a stage admitted with room left overshoots by at most the turn in flight (ADR 0016).
+      const blockedBefore = this.usageBlock(run, stage.id)
+      if (blockedBefore) throw blockedBefore
 
       const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
       // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
@@ -514,8 +521,6 @@ export class ProcessEngine {
         : [st])
       if (declared.some(st => st.for_each) && !participants.length) throw new ProcessError(`stage ${stage.id} fans out over participants but run_context.participants is empty`, 'BAD_REQUEST')
       const groups = groupSteps(steps)
-      const produced: string[] = []
-      let cost = 0
       let failed: string[] = []
       // The stage takes its personas: while it runs, each of them answers at most a few messages per gap between
       // groups, so a busy inbox cannot eat the stage. Leaving gives them back and releases whatever was parked.
@@ -532,6 +537,10 @@ export class ProcessEngine {
             if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
           }
           if (abort.signal.aborted) break
+          // Between groups: the turns that just ran may have spent the last of the run's tokens. They wrapped up and
+          // published; what stops here is the next group.
+          const out = this.usageBlock(this.run(runId), stage.id)
+          if (out) throw out
         }
       } finally { leaveStage() }
       const finished = await this.withRun(runId, async run => {
@@ -548,10 +557,14 @@ export class ProcessEngine {
       const message = error instanceof Error ? error.message : String(error)
       return this.withRun(runId, async run => {
         const blocked = error instanceof BudgetExceededError
+        const outOfTokens = error instanceof UsageExceededError
         const halted = run.state === 'interrupted' || run.state === 'aborted'
-        const sr = this.store.stageRuns.put({ ...stageRun, state: 'failed', ended_at: Date.now(), error: message })
-        if (!halted) this.save({ ...run, state: blocked ? 'blocked_budget' : 'failed', last_error: message })
-        this.core.record(blocked ? 'process/blocked-budget' : 'process/stage-failed', 'system', { run_id: run.id, stage_id: stage.id, error: message, ...(blocked ? (error as BudgetExceededError).details : {}) }, { kind: 'run', id: run.id })
+        // A stage stopped by a Usage cap keeps what its turns published — the wrap-up is why there is something there
+        // — but it is `cancelled`, never `done`: later step groups never ran, and `done` is what tells a restart the
+        // stage is ready to propose its gate.
+        const sr = this.store.stageRuns.put({ ...stageRun, state: outOfTokens ? 'cancelled' : 'failed', artefact_ids: [...stageRun.artefact_ids, ...produced], cost_usd: cost, ended_at: Date.now(), error: message })
+        if (!halted) this.save({ ...run, state: outOfTokens ? 'blocked_usage' : blocked ? 'blocked_budget' : 'failed', last_error: message, ...(outOfTokens ? { run_context: { ...run.run_context, usage_block: (error as UsageExceededError).details } as never } : {}) })
+        this.core.record(outOfTokens ? 'process/blocked-usage' : blocked ? 'process/blocked-budget' : 'process/stage-failed', 'system', { run_id: run.id, stage_id: stage.id, error: message, ...(blocked ? (error as BudgetExceededError).details : outOfTokens ? (error as UsageExceededError).details : {}) }, { kind: 'run', id: run.id })
         return sr
       })
     } finally {
@@ -614,7 +627,7 @@ export class ProcessEngine {
 
   /** One attempt: this persona, this prompt, one agent turn, whatever it published. */
   private async stepAttempt(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, step: Step, priorInStage: string[], actor: ReturnType<Companai['specialists']['resolveActor']>, signal?: AbortSignal, continuation?: { n: number; reason: string }, waitedMs = 0): Promise<StepRun> {
-    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, tool_errors: 0, tools_failed: {}, tool_refusals: 0, waited_ms: waitedMs, max_tokens: this.stageMaxTokens(run, stage, this.core.specialists.routeFor(actor, this.core.route())), started_at: Date.now() }
+    const stepRun: StepRun = { id: newId('stp'), stage_run_id: stageRun.id, run_id: run.id, step_id: step.id, actor: actor.actor, state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, tool_errors: 0, tools_failed: {}, tool_refusals: 0, waited_ms: waitedMs, max_tokens: this.core.maxTokensFor(this.core.specialists.routeFor(actor, this.core.route())), started_at: Date.now() }
     this.store.stepRuns.put(stepRun)
     this.core.emitEphemeral('process/step-started', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }, { kind: 'run', id: run.id })
     const published: string[] = []
@@ -640,15 +653,17 @@ export class ProcessEngine {
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
     const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined)
     const route = this.core.specialists.routeFor(actor, this.core.route())
-    const maxTokens = this.stageMaxTokens(run, stage, route)
+    // What the model behind this route can write in one answer. Nobody staffs it (ADR 0016).
+    const maxTokens = this.core.maxTokensFor(route)
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
       { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}), ...(readOnlyRoots.length ? { readOnlyRoots } : {}),
-        // A ceiling the persona raised belongs to the stage, not to this one agent: a retry, a continuation and the
-        // next step of the stage write under the number the work turned out to need, and the console shows it as the
-        // run's own override.
+        // The tokens this stage may spend, watched from inside the turn: an answer that crosses the cap closes the
+        // turn's tools, so the step publishes what it has and the run stops before the *next* turn (ADR 0016).
+        outOfTokens: this.outOfTokensFor(run, stage.id),
+        // A `Raise` lasts as long as the agent that asked for it. It is only ever offered where the Endpoint reports
+        // no maximum of its own; where it reports one, the persona is already writing at the model's own ceiling.
         onCeilingRaise: (next, reason) => {
-          this.setStageMaxTokens(run.id, stage.id, next, actor.actor)
           this.core.record('budget/answer-ceiling-raised', actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, from: maxTokens, to: next, reason: reason.slice(0, 400) }, { kind: 'run', id: run.id })
         },
       },
@@ -1223,7 +1238,7 @@ export class ProcessEngine {
   }
   resume(runId: string, actor = 'human'): ProcessRun {
     const run = this.run(runId)
-    if (!['interrupted', 'failed', 'blocked_budget', 'waiting_requirements'].includes(run.state)) throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
+    if (!['interrupted', 'failed', 'blocked_budget', 'blocked_usage', 'waiting_requirements'].includes(run.state)) throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
     const pending = run.run_context.pending_effect as { effect: string; stage_id: string; decided_by: string } | undefined
     if (pending) {
       const fx = this.effects.get(pending.effect)
@@ -1233,7 +1248,9 @@ export class ProcessEngine {
     }
     // Someone (or the supervisor) is putting this run back to work, so the company's "I have given up on it" flag goes:
     // keeping it would leave the run outside every recovery path for the rest of its life.
-    const { pending_effect: _dropped, autonomy_stopped: _resumed, ...ctx } = run.run_context
+    // And whatever bound stopped this run is not stopping it any more: a stale `usage_block` would have the console
+    // naming a cap that no longer applies, and the company raising the wrong one.
+    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, ...ctx } = run.run_context
     const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: ctx })
     this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
     // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.
@@ -1247,44 +1264,85 @@ export class ProcessEngine {
     return updated
   }
 
+  // -- Usage caps ------------------------------------------------------------------------
   /**
-   * The answer ceiling for a stage's turns: what this run was given, else what the stage definition asks for, else
-   * the company default for the Endpoint that answers. It is the limit a long write-up runs into.
+   * `Usage` booked to one stage of this run, across every attempt at it. The ledger keys on the stage *run*, so a
+   * stage that was retried is the sum of its attempts — which is what a `Stage split` bounds: the stage, not one try.
    */
-  stageMaxTokens(run: ProcessRun, stage: Stage, route: ModelRoute): number {
-    const perRun = (run.run_context.stage_max_tokens ?? {})[stage.id]
-    // Held to what the Endpoint will accept: a stage raised past the model's own maximum used to fail every turn
-    // with a 400 rather than write longer answers.
-    return this.core.clampCeiling(route, perRun ?? stage.max_tokens ?? this.core.maxTokensFor(route))
+  stageUsage(runId: string, stageId: string): number {
+    return this.store.stageRuns.list({ run_id: runId, stage_id: stageId })
+      .reduce((total, sr) => total + this.core.store.ledger.sum({ stage_run_id: sr.id }).usage_tokens, 0)
   }
 
-  /** The ceiling that would apply to each stage's next turn, and where that number comes from. */
-  stageTokenLimits(run: ProcessRun, proc: Process): Record<string, { max_tokens: number; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }> {
-    const perRun = run.run_context.stage_max_tokens ?? {}
-    const route = this.core.route()
-    const cap = this.core.ceilingCapFor(route)
-    return Object.fromEntries(proc.stages.map(st => {
-      const source = perRun[st.id] !== undefined ? 'run' as const : st.max_tokens !== undefined ? 'process' as const : 'default' as const
-      const asked = perRun[st.id] ?? st.max_tokens ?? this.core.maxTokensFor(route)
-      const max_tokens = this.core.clampCeiling(route, asked)
-      // `asked` is only interesting when the model would not take it: the console says so instead of showing a
-      // number that never reaches a request.
-      return [st.id, { max_tokens, source, ...(cap !== undefined ? { cap } : {}), ...(asked > max_tokens ? { asked } : {}) }]
-    }))
+  /** The `Stage split` in force for a stage, if this run reserved one. */
+  stageUsageCap(run: ProcessRun, stageId: string): number | undefined {
+    return (run.run_context.stage_usage_caps ?? {})[stageId]
   }
 
-  /** Give one stage of this run a different ceiling (or drop the override with `undefined`). */
-  setStageMaxTokens(runId: string, stageId: string, maxTokens: number | undefined, actor = 'human'): ProcessRun {
-    const run = this.run(runId)
-    const proc = this.process(run.process_id, run.process_version)
-    getStage(proc, stageId)
-    const current = { ...(run.run_context.stage_max_tokens ?? {}) }
-    if (maxTokens === undefined) delete current[stageId]
-    else current[stageId] = Math.max(256, Math.round(maxTokens))
-    const updated = runctx.patch(this.store, runId, { stage_max_tokens: Object.keys(current).length ? current : undefined })
-    const effective = maxTokens === undefined ? null : this.core.clampCeiling(this.core.route(), current[stageId]!)
-    this.core.record('budget/stage-tokens-set', actor, { run_id: runId, stage_id: stageId, max_tokens: maxTokens ?? null, effective }, { kind: 'run', id: runId })
+  /**
+   * Whether this stage may still take a turn, and what it is told when it may not. A split binds before the run's
+   * own cap: it is the tighter of the two by construction, and the message has to name the one that actually stopped
+   * the work, because raising the other leaves the run exactly as stuck.
+   */
+  usageBlock(run: ProcessRun, stageId: string): UsageExceededError | undefined {
+    const split = this.stageUsageCap(run, stageId)
+    if (split !== undefined && split > 0) {
+      const used = this.stageUsage(run.id, stageId)
+      if (used >= split) return new UsageExceededError(`Stage ${stageId} spent its split of ${split.toLocaleString()} tokens (used ${used.toLocaleString()}); raise the split or drop it to let the stage draw on the run`, { scope: 'stage', stage_id: stageId, used_tokens: used, cap_tokens: split, run_id: run.id })
+    }
+    const cap = this.core.runUsageCap(run.id)
+    if (cap <= 0) return undefined
+    const used = this.core.runUsage(run.id)
+    if (used < cap) return undefined
+    return new UsageExceededError(`Run ${run.id} spent its Usage cap of ${cap.toLocaleString()} tokens (used ${used.toLocaleString()}); raise the cap to carry on`, { scope: 'run', used_tokens: used, cap_tokens: cap, run_id: run.id })
+  }
+
+  /**
+   * What a turn of this stage is told mid-answer when the tokens run out: the sentence that closes its tools.
+   *
+   * Asked after every answer of every turn, and each ask is a ledger aggregate, so the answer is held for
+   * {@link USAGE_WATCH_TTL_MS}. Being one answer late costs one turn's tokens; asking `maxParallel` times per
+   * message would put a table scan on the hot path of every step.
+   */
+  private outOfTokensFor(run: ProcessRun, stageId: string): () => string | undefined {
+    let checkedAt = 0
+    let answer: string | undefined
+    return () => {
+      const now = Date.now()
+      if (now - checkedAt < USAGE_WATCH_TTL_MS) return answer
+      checkedAt = now
+      answer = this.usageBlock(this.store.runs.get(run.id) ?? run, stageId)?.message
+      return answer
+    }
+  }
+
+  /** Give this run a `Usage cap` of its own. 0 is unlimited. */
+  setUsageCap(runId: string, tokens: number, actor = 'human'): ProcessRun {
+    const capped = Math.max(0, Math.round(tokens))
+    const updated = this.save({ ...this.run(runId), usage_cap_tokens: capped })
+    this.core.record('budget/usage-cap-set', actor, { run_id: runId, cap_tokens: capped, used_tokens: this.core.runUsage(runId) }, { kind: 'run', id: runId })
     return updated
+  }
+
+  /** Reserve part of this run's `Usage cap` for one stage, or drop the split with `undefined`. */
+  setStageUsageCap(runId: string, stageId: string, tokens: number | undefined, actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    getStage(this.process(run.process_id, run.process_version), stageId)
+    const current = { ...(run.run_context.stage_usage_caps ?? {}) }
+    if (tokens === undefined) delete current[stageId]
+    else current[stageId] = Math.max(1, Math.round(tokens))
+    const updated = runctx.patch(this.store, runId, { stage_usage_caps: Object.keys(current).length ? current : undefined })
+    this.core.record('budget/stage-split-set', actor, { run_id: runId, stage_id: stageId, cap_tokens: tokens ?? null, used_tokens: this.stageUsage(runId, stageId) }, { kind: 'run', id: runId })
+    return updated
+  }
+
+  /** What each stage has spent, and the `Stage split` bounding it where the run set one. */
+  stageUsageViews(run: ProcessRun, proc: Process): Record<string, { used_tokens: number; cap_tokens?: number }> {
+    const splits = run.run_context.stage_usage_caps ?? {}
+    return Object.fromEntries(proc.stages.map(st => {
+      const split = splits[st.id]
+      return [st.id, { used_tokens: this.stageUsage(run.id, st.id), ...(split !== undefined ? { cap_tokens: split } : {}) }]
+    }))
   }
 
   /**
@@ -1317,12 +1375,17 @@ export class ProcessEngine {
       // Derived here rather than in the browser: one answer per question, one current version per deliverable,
       // one account of where each stage stands.
       questions: read.questionBuckets(questions),
-      by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, tokenLimits: this.stageTokenLimits(run, proc) }),
+      by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, stageUsage: this.stageUsageViews(run, proc) }),
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
+      // The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money.
+      usage: { cap_tokens: this.core.runUsageCap(runId), used_tokens: spend.usage_tokens, ...(run.run_context.usage_block ? { block: run.run_context.usage_block } : {}), per_stage: this.stageUsageViews(run, proc) },
       jobs: this.store.jobs.list({ kind: 'stage-execution', run_id: runId }, { orderBy: 'created_at DESC' }),
     }
   }
 }
+
+/** How long the in-turn usage watch holds its answer before it asks the ledger again. */
+const USAGE_WATCH_TTL_MS = 5_000
 
 function groupSteps(steps: Step[]): Step[][] {
   const groups: Step[][] = []

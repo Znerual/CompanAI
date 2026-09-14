@@ -442,41 +442,51 @@ describe('what happened in a project', () => {
   })
 })
 
-describe('a stage that ran into the answer ceiling', () => {
-  it('gets more room instead of being resumed into the same wall', async () => {
-    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxTokenRaises: 1 } })
+describe('a run that spent its tokens', () => {
+  it('has the bound that stopped it doubled instead of being resumed into the same wall', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxUsageRaises: 1 } })
     const { engine, autonomy, core, decisions } = services
     withGoal(services, 'auto-p', 'Beat the baseline.')
     const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
     await until(() => ['waiting_gate', 'failed'].includes(engine.run(run.id).state), 'the stage to finish')
-    // The turn was cut off at the ceiling: the run failed and the step says so. (Its gate is out of the way first,
-    // so this is about the failed run and nothing else.)
     for (const p of decisions.pending()) decisions.withdraw(p.id, 'human', 'not what this test is about')
-    const stage = engine.run(run.id).current_stage_id!
-    const step = core.store.stepRuns.list({ run_id: run.id })[0]!
-    core.store.stepRuns.put({ ...step, state: 'failed', truncated: true, max_tokens: 8192, output_tokens: 8266, error: 'max-tokens reached' })
-    core.store.runs.put({ ...engine.run(run.id), state: 'failed', last_error: 'review: max-tokens reached', waiting_proposal_id: undefined as never })
+    engine.setUsageCap(run.id, 100_000, 'human')
+    core.store.runs.put({ ...engine.run(run.id), state: 'blocked_usage', last_error: 'run spent its Usage cap', waiting_proposal_id: undefined as never, run_context: { ...engine.run(run.id).run_context, usage_block: { scope: 'run', used_tokens: 100_000, cap_tokens: 100_000 } } })
 
     const acted = await autonomy.tick()
-    expect(acted.map(a => a.action)).toContain('tokens-raised')
-    expect(engine.run(run.id).run_context.stage_max_tokens?.[stage]).toBe(16384)
+    expect(acted.map(a => a.action)).toContain('usage-raised')
+    expect(core.runUsageCap(run.id)).toBe(200_000)
     expect(engine.run(run.id).run_context.autonomy_resumes, 'a raise is not one of the plain resumes').toBeUndefined()
 
-    // The ceiling on the raises holds.
-    core.store.runs.put({ ...engine.run(run.id), state: 'failed', last_error: 'review: max-tokens reached' })
-    expect((await autonomy.tick()).filter(a => a.action === 'tokens-raised')).toHaveLength(0)
+    // The bound on the raises holds.
+    core.store.runs.put({ ...engine.run(run.id), state: 'blocked_usage', last_error: 'run spent its Usage cap' })
+    expect((await autonomy.tick()).filter(a => a.action === 'usage-raised')).toHaveLength(0)
   })
 
-  it('sets and clears a stage ceiling for one run only', async () => {
+  it('has the stage split raised when that is what bit, and the run cap left alone', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxUsageRaises: 1 } })
+    const { engine, autonomy, core } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    engine.setUsageCap(run.id, 1_000_000, 'human')
+    engine.setStageUsageCap(run.id, 'ideation', 50_000, 'human')
+    core.store.runs.put({ ...engine.run(run.id), state: 'blocked_usage', last_error: 'stage spent its split', waiting_proposal_id: undefined as never, run_context: { ...engine.run(run.id).run_context, usage_block: { scope: 'stage', stage_id: 'ideation', used_tokens: 50_000, cap_tokens: 50_000 } } })
+
+    expect((await autonomy.tick()).map(a => a.action)).toContain('usage-raised')
+    expect(engine.run(run.id).run_context.stage_usage_caps).toEqual({ ideation: 100_000 })
+    expect(core.runUsageCap(run.id), 'the run never lacked tokens, so its cap is untouched').toBe(1_000_000)
+  })
+
+  it('sets and clears a stage split for one run only', async () => {
     const { services } = autonomous(works)
     const { engine } = services
     withGoal(services, 'auto-p', 'Beat the baseline.')
     const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
-    engine.setStageMaxTokens(run.id, 'ideation', 32_000, 'human')
-    expect(engine.run(run.id).run_context.stage_max_tokens).toEqual({ ideation: 32000 })
-    expect(engine.runDetail(run.id).by_stage.ideation!.tokens).toMatchObject({ max_tokens: 32000, source: 'run' })
-    engine.setStageMaxTokens(run.id, 'ideation', undefined, 'human')
-    expect(engine.run(run.id).run_context.stage_max_tokens).toBeUndefined()
-    expect(engine.runDetail(run.id).by_stage.ideation!.tokens.source).toBe('default')
+    engine.setStageUsageCap(run.id, 'ideation', 32_000, 'human')
+    expect(engine.run(run.id).run_context.stage_usage_caps).toEqual({ ideation: 32_000 })
+    expect(engine.runDetail(run.id).by_stage.ideation!.tokens).toMatchObject({ usage_cap_tokens: 32_000 })
+    engine.setStageUsageCap(run.id, 'ideation', undefined, 'human')
+    expect(engine.run(run.id).run_context.stage_usage_caps).toBeUndefined()
+    expect(engine.runDetail(run.id).by_stage.ideation!.tokens).not.toHaveProperty('usage_cap_tokens')
   })
 })

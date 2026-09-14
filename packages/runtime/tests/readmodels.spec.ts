@@ -120,15 +120,15 @@ describe('read models', () => {
   })
 })
 
-describe('the answer ceiling of a stage', () => {
+describe('what a stage wrote, and what it spent', () => {
   const step = (over: Record<string, unknown> = {}) => ({
     id: 'stp_1', stage_run_id: 'stg_1', run_id: 'run_1', step_id: 'review', actor: 'engineering:p:default', state: 'done',
     artefact_ids: [], cost_usd: 0, input_tokens: 1000, output_tokens: 500, tool_calls: 0, tools_used: {}, started_at: 1, ...over,
   }) as never
 
-  it('measures the longest answer against the ceiling that applies now', () => {
-    const t = read.stageTokens([step({ output_tokens: 500, max_tokens: 8192 }), step({ output_tokens: 3000, max_tokens: 8192 })], { max_tokens: 16384, source: 'run' })
-    expect(t).toMatchObject({ max_tokens: 16384, peak_output_tokens: 3000, truncated: false, source: 'run' })
+  it('measures the longest answer against the ceiling the turns ran under', () => {
+    const t = read.stageTokens([step({ output_tokens: 500, max_tokens: 8192 }), step({ output_tokens: 3000, max_tokens: 8192 })])
+    expect(t).toMatchObject({ max_tokens: 8192, peak_output_tokens: 3000, truncated: false })
     expect(t.total_tokens, 'in and out, over every turn of the stage').toBe(5500)
   })
 
@@ -136,14 +136,14 @@ describe('the answer ceiling of a stage', () => {
     expect(read.stageTokens([step({ output_tokens: 8266, max_tokens: 8192, truncated: true, state: 'failed' })]).truncated).toBe(true)
   })
 
-  it('carries what the model will take, and what was asked for when that was more', () => {
-    const t = read.stageTokens([step({ output_tokens: 500, max_tokens: 32_768 })], { max_tokens: 32_768, source: 'run', cap: 32_768, asked: 2_097_152 })
-    expect(t).toMatchObject({ max_tokens: 32_768, cap: 32_768, asked: 2_097_152 })
-    // Nothing to explain when the ceiling asked for is one the model takes.
-    expect(read.stageTokens([step({})], { max_tokens: 8192, source: 'process', cap: 32_768 })).not.toHaveProperty('asked')
+  it('carries the stage split and what the stage spent against it', () => {
+    const t = read.stageTokens([step({ output_tokens: 500, max_tokens: 32_768 })], { used_tokens: 40_000, cap_tokens: 100_000 })
+    expect(t).toMatchObject({ max_tokens: 32_768, usage_tokens: 40_000, usage_cap_tokens: 100_000 })
+    // No split: the stage draws on the run, and there is no second bar to draw.
+    expect(read.stageTokens([step({})], { used_tokens: 1500 })).not.toHaveProperty('usage_cap_tokens')
   })
 
-  it('falls back to the ceiling the steps ran under when none is passed', () => {
+  it('has nothing to show for a stage that never ran', () => {
     expect(read.stageTokens([step({ max_tokens: 8192 })]).max_tokens).toBe(8192)
     expect(read.stageTokens([]).max_tokens, 'a stage that never ran has nothing to show').toBeNull()
   })

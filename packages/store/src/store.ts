@@ -21,6 +21,8 @@ export type LedgerBucket = keyof typeof BUCKET_MS
 /** What a usage row is grouped by: the project it was booked to, the Endpoint that served it, or the model. */
 export type LedgerGrouping = 'project' | 'endpoint' | 'model'
 export interface LedgerTotals { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; cost_usd: number; entries: number }
+/** What a slice of the ledger adds up to. `usage_tokens` is `Usage` whole — input, output, cache read, cache write — which is what a `Usage cap` is measured against. */
+export interface LedgerSum { cost_usd: number; entries: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; usage_tokens: number }
 export interface LedgerSeriesEntry {
   /** The grouping value: a project id (`null` when the entry was booked to no project), an Endpoint route, or a model. */
   key: string | null
@@ -405,14 +407,16 @@ export class CompanaiStore {
       return parsed
     },
     /** `since` (ms) restricts to entries booked at or after that time — e.g. the current calendar month of a Leitprojekt. */
-    sum: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id' | 'project_id'>> & { since?: number } = {}): { cost_usd: number; entries: number; input_tokens: number; output_tokens: number } => {
+    sum: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id' | 'project_id'>> & { since?: number } = {}): LedgerSum => {
       const clauses: string[] = []
       const params: (string | number)[] = []
       const { since, ...eq } = where
       for (const [k, v] of Object.entries(eq)) if (v !== undefined) { clauses.push(`${k} = ?`); params.push(v) }
       if (since !== undefined) { clauses.push('ts >= ?'); params.push(since) }
-      const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind = 'actual' THEN cost_usd ELSE 0 END), 0) AS cost_usd, COUNT(*) AS entries, COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens, COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`).get(...params) as { cost_usd: number; entries: number; input_tokens: number; output_tokens: number }
-      return row
+      const row = this.db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind = 'actual' THEN cost_usd ELSE 0 END), 0) AS cost_usd, COUNT(*) AS entries, COALESCE(SUM(CASE WHEN kind = 'actual' THEN json_extract(data, '$.input_tokens') ELSE 0 END), 0) AS input_tokens, COALESCE(SUM(CASE WHEN kind = 'actual' THEN json_extract(data, '$.output_tokens') ELSE 0 END), 0) AS output_tokens, COALESCE(SUM(CASE WHEN kind = 'actual' THEN json_extract(data, '$.cache_read_tokens') ELSE 0 END), 0) AS cache_read_tokens, COALESCE(SUM(CASE WHEN kind = 'actual' THEN json_extract(data, '$.cache_write_tokens') ELSE 0 END), 0) AS cache_write_tokens FROM ledger${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''}`).get(...params) as Omit<LedgerSum, 'usage_tokens'>
+      // `Usage` is all four numbers, and a `Usage cap` is measured against all four: a cache read still occupies the
+      // hardware that has to prefill it, which is the thing the cap rations on a Free Endpoint.
+      return { ...row, usage_tokens: row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens }
     },
     /**
      * Input plus output tokens booked to one Endpoint at or after `since`. This is what an `Allowance`'s Window

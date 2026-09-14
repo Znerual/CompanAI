@@ -112,7 +112,7 @@ export const Trace = z.object({
    * The `Wrap-up`: this answer was written with the research tools already closed, so the persona had fewer options
    * than its prompt describes. Learning from it teaches the shape of an ending, not the shape of the work.
    */
-  wrap_up: z.enum(['context', 'time']).optional(),
+  wrap_up: z.enum(['context', 'time', 'usage']).optional(),
   /** The persona had lifted its own `Answer ceiling` before this answer: the stage was not run as it was staffed. */
   ceiling_raised: z.boolean().optional(),
   /** This answer came from a `Failover`: a different Candidate than the turn started on. */

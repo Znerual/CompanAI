@@ -92,11 +92,17 @@ export interface AgentSpec {
   /** Told when the persona raised its own ceiling, so the caller can make it outlast this agent (the stage keeps it). */
   onCeilingRaise?: (maxTokens: number, reason: string) => void
   /**
-   * The research tools were closed early — the context is nearly full, or the wall clock nearly spent. Everything the
-   * persona writes after this it writes with fewer options than the prompt implies, which is a fact a later training
-   * set has to be able to see.
+   * Whether the work this turn belongs to has run out of tokens — its `Usage cap`, or the `Stage split` in force.
+   * Asked after every answer, so the turn that crosses the cap is wrapped up and publishes what it has instead of
+   * being cancelled between steps. Returns the sentence the persona is told, or `undefined` while there is room.
    */
-  onWrapUp?: (reason: 'context' | 'time') => void
+  outOfTokens?: () => string | undefined
+  /**
+   * The research tools were closed early — the context is nearly full, the wall clock nearly spent, or the work ran
+   * out of tokens. Everything the persona writes after this it writes with fewer options than the prompt implies,
+   * which is a fact a later training set has to be able to see.
+   */
+  onWrapUp?: (reason: 'context' | 'time' | 'usage') => void
 }
 
 /** The tool a persona calls when its answer does not fit the `Answer ceiling`. */
@@ -120,6 +126,7 @@ const REPORTING_TOOLS = new Set([SUBMIT_TOOL, 'companai_publish_artefact'])
 
 /** What the watchdog tells a persona when it closes the tools mid-turn. */
 export const WRAPUP_CONTEXT = 'Your context is nearly full: the research tools are closed for this turn. Publish what you have with companai_publish_artefact and finish with companai_submit — one more lookup and the request would be refused outright, losing the whole step.'
+export const WRAPUP_USAGE = 'This work has spent the tokens it was given: the research tools are closed for this turn. Publish what you have with companai_publish_artefact and finish with companai_submit — what comes after this turn waits for a person to give the work more, and a step that publishes nothing leaves them nothing to judge that by.'
 export const WRAPUP_TIME = 'The time for this turn is nearly spent: the research tools are closed. Publish what you have with companai_publish_artefact and finish with companai_submit; what you could not verify belongs in the result as an open question, not in another lookup.'
 const DEFAULT_WRAPUP = { contextFraction: 0.75, timeFraction: 0.8 }
 /** Share of the Answer ceiling at which a persona is warned, by default. */
@@ -334,6 +341,17 @@ export class AgentRunner {
                 source: { kind: 'plugin', plugin: 'companai', form: 'notice', summary: 'answer ceiling nearly reached' },
               }))
               spec.onIncident?.({ kind: 'error', detail: `answer ceiling soft limit: ${out}/${answer.ceiling} tokens — persona warned`, sessionId })
+            }
+            // The work's own tokens, checked where the answer that spent them was just booked: the turn wraps up and
+            // publishes, and what stops is the *next* turn (see `Usage cap` in `CONTEXT.md`).
+            if (!watchdog.closed) {
+              const out = spec.outOfTokens?.()
+              if (out) {
+                watchdog.closed = WRAPUP_USAGE
+                spec.onWrapUp?.('usage')
+                spec.onIncident?.({ kind: 'error', detail: `usage watchdog: ${out} — tools closed, asked for the result`, sessionId })
+                ctx.logger.info('companai agent %s: usage watchdog — %s', spec.label, out)
+              }
             }
             if (watchdog.ceiling && prompt >= watchdog.ceiling && !watchdog.closed) {
               watchdog.closed = WRAPUP_CONTEXT

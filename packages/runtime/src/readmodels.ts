@@ -137,11 +137,12 @@ export interface StageView {
   /** Plain words for where this stage stands. */
   summary: string
   /**
-   * What this stage's turns are allowed to write, and how close they came. `max_tokens` is the ceiling that applied
-   * (run override, stage definition, or the company default); `peak_output_tokens` is the longest answer any turn in
-   * the stage produced; `truncated` says a turn actually ran into the ceiling and was cut off mid-answer.
+   * Diagnostics, not a dial. `max_tokens` is the `Answer ceiling` the stage's turns ran under — the model's own
+   * maximum, which nobody here sets (ADR 0016) — `peak_output_tokens` the longest answer any of them produced, and
+   * `truncated` says one ran into the ceiling and was cut off mid-answer: the way an Endpoint too narrow for the
+   * work becomes visible. `usage_tokens` is what the stage spent, `usage_cap_tokens` the `Stage split` bounding it.
    */
-  tokens: { max_tokens: number | null; peak_output_tokens: number; total_tokens: number; truncated: boolean; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }
+  tokens: { max_tokens: number | null; peak_output_tokens: number; total_tokens: number; truncated: boolean; usage_tokens: number; usage_cap_tokens?: number }
 }
 
 export function stageViews(input: {
@@ -151,8 +152,8 @@ export function stageViews(input: {
   stageRuns: readonly StageRun[]
   stepRuns: readonly StepRun[]
   proposals: readonly Proposal[]
-  /** stage id → the ceiling that would apply to its next turn, and where that number comes from. */
-  tokenLimits?: Record<string, { max_tokens: number; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }>
+  /** stage id → what the stage has spent of the run's `Usage cap`, and the `Stage split` bounding it where there is one. */
+  stageUsage?: Record<string, { used_tokens: number; cap_tokens?: number }>
 }): Record<string, StageView> {
   const out: Record<string, StageView> = {}
   for (const stageId of input.stageIds) {
@@ -166,23 +167,21 @@ export function stageViews(input: {
       step_run_ids: input.stepRuns.filter(sr => runsOfStage.has(sr.stage_run_id)).map(sr => sr.id),
       ...(proposal ? { proposal_id: proposal.id } : {}),
       summary: stageSummary(input.run, stageId, artefacts.length),
-      tokens: stageTokens(input.stepRuns.filter(sr => runsOfStage.has(sr.stage_run_id)), input.tokenLimits?.[stageId]),
+      tokens: stageTokens(input.stepRuns.filter(sr => runsOfStage.has(sr.stage_run_id)), input.stageUsage?.[stageId]),
     }
   }
   return out
 }
 
-/** How close this stage's turns came to the answer ceiling, and whether one hit it. */
-export function stageTokens(steps: readonly StepRun[], limit?: { max_tokens: number; source: 'run' | 'process' | 'default'; cap?: number; asked?: number }): StageView['tokens'] {
+/** How close this stage's turns came to the answer ceiling, whether one hit it, and what the stage has spent. */
+export function stageTokens(steps: readonly StepRun[], usage?: { used_tokens: number; cap_tokens?: number }): StageView['tokens'] {
   const peak = steps.reduce((m, st) => Math.max(m, st.output_tokens), 0)
   const total = steps.reduce((m, st) => m + st.input_tokens + st.output_tokens, 0)
-  // A step written before the ceiling was recorded still knows the one it ran under; the live limit wins for the bar.
-  const applied = limit?.max_tokens ?? steps.map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0] ?? 0
+  // The widest ceiling any turn of this stage ran under. A stage that never ran shows nothing rather than a guess.
+  const applied = steps.map(st => st.max_tokens ?? 0).sort((a, b) => b - a)[0] ?? 0
   return {
-    max_tokens: applied || null, peak_output_tokens: peak, total_tokens: total, truncated: steps.some(st => st.truncated), source: limit?.source ?? 'default',
-    // What the model will take, and what was asked for when that was more: the console explains the difference
-    // rather than showing a ceiling no request ever carries.
-    ...(limit?.cap !== undefined ? { cap: limit.cap } : {}), ...(limit?.asked !== undefined ? { asked: limit.asked } : {}),
+    max_tokens: applied || null, peak_output_tokens: peak, total_tokens: total, truncated: steps.some(st => st.truncated),
+    usage_tokens: usage?.used_tokens ?? total, ...(usage?.cap_tokens !== undefined ? { usage_cap_tokens: usage.cap_tokens } : {}),
   }
 }
 

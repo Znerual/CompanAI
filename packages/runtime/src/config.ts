@@ -68,7 +68,7 @@ export interface Config {
    * embeddings and inference are configured apart. `provider` is the old name for `mode`, migrated on read.
    */
   embeddings: { mode: EmbeddingMode | ''; provider: EmbeddingMode | ''; baseURL?: string; apiKeyEnv?: string; model?: string; cacheDir?: string }
-  budget: { defaultRunCapUsd: number; globalCapUsd?: number }
+  budget: { defaultRunCapUsd: number; globalCapUsd?: number; defaultRunUsageTokens: number }
   /**
    * Facilitator settings, and the preparation window: `prep*` decides how a meeting scheduled for next week spends the
    * days before it (see `prep.ts`). `prepRounds` 0 derives the round count from the window.
@@ -100,9 +100,9 @@ export interface Config {
     maxRunsPerDay: number
     /** After management says "nothing sensible to start", how long before the project is asked again. */
     nextStepBackoffMs: number
-    /** How often a stage whose turn was cut off at the answer ceiling may have that ceiling doubled, and how far it may go. */
-    maxTokenRaises: number
-    maxTokensCeiling: number
+    /** How often one run's `Usage cap` may be doubled after it ran out of tokens, and how far it may go. */
+    maxUsageRaises: number
+    usageCeilingTokens: number
   }
   /** How often a blocked gate may send a stage back for rework before the run stops for the human. */
   /** The secretary joins every project-process jury to check templates and guidelines. */
@@ -114,7 +114,7 @@ export interface Config {
      * off mid-thought publishes nothing. What bounds them instead is the context watchdog, the answer ceiling, the
      * Endpoint's Allowance and the Endpoint's own stream idle timeout.
      */
-    maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number; maxTokensFree: number
+    maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number
     wrapUpContextFraction: number; wrapUpTimeFraction: number; answerSoftFraction: number; answerCeilingRaiseMax: number
     /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
     maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
@@ -218,7 +218,16 @@ export const Config: z<Config> = z.object({
     /** Where the in-process model is cached on disk (default: the transformers cache). */
     cacheDir: z.string(),
   }).default({} as never),
-  budget: z.object({ defaultRunCapUsd: z.number().default(10), globalCapUsd: z.number() }).default({ defaultRunCapUsd: 10 } as never),
+  budget: z.object({
+    defaultRunCapUsd: z.number().default(10),
+    globalCapUsd: z.number(),
+    /**
+     * The `Usage cap` a run gets when it was started without one: the tokens it may spend before it stops. 0 is
+     * unlimited. Spend bounds money and never bites on a `Free Endpoint`, so on local hardware this is the only
+     * bound a runaway run meets.
+     */
+    defaultRunUsageTokens: z.number().min(0).default(2_000_000),
+  }).default({ defaultRunCapUsd: 10 } as never),
   meeting: z.object({
     maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true),
     /** Rounds of preparation; 0 = as many as the window carries. */
@@ -250,11 +259,12 @@ export const Config: z<Config> = z.object({
     capStepUsd: z.number().default(5),
     maxRunsPerDay: z.number().default(8),
     nextStepBackoffMs: z.number().default(900_000),
-    maxTokenRaises: z.number().default(2),
-    maxTokensCeiling: z.number().default(262_144),
+    maxUsageRaises: z.number().default(2),
+    usageCeilingTokens: z.number().default(16_000_000),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), maxTokens: z.number().default(16_384), maxTokensFree: z.number().default(262_144), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
+  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), /** Fallback `Answer ceiling` for an Endpoint that reports no maximum of its own. Where one is reported, the model's own number wins. */
+    maxTokens: z.number().default(16_384), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
     /**
      * When a turn's tools are closed and the persona is asked for its result: at this share of the model's context
      * window, and at this share of the turn's wall clock. Both exist because a runaway step used to end as a refused

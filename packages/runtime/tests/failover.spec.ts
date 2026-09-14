@@ -2,7 +2,6 @@
 import { describe, expect, it } from 'vitest'
 import { BudgetExceededError, Companai } from '../src/core.ts'
 import type { AgentSpec, TurnResult } from '../src/agents.ts'
-import { Config } from '../src/config.ts'
 import { makeServices } from './harness.ts'
 
 const TIERS = {
@@ -133,7 +132,9 @@ describe('route()', () => {
     const { core } = scripted(route => ok(route))
     expect(core.isFree('lmstudio')).toBe(true)
     expect(core.isFree('mistral')).toBe(false)
-    expect(core.maxTokensFor({ provider: 'lmstudio', model: 'gemma' })).toBe(Config({ dataDir: '/tmp/x', models: { primary: { provider: 'a', model: 'b' } } } as never).agents.maxTokensFree)
+    // The `Answer ceiling` is the model's own maximum where the Endpoint reports one, and the configured fallback
+    // where it reports nothing. Free or paid makes no difference to it: what free changes is Spend (ADR 0016).
+    expect(core.maxTokensFor({ provider: 'lmstudio', model: 'gemma' })).toBe(core.config.agents.maxTokens)
     expect(core.maxTokensFor({ provider: 'mistral', model: 'mistral-small' })).toBe(core.config.agents.maxTokens)
   })
 })

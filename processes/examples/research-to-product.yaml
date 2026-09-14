@@ -175,7 +175,7 @@ stages:
     - At least 1 ablation artefact
     - Limitations section written (not empty)
     budget_hint: heavy — up to 10k tokens + sandbox compute; may need budget gate
-    owner_notes: If Budget governor blocks, either cap max_tokens or request budget increase via meeting.
+    owner_notes: If Budget governor blocks, either tighten the run's Usage cap or request a budget increase via meeting.
   gate:
     type: budget_check
     reviewers:

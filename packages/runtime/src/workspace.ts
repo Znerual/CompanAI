@@ -598,7 +598,7 @@ export const WRITE_CLAIM_PROCESS = 'write-claim'
 /** The process a `Protection proposal` is a run of: protecting a folder, and letting one go.  */
 export const PROTECTION_PROCESS = 'directory-protection'
 /** Run states in which a claim is over. Anything else means a jury still has it, whatever stage the run is in. */
-const SETTLED_RUN_STATES = new Set(['completed', 'failed', 'blocked_budget', 'interrupted', 'aborted'])
+const SETTLED_RUN_STATES = new Set(['completed', 'failed', 'blocked_budget', 'blocked_usage', 'interrupted', 'aborted'])
 const EXPLAIN_MAX_TOKENS = 300
 const CHAT_MAX_TOKENS = 600
 const CHAT_CONTEXT_TURNS = 20
