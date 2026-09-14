@@ -108,7 +108,9 @@
 # forwarded under the LAN name — without it every call through Caddy is refused 403, whoever signed in.
 - id: client-connection
   config:
-    trustedHosts: !!js [...(ctx.webRuntime?.trustedHosts ?? []), process.env.COMPANAI_HOSTNAME || 'companai.lan']
+    # Quoted: after a tag, a bare `[` starts a YAML flow sequence, and the expression is not one. The scalar the
+    # `!!js` resolver evaluates is identical either way.
+    trustedHosts: !!js "[...(ctx.webRuntime?.trustedHosts ?? []), process.env.COMPANAI_HOSTNAME || 'companai.lan']"
     cookieMaxAgeDays: 30
 - id: agent-default-model
   config:
@@ -193,4 +195,6 @@
         identity:
           enabled: !!js process.env.COMPANAI_IDENTITY === '1'
           adminGroup: !!js process.env.COMPANAI_ADMIN_GROUP || 'companai-admins'
-          logoutUrl: !!js 'https://' + (process.env.COMPANAI_HOSTNAME || 'companai.lan') + '/authelia/logout'
+          # Quoted for the same reason as `trustedHosts` above: after a tag, a bare `'` starts a YAML quoted
+          # scalar and the rest of the expression is read as trailing junk.
+          logoutUrl: !!js "'https://' + (process.env.COMPANAI_HOSTNAME || 'companai.lan') + '/authelia/logout'"

@@ -23,7 +23,11 @@ function channelsFromPrompt(prompt: string) {
 function evalPatch(text: string, env: Record<string, string>): { id: string; config?: unknown }[] {
   const proc = { env: { ...env } }
   const dshHomePath = (...parts: string[]) => ['<dsh-home>', ...parts].join('/')
-  const js = { tag: 'tag:yaml.org,2002:js', resolve: (src: string) => new Function('process', 'dshHomePath', `return (${src})`)(proc, dshHomePath) }
+  // The overlay's expressions run against the harness context as well as the environment. Nothing of it is stubbed
+  // beyond existing: an expression that reaches for a service this early has to say what it wants when there is
+  // none (`ctx.webRuntime?.trustedHosts ?? []`), and evaluating it here is how that stays true.
+  const ctx = { webRuntime: undefined }
+  const js = { tag: 'tag:yaml.org,2002:js', resolve: (src: string) => new Function('process', 'dshHomePath', 'ctx', `return (${src})`)(proc, dshHomePath, ctx) }
   const entries = YAML.parse(text, { customTags: [js as never] }) as ({ id: string; config?: unknown } | { insert: { id: string; config?: unknown }[] })[]
   return entries.flatMap(e => 'insert' in e ? e.insert : [e])
 }

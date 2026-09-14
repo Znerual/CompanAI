@@ -135,6 +135,18 @@ describe('the request that asks for the logprobs', () => {
     expect(body.continue_final_message).toBeUndefined()
     expect(body.tools).toHaveLength(1)
   })
+
+  it('answers every call of a turn, because one response to two calls is a conversation the server refuses', () => {
+    const t = trace({ finish: 'tool-calls', parts: [
+      { type: 'tool-call', name: 'read', arguments: '{"file_path":"/a"}', tool_call_id: 'c1' },
+      { type: 'tool-call', name: 'read', arguments: '{"file_path":"/b"}', tool_call_id: 'c2' },
+    ] })
+    const body = scoringRequest(t, { messages: [] })
+    expect(body.messages.slice(-2)).toEqual([
+      { role: 'tool', tool_call_id: 'c1', content: '' },
+      { role: 'tool', tool_call_id: 'c2', content: '' },
+    ])
+  })
 })
 
 describe('finding the answer in what came back', () => {
