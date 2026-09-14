@@ -106,7 +106,10 @@
 # The authenticated console (ADR 0017). Off unless COMPANAI_IDENTITY=1, which `make stack` sets: a dev checkout is
 # one unnamed seat. `trustedHosts` is what lets the connection plugin's origin fence admit a request the proxy
 # forwarded under the LAN name — without it every call through Caddy is refused 403, whoever signed in.
-- id: client-connection
+# The row is `connection`; only the package it loads is called `client-connection`. A patch addresses rows by id,
+# and an id that matches no row is applied to nothing without complaint — which is how both settings here went
+# missing, and why the proxy's long-lived cookie was measured against a thirty-day default nobody had changed.
+- id: connection
   config:
     # Quoted: after a tag, a bare `[` starts a YAML flow sequence, and the expression is not one. The scalar the
     # `!!js` resolver evaluates is identical either way.
