@@ -76,6 +76,7 @@ grep -q " $HOSTNAME_FQDN\b" /etc/hosts || echo "127.0.0.1 $HOSTNAME_FQDN" >> /et
 
 say "secrets and the first account"
 install -d -o companai -g companai -m 0700 "$SRV/deploy/local"
+[ -f "$SRV/deploy/local/caddy.env" ] || install -o companai -g companai -m 0600 /dev/null "$SRV/deploy/local/caddy.env"
 if [ ! -f "$SRV/deploy/local/secrets.env" ]; then
   umask 077
   { echo "AUTHELIA_SESSION_SECRET=$(openssl rand -hex 32)"
@@ -139,6 +140,23 @@ else
   # The proxy is up either way, so signing in works and the console says what is wrong behind it.
   echo "not starting the harness: the build failed. Full output in $BUILD_LOG"
   echo "fix it, then: sudo systemctl start companai"
+fi
+
+say "signing in once is enough"
+# The secret is created by the harness on its first boot, so this can only be minted after it has run.
+for i in $(seq 1 60); do
+  [ -n "$(grep -l 'client-connection/browser-session' "$DATA/.credentials.yaml" 2>/dev/null)" ] && break
+  sleep 1
+done
+if COOKIE=$(node "$SRV/deploy/mint-harness-cookie.mjs" "$DATA/.credentials.yaml" "$HOSTNAME_FQDN" 3650 2>/dev/null); then
+  umask 077
+  echo "DSH_COOKIE=$COOKIE" > "$SRV/deploy/local/caddy.env"
+  chown companai:companai "$SRV/deploy/local/caddy.env"
+  (cd "$SRV" && docker compose -f deploy/docker-compose.yml up -d caddy)
+  echo "the proxy now carries the harness cookie; no launch token to paste"
+else
+  echo "could not mint the harness cookie yet — people will need the launch token once per browser."
+  echo "run this again once the harness has booted: sudo bash $SRV/deploy/provision.sh"
 fi
 
 say "done"

@@ -22,7 +22,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-stop stack-status stack-logs stack-trust remote-provision remote-start remote-stop remote-status remote-logs remote-deploy remote-console
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-start remote-stop remote-status remote-logs remote-deploy remote-console
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -148,8 +148,11 @@ stack: stack-init build
 	@$(COMPOSE) up -d
 	@echo ">> waiting for the proxy"
 	@for i in $$(seq 1 60); do c=$$(curl -sk -o /dev/null -w '%{http_code}' https://$(HOSTNAME)/companai/ 2>/dev/null); case "$$c" in 200|302|303) break;; esac; sleep 1; done
-	@echo ">> console: https://$(HOSTNAME)/companai/   (sign in, then once per browser open the harness token URL below)"
-	@t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) | head -1); echo ">> harness handshake (once per browser): https://$(HOSTNAME)/?$$t"
+	@if [ -s $(LOCAL)/caddy.env ]; then echo ">> console: https://$(HOSTNAME)/companai/   (sign in; the proxy carries the harness cookie)"; else
+		echo ">> console: https://$(HOSTNAME)/companai/   (sign in, then open the harness token URL below once)"
+		t=$$(grep -ao "token=[A-Za-z0-9_-]*" $(LOG) | head -1); echo ">> harness handshake: https://$(HOSTNAME)/?$$t"
+		echo ">> to stop needing it:  make stack-cookie"
+	fi
 	@if [ "$(OPEN)" != "0" ]; then $(BROWSER) "https://$(HOSTNAME)/companai/" >/dev/null 2>&1 || true; fi
 
 ## stack-init: generate the secrets and the first account, once. Never overwrites what is already there.
@@ -172,7 +175,16 @@ stack-init:
 		echo ">>   sign in as: $$user"
 		echo ">>   password:   $$pw      (use it once, then enrol a passkey)"
 	fi
+	@touch $(LOCAL)/caddy.env; chmod 600 $(LOCAL)/caddy.env
 	@grep -q " $(HOSTNAME)\b" /etc/hosts || { echo ">> $(HOSTNAME) does not resolve. Add it:"; echo "     echo '127.0.0.1 $(HOSTNAME)' | sudo tee -a /etc/hosts"; exit 1; }
+
+## stack-cookie: hand the proxy the harness's own cookie, so signing in at the portal is all anyone does
+stack-cookie:
+	@node $(ROOT)/deploy/mint-harness-cookie.mjs $(DSH_HOME)/.credentials.yaml $(HOSTNAME) 3650 \
+	  | sed 's/^/DSH_COOKIE=/' > $(LOCAL)/caddy.env
+	@chmod 600 $(LOCAL)/caddy.env
+	@$(COMPOSE) up -d caddy
+	@echo ">> done — https://$(HOSTNAME)/companai/ needs only the portal login now"
 
 ## stack-trust: install Caddy's internal CA root, so the browser stops warning (once per device)
 stack-trust:

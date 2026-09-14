@@ -111,7 +111,9 @@
     # Quoted: after a tag, a bare `[` starts a YAML flow sequence, and the expression is not one. The scalar the
     # `!!js` resolver evaluates is identical either way.
     trustedHosts: !!js "[...(ctx.webRuntime?.trustedHosts ?? []), process.env.COMPANAI_HOSTNAME || 'companai.lan']"
-    cookieMaxAgeDays: 30
+    # The proxy holds a long-lived browser-session cookie so nobody pastes a launch token; the harness refuses a
+    # cookie whose lifetime exceeds this, so the ceiling has to allow the one it is given.
+    cookieMaxAgeDays: 3650
 - id: agent-default-model
   config:
     provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'

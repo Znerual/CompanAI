@@ -22,6 +22,12 @@ companai.lan {
 			uri /api/authz/forward-auth
 			copy_headers Remote-User Remote-Groups Remote-Name Remote-Email
 		}
-		reverse_proxy 127.0.0.1:3080
+		reverse_proxy 127.0.0.1:3080 {
+			# The harness keeps a second door of its own, opened by a signed cookie it normally mints from a launch
+			# token pasted once per browser (ADR 0017). The proxy holds that cookie instead, minted by
+			# deploy/mint-harness-cookie.mjs into deploy/local/caddy.env, so a person who has signed in is simply
+			# through. Unset, this is empty and the launch-token flow still works.
+			header_up Cookie "{http.request.header.Cookie}; {env.DSH_COOKIE}"
+		}
 	}
 }
