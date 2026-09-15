@@ -40,14 +40,25 @@ export function pins(settings: SamplerSettings): boolean {
 /**
  * Put the company's settings on a request that named none of its own. Mutates rather than copies: the waterfall
  * hands the same options object down the chain and on to capture, so the `Trace` records what was actually sent.
+ *
+ * Answers whether it could. Some options objects reaching the waterfall are not extensible — the autonomy path
+ * produced one, and the assignment threw `Cannot add property temperature, object is not extensible`, which came
+ * back as a failed turn and stopped a project with a Goal from taking its first step. A pinned sampler is a
+ * preference and losing the turn is not a price worth paying for it, so such a call goes out under whatever its
+ * endpoint was configured with, and its `Trace` records `sampler_pinned: false` — which is the truth about that
+ * call. The caller logs it; silence here would trade a loud failure for a quiet one.
  */
-export function applySampler(options: GenerateOptions, settings: SamplerSettings): void {
+export function applySampler(options: GenerateOptions, settings: SamplerSettings): boolean {
   const o = options as GenerateOptions & { temperature?: number; topP?: number; topK?: number; seed?: number }
+  // Frozen and sealed objects both refuse a new property, and a frozen one refuses a write to an existing one too,
+  // so one question up front covers every case rather than four assignments each needing its own guard.
+  if (!Object.isExtensible(o)) return false
   // One question per field: did the caller choose this? A caller's `temperature: 0` is a choice, not an absence.
   if (o.temperature === undefined && settings.temperature !== undefined) o.temperature = settings.temperature
   if (o.topP === undefined && settings.top_p !== undefined) o.topP = settings.top_p
   if (o.topK === undefined && settings.top_k !== undefined) o.topK = settings.top_k
   if (o.seed === undefined && settings.seed !== undefined) o.seed = settings.seed
+  return true
 }
 
 export class Sampler {
@@ -63,7 +74,10 @@ export class Sampler {
       return () => {}
     }
     return this.ctx.on('llm/stream', (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => {
-      applySampler(options, this.settings())
+      if (!applySampler(options, this.settings())) {
+        const o = options as GenerateOptions & { provider?: string; model?: string }
+        this.ctx.logger.warn('companai: could not pin the sampler on %s/%s — its options object is not extensible, so the call goes out under the endpoint\'s own settings and its Trace says so', o.provider ?? '?', o.model ?? '?')
+      }
       return next()
     }, { global: true })
   }

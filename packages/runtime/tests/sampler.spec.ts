@@ -94,3 +94,30 @@ describe('applySampler', () => {
     expect(pins({ temperature: 0 })).toBe(true)
   })
 })
+
+describe('an options object that cannot take a pin', () => {
+  /**
+   * Seen in production on the autonomy path: the options object reaching the waterfall was not extensible, the
+   * assignment threw `Cannot add property temperature, object is not extensible`, and the error came back as a
+   * failed turn — so a project with a Goal could not take its first step. Pinning a sampler is a preference; losing
+   * the turn is not an acceptable price for it.
+   */
+  it('does not throw, and says it could not pin', () => {
+    const frozen = Object.freeze({ provider: 'ait-internal', model: 'qwen3.8-27b' }) as never
+    expect(() => applySampler(frozen, { temperature: 0.7 })).not.toThrow()
+    expect(applySampler(frozen, { temperature: 0.7 })).toBe(false)
+    expect((frozen as { temperature?: number }).temperature).toBeUndefined()
+  })
+
+  it('still pins an ordinary object, and says so', () => {
+    const options = { provider: 'ait-internal', model: 'qwen3.8-27b' } as never
+    expect(applySampler(options, { temperature: 0.7 })).toBe(true)
+    expect((options as { temperature?: number }).temperature).toBe(0.7)
+  })
+
+  it('leaves a caller\'s own choice alone', () => {
+    const options = { provider: 'ait-internal', model: 'qwen3.8-27b', temperature: 0 } as never
+    expect(applySampler(options, { temperature: 0.7 })).toBe(true)
+    expect((options as { temperature?: number }).temperature).toBe(0)
+  })
+})
