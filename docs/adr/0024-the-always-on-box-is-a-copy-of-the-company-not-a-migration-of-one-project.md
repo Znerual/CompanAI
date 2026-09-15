@@ -29,3 +29,10 @@ invisible to the box, and anything the box does is invisible here, including Spe
 different tokens in two ledgers. Making the box authoritative later is not a merge but another choice of which copy
 to keep. And `root_dir` being an absolute path means every copy in either direction needs the same edit, so a machine
 that is not at the same path is a machine whose projects silently point nowhere.
+
+A note added after the fact, because one of the two reasons above stopped being true the day it was written. `traces`
+carried no `project_id` not because a Trace cannot belong to a project but because capture wrote the attribution's
+raw field instead of resolving it the way the ledger does; every one of those rows could be placed from its run or
+its persona. That is fixed, and the old rows are backfilled, so a selective export is now possible where it was not.
+The decision stands as taken — the copy had already been chosen, the box was empty, and nothing about it is worth
+undoing — but the next person weighing the same question should weigh it against a `traces` table that can be split.
