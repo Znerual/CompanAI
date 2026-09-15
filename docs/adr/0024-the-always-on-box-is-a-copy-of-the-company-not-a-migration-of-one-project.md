@@ -33,6 +33,12 @@ that is not at the same path is a machine whose projects silently point nowhere.
 A note added after the fact, because one of the two reasons above stopped being true the day it was written. `traces`
 carried no `project_id` not because a Trace cannot belong to a project but because capture wrote the attribution's
 raw field instead of resolving it the way the ledger does; every one of those rows could be placed from its run or
-its persona. That is fixed, and the old rows are backfilled, so a selective export is now possible where it was not.
-The decision stands as taken — the copy had already been chosen, the box was empty, and nothing about it is worth
-undoing — but the next person weighing the same question should weigh it against a `traces` table that can be split.
+its persona. That is fixed, and the old rows have been backfilled — all 337 of them, every one to `Drone Detection`, none left
+unplaceable — so a selective export is now possible where it was not. The decision stands as taken: the copy had
+already been chosen, the box was empty, and nothing about it is worth undoing. But the next person weighing the same
+question should weigh it against a `traces` table that can be split, and should not read the paragraph above as
+saying otherwise.
+
+The second reason has not changed and is the one that still carries the decision. There is nothing in the API that
+exports or imports a project, so a selective migration remains a tool to be written, tested and used once. A
+`project_id` that can now be selected on is what such a tool would need, not the tool itself.
