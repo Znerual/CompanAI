@@ -10,6 +10,7 @@ import { costUsd, parsePricingYaml } from '@companai/domain'
 import { parentRunId } from '../src/readmodels.ts'
 import { questions as openQuestions } from '../src/runcontext.ts'
 import type { ModelRoute } from '../src/config.ts'
+import { endpointPolicy } from '../src/config.ts'
 import type { ScheduleWindow } from '../src/allowance.ts'
 import { inbox, timeline } from '../src/api.ts'
 import { bashWriteTargets } from '../src/workspace.ts'
@@ -564,19 +565,28 @@ describe('meetings (scripted agents)', () => {
     expect(endpoints['ait-internal']!.free, 'institute hardware bills nothing').toBe(true)
     const schedule = endpoints['ait-internal']!.schedule ?? []
     expect(schedule).toHaveLength(1)
-    expect(schedule[0]).toMatchObject({ days: ['mon', 'tue', 'wed', 'thu', 'fri'], from: '07:30', to: '18:00', closed: false, rate: 800, total: 0, concurrency: 0 })
+    expect(schedule[0]).toMatchObject({ days: ['mon', 'tue', 'wed', 'thu', 'fri'], from: '07:30', to: '18:00', closed: false, rate: 800, label: 'Office hours' })
     // A total would take the Endpoint out of candidate selection and convert a busy afternoon into Mistral spend;
     // the rate only makes a turn wait. That asymmetry is the point, so guard it rather than leave it to a comment.
     expect(schedule[0]!.total, 'the throttle must not cause failover to the paid Candidate').toBe(0)
+    expect(schedule[0]!.concurrency, 'the throttle paces tokens, not turns').toBe(0)
+    // `description` is rendered verbatim into the staffing prompt (src/staffing.ts), so a stale one misinforms the
+    // budget controller about what a tier costs. `large` no longer opens on a paid Candidate.
+    for (const name of ['small', 'medium', 'large']) {
+      expect(models({}).tiers[name]!.description, `${name}'s description must not still call it local`).not.toMatch(/\blocal\b/)
+    }
+    expect(models({}).tiers.large!.description, 'large no longer opens on a Candidate that costs money').toMatch(/free/)
     expect(models({}).defaultTier).toBe('medium')
     expect(models({}).utilityTier).toBe('small')
     const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))
     // Every model that costs money must be priced: costUsd falls back to `pricing.default` silently, so a catalogue
     // entry without a row books a made-up cost for as long as nobody notices. Free providers are metered at 0 and
     // never consult the table.
-    // What counts as free is `endpointPolicy`: the per-Endpoint `free` row, or the legacy company-wide list behind it.
-    // Reading only `freeProviders` here would demand a pricing row for hardware that bills nothing.
-    const free = new Set([...core.config.freeProviders, ...Object.entries(endpoints).filter(([, row]) => row.free).map(([name]) => name)])
+    // What counts as free is `endpointPolicy`'s question, not `freeProviders` alone: the per-Endpoint `free` row came
+    // later and hardware that bills nothing must not be made to carry a price. Asked through the exported function,
+    // so this guard cannot drift from the rule it is guarding.
+    const policyConfig = { endpoints, freeProviders: core.config.freeProviders }
+    const free = new Set(Object.keys(providers).filter(name => endpointPolicy(policyConfig, name).free))
     expect(free, 'the local route is metered at zero').toContain('lmstudio')
     expect(free, "the institute's own hosting is metered at zero").toContain('ait-internal')
     for (const [name, provider] of Object.entries(providers)) {

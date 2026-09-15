@@ -136,8 +136,8 @@
     cookieMaxAgeDays: 3650
 - id: agent-default-model
   config:
-    provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'ait-internal'
-    model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-flash-next'
+    provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
+    model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
 - insert:
     - id: companai
       name: './packages/runtime/src/index.ts'
@@ -155,15 +155,18 @@
           defaultTier: !!js process.env.COMPANAI_DEFAULT_TIER || 'medium'
           utilityTier: !!js process.env.COMPANAI_UTILITY_TIER || 'small'
           tiers:
-            # One local chat model for both local tiers. LM Studio serves one at a time: alternating models cost ~7 s
-            # per switch and, under a meeting's parallel turns, evicted a model mid-request ("Model is unloaded").
-            # Point COMPANAI_SMALL_MODEL at a second model once the server can hold two.
+            # Every tier description is rendered into the budget controller's prompt (packages/runtime/src/staffing.ts),
+            # so it states what the tier's first Candidate actually is and what it actually costs. The AIT models are
+            # named by their own COMPANAI_AIT_* variables: the Endpoint is pinned in the Candidate, so a variable that
+            # does not name it would hand an id to a server that never served it.
+            # LM Studio, where it still appears, serves one model at a time: alternating models cost ~7 s per switch
+            # and, under a meeting's parallel turns, evicted a model mid-request ("Model is unloaded").
             small:
               rank: 1
-              description: local model for coordination, review and routine drafting
+              description: institute-hosted model for coordination, review and routine drafting; free, paced during office hours
               candidates:
                 - endpoint: ait-internal
-                  model: !!js process.env.COMPANAI_SMALL_MODEL || 'qwen3.8-27b'
+                  model: !!js process.env.COMPANAI_AIT_SMALL_MODEL || 'qwen3.8-27b'
                 # A local outage used to fail the whole run: the second Candidate is the degrade path, and it costs
                 # real money, so it is taken only while the run's remaining cap covers it.
                 - endpoint: mistral
@@ -175,17 +178,17 @@
                   model: !!js process.env.COMPANAI_SMALL_LOCAL_MODEL || 'qwen3.8-27b@q4_k_s'
             medium:
               rank: 2
-              description: local workhorse for analysis, code and long documents
+              description: institute-hosted workhorse for analysis, code and long documents; free, paced during office hours
               candidates:
                 - endpoint: ait-internal
-                  model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-flash-next'
+                  model: !!js process.env.COMPANAI_AIT_MEDIUM_MODEL || 'qwen3.8-flash-next'
                 - endpoint: mistral
                   model: !!js process.env.COMPANAI_FALLBACK_MODEL_HOSTED || 'mistral-medium-latest'
                 - endpoint: lmstudio
                   model: !!js process.env.COMPANAI_MEDIUM_LOCAL_MODEL || 'qwen3.8-27b@q4_k_s'
             large:
               rank: 3
-              description: hosted frontier-class model for hard reasoning (Mistral Medium on Mistral, EU); costs real money
+              description: frontier-class model for hard reasoning, institute-hosted and free; degrades to Mistral Large, which costs real money
               candidates:
                 - endpoint: !!js process.env.COMPANAI_LARGE_PROVIDER || 'ait-internal'
                   model: !!js process.env.COMPANAI_LARGE_MODEL || 'Ornith_1.5_AITF'
