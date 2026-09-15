@@ -146,6 +146,25 @@ export class CompanaiStore {
       CREATE VIRTUAL TABLE IF NOT EXISTS catalogue_fts USING fts5(id UNINDEXED, path, title, summary, tags, excerpt, tokenize = 'unicode61 remove_diacritics 2');`)
     this.migrateLedgerProject()
     this.traces = options.tracesDir ? new TraceStore(this.db, options.tracesDir) : undefined
+    this.migrateTracesProject()
+  }
+
+  /**
+   * Capture used to write `Attribution.project_id` as it was given, and a persona turn does not give one — the
+   * booking rule fills it in, which the ledger does and capture did not. So Traces written before that was fixed
+   * carry no project, and a `TraceExport` selected by project comes back empty for work that plainly belonged to
+   * one. They are backfilled from the run, then the meeting, then the persona: the order `Companai.bookingProject`
+   * uses. Its last step, the default-booking Leitprojekt, is deliberately not applied — as with the ledger, that
+   * rule is about work metered from then on, and guessing it for an old row would invent an attribution nobody made.
+   */
+  private migrateTracesProject(): void {
+    if (!this.traces || this.kvGet<boolean>('traces.project_backfill')) return
+    this.transaction(() => {
+      this.db.exec(`UPDATE traces SET project_id = (SELECT r.project_id FROM runs r WHERE r.id = traces.run_id) WHERE project_id IS NULL AND run_id IS NOT NULL;
+        UPDATE traces SET project_id = (SELECT m.project_id FROM meetings m WHERE m.id = traces.meeting_id) WHERE project_id IS NULL AND meeting_id IS NOT NULL;
+        UPDATE traces SET project_id = (SELECT p.project_id FROM personas p WHERE p.id = traces.actor AND p.project_id <> 'company') WHERE project_id IS NULL AND actor IS NOT NULL;`)
+      this.kvSet('traces.project_backfill', true)
+    })
   }
 
   /**

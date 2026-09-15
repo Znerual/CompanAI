@@ -285,11 +285,20 @@ export class Companai extends Service {
     return this.traces.within(context, () => this.runAgentTraced(spec, prompt, attribution, hooks, context))
   }
 
-  /** Whose work a turn is, in the words a `Trace` stores it in. */
-  private traceContext(spec: { tier?: string; priority?: Priority; label?: string }, attribution: Attribution): TraceContext {
+  /**
+   * Whose work a turn is, in the words a `Trace` stores it in. The project is resolved here rather than copied from
+   * the attribution, because `Attribution.project_id` is the field a caller may leave out and the booking rule fills
+   * in — which is what the ledger does at `book`. Capture used to write the raw field, so every turn that did not
+   * name its project (every persona turn does not) wrote a Trace with no project on it, and a `TraceExport` selected
+   * by project returned nothing. One rule, `bookingProject`, now answers for both, so a Trace and the ledger rows
+   * beside it always agree about whose work it was.
+   */
+  traceContext(spec: { tier?: string; priority?: Priority; label?: string }, attribution: Attribution): TraceContext {
     const persona = attribution.actor?.includes(':') ? this.store.personas.get(attribution.actor) : undefined
+    const project = this.bookingProject(attribution)
     return {
       ...strip(attribution),
+      ...(project ? { project_id: project } : {}),
       ...(spec.tier ?? persona?.tier ? { tier: (spec.tier ?? persona?.tier)! } : {}),
       ...(spec.priority ? { priority: spec.priority } : {}),
       ...(persona?.role ? { role: persona.role } : {}),

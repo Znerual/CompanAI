@@ -376,3 +376,37 @@ describe('where a call stands in its turn', () => {
     store.close()
   })
 })
+
+describe('a trace is booked to the same project as the ledger', () => {
+  /**
+   * `Attribution.project_id` is documented as derived when absent, and the ledger derives it at booking
+   * (`Companai.bookingProject`). Capture used to write the raw field instead, so every trace of a run that did not
+   * name its project explicitly — which is every persona turn — landed with a null `project_id`, and a `TraceExport`
+   * selected by project came back empty.
+   */
+  function core() {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core as unknown as Companai
+    c.specialists.createProject({ id: 'library', display_name: 'Library', kind: 'leit', default_booking: true, charter: { mission: 'know what we have' } })
+    c.specialists.createProject({ id: 'drones', display_name: 'Drones', kind: 'delivery' })
+    return c
+  }
+
+  it('takes the run\'s project when the attribution does not name one', () => {
+    const c = core()
+    c.store.runs.put({ id: 'run_1', process_id: 'p', process_version: '1', project_id: 'drones', state: 'running', completed_stages: [], participants: [], run_context: {}, created_at: Date.now(), updated_at: Date.now() } as never)
+    expect(c.traceContext({}, { run_id: 'run_1' }).project_id).toBe('drones')
+  })
+
+  it('falls back to the default-booking Leitprojekt, exactly as the ledger does', () => {
+    const c = core()
+    expect(c.traceContext({}, { actor: 'human' }).project_id).toBe('library')
+    expect(c.traceContext({}, { actor: 'human' }).project_id).toBe(c.bookingProject({ actor: 'human' }))
+  })
+
+  it('keeps a project the attribution names explicitly', () => {
+    const c = core()
+    c.store.runs.put({ id: 'run_2', process_id: 'p', process_version: '1', project_id: 'drones', state: 'running', completed_stages: [], participants: [], run_context: {}, created_at: Date.now(), updated_at: Date.now() } as never)
+    expect(c.traceContext({}, { run_id: 'run_2', project_id: 'library' }).project_id).toBe('library')
+  })
+})

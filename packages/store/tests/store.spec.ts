@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { CompanaiStore } from '../src/index.ts'
 import { JsonRepo } from '../src/repo.ts'
 import { lexicalEmbedding, parseProcessYaml, newId, MeetingTurn } from '@companai/domain'
@@ -203,5 +204,40 @@ describe('ledger project booking and catalogue', () => {
     // The chain is still verifiable: a rolled-back append left no gap in it.
     expect(s.decisions.verify().ok).toBe(true)
     expect(s.audit.verify().ok).toBe(true)
+  })
+})
+
+describe('trace project booking', () => {
+  /**
+   * Traces written before capture resolved the booking project carry a null `project_id`, which makes a
+   * `TraceExport` selected by project come back empty even though the work plainly belonged to one. They are
+   * backfilled from the same sources the ledger's own backfill uses, and in the same order.
+   */
+  it('backfills a trace project from its run, its meeting and its persona, and leaves an unplaceable one alone', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companai-trace-backfill-'))
+    const s = new CompanaiStore({ path: join(dir, 'companai.sqlite'), tracesDir: join(dir, 'traces') })
+    const now = Date.now()
+    s.runs.put({ id: 'run_b', process_id: 'p', process_version: '1.0.0', state: 'running', completed_stages: [], participants: [], run_context: {}, stage_attempt: {}, project_id: 'drones', created_at: now, updated_at: now })
+    s.meetings.put({ id: 'mtg_b', title: 'review', status: 'ready', purpose: 'general', template: 'status_review', participants: [], contributors: [], agenda_md: '', project_id: 'library', created_by: 'human', created_at: now, updated_at: now } as never)
+    // Written as a row rather than through the repo: the backfill reads the indexed columns, and a full
+    // PersonaInstance is a lot of shape to state for a join on three of them.
+    s['db'].prepare('INSERT INTO personas (id, role, project_id, created_at, data, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('engineering:drones:default', 'engineering', 'drones', now, JSON.stringify({ id: 'engineering:drones:default' }), now)
+    const hash = s.traces!.intern('messages', '[]')
+    const req = { provider: 'ait-internal', model: 'qwen3.8-flash-next', messages_hash: hash }
+    const byRun = s.traces!.append({ request: req, parts: [], finish: 'stop', agent_loop: false, run_id: 'run_b' } as never)
+    const byMeeting = s.traces!.append({ request: req, parts: [], finish: 'stop', agent_loop: false, meeting_id: 'mtg_b' } as never)
+    const byActor = s.traces!.append({ request: req, parts: [], finish: 'stop', agent_loop: false, actor: 'engineering:drones:default' } as never)
+    const orphan = s.traces!.append({ request: req, parts: [], finish: 'stop', agent_loop: false } as never)
+    s['db'].exec('UPDATE traces SET project_id = NULL')
+    s.kvSet('traces.project_backfill', false)
+    s['migrateTracesProject']()
+    const project = (id: string) => (s['db'].prepare('SELECT project_id FROM traces WHERE id = ?').get(id) as { project_id: string | null }).project_id
+    expect(project(byRun.id)).toBe('drones')
+    expect(project(byMeeting.id)).toBe('library')
+    expect(project(byActor.id)).toBe('drones')
+    // Nothing places this one, and the default-booking rule is about spend metered from now on, not about old rows.
+    expect(project(orphan.id)).toBeNull()
+    s.close()
   })
 })
