@@ -10,6 +10,7 @@ import { costUsd, parsePricingYaml } from '@companai/domain'
 import { parentRunId } from '../src/readmodels.ts'
 import { questions as openQuestions } from '../src/runcontext.ts'
 import type { ModelRoute } from '../src/config.ts'
+import type { ScheduleWindow } from '../src/allowance.ts'
 import { inbox, timeline } from '../src/api.ts'
 import { bashWriteTargets } from '../src/workspace.ts'
 
@@ -527,35 +528,57 @@ describe('meetings (scripted agents)', () => {
     const repo = join(import.meta.dirname, '../../..')
     const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
     const providersWith = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'llm-pi-ai') as { config: { providers: Record<string, { baseURL: string; apiKeyEnv: string; headers?: Record<string, string>; models: { id: string }[] }> } }).config.providers
-    const upstreams = { lmstudio: 'http://192.0.2.10:11242/v1', mistral: 'https://api.mistral.ai/v1' }
+    const upstreams = { 'ait-internal': 'http://192.0.2.20:3001/api', lmstudio: 'http://192.0.2.10:11242/v1', mistral: 'https://api.mistral.ai/v1' }
     const providers = providersWith({})
-    // LM Studio for everything local, Mistral for the large tier; no third provider carries an LLM route.
-    expect(Object.keys(providers).sort()).toEqual(['lmstudio', 'mistral'])
+    // AIT's hosting for everything, LM Studio as the LAN box behind it, Mistral as the paid degrade path; no fourth
+    // provider carries an LLM route.
+    expect(Object.keys(providers).sort()).toEqual(['ait-internal', 'lmstudio', 'mistral'])
     for (const [name, upstream] of Object.entries(upstreams)) {
       expect(providers[name]!.baseURL, `${name} talks to its upstream directly`).toBe(upstream)
     }
     expect(providersWith({ LMSTUDIO_BASE_URL: 'http://lm.local:1234/v1' }).lmstudio!.baseURL).toBe('http://lm.local:1234/v1')
     expect(providersWith({ COMPANAI_MISTRAL_BASE_URL: 'https://mistral.example/v1' }).mistral!.baseURL).toBe('https://mistral.example/v1')
     expect(providers.mistral!.apiKeyEnv).toBe('MISTRAL_API_KEY')
+    expect(providersWith({ COMPANAI_AIT_BASE_URL: 'http://ait.example/api' })['ait-internal']!.baseURL).toBe('http://ait.example/api')
+    // Open WebUI sits in front of the AIT models, so the OpenAI-compatible path hangs off `/api`, not `/v1`.
+    expect(providers['ait-internal']!.baseURL.endsWith('/api'), 'the AIT route keeps Open WebUI\'s `/api` prefix').toBe(true)
+    expect(providers['ait-internal']!.apiKeyEnv).toBe('AIT_INTERN_LLM_API_KEY')
     // Tiers are a dict keyed by name; each lists its Candidates in the order a turn tries them.
     type TierRow = { rank: number; candidates: { endpoint: string; model: string }[] }
     const models = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: Record<string, TierRow>; defaultTier: string; utilityTier: string } } }).config.models
-    expect(models({}).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'mistral', model: 'mistral-medium-latest' })
+    expect(models({}).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'ait-internal', model: 'Ornith_1.5_AITF' })
     expect(models({ COMPANAI_LARGE_PROVIDER: 'mistral', COMPANAI_LARGE_MODEL: 'zai-glm-5-2' }).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'mistral', model: 'zai-glm-5-2' })
-    // Every local tier degrades to a hosted Candidate: a single LM Studio outage must not fail a whole run.
+    // Every institute tier degrades to a hosted Candidate and then back to the LAN box: an AIT outage must not fail a
+    // whole run, and a run must not sit on the paid Candidate while LM Studio is idle. LM Studio comes last on
+    // purpose — a rate makes a turn wait rather than fail over (docs/adr/0006-endpoint-allowances.md), so the
+    // office-hours throttle never reaches it; only a Down or Exhausted AIT does.
     for (const name of ['small', 'medium']) {
       const candidates = models({}).tiers[name]!.candidates
-      expect(candidates[0], `${name} runs locally first`).toMatchObject({ endpoint: 'lmstudio' })
+      expect(candidates[0], `${name} runs on the institute's hosting first`).toMatchObject({ endpoint: 'ait-internal' })
       expect(candidates[1], `${name} has a degrade path`).toMatchObject({ endpoint: 'mistral' })
+      expect(candidates[2], `${name} falls back to the LAN box rather than stopping at the paid one`).toMatchObject({ endpoint: 'lmstudio' })
     }
+    // The office-hours Allowance is the whole schedule: `windowInForce` matches nothing outside it, and an Endpoint
+    // with no Window in force is unlimited, so nights, weekends and holidays are unlimited by not being written down.
+    const endpoints = (evalPatch(patch, {}).find(p => p.id === 'companai') as { config: { endpoints: Record<string, { free: boolean; schedule?: ScheduleWindow[] }> } }).config.endpoints
+    expect(endpoints['ait-internal']!.free, 'institute hardware bills nothing').toBe(true)
+    const schedule = endpoints['ait-internal']!.schedule ?? []
+    expect(schedule).toHaveLength(1)
+    expect(schedule[0]).toMatchObject({ days: ['mon', 'tue', 'wed', 'thu', 'fri'], from: '07:30', to: '18:00', closed: false, rate: 800, total: 0, concurrency: 0 })
+    // A total would take the Endpoint out of candidate selection and convert a busy afternoon into Mistral spend;
+    // the rate only makes a turn wait. That asymmetry is the point, so guard it rather than leave it to a comment.
+    expect(schedule[0]!.total, 'the throttle must not cause failover to the paid Candidate').toBe(0)
     expect(models({}).defaultTier).toBe('medium')
     expect(models({}).utilityTier).toBe('small')
     const pricing = parsePricingYaml(readFileSync(join(repo, 'pricing.yaml'), 'utf8'))
     // Every model that costs money must be priced: costUsd falls back to `pricing.default` silently, so a catalogue
     // entry without a row books a made-up cost for as long as nobody notices. Free providers are metered at 0 and
     // never consult the table.
-    const free = new Set(core.config.freeProviders) // schema default ['lmstudio']; the overlay does not override it
+    // What counts as free is `endpointPolicy`: the per-Endpoint `free` row, or the legacy company-wide list behind it.
+    // Reading only `freeProviders` here would demand a pricing row for hardware that bills nothing.
+    const free = new Set([...core.config.freeProviders, ...Object.entries(endpoints).filter(([, row]) => row.free).map(([name]) => name)])
     expect(free, 'the local route is metered at zero').toContain('lmstudio')
+    expect(free, "the institute's own hosting is metered at zero").toContain('ait-internal')
     for (const [name, provider] of Object.entries(providers)) {
       if (free.has(name)) continue
       for (const m of provider.models) {

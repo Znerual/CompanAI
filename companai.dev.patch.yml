@@ -2,6 +2,23 @@
 - id: llm-pi-ai
   config:
     providers:
+      # AIT's own LLM hosting, on the institute network. Open WebUI in front of the models, so the OpenAI-compatible
+      # path is `/api/chat/completions` and the base URL carries the `/api` rather than a `/v1`. It is institute
+      # hardware and bills nothing, hence `free: true` on its policy row below; what it costs is other people's
+      # patience, which is what the Allowance schedule is for.
+      ait-internal:
+        displayName: AIT LLM Hosting (internal)
+        api: openai-completions
+        baseURL: !!js process.env.COMPANAI_AIT_BASE_URL || 'http://192.0.2.20:3001/api'
+        apiKeyEnv: AIT_INTERN_LLM_API_KEY
+        # The box holds several models and thinks for a long time before the first token, same as LM Studio does.
+        streamIdleTimeoutMs: 300000
+        models:
+          - { id: qwen3.8-27b, name: Qwen3.8-27b, contextWindow: 262144, maxTokens: 32768 }
+          - { id: Ornith_1.5_AITF, name: Ornith 1.5, contextWindow: 262144, maxTokens: 32768 }
+          - { id: Kwaipilot/KAT-Coder-V2.5-Dev, name: KAT Coder V2.5, contextWindow: 262144, maxTokens: 32768 }
+          - { id: qwen3.8-flash-next, name: Qwen3.8-Flash-Next, contextWindow: 262144, maxTokens: 32768 }
+
       lmstudio:
         displayName: LM Studio (LAN)
         api: openai-completions
@@ -119,8 +136,8 @@
     cookieMaxAgeDays: 3650
 - id: agent-default-model
   config:
-    provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'lmstudio'
-    model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+    provider: !!js process.env.COMPANAI_PRIMARY_PROVIDER || 'ait-internal'
+    model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-flash-next'
 - insert:
     - id: companai
       name: './packages/runtime/src/index.ts'
@@ -145,26 +162,33 @@
               rank: 1
               description: local model for coordination, review and routine drafting
               candidates:
-                - endpoint: lmstudio
-                  model: !!js process.env.COMPANAI_SMALL_MODEL || 'qwen3.8-27b@q4_k_s'
+                - endpoint: ait-internal
+                  model: !!js process.env.COMPANAI_SMALL_MODEL || 'qwen3.8-27b'
                 # A local outage used to fail the whole run: the second Candidate is the degrade path, and it costs
                 # real money, so it is taken only while the run's remaining cap covers it.
                 - endpoint: mistral
                   model: !!js process.env.COMPANAI_SMALL_FALLBACK_MODEL || 'mistral-medium-latest'
+                # Last, and deliberately after the paid one: a rate makes a turn wait rather than fail over
+                # (docs/adr/0006-endpoint-allowances.md), so this Candidate is reached only when AIT is actually
+                # Down or Exhausted — but when that happens there is no reason to leave the LAN box idle.
+                - endpoint: lmstudio
+                  model: !!js process.env.COMPANAI_SMALL_LOCAL_MODEL || 'qwen3.8-27b@q4_k_s'
             medium:
               rank: 2
               description: local workhorse for analysis, code and long documents
               candidates:
-                - endpoint: lmstudio
-                  model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-27b@q4_k_s'
+                - endpoint: ait-internal
+                  model: !!js process.env.COMPANAI_PRIMARY_MODEL || 'qwen3.8-flash-next'
                 - endpoint: mistral
                   model: !!js process.env.COMPANAI_FALLBACK_MODEL_HOSTED || 'mistral-medium-latest'
+                - endpoint: lmstudio
+                  model: !!js process.env.COMPANAI_MEDIUM_LOCAL_MODEL || 'qwen3.8-27b@q4_k_s'
             large:
               rank: 3
               description: hosted frontier-class model for hard reasoning (Mistral Medium on Mistral, EU); costs real money
               candidates:
-                - endpoint: !!js process.env.COMPANAI_LARGE_PROVIDER || 'mistral'
-                  model: !!js process.env.COMPANAI_LARGE_MODEL || 'mistral-medium-latest'
+                - endpoint: !!js process.env.COMPANAI_LARGE_PROVIDER || 'ait-internal'
+                  model: !!js process.env.COMPANAI_LARGE_MODEL || 'Ornith_1.5_AITF'
                 - endpoint: mistral
                   model: mistral-large-latest
         # Per-Endpoint policy: `free` replaces the old company-wide `freeProviders` list, so a second local box is
@@ -172,6 +196,19 @@
         endpoints:
           lmstudio: { free: true, displayName: LM Studio (LAN) }
           mistral: { free: false, displayName: Mistral (La Plateforme) }
+          # AIT's hosting is shared with the rest of the institute, so it is paced during office hours and left alone
+          # outside them. One Window is the whole schedule: `windowInForce` returns nothing when no Window matches and
+          # the Allowance then reads `ok` at rate 0, so nights, weekends and public holidays are unlimited by not being
+          # written down. `rate` makes a turn wait rather than fall over to the paid Candidate behind it, which is the
+          # asymmetry docs/adr/0006-endpoint-allowances.md exists to explain. No `total` and no `concurrency`: a total
+          # would take the Endpoint out of candidate selection and quietly convert a busy afternoon into Mistral spend.
+          # 800 tokens/minute is under the 1200 that 20 tokens/second would be, and the effective rate runs lower still,
+          # because a turn reserves its answer ceiling at admission and only gives the difference back afterwards.
+          ait-internal:
+            free: true
+            displayName: AIT LLM Hosting (internal)
+            schedule:
+              - { days: [mon, tue, wed, thu, fri], from: '07:30', to: '18:00', closed: false, rate: 800, total: 0, concurrency: 0, label: Office hours }
         embeddings:
           # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
           # In this process (@huggingface/transformers on onnxruntime): ~7 s to load once, then ~0.01 s per text on
