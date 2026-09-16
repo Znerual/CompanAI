@@ -26,6 +26,12 @@ export interface GitStatus { initialised: boolean; commits: number; head?: strin
 export class Workspace {
   constructor(readonly ctx: Context, private readonly core: Companai) {}
   private get store() { return this.core.store }
+  /**
+   * The call a persona was refused for, per project, persona and path, so an ask that follows carries what it was
+   * actually trying to write. Best effort and in memory only: the persona's own reason is what a person decides on,
+   * and a restart between the refusal and the ask costs context, never the ask itself.
+   */
+  private readonly lastRefusedCall = new Map<string, { tool: string; arguments: string }>()
 
   // -- paths -------------------------------------------------------------------------------------
   slug(s: string): string { return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project' }
@@ -192,6 +198,11 @@ export class Workspace {
     this.core.record('workspace/write-held', input.actor, { request_id: rec.id, project_id: rec.project_id, tool: rec.tool, path: rec.path, reason: rec.reason, run_id: rec.run_id ?? null, step_run_id: rec.step_run_id ?? null }, { kind: 'project', id: rec.project_id })
     return rec
   }
+  /** The request already waiting on a person for this path, if any: what makes asking twice a no-op. */
+  pendingFor(projectId: string, actor: string, path: string): WriteRequest | undefined {
+    return this.store.writeRequests.list({ project_id: projectId, status: 'pending', actor }).find(r => r.path === path)
+  }
+
   /**
    * The rejection standing against this path, if any: the latest rejected request nobody has appealed yet.
    *
@@ -217,6 +228,30 @@ export class Workspace {
     const rejected = mine.filter(r => r.status === 'rejected').sort((a, b) => b.updated_at - a.updated_at)[0]
     if (!rejected) return {}
     return { rejected, ...(mine.find(r => r.supersedes === rejected.id) ? { appealed: mine.find(r => r.supersedes === rejected.id)! } : {}) }
+  }
+
+  /**
+   * The persona asking, in its own words, for one path outside the project folder.
+   *
+   * Separate from `requestWrite`, which is what the gate used to do on the persona's behalf: this one carries a
+   * stated reason, because a person deciding needs to know what the path is for, and the persona is the only one who
+   * knows. A path already refused goes through `appealWrite` instead — a refusal is not re-openable by re-asking.
+   */
+  askForWrite(input: { project_id: string; actor: string; path: string; why: string; run_id?: string; step_run_id?: string }): WriteRequest {
+    const target = resolve(this.rootFor(input.project_id), input.path)
+    const why = input.why.trim()
+    if (!why) throw new ProcessError('say what you will write there and why the work needs it', 'BAD_REQUEST')
+    if (this.isInside(this.rootFor(input.project_id), target)) throw new ProcessError(`${target} is inside the project folder; write it, nobody needs to approve it`, 'BAD_REQUEST')
+    const { rejected, appealed } = this.rulingOn(input.project_id, input.actor, target)
+    if (rejected && !appealed) throw new ProcessError(`${target} was refused: ${rejected.decision_reason || 'no reason was given'}. Asking again is companai_appeal_write, and only with what has changed.`, 'BAD_REQUEST')
+    const pending = this.pendingFor(input.project_id, input.actor, target)
+    if (pending) return pending
+    const attempted = this.lastRefusedCall.get(`${input.project_id}\u0000${input.actor}\u0000${target}`)
+    return this.requestWrite({
+      project_id: input.project_id, actor: input.actor, tool: attempted?.tool ?? 'write', path: target, reason: why,
+      ...(attempted?.arguments ? { arguments: attempted.arguments } : {}),
+      ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}),
+    })
   }
 
   /**
@@ -617,9 +652,16 @@ export class Workspace {
           ...(undecided.length ? [`The rest of this call (${undecided.join(', ')}) was not judged and not held: the call did not run.`] : []),
         ].join('\n')
       }
-      const args = describeArguments(exec.arguments)
-      const reqs = outside.map(path => self.requestWrite({ project_id: input.project_id, actor: input.actor, tool: exec.name, path, arguments: args, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}) }))
-      return `${exec.name} targets a path outside the project folder (${root}${sep}): ${outside.join(', ')}. Held for management approval (${reqs.map(r => r.id).join(', ')}); keep working inside the project and retry later if approved.`
+      for (const path of outside) this.lastRefusedCall.set(`${input.project_id}\u0000${input.actor}\u0000${path}`, { tool: exec.name, arguments: describeArguments(exec.arguments) })
+      // Touching a path is not asking for it. The write is refused here and now — immediately, in this tool's own
+      // result, so the persona can write somewhere else in the same breath — and nothing reaches a person's inbox
+      // until the persona decides the path is worth asking for and says why. Filing on touch put every fumbled path
+      // and every casual `/tmp` write in front of a human as though someone had meant it.
+      const waiting = outside.map(path => ({ path, pending: self.pendingFor(input.project_id, input.actor, path) })).filter(x => x.pending)
+      if (waiting.length === outside.length) {
+        return `${exec.name} targets ${outside.join(', ')}, already asked for and waiting on a person (${waiting.map(x => x.pending!.id).join(', ')}). Nothing to do but work elsewhere until it is decided.`
+      }
+      return `${exec.name} targets a path outside the project folder (${root}${sep}): ${outside.join(', ')}. Not written, and not asked for: nobody has been told you want it. Write inside the project folder instead, or — if this path is genuinely the right place — call companai_request_write with the path and why the work needs it, and carry on with something else while a person decides.`
     }
   }
 
@@ -656,6 +698,22 @@ export class Workspace {
         },
       }),
     )
+    if (projectId) list.push(defineTool({
+      name: 'companai_request_write',
+      description: 'Ask a person for permission to write one path outside the project folder. Only for a path that is genuinely the right place for the work — the project folder is where your work belongs, and a write refused here is not a write you can make elsewhere under another name. The answer takes as long as a person takes: file it and carry on with other work, never wait for it.',
+      parameters: {
+        path: { type: 'string', required: true, description: 'The exact path you want to write, absolute or relative to the project folder.' },
+        why: { type: 'string', required: true, description: 'What you will write there and why the work needs it outside the project folder.' },
+      },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) {
+        if (!projectId) return 'this run has no project'
+        try {
+          const rec = self.askForWrite({ project_id: projectId, actor, path: args.path, why: args.why, run_id: run.id })
+          return `${rec.id}: a person has been asked for ${rec.path}. Carry on with other work; retry the write once it is approved.`
+        } catch (error) { return error instanceof Error ? error.message : String(error) }
+      },
+    }))
     if (projectId) list.push(defineTool({
       name: 'companai_appeal_write',
       description: 'Ask again about a write outside the project folder that a person refused, saying what has changed since. Only after a refusal, only once per refusal, and never to repeat the same argument — a refusal you cannot answer is an answer. The request goes back to a person; carry on with other work meanwhile.',

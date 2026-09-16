@@ -1352,8 +1352,8 @@ describe('workspace: the project folder a step writes in', () => {
     expect(guard({ name: 'write', arguments: { file_path: 'README.md' } } as never), 'its own README is not a held write').toBeUndefined()
     expect(guard({ name: 'write', arguments: { file_path: join(root, 'PM', 'charter.md') } } as never)).toBeUndefined()
     const held = guard({ name: 'write', arguments: { file_path: '/etc/companai-probe' } } as never)
-    expect(String(held), 'a write that really is outside is still held').toMatch(/outside the project folder/)
-    expect(core.workspace.pending('fresh-p')).toHaveLength(1)
+    expect(String(held), 'a write that really is outside is refused').toMatch(/outside the project folder/)
+    expect(core.workspace.pending('fresh-p'), 'and asks nobody until the persona does').toHaveLength(0)
   })
 
   it('holds str_replace_editor the same as write, and reads through it freely', () => {
@@ -1373,12 +1373,14 @@ describe('workspace: the project folder a step writes in', () => {
     const cwd = core.workspace.cwdFor('scope-p', 'engineering:scope-p:default')
     const guard = core.workspace.guardFor({ project_id: 'scope-p', actor: 'engineering:scope-p:default', cwd })
     expect(String(guard({ name: 'write', arguments: { file_path: join(outside, 'a.md') } } as never))).toMatch(/outside the project folder/)
+    core.workspace.askForWrite({ project_id: 'scope-p', actor: 'engineering:scope-p:default', path: join(outside, 'a.md'), why: 'the comparison table the other project reads' })
     const held = core.workspace.pending('scope-p')[0]!
     expect(held.scope, 'a held write is about one path until somebody widens it').toBe('path')
     expect(held.arguments, 'what the persona was doing is kept with the request').toContain('a.md')
     core.workspace.decideWrite(held.id, 'approved', 'human', 'ok')
     expect(guard({ name: 'write', arguments: { file_path: join(outside, 'a.md') } } as never), 'the approved path goes through').toBeUndefined()
     expect(String(guard({ name: 'write', arguments: { file_path: join(outside, 'b.md') } } as never)), 'its sibling does not').toMatch(/outside the project folder/)
+    core.workspace.askForWrite({ project_id: 'scope-p', actor: 'engineering:scope-p:default', path: join(outside, 'b.md'), why: 'the same table, second half' })
     const sibling = core.workspace.pending('scope-p')[0]!
     core.workspace.decideWrite(sibling.id, 'approved', 'human', 'stop asking about this folder', 'subtree')
     expect(guard({ name: 'write', arguments: { file_path: join(outside, 'deep', 'c.md') } } as never), 'a subtree approval covers the folder the path sits in').toBeUndefined()
@@ -1445,6 +1447,51 @@ describe('protected folders', () => {
   })
 })
 
+describe('a write outside the project folder', () => {
+  it('is refused on the spot and asks nobody, until the persona asks for it', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const cwd = core.workspace.cwdFor('ask-p', 'engineering:ask-p:default')
+    const guard = core.workspace.guardFor({ project_id: 'ask-p', actor: 'engineering:ask-p:default', cwd })
+    const path = join(tmpdir(), 'companai-ask', 'probe.md')
+    const refused = String(guard({ name: 'write', arguments: { file_path: path, content: 'x' } } as never))
+    expect(refused, 'the persona is told in the tool result, in the same turn, so it can write elsewhere at once').toMatch(/Not written, and not asked for/)
+    expect(refused).toMatch(/companai_request_write/)
+    expect(core.workspace.pending('ask-p'), 'touching a path is not asking for it').toHaveLength(0)
+
+    const asked = core.workspace.askForWrite({ project_id: 'ask-p', actor: 'engineering:ask-p:default', path, why: 'the shared folder is where the other project reads it from' })
+    expect(asked.reason, "the persona's own words, so the person deciding knows what it is for").toContain('other project reads it')
+    expect(core.workspace.pending('ask-p').map(r => r.id)).toEqual([asked.id])
+
+    // Asking twice is the same ask, and the gate says what is already waiting rather than refusing afresh.
+    expect(core.workspace.askForWrite({ project_id: 'ask-p', actor: 'engineering:ask-p:default', path, why: 'again' }).id).toBe(asked.id)
+    expect(String(guard({ name: 'write', arguments: { file_path: path, content: 'x' } } as never))).toMatch(/already asked for and waiting/)
+
+    core.workspace.decideWrite(asked.id, 'approved', 'human', 'fine')
+    expect(guard({ name: 'write', arguments: { file_path: path, content: 'x' } } as never), 'an approved path is simply written').toBeUndefined()
+  })
+
+  it('refuses to be asked for what needs no asking, or for nothing', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const root = core.workspace.cwdFor('in-p', 'engineering:in-p:default')
+    expect(() => core.workspace.askForWrite({ project_id: 'in-p', actor: 'engineering:in-p:default', path: join(root, 'Work', 'notes.md'), why: 'because' }),
+      'a path inside the folder is the persona\'s to write').toThrow(/nobody needs to approve it/)
+    expect(() => core.workspace.askForWrite({ project_id: 'in-p', actor: 'engineering:in-p:default', path: join(tmpdir(), 'x.md'), why: '  ' })).toThrow(/why the work needs it/)
+  })
+
+  it('sends a persona whose path was refused to the appeal, not back to the ask', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    core.workspace.cwdFor('again-p', 'engineering:again-p:default')
+    const path = join(tmpdir(), 'companai-again', 'probe.md')
+    const asked = core.workspace.askForWrite({ project_id: 'again-p', actor: 'engineering:again-p:default', path, why: 'the other project reads it' })
+    core.workspace.decideWrite(asked.id, 'rejected', 'human', 'that folder is not ours')
+    expect(() => core.workspace.askForWrite({ project_id: 'again-p', actor: 'engineering:again-p:default', path, why: 'but I need it' }),
+      'otherwise the ask is a way around the refusal').toThrow(/companai_appeal_write/)
+  })
+})
+
 describe('a refused write', () => {
   it('is refused again with the reason, and re-asking needs something to have changed', async () => {
     const { services } = makeServices(cooperative, { json: () => ({}) })
@@ -1453,7 +1500,9 @@ describe('a refused write', () => {
     const guard = core.workspace.guardFor({ project_id: 'no-p', actor: 'engineering:no-p:default', cwd })
     const write = { name: 'write', arguments: { file_path: join(tmpdir(), 'companai-no', 'probe.md'), content: 'x' } } as never
 
-    expect(String(guard(write)), 'the first attempt is held for a person').toMatch(/Held for management approval/)
+    expect(String(guard(write)), 'touching a path is refused, and asks nobody').toMatch(/Not written, and not asked for/)
+    expect(core.workspace.pending('no-p'), 'nothing reaches a person until the persona asks').toHaveLength(0)
+    core.workspace.askForWrite({ project_id: 'no-p', actor: 'engineering:no-p:default', path: join(tmpdir(), 'companai-no', 'probe.md'), why: 'the other project reads it from there' })
     const held = core.workspace.pending('no-p')[0]!
     core.workspace.decideWrite(held.id, 'rejected', 'human', 'that folder is shared with another project; write it to Results/')
 
@@ -1469,7 +1518,7 @@ describe('a refused write', () => {
     expect(core.workspace.pending('no-p').map(r => r.id), 'the appeal is what a person decides next').toEqual([appeal.id])
 
     // While the appeal waits, the guard says so rather than refusing a decision nobody has made yet.
-    expect(String(guard(write))).toMatch(/Held for management approval/)
+    expect(String(guard(write))).toMatch(/already asked for and waiting on a person/)
     expect(() => core.workspace.appealWrite({ project_id: 'no-p', actor: 'engineering:no-p:default', path: join(tmpdir(), 'companai-no', 'probe.md'), reasoning: 'please' }), 'one appeal per refusal').toThrow(/already asked again/)
   })
 
@@ -1481,6 +1530,7 @@ describe('a refused write', () => {
     expect(() => core.workspace.appealWrite({ project_id: 'bare-p', actor: 'engineering:bare-p:default', path, reasoning: 'I want it' })).toThrow(/no rejected write/)
     const guard = core.workspace.guardFor({ project_id: 'bare-p', actor: 'engineering:bare-p:default', cwd })
     guard({ name: 'write', arguments: { file_path: path, content: 'x' } } as never)
+    core.workspace.askForWrite({ project_id: 'bare-p', actor: 'engineering:bare-p:default', path, why: 'a copy for the other project' })
     core.workspace.decideWrite(core.workspace.pending('bare-p')[0]!.id, 'rejected', 'human', '')
     expect(() => core.workspace.appealWrite({ project_id: 'bare-p', actor: 'engineering:bare-p:default', path, reasoning: '   ' }), 'an appeal that says nothing is not one').toThrow(/what has changed/)
   })
@@ -1491,7 +1541,7 @@ describe('a refused write', () => {
     const cwd = core.workspace.cwdFor('end-p', 'engineering:end-p:default')
     const path = join(tmpdir(), 'companai-end', 'probe.md')
     const guard = core.workspace.guardFor({ project_id: 'end-p', actor: 'engineering:end-p:default', cwd })
-    guard({ name: 'write', arguments: { file_path: path, content: 'x' } } as never)
+    core.workspace.askForWrite({ project_id: 'end-p', actor: 'engineering:end-p:default', path, why: 'a copy for the other project' })
     core.workspace.decideWrite(core.workspace.pending('end-p')[0]!.id, 'rejected', 'human', 'no')
     const appeal = core.workspace.appealWrite({ project_id: 'end-p', actor: 'engineering:end-p:default', path, reasoning: 'the file moved' })
     core.workspace.decideWrite(appeal.id, 'rejected', 'human', 'still no, and this is final')
@@ -1505,7 +1555,7 @@ describe('a refused write', () => {
     const { core } = services
     const cwd = core.workspace.cwdFor('plain-p', 'engineering:plain-p:default')
     const guard = core.workspace.guardFor({ project_id: 'plain-p', actor: 'engineering:plain-p:default', cwd })
-    guard({ name: 'write', arguments: { file_path: join(tmpdir(), 'companai-plain', 'probe.md'), content: 'x' } } as never)
+    core.workspace.askForWrite({ project_id: 'plain-p', actor: 'engineering:plain-p:default', path: join(tmpdir(), 'companai-plain', 'probe.md'), why: 'a copy for the other project' })
     const decided = core.workspace.decideWrite(core.workspace.pending('plain-p')[0]!.id, 'rejected', 'human', '   ')
     expect(decided.decision_reason).toBe('rejected by the human')
   })
@@ -1517,9 +1567,10 @@ describe('a refused write', () => {
     const write = { name: 'write', arguments: { file_path: path, content: 'x' } } as never
     const mine = core.workspace.guardFor({ project_id: 'two-p', actor: 'engineering:two-p:default', cwd: core.workspace.cwdFor('two-p', 'engineering:two-p:default') })
     mine(write)
+    core.workspace.askForWrite({ project_id: 'two-p', actor: 'engineering:two-p:default', path, why: 'a copy for the other project' })
     core.workspace.decideWrite(core.workspace.pending('two-p')[0]!.id, 'rejected', 'human', 'not from engineering')
     const theirs = core.workspace.guardFor({ project_id: 'two-p', actor: 'scientific:two-p:default', cwd: core.workspace.cwdFor('two-p', 'scientific:two-p:default') })
-    expect(String(theirs(write)), 'a refusal answers the persona it was given to, and asks nothing of the others').toMatch(/Held for management approval/)
+    expect(String(theirs(write)), 'a refusal answers the persona it was given to, and asks nothing of the others').toMatch(/Not written, and not asked for/)
   })
 
   it('takes the path as the persona asked for it, relative to the project folder', () => {
@@ -1527,7 +1578,7 @@ describe('a refused write', () => {
     const { core } = services
     const root = core.workspace.cwdFor('rel-p', 'engineering:rel-p:default')
     const guard = core.workspace.guardFor({ project_id: 'rel-p', actor: 'engineering:rel-p:default', cwd: root })
-    guard({ name: 'write', arguments: { file_path: '../outside-the-folder.md', content: 'x' } } as never)
+    core.workspace.askForWrite({ project_id: 'rel-p', actor: 'engineering:rel-p:default', path: '../outside-the-folder.md', why: 'the other project reads it from there' })
     core.workspace.decideWrite(core.workspace.pending('rel-p')[0]!.id, 'rejected', 'human', 'that is another project')
     const appeal = core.workspace.appealWrite({ project_id: 'rel-p', actor: 'engineering:rel-p:default', path: '../outside-the-folder.md', reasoning: 'it is mine now' })
     expect(appeal.path).toBe(join(root, '..', 'outside-the-folder.md'))
@@ -1545,8 +1596,8 @@ describe('the empty why on a held write', () => {
     const cwd = core.workspace.cwdFor('why-p', 'engineering:why-p:default')
     const guard = core.workspace.guardFor({ project_id: 'why-p', actor: 'engineering:why-p:default', cwd })
     guard({ name: 'write', arguments: { file_path: join(tmpdir(), 'companai-why', 'probe.md'), content: 'x' } } as never)
-    const held = core.workspace.pending('why-p')[0]!
-    expect(held.reason, 'nothing writes a reason when the write is held').toBe('')
+    const held = core.workspace.askForWrite({ project_id: 'why-p', actor: 'engineering:why-p:default', path: join(tmpdir(), 'companai-why', 'probe.md'), why: 'the shared folder' })
+    expect(held.arguments, 'the call it was refused for is carried into the ask').toContain('probe.md')
     const explained = await core.workspace.explainWrite(held.id)
     expect(explained.explanation!.what).toContain('probe.md')
     expect(explained.explanation!.why, 'two sentences is what the task asks for, not a cap the answer is cut to').toBe('The step needs it there. Second sentence. Third sentence the persona chose to write.')
@@ -1565,7 +1616,7 @@ describe('the empty why on a held write', () => {
     const cwd = core.workspace.cwdFor('fail-p', 'engineering:fail-p:default')
     const guard = core.workspace.guardFor({ project_id: 'fail-p', actor: 'engineering:fail-p:default', cwd })
     guard({ name: 'write', arguments: { file_path: join(tmpdir(), 'companai-fail', 'probe.md'), content: 'x' } } as never)
-    const held = core.workspace.pending('fail-p')[0]!
+    const held = core.workspace.askForWrite({ project_id: 'fail-p', actor: 'engineering:fail-p:default', path: join(tmpdir(), 'companai-fail', 'probe.md'), why: 'the shared folder' })
 
     const asked = core.workspace.requestExplanation(held.id, 'human')
     expect(asked.explanation_asks, 'the asking is on the request before the model is called').toHaveLength(1)
