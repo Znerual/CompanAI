@@ -18,11 +18,13 @@ const SMALL: ModelRoute[] = [
 type Reply = { text?: string; reasoning?: string; error?: string }
 
 /** A `DirectLlm` over a scripted stream, wired the way the core wires the real one. */
-function scripted(reply: (route: ModelRoute, options: Record<string, unknown>) => Reply, candidates: ModelRoute[] = SMALL) {
+function scripted(reply: (route: ModelRoute, options: Record<string, unknown>) => Reply, candidates: ModelRoute[] = SMALL, offersOff = false) {
   const tried: { route: string; options: Record<string, unknown> }[] = []
   const events: { type: string; payload: Record<string, unknown> }[] = []
   const ctx = {
     llm: {
+      // What the AIT models do: a reasoning model that offers no way to be asked for less of it.
+      resolveModelInfo: async (provider: string, id: string) => ({ provider, id, name: id, ...(offersOff ? { reasoning: { efforts: [{ id: 'off', name: 'Off' }] } } : {}) }),
       async *stream(options: Record<string, unknown>): AsyncGenerator<StreamChunk> {
         const route = { provider: String(options.provider), model: String(options.model) }
         tried.push({ route: `${route.provider}/${route.model}`, options })
@@ -106,11 +108,18 @@ describe('direct-call failover', () => {
 })
 
 describe('a direct JSON call', () => {
-  it('asks for no thinking and floors the budget, whatever the caller asked for', async () => {
-    const { llm, tried } = scripted(() => ({ text: '{"what":"x","why":"y"}' }))
+  it('asks for no thinking where the model offers it, and floors the budget whatever the caller asked for', async () => {
+    const { llm, tried } = scripted(() => ({ text: '{"what":"x","why":"y"}' }), SMALL, true)
     await llm.json('utility', 'sys', 'user', v => v, { maxTokens: 300 })
     expect(tried[0]?.options).toMatchObject({ reasoningEffort: 'off' })
-    expect(tried[0]?.options.maxTokens).toBeGreaterThanOrEqual(2000)
+    expect(tried[0]?.options.maxTokens).toBeGreaterThanOrEqual(4000)
+  })
+
+  it('sends no reasoning request at all to a model that does not offer one: asking would fail the call', async () => {
+    const { llm, tried } = scripted(() => ({ text: '{"a":1}' }))
+    await llm.json('utility', 'sys', 'user', v => v, { maxTokens: 300 })
+    expect(tried[0]?.options.reasoningEffort, 'pi-ai throws UNSUPPORTED_REASONING_EFFORT rather than ignoring it').toBeUndefined()
+    expect(tried[0]?.options.maxTokens, 'and the floor is what carries the call instead').toBe(4000)
   })
 
   it('leaves a larger budget the caller asked for alone', async () => {

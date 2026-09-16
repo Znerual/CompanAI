@@ -23,8 +23,15 @@ export class DirectCallError extends Error {
   }
 }
 
-/** What a direct JSON call is floored at: enough for a reasoning model to think *and* answer, when thinking cannot be turned off. */
-export const DIRECT_JSON_MIN_TOKENS = 2000
+/**
+ * What a direct JSON call is floored at: enough for a reasoning model to think *and* answer.
+ *
+ * Not 2000, and not lower just because the Endpoint was asked not to think: that request is expressed per Endpoint
+ * (`chat_template_kwargs`), so the next Endpoint in the chain will honour nothing of the kind. The budget is the one
+ * lever that works everywhere, and it has to cover a full chain of thought about a real prompt before the first
+ * character of the answer.
+ */
+export const DIRECT_JSON_MIN_TOKENS = 4000
 
 export class DirectLlm {
   constructor(private readonly ctx: Context) {}
@@ -57,6 +64,25 @@ export class DirectLlm {
    * every turn on the evidence of the least important request the company makes.
    */
   classifyFailure?: (error: string) => string
+  /**
+   * Whether this exact model offers `off` as an effort one can select.
+   *
+   * Most do not, and that is not the same as being unable to stop thinking: pi-ai offers `off` only for models it
+   * does not treat as reasoning models, and asking a reasoning model for it *throws*
+   * `UNSUPPORTED_REASONING_EFFORT`, failing the call outright. For those, thinking is turned off by naming no effort
+   * at all — which, with the Endpoint's `chat_template_kwargs` mapping, is what puts `enable_thinking: false` on the
+   * wire. So this asks before it names anything, and says nothing when the answer is no.
+   */
+  private async wantsNoReasoning(route: ModelRoute): Promise<boolean> {
+    try {
+      const info = await this.ctx.llm.resolveModelInfo(route.provider, route.model)
+      return Boolean(info.reasoning?.efforts.some(e => String(e.id) === 'off'))
+    } catch {
+      // A model that cannot even be described is one to call plainly.
+      return false
+    }
+  }
+
   /** Set by the core: record a Candidate declined on cost, or a switch to the next one. */
   onRouteEvent?: (type: 'declined' | 'failover' | 'failover-declined', payload: Record<string, unknown>) => void
 
@@ -117,11 +143,12 @@ export class DirectLlm {
     const timer = setTimeout(() => ac.abort(new Error('direct llm call timed out')), opts.timeoutMs ?? 120_000)
     const onAbort = () => ac.abort(opts.signal?.reason)
     opts.signal?.addEventListener('abort', onAbort, { once: true })
+    const noReasoning = opts.reasoning === 'off' && await this.wantsNoReasoning(route)
     const assembler = new BlockAssembler()
     try {
       for await (const chunk of this.ctx.llm.stream({
         provider: route.provider, model: route.model, messages, system, maxTokens,
-        ...(opts.reasoning === 'off' ? { reasoningEffort: ReasoningEffortId('off') } : {}),
+        ...(noReasoning ? { reasoningEffort: ReasoningEffortId('off') } : {}),
         ...(temperature !== undefined ? { temperature } : {}), signal: ac.signal,
       })) {
         assembler.push(chunk)

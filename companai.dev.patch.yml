@@ -13,11 +13,15 @@
         apiKeyEnv: AIT_INTERN_LLM_API_KEY
         # The box holds several models and thinks for a long time before the first token, same as LM Studio does.
         streamIdleTimeoutMs: 300000
-        # Every model here is a reasoning model, and vLLM behind Open WebUI takes the switch as a chat-template kwarg.
-        # Without this mapping, "reasoning off" is expressible nowhere: pi-ai translates `off` into *omitting* the
-        # reasoning field, which for a hand-declared model is byte-for-byte the request that thinks by default — and a
-        # direct JSON call then spends its whole budget on reasoning and answers nothing (verified 2026-09-16 against
-        # `qwen3.8-27b`: `content: null`, 300 tokens of `reasoning`).
+        # Every model here is a reasoning model, and vLLM behind Open WebUI takes the switch as a chat-template kwarg:
+        # `{"chat_template_kwargs": {"enable_thinking": false}}` answers in content rather than in reasoning (verified
+        # 2026-09-16 against `qwen3.8-27b`, which otherwise returns `content: null` and 300 tokens of `reasoning`).
+        # This mapping is that switch. `thinking.enabled` resolves to whether the call named a reasoning effort, so a
+        # call that names none sends `enable_thinking: false` and one that names a level sends true — and
+        # `omitWhenOff: false` is what keeps the kwarg on the request in the first case rather than dropping it and
+        # letting the server's own default think. Note that "no thinking" is the *absence* of an effort, never the
+        # `off` effort: pi-ai offers `off` only for models it does not consider reasoning models, and asking a
+        # reasoning model for it fails the call with `UNSUPPORTED_REASONING_EFFORT`.
         compat:
           thinkingFormat: chat-template
           chatTemplateKwargs:
