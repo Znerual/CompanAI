@@ -114,7 +114,8 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
   // Approving one path is the default: a held path is a file, and every approval used to quietly open its whole folder.
   const [subtree, setSubtree] = useState(false)
   // What the persona is told when this is refused. The guard repeats it at its next attempt, so it is written to be
-  // read by the persona rather than filed: "not that folder, use Results/" is worth more than "no".
+  // read by the persona rather than filed: "not that folder, use Results/" is worth more than "no". Rejections only —
+  // nothing carries an approval's reason back to the work, so a box beside Approve would promise something false.
   const [reason, setReason] = useState('')
   const r = q.data
   if (q.error) return <div className="error">{q.error}</div>
@@ -151,11 +152,11 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
     </div> : null}
     {decided ? null : <div style={{ marginTop: 12 }}>
       <label className="small" style={{ display: 'block', marginBottom: 6 }}><input type="checkbox" checked={subtree} onChange={e => setSubtree(e.currentTarget.checked)} /> and everything in <code>{folder}</code> from now on</label>
-      <textarea className="small" rows={2} style={{ display: 'block', width: '100%', marginBottom: 6 }} placeholder="Why — the persona is told this when it tries again (optional)"
+      <textarea className="small" rows={2} style={{ display: 'block', width: '100%', marginBottom: 6 }} placeholder="Why not — the persona is told this when it tries that path again (optional)"
         value={reason} onChange={e => setReason(e.currentTarget.value)} />
       <div className="row">
-        <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: reason.trim() || 'approved by the human', scope: subtree ? 'subtree' : 'path' }), q.reload)}>Approve this write</button>
-        <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: reason.trim() || 'rejected by the human' }), q.reload)}>Reject it</button>
+        <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human', scope: subtree ? 'subtree' : 'path' }), q.reload)}>Approve this write</button>
+        <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason }), q.reload)}>Reject it</button>
       </div>
     </div>}
     {act.error ? <div className="error">{act.error}</div> : null}
