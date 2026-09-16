@@ -20,6 +20,7 @@
  * closed and audited, and waits for a human.
  */
 import type { Job } from '@companai/store'
+import { DEPLOY_PARK_REASON } from './engine.ts'
 import type { CompanaiServices } from './index.ts'
 
 export const MAX_RUN_RECOVERIES = 3
@@ -34,6 +35,8 @@ export interface RecoveryReport {
   runs_continued: number
   meetings_kept_live: string[]
   meetings_reprepared: string[]
+  /** Runs a deploy had parked, put back to work. A run a person interrupted is never in here. */
+  runs_unparked: string[]
   /** Meetings whose next prep round was armed again. */
   meetings_prep_resumed: string[]
   meetings_reclosed: string[]
@@ -49,7 +52,7 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
   const planned = core.plannedStop()
   core.clearPlannedStop()
   const stopped = planned ? 'paused by a planned drain' : 'interrupted by restart'
-  const report: RecoveryReport = { recover: opts.recover, planned_stop: planned, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
+  const report: RecoveryReport = { recover: opts.recover, planned_stop: planned, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_unparked: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
   const now = Date.now()
 
   // 1. In-flight jobs are over; remember them so their work can be re-entered.
@@ -84,8 +87,20 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
     core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: planned ? 'planned drain: the stage is picked up where it was left' : `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
     report.runs_reexecuted.push(run.id)
   }
+  // 2b. Runs the deploy parked. They were stopped by the restart and nobody decided anything about them, so they go
+  // back to work — unlike a run a person interrupted, which stays exactly where that person left it.
+  if (opts.recover) {
+    for (const run of core.store.runs.list({ state: 'interrupted' })) {
+      if (!String(run.run_context.interrupt_reason ?? '').startsWith(DEPLOY_PARK_REASON)) continue
+      const { interrupt_reason: _parked, ...ctx } = run.run_context
+      core.store.runs.put({ ...run, state: 'running', run_context: ctx, updated_at: now })
+      core.record('process/resumed', 'system', { run_id: run.id, from: 'interrupted', reason: 'parked for a deploy; the deploy is over' }, { kind: 'run', id: run.id })
+      report.runs_unparked.push(run.id)
+    }
+  }
+
   // The stage executions start after the rest of the bookkeeping, so their step runs see a consistent store.
-  const toExecute = [...report.runs_reexecuted]
+  const toExecute = [...report.runs_reexecuted, ...report.runs_unparked]
 
   // 3. Meetings.
   for (const m of core.store.meetings.list({ status: ['live', 'preparing', 'closing'] })) {

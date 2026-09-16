@@ -68,6 +68,8 @@ export class CompanaiApi {
     o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? actor()))
     o('runs.forward_question', p => engine.forwardQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.to, 'to'), opt(p.note) ?? '', opt(p.actor) ?? actor()))
     o('runs.steer', p => engine.steer(s(p.id, 'id'), s(p.instruction, 'instruction'), opt(p.actor) ?? actor()))
+    // Parking is not interrupting: the next boot puts a parked run back to work, and leaves an interrupted one alone.
+    o('runs.park_for_deploy', p => engine.parkForDeploy(s(p.id, 'id'), opt(p.note) ?? ''))
     o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? actor()))
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? actor()))
     o('runs.supply_artefact', p => engine.supplyArtefact(s(p.id, 'id'), { artefact_type: s(p.artefact_type, 'artefact_type'), title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! as never } : {}), ...(opt(p.actor) ? { actor: opt(p.actor)! } : {}) }))
@@ -150,7 +152,10 @@ export class CompanaiApi {
     // deliberately. Migration `0006` did it once for the loss we found; this is how it is done the next time,
     // rather than a rewrite that runs on every open and hides the fact that something went wrong.
     // Draining is how a deploy stops costing work. It is a write, it is deliberate, and it is an Admin's to call.
-    o('system.drain', p => core.drain({ ...(num(p.timeout_ms) !== undefined ? { timeoutMs: num(p.timeout_ms)! } : {}) }))
+    o('system.drain', p => core.drain({
+      ...(num(p.timeout_ms) !== undefined ? { timeoutMs: num(p.timeout_ms)! } : {}),
+      park: id => { engine.parkForDeploy(id, 'still running when the drain timed out') },
+    }))
     o('system.undrain', () => { core.undrain(); return { draining: core.draining } })
     o('traces.adopt', () => {
       const traces = core.store.traces

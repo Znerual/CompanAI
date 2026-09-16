@@ -49,6 +49,8 @@ export interface DrainReport {
   /** True when the wait ran out before the work did. The caller decides whether to stop anyway. */
   timed_out: boolean
   running: { id: string; kind: string; title: string; ref: Record<string, unknown> }[]
+  /** Runs parked because their work outlasted the wait. They are put back to work by the next boot. */
+  parked: string[]
 }
 
 export interface Attribution {
@@ -723,7 +725,7 @@ export class Companai extends Service {
    * ours, not the process's: the launcher force-exits five seconds after SIGTERM, so a drain is something to do
    * BEFORE asking systemd to stop, never something to do in response to it.
    */
-  async drain(opts: { timeoutMs?: number } = {}): Promise<DrainReport> {
+  async drain(opts: { timeoutMs?: number; park?: (runId: string) => void } = {}): Promise<DrainReport> {
     const timeoutMs = opts.timeoutMs ?? 120_000
     if (this.drainingAt === undefined) {
       this.drainingAt = Date.now()
@@ -743,12 +745,22 @@ export class Companai extends Service {
       if (timer) clearTimeout(timer)
     }
     const stillRunning = running()
+    // Whatever is still going when the wait runs out is parked rather than left to be cut off mid-stage: parking is
+    // what the next boot recognises and undoes. Without it the deploy's own stragglers are the one class of work a
+    // drain does not protect, which is precisely the work that was slow enough to need protecting.
+    const parked: string[] = []
+    if (opts.park) {
+      for (const id of new Set(stillRunning.map(j => j.ref.run_id).filter((id): id is string => typeof id === 'string'))) {
+        try { opts.park(id); parked.push(id) } catch (error) { this.ctx.logger.warn('companai: could not park %s for the deploy: %o', id, error) }
+      }
+    }
     const report: DrainReport = {
       waited_for: waiting.length,
       finished: waiting.length - stillRunning.length,
       still_running: stillRunning.length,
       timed_out: timedOut,
       running: stillRunning.map(j => ({ id: j.id, kind: j.kind, title: j.title, ref: j.ref as Record<string, unknown> })),
+      parked,
     }
     this.record('system/drained', 'system', { ...report }, undefined)
     return report

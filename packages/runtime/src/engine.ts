@@ -72,6 +72,9 @@ const LEGACY_TOOL_SETS: Record<string, (stageId: string) => string[]> = {
   'project-template-change': () => ['templates'],
 }
 
+/** How a run parked by a deploy says so, and what recovery matches on to bring it back. */
+export const DEPLOY_PARK_REASON = 'paused for deploy'
+
 export class ProcessEngine {
   private readonly locks = new KeyedMutex()
   decisions!: DecisionChain
@@ -1248,6 +1251,18 @@ export class ProcessEngine {
     if (unblock && this.autonomous(this.process(run.process_id, run.process_version))) setTimeout(() => this.autoExecute(runId), 0)
     return run
   }
+  /**
+   * Stop a run because the process is about to be replaced, in a way the next boot can tell from a human interrupt.
+   *
+   * The difference matters in both directions. A person who interrupts a run wants it to stay stopped until they
+   * say otherwise, so recovery must not touch it. A run parked for a deploy was stopped by the deploy and nobody
+   * decided anything about it, so leaving it parked afterwards turns every deploy into a list of runs somebody has
+   * to remember to restart. The reason string is the marker, and `DEPLOY_PARK_REASON` is what recovery looks for.
+   */
+  parkForDeploy(runId: string, note?: string): ProcessRun {
+    return this.interrupt(runId, note ? `${DEPLOY_PARK_REASON}: ${note}` : DEPLOY_PARK_REASON, 'policy:deploy')
+  }
+
   interrupt(runId: string, reason = 'human interrupt', actor = 'human'): ProcessRun {
     const run = this.run(runId)
     if (run.state === 'waiting_gate') throw new ProcessError('Run is waiting at a gate — decide or steer instead of interrupting', 'WAITING_GATE')

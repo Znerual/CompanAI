@@ -173,3 +173,66 @@ describe('a planned stop is not an interruption', () => {
     expect(s.core.plannedStop()).toBe(false)
   })
 })
+
+describe('a run parked for a deploy comes back by itself', () => {
+  function parked(overrides = {}) {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    services.core.store.runs.put({ id: 'run_parked', process_id: 'p', process_version: '1', state: 'running', completed_stages: [], participants: [], run_context: {}, stage_attempt: {}, current_stage_id: 'draft', created_at: 0, updated_at: 0, ...overrides } as never)
+    return services
+  }
+
+  it('parks with a reason that says why, and stops the run', () => {
+    const s = parked()
+    const run = s.engine.parkForDeploy('run_parked', 'rolling out the drain')
+    expect(run.state).toBe('interrupted')
+    expect(String(run.run_context.interrupt_reason)).toMatch(/^paused for deploy/)
+  })
+
+  it('is picked up on the next boot and put back to work', () => {
+    const s = parked()
+    s.engine.parkForDeploy('run_parked')
+    const report = recoverAfterRestart(s, { recover: true })
+    expect(report.runs_unparked).toEqual(['run_parked'])
+    const after = s.core.store.runs.require('run_parked')
+    expect(after.state).toBe('running')
+    expect(after.run_context.interrupt_reason).toBeUndefined()
+  })
+
+  it('leaves a run a person interrupted exactly where they left it', () => {
+    const s = parked()
+    s.engine.interrupt('run_parked', 'I want to read the draft first', 'human')
+    const report = recoverAfterRestart(s, { recover: true })
+    expect(report.runs_unparked).toEqual([])
+    expect(s.core.store.runs.require('run_parked').state).toBe('interrupted')
+  })
+
+  it('does not unpark when recovery is switched off', () => {
+    const s = parked()
+    s.engine.parkForDeploy('run_parked')
+    const report = recoverAfterRestart(s, { recover: false })
+    expect(report.runs_unparked).toEqual([])
+    expect(s.core.store.runs.require('run_parked').state).toBe('interrupted')
+  })
+})
+
+describe('what a drain could not wait out', () => {
+  it('parks the runs behind the jobs it gave up on, so they come back after the deploy', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    c.store.runs.put({ id: 'run_slow', process_id: 'p', process_version: '1', state: 'running', completed_stages: [], participants: [], run_context: {}, stage_attempt: {}, current_stage_id: 'draft', created_at: 0, updated_at: 0 } as never)
+    c.startJob('stage-execution', 'stuck', 'human', { run_id: 'run_slow' }, async () => { await new Promise(() => undefined) })
+
+    const parked: string[] = []
+    const report = await c.drain({ timeoutMs: 50, park: id => { parked.push(id); services.engine.parkForDeploy(id, 'still running when the drain timed out') } })
+    expect(report.timed_out).toBe(true)
+    expect(parked).toEqual(['run_slow'])
+    expect(c.store.runs.require('run_slow').state).toBe('interrupted')
+    expect(report.parked).toEqual(['run_slow'])
+  })
+
+  it('parks nothing when everything finished in time', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const report = await services.core.drain({ timeoutMs: 1000, park: () => { throw new Error('should not park') } })
+    expect(report.parked).toEqual([])
+  })
+})
