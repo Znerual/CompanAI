@@ -277,9 +277,15 @@ backup-uninstall:
 remote-status:
 	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps'
 
+# `ssh -t`, because `sudo` on the box has to ask for a password and cannot do that without a terminal — a bare
+# `ssh` gives "sudo: A terminal is required to authenticate". Never run these targets under `sudo` locally: that
+# makes `ssh` use root's identity here and try `root@$(REMOTE)`, a user the box does not have.
 remote-logs:
-	@ssh $(REMOTE) 'sudo journalctl -u companai -f -n 50'
+	@ssh -t $(REMOTE) 'sudo journalctl -u companai -f -n 50'
 
 ## remote-console: the harness handshake URL for a new browser (once per device, see ADR 0017)
 remote-console:
-	@t=$$(ssh $(REMOTE) 'sudo journalctl -u companai | grep -ao "token=[A-Za-z0-9_-]*" | tail -1'); echo "https://$(HOSTNAME)/?$$t"
+	@ssh -t $(REMOTE) 'sudo journalctl -u companai | grep -ao "token=[A-Za-z0-9_-]*" | tail -1' > /tmp/companai-token.$$$$ 2>/dev/null; \
+	  t=$$(tr -d '\r\n' < /tmp/companai-token.$$$$); rm -f /tmp/companai-token.$$$$; \
+	  if [ -z "$$t" ]; then echo "no launch token in the journal — is the unit running? try: make remote-status"; exit 1; fi; \
+	  echo "https://$(HOSTNAME)/?$$t"
