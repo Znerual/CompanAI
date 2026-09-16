@@ -188,7 +188,7 @@ export class Workspace {
     const existing = this.store.writeRequests.list({ project_id: input.project_id, status: 'pending', actor: input.actor }).find(r => r.path === input.path)
     if (existing) return existing
     const now = Date.now()
-    const rec = this.store.writeRequests.put({ id: newId('job').replace('job_', 'wrq_'), project_id: input.project_id, actor: input.actor, tool: input.tool, path: input.path, reason: input.reason ?? '', scope: 'path', arguments: (input.arguments ?? '').slice(0, ARGUMENTS_MAX), chat: [], status: 'pending', created_at: now, updated_at: now, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}) })
+    const rec = this.store.writeRequests.put({ id: newId('job').replace('job_', 'wrq_'), project_id: input.project_id, actor: input.actor, tool: input.tool, path: input.path, reason: input.reason ?? '', scope: 'path', arguments: (input.arguments ?? '').slice(0, ARGUMENTS_MAX), chat: [], explanation_asks: [], status: 'pending', created_at: now, updated_at: now, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}) })
     this.core.record('workspace/write-held', input.actor, { request_id: rec.id, project_id: rec.project_id, tool: rec.tool, path: rec.path, reason: rec.reason, run_id: rec.run_id ?? null, step_run_id: rec.step_run_id ?? null }, { kind: 'project', id: rec.project_id })
     return rec
   }
@@ -386,15 +386,60 @@ export class Workspace {
     const rec = this.store.writeRequests.require(id)
     if (rec.explanation) return rec
     const { system, situation } = this.explainContext(rec)
-    const { value } = await this.core.llm.json(this.core.route('utility'), `${system}\n\n${EXPLAIN_TASK}`, situation, v => {
+    const { value } = await this.core.llm.json('utility', `${system}\n\n${EXPLAIN_TASK}`, situation, v => {
       const o = (v ?? {}) as Record<string, unknown>
-      const what = twoSentences(String(o.what ?? '')), why = twoSentences(String(o.why ?? ''))
-      if (!what || !why) throw new Error('both "what" and "why" are required, each at most two sentences')
+      // The two-sentence cap is what the task asks the persona for, not a contract the answer is cut down to: a
+      // persona that writes three sentences has answered the question, and clipping it here loses the third.
+      const what = String(o.what ?? '').trim(), why = String(o.why ?? '').trim()
+      if (!what || !why) throw new Error('both "what" and "why" are required')
       return { what, why }
-    }, { maxTokens: EXPLAIN_MAX_TOKENS, attribution: { project_id: rec.project_id, actor: rec.actor, ...(rec.run_id ? { run_id: rec.run_id } : {}), ...(rec.step_run_id ? { step_run_id: rec.step_run_id } : {}) } })
-    const next = this.store.writeRequests.put({ ...rec, explanation: { ...value, written_at: Date.now() }, updated_at: Date.now() })
+    }, { attribution: { project_id: rec.project_id, actor: rec.actor, ...(rec.run_id ? { run_id: rec.run_id } : {}), ...(rec.step_run_id ? { step_run_id: rec.step_run_id } : {}) } })
+    const next = this.store.writeRequests.put({ ...this.store.writeRequests.require(id), explanation: { ...value, written_at: Date.now() }, updated_at: Date.now() })
     this.core.record('workspace/write-explained', rec.actor, { request_id: rec.id, project_id: rec.project_id, path: rec.path, what: value.what, why: value.why }, { kind: 'project', id: rec.project_id })
     return next
+  }
+
+  /**
+   * Ask for the explanation, and return at once.
+   *
+   * Writing two sentences is a model call: a minute, sometimes, and never the browser's to hold. The asking is
+   * recorded on the request before the job starts, so a person who asks and goes back to the inbox finds the question
+   * still there when they return — and finds the error, in the persona's own words, when it did not arrive.
+   */
+  requestExplanation(id: string, askedBy: string): WriteRequest {
+    const rec = this.store.writeRequests.require(id)
+    if (rec.explanation || this.explaining(rec)) return rec
+    const at = Date.now()
+    const next = this.store.writeRequests.put({ ...rec, explanation_asks: [...rec.explanation_asks, { at }], updated_at: at })
+    this.core.startJob(EXPLAIN_JOB, `why ${rec.actor} wrote outside the folder`, askedBy, { request_id: rec.id, project_id: rec.project_id }, async () => {
+      try {
+        await this.explainWrite(id)
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e)
+        // The raw provider message, not a tidied one: it is the difference between a diagnosis and a guess. Stamped
+        // on the ask this job was started for, found by its own `at`: a later ask is another job's to answer for,
+        // and writing onto whichever ask is last would hand this failure to a call still running.
+        const now = this.store.writeRequests.require(id)
+        this.store.writeRequests.put({
+          ...now,
+          explanation_asks: now.explanation_asks.map(a => (a.at === at && !a.error ? { ...a, error: message } : a)),
+          updated_at: Date.now(),
+        })
+        throw e
+      }
+    })
+    return next
+  }
+
+  /**
+   * Whether an explanation is being written for this request right now: a recent attempt that recorded no error yet.
+   *
+   * Recent, because a process that died mid-call leaves an attempt nothing will ever finish or fail, and a person
+   * looking at "Asking…" forever has no way to ask again.
+   */
+  explaining(rec: WriteRequest): boolean {
+    const last = rec.explanation_asks.at(-1)
+    return Boolean(last && !last.error && !rec.explanation && Date.now() - last.at < EXPLAIN_STALE_MS)
   }
 
   /**
@@ -411,7 +456,7 @@ export class Workspace {
     // grow every later answer's prompt without telling anyone why it costs more.
     const transcript = history.slice(-CHAT_CONTEXT_TURNS).map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
     const user = [situation, rec.explanation ? `What you already said:\nwhat: ${rec.explanation.what}\nwhy: ${rec.explanation.why}` : '', `The conversation so far:\n${transcript}`, 'Answer the last message. Plain prose, a few sentences at most.'].filter(Boolean).join('\n\n')
-    const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS, attribution: { project_id: rec.project_id, actor: rec.actor, ...(rec.run_id ? { run_id: rec.run_id } : {}) } })
+    const { text } = await this.core.llm.text('utility', `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS, attribution: { project_id: rec.project_id, actor: rec.actor, ...(rec.run_id ? { run_id: rec.run_id } : {}) } })
     const answer = text.trim() || 'I have nothing to add.'
     const next = this.store.writeRequests.put({ ...rec, chat: [...history, { role: 'persona', text: answer, at: Date.now() }], updated_at: Date.now() })
     this.core.record('workspace/write-discussed', rec.actor, { request_id: rec.id, project_id: rec.project_id, path: rec.path, question: asked }, { kind: 'project', id: rec.project_id })
@@ -460,7 +505,7 @@ export class Workspace {
     const mine = history.filter(t => t.role === 'human' || t.actor === to)
     const transcript = mine.slice(-CHAT_CONTEXT_TURNS).map(t => `${t.role === 'human' ? 'The human' : 'You'}: ${t.text}`).join('\n')
     const user = [situation, `The conversation so far:\n${transcript}`, 'Answer the last message. Plain prose, a few sentences at most.'].filter(Boolean).join('\n\n')
-    const { text } = await this.core.llm.text(this.core.route('utility'), `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS, attribution: { ...(run.project_id ? { project_id: run.project_id } : {}), actor: to, run_id: run.id } })
+    const { text } = await this.core.llm.text('utility', `${system}\n\n${CHAT_TASK}`, user, { maxTokens: CHAT_MAX_TOKENS, attribution: { ...(run.project_id ? { project_id: run.project_id } : {}), actor: to, run_id: run.id } })
     const answer = text.trim() || 'I have nothing to add.'
     const next = this.store.runs.put({ ...run, run_context: { ...run.run_context, claim_chat: [...history, { role: 'persona', actor: to, text: answer, at: Date.now() }] }, updated_at: Date.now() })
     this.core.record('workspace/claim-discussed', to, { run_id: run.id, project_id: run.project_id ?? null, dir: run.run_context.claim_dir ?? null, question: asked }, { kind: 'run', id: run.id })
@@ -599,7 +644,16 @@ export const WRITE_CLAIM_PROCESS = 'write-claim'
 export const PROTECTION_PROCESS = 'directory-protection'
 /** Run states in which a claim is over. Anything else means a jury still has it, whatever stage the run is in. */
 const SETTLED_RUN_STATES = new Set(['completed', 'failed', 'blocked_budget', 'blocked_usage', 'interrupted', 'aborted'])
-const EXPLAIN_MAX_TOKENS = 300
+/** The job that writes one explanation, so pressing "Ask why" is a request to the company, not a wait on a socket. */
+export const EXPLAIN_JOB = 'workspace/explain-write'
+/**
+ * After this long with no answer and no error, an ask is over whatever the process that started it believed.
+ *
+ * Longer than one explanation can possibly take, so it never offers "Ask again" over a call still running: two JSON
+ * attempts, each walking up to three Candidates, each bounded by the 120 s direct-call timeout, is twelve minutes.
+ * Shorter than forever, because a process that died mid-call leaves an ask nothing will ever finish or fail.
+ */
+const EXPLAIN_STALE_MS = 15 * 60_000
 const CHAT_MAX_TOKENS = 600
 const CHAT_CONTEXT_TURNS = 20
 
@@ -609,16 +663,6 @@ const EXPLAIN_TASK = `A write you made is held outside the project folder and wa
 Do not name your step in "what" and do not describe the file in "why": if both sentences say the same thing, you have answered only one of them.`
 
 const CHAT_TASK = `A person is asking you about a write, or about a claim to write into a guarded folder. Answer plainly and briefly, from what you know of the work. If you do not know something, say so rather than inventing it. This conversation is not part of your step: nothing you say here continues the work.`
-
-/**
- * Two sentences is what was asked for; a model that writes five gets the first two. A full stop only ends a sentence
- * when whitespace or the end of the text follows it, or `probe.md` becomes two sentences and the text is cut in half.
- */
-export function twoSentences(text: string): string {
-  const t = text.trim().replace(/\s+/g, ' ')
-  const ends = [...t.matchAll(/[.!?]+(?=\s|$)/g)].map(m => m.index + m[0].length)
-  return (ends.length > 1 ? t.slice(0, ends[1]) : t).trim()
-}
 
 /**
  * Split a shell command into words and the operators between them, honouring single quotes, double quotes and

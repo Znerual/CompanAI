@@ -549,15 +549,15 @@ describe('meetings (scripted agents)', () => {
     const models = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'companai') as { config: { models: { tiers: Record<string, TierRow>; defaultTier: string; utilityTier: string } } }).config.models
     expect(models({}).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'ait-internal', model: 'Ornith_1.5_AITF' })
     expect(models({ COMPANAI_LARGE_PROVIDER: 'mistral', COMPANAI_LARGE_MODEL: 'zai-glm-5-2' }).tiers.large!.candidates[0]).toMatchObject({ endpoint: 'mistral', model: 'zai-glm-5-2' })
-    // Every institute tier degrades to a hosted Candidate and then back to the LAN box: an AIT outage must not fail a
-    // whole run, and a run must not sit on the paid Candidate while LM Studio is idle. LM Studio comes last on
-    // purpose — a rate makes a turn wait rather than fail over (docs/adr/0006-endpoint-allowances.md), so the
-    // office-hours throttle never reaches it; only a Down or Exhausted AIT does.
+    // Every institute tier spends both free Candidates before the paid one: an AIT outage must not fail a whole run,
+    // and it must not start billing while the LAN box is idle either. A rate makes a turn wait rather than fail over
+    // (docs/adr/0006-endpoint-allowances.md), so the office-hours throttle never reaches the LAN box; only a Down or
+    // Exhausted AIT does.
     for (const name of ['small', 'medium']) {
       const candidates = models({}).tiers[name]!.candidates
       expect(candidates[0], `${name} runs on the institute's hosting first`).toMatchObject({ endpoint: 'ait-internal' })
-      expect(candidates[1], `${name} has a degrade path`).toMatchObject({ endpoint: 'mistral' })
-      expect(candidates[2], `${name} falls back to the LAN box rather than stopping at the paid one`).toMatchObject({ endpoint: 'lmstudio' })
+      expect(candidates[1], `${name} degrades to the other free endpoint before it pays`).toMatchObject({ endpoint: 'lmstudio' })
+      expect(candidates[2], `${name} reaches the paid endpoint only when both free ones are gone`).toMatchObject({ endpoint: 'mistral' })
     }
     // The office-hours Allowance is the whole schedule: `windowInForce` matches nothing outside it, and an Endpoint
     // with no Window in force is unlimited, so nights, weekends and holidays are unlimited by not being written down.
@@ -1446,10 +1446,10 @@ describe('protected folders', () => {
 })
 
 describe('the empty why on a held write', () => {
-  it('asks the persona that made the write, keeps two sentences of each answer, and asks only once', async () => {
+  it('asks the persona that made the write, keeps what it wrote, and asks only once', async () => {
     let asked = 0
     const { services } = makeServices(cooperative, {
-      json: (_system, user) => { asked++; return { what: `Writes ${user.includes('probe.md') ? 'probe.md' : 'something'} outside the folder. It carries the extracted table.`, why: 'The step needs it there. Second sentence. Third sentence that must not survive.' } },
+      json: (_system, user) => { asked++; return { what: `Writes ${user.includes('probe.md') ? 'probe.md' : 'something'} outside the folder. It carries the extracted table.`, why: 'The step needs it there. Second sentence. Third sentence the persona chose to write.' } },
       text: () => 'Because the shared folder is where the other project reads it from.',
     })
     const { core } = services
@@ -1460,12 +1460,40 @@ describe('the empty why on a held write', () => {
     expect(held.reason, 'nothing writes a reason when the write is held').toBe('')
     const explained = await core.workspace.explainWrite(held.id)
     expect(explained.explanation!.what).toContain('probe.md')
-    expect(explained.explanation!.why, 'two sentences is what was asked for').toBe('The step needs it there. Second sentence.')
+    expect(explained.explanation!.why, 'two sentences is what the task asks for, not a cap the answer is cut to').toBe('The step needs it there. Second sentence. Third sentence the persona chose to write.')
     await core.workspace.explainWrite(held.id)
     expect(asked, 'the same context and the same prompt buy the same two sentences twice').toBe(1)
     const chatted = await core.workspace.chatWrite(held.id, 'Why not inside the project?')
     expect(chatted.chat.map(t => t.role)).toEqual(['human', 'persona'])
     expect(chatted.chat[1]!.text).toContain('shared folder')
+  })
+
+  it('records the asking, and the raw error when the answer never came', async () => {
+    const { services } = makeServices(cooperative, {
+      json: () => { throw new Error('llm ait-internal/qwen3.8-27b returned only reasoning, no answer, within its 300 token budget') },
+    })
+    const { core } = services
+    const cwd = core.workspace.cwdFor('fail-p', 'engineering:fail-p:default')
+    const guard = core.workspace.guardFor({ project_id: 'fail-p', actor: 'engineering:fail-p:default', cwd })
+    guard({ name: 'write', arguments: { file_path: join(tmpdir(), 'companai-fail', 'probe.md'), content: 'x' } } as never)
+    const held = core.workspace.pending('fail-p')[0]!
+
+    const asked = core.workspace.requestExplanation(held.id, 'human')
+    expect(asked.explanation_asks, 'the asking is on the request before the model is called').toHaveLength(1)
+    expect(core.workspace.explaining(asked), 'and the page can say it is still running').toBe(true)
+
+    // Pressing again while one is in flight asks nothing twice.
+    core.workspace.requestExplanation(held.id, 'human')
+    expect(core.store.writeRequests.require(held.id).explanation_asks).toHaveLength(1)
+
+    await until(() => Boolean(core.store.writeRequests.require(held.id).explanation_asks.at(-1)!.error), 'the failed attempt is recorded on the request')
+    const failed = core.store.writeRequests.require(held.id)
+    expect(failed.explanation, 'a failed asking leaves no explanation behind').toBeUndefined()
+    expect(failed.explanation_asks.at(-1)!.error, 'the raw provider message, not a tidied one').toContain('only reasoning')
+    expect(core.workspace.explaining(failed), 'and the page offers to ask again').toBe(false)
+
+    const again = core.workspace.requestExplanation(held.id, 'human')
+    expect(again.explanation_asks).toHaveLength(2)
   })
 })
 

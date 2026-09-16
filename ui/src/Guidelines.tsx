@@ -118,6 +118,9 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
   if (!r) return <div className="muted">Reading the request…</div>
   const decided = r.status !== 'pending'
   const folder = String(r.path).replace(/\/[^/]*$/, '') || '/'
+  // Asking is recorded on the request, so the question survives leaving the page — and so does the reason it failed.
+  const attempts: { at: number; error?: string }[] = r.explanation_asks ?? []
+  const failed = r.explanation || r.explaining ? undefined : attempts.at(-1)?.error
   return <div>
     <div className="crumbs"><a href="#/">Inbox</a> › <a href={`#/project/${r.project_id}`}>{r.project_name}</a> › write outside the folder</div>
     <h2>{r.actor} wants to <code>{r.tool}</code> outside the project folder</h2>
@@ -131,9 +134,14 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
       <tr><th>Status</th><td><State v={r.status} />{decided ? ` · ${r.decided_by}: ${r.decision_reason}${r.scope === 'subtree' ? ` (and everything in ${folder})` : ''}` : ''}</td></tr>
     </tbody></table>
     <div className="row small" style={{ marginTop: 10 }}>
-      {r.explanation ? null : <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.explain_write', { id: r.id }), q.reload)}>{act.busy ? 'Asking…' : 'Ask why'}</button>}
+      {r.explanation ? null : r.explaining
+        ? <span className="faint">Asking… since {fmtTime(r.explanation_asks?.at(-1)?.at)}</span>
+        : <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.explain_write', { id: r.id }), q.reload)}>{attempts.length ? 'Ask again' : 'Ask why'}</button>}
       <button className="quiet" onClick={() => go(`write/${r.id}/chat`)}>Chat about it{r.chat?.length ? ` (${Math.ceil(r.chat.length / 2)})` : ''}</button>
     </div>
+    {failed ? <div className="error">
+      Could not explain{attempts.length > 1 ? ` (${attempts.length} attempts)` : ''}: <code>{failed}</code>
+    </div> : null}
     {decided ? null : <div style={{ marginTop: 12 }}>
       <label className="small" style={{ display: 'block', marginBottom: 6 }}><input type="checkbox" checked={subtree} onChange={e => setSubtree(e.currentTarget.checked)} /> and everything in <code>{folder}</code> from now on</label>
       <div className="row">

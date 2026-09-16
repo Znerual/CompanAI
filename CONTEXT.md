@@ -62,6 +62,10 @@ _Avoid_: Quota, budget, cap
 An `Endpoint` that has spent its `Window`'s token total, or whose Window is closed. Unlike `Down` it is working normally, so it is never probed and it recovers on the clock rather than on a successful call.
 _Avoid_: Throttled, blocked, capped
 
+**Direct call**:
+A model call the company makes itself, outside any agent session: a facilitator decision, a summary, a JSON extraction, an `Explanation`. It names a `Tier` rather than one model and walks that Tier's Candidates like a turn does, but it is not a turn — it has no tools, no session, and nothing to resume, so the failure modes it must survive are its own (ADR 0027).
+_Avoid_: Utility call, one-shot call, helper call
+
 ## Gates
 
 **Gate**:
@@ -255,6 +259,10 @@ _Avoid_: Restricted directory, locked folder, private folder, ACL
 **Write claim**:
 A persona's request to write into a `Protected folder`, carrying the intent it states and judged at a `Gate` by the folder's jury. Unlike a `Write request` it is a run of its own, because an intent is evidence and evidence is what a jury judges. An approved claim opens the folder for the rest of the process run that claimed it, from that run's next step onward — never in the step that filed it, because what the sandbox allows is fixed when a step's agent starts.
 _Avoid_: Write permission, access grant, write request
+
+**Explanation**:
+The persona's own account of one `Write request`: what the write does, seen from the file, and what its step needed it for. It is written once, when someone asks, and never revised — a later question and its answer are `Chat` on the request, not a new Explanation. Asking for one is recorded on the request itself, so the question survives leaving the page, and so does the reason it never arrived — an *ask*, never an `Attempt`, which belongs to a stage's pass at its work.
+_Avoid_: Reason, justification, rationale, why field
 
 **Protection proposal**:
 A persona's suggestion that a folder become `Protected`, or that a Protected one stop being. Both are judged by a jury and neither may be settled by silence. A folder whose protection would brick the project — the project root, `.git/`, the personal workspaces — is refused when the proposal is made rather than when a persona next tries to commit.

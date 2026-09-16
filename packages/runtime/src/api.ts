@@ -228,7 +228,7 @@ export class CompanaiApi {
       const rec = core.store.writeRequests.get(s(p.id, 'id'))
       if (!rec) throw new ProcessError(`write request ${p.id} not found`, 'NOT_FOUND')
       const project = core.store.projects.get(rec.project_id)
-      return { ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root }
+      return { ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root, explaining: core.workspace.explaining(rec) }
     })
     // The `why` is empty on every held write, because nothing ever asked for one. These two ask, detached from the
     // persona's own step: what it says here never returns to the work it is parked in.
@@ -243,7 +243,7 @@ export class CompanaiApi {
       return { id: run.id, state: run.state, project_id: run.project_id ?? null, dir: run.run_context.claim_dir ?? null, path: run.run_context.claim_path ?? null, intent: run.run_context.claim_intent ?? '', actor: run.run_context.claim_actor ?? '', chat: run.run_context.claim_chat ?? [], voices: core.workspace.claimVoices(run), created_at: run.created_at }
     })
     o('workspace.chat_claim', p => core.workspace.chatClaim(s(p.id, 'id'), s(p.to, 'to'), s(p.text, 'text')))
-    o('workspace.explain_write', p => core.workspace.explainWrite(s(p.id, 'id')))
+    o('workspace.explain_write', p => core.workspace.requestExplanation(s(p.id, 'id'), opt(p.actor) ?? actor()))
     o('workspace.chat_write', p => core.workspace.chatWrite(s(p.id, 'id'), s(p.text, 'text')))
     o('workspace.decide_write', p => core.workspace.decideWrite(s(p.id, 'id'), s(p.outcome, 'outcome') as 'approved' | 'rejected', opt(p.actor) ?? actor(), opt(p.reason) ?? '', opt(p.scope) === 'subtree' ? 'subtree' : 'path'))
     o('memory.list', p => core.memory.list({ ...(opt(p.owner) ? { owner: opt(p.owner)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.scope) ? { scope: opt(p.scope) as never } : {}), ...(opt(p.status) ? { status: opt(p.status) as never } : {}), ...(opt(p.created_by) ? { created_by: opt(p.created_by)! } : {}) }, num(p.limit) ?? 200))

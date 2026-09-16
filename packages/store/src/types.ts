@@ -128,6 +128,15 @@ export const WriteRequest = z.object({
   arguments: z.string().default(''),
   /** The two sentences a persona wrote when asked why, and what the write does. Empty until someone asks. */
   explanation: z.object({ what: z.string(), why: z.string(), written_at: z.number() }).optional(),
+  /**
+   * Every time someone asked for that `Explanation`, and what came back when it did not arrive.
+   *
+   * Asking is an act on the request, not a gesture in one browser tab: without this, a person who asked and walked
+   * away came back to a page that had forgotten the question and swallowed the error. An ask with no `error` and no
+   * `explanation` beside it is one still running. (Not an `Attempt`, which the glossary gives to a stage's pass at
+   * its work.)
+   */
+  explanation_asks: z.array(z.object({ at: z.number(), error: z.string().optional() })).default([]),
   /** The human's questions and the persona's answers about this write. Never part of the persona's own work context. */
   chat: z.array(z.object({ role: z.enum(['human', 'persona']), text: z.string(), at: z.number() })).default([]),
   run_id: z.string().optional(),

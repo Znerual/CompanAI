@@ -12,7 +12,7 @@ import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
 import { Backends } from './backends.ts'
-import { Endpoints } from './endpoints.ts'
+import { Endpoints, classifyFailure } from './endpoints.ts'
 import { Operators } from './operators.ts'
 import type { AllowanceReason } from './allowance.ts'
 import { createEmbeddings, type Embeddings } from './embeddings.ts'
@@ -145,6 +145,24 @@ export class Companai extends Service {
     // A direct call names no session, so it books by attribution alone. Callers that know what the call was for pass it.
     this.llm.book = (usage, route, attribution) => { this.meter({ provider: route.provider, model: route.model, usage, sessionId: '' }, attribution) }
     this.llm.attribute = (attribution, fn) => this.traces.within(this.traceContext({}, attribution), fn)
+    // A direct call fails over like an agent turn does, within its own Tier and under the same budget gate
+    // (docs/adr/0027-a-direct-call-is-not-an-agent-turn.md). The Tier is the boundary: a cheap call must not become
+    // an expensive one by walking into a richer Tier's Candidates.
+    this.llm.candidates = tier => {
+      const name = (tier === 'utility' ? this.models.utilityTier : this.models.defaultTier).name
+      return this.endpoints.chain(this.route(tier), { tier: name, maxAttempts: this.tierCandidateCount(name) })
+    }
+    this.llm.affordable = (route, attribution, promptChars) => this.affordable(route, attribution, promptChars)
+    // Read, never counted: see `DirectLlm.classifyFailure`.
+    this.llm.classifyFailure = error => classifyFailure(error)
+    this.llm.onRouteEvent = (type, payload) => {
+      const from = payload.from as ModelRoute | undefined
+      const to = payload.to as ModelRoute | undefined
+      this.record(`endpoint/${type}`, 'system', {
+        ...payload, direct: true,
+        ...(from && to ? { free_to_paid: this.endpoints.isFree(from.provider) && !this.endpoints.isFree(to.provider) } : {}),
+      })
+    }
     // A sampler the company chose rather than one the server happened to hold that day: what a Trace records as
     // pinned. Only the direct calls can be pinned from here (see `DirectLlm.temperature`).
     if (config.agents.temperature !== undefined) this.llm.temperature = config.agents.temperature
@@ -237,6 +255,10 @@ export class Companai extends Service {
     const explicit = kind === 'utility' ? this.models.utility : this.models.primary
     if (explicit && this.endpoints.usable(explicit.provider)) return explicit
     return this.endpoints.pick(tier)
+  }
+  /** How far a direct call may walk: every Candidate the Tier has, and not one beyond it. */
+  private tierCandidateCount(tier: string): number {
+    return this.models.tiers.find(t => t.name === tier)?.candidates.length ?? 1
   }
   isHealthy(endpoint: string): boolean { return this.endpoints.usable(endpoint) }
   /** Input plus output tokens booked to one Endpoint since a moment: what an `Allowance`'s Window total is measured against. */
