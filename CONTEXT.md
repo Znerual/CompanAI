@@ -264,6 +264,10 @@ _Avoid_: Write permission, access grant, write request
 The persona's own account of one `Write request`: what the write does, seen from the file, and what its step needed it for. It is written once, when someone asks, and never revised — a later question and its answer are `Chat` on the request, not a new Explanation. Asking for one is recorded on the request itself, so the question survives leaving the page, and so does the reason it never arrived — an *ask*, never an `Attempt`, which belongs to a stage's pass at its work.
 _Avoid_: Reason, justification, rationale, why field
 
+**Appeal**:
+A persona's second and last ask about a `Write request` a person refused, carrying what it says has changed since. Until one is filed, the refusal stands: the write gate refuses the path and repeats the reason rather than holding the same request again, so a decision is something the work has to answer rather than something it can outwait. A refusal with no reason still stands — it just teaches nothing.
+_Avoid_: Retry, re-request, escalation, second attempt
+
 **Protection proposal**:
 A persona's suggestion that a folder become `Protected`, or that a Protected one stop being. Both are judged by a jury and neither may be settled by silence. A folder whose protection would brick the project — the project root, `.git/`, the personal workspaces — is refused when the proposal is made rather than when a persona next tries to commit.
 _Avoid_: Lock request, protect request, policy change

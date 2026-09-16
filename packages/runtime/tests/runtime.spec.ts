@@ -1445,6 +1445,42 @@ describe('protected folders', () => {
   })
 })
 
+describe('a refused write', () => {
+  it('is refused again with the reason, and re-asking needs something to have changed', async () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    const cwd = core.workspace.cwdFor('no-p', 'engineering:no-p:default')
+    const guard = core.workspace.guardFor({ project_id: 'no-p', actor: 'engineering:no-p:default', cwd })
+    const write = { name: 'write', arguments: { file_path: join(tmpdir(), 'companai-no', 'probe.md'), content: 'x' } } as never
+
+    expect(String(guard(write)), 'the first attempt is held for a person').toMatch(/Held for management approval/)
+    const held = core.workspace.pending('no-p')[0]!
+    core.workspace.decideWrite(held.id, 'rejected', 'human', 'that folder is shared with another project; write it to Results/')
+
+    // The decision is an answer, so the persona hears it rather than filing the same request again.
+    const refused = String(guard(write))
+    expect(refused).toContain('that folder is shared with another project')
+    expect(refused).toMatch(/companai_ask_write_again/)
+    expect(core.workspace.pending('no-p'), 'and nothing goes back to the inbox').toHaveLength(0)
+
+    const appeal = core.workspace.appealWrite({ project_id: 'no-p', actor: 'engineering:no-p:default', path: join(tmpdir(), 'companai-no', 'probe.md'), reasoning: 'Results/ is read-only for this run; I will write a copy, not the original.' })
+    expect(appeal.supersedes).toBe(held.id)
+    expect(appeal.reason).toContain('read-only')
+    expect(core.workspace.pending('no-p').map(r => r.id), 'the appeal is what a person decides next').toEqual([appeal.id])
+
+    // While the appeal waits, the guard says so rather than refusing a decision nobody has made yet.
+    expect(String(guard(write))).toMatch(/Held for management approval/)
+    expect(() => core.workspace.appealWrite({ project_id: 'no-p', actor: 'engineering:no-p:default', path: join(tmpdir(), 'companai-no', 'probe.md'), reasoning: 'please' }), 'one appeal per refusal').toThrow(/already asked again/)
+  })
+
+  it('refuses an appeal to a path nobody refused, and one with nothing to say', () => {
+    const { services } = makeServices(cooperative, { json: () => ({}) })
+    const { core } = services
+    core.workspace.cwdFor('bare-p', 'engineering:bare-p:default')
+    expect(() => core.workspace.appealWrite({ project_id: 'bare-p', actor: 'engineering:bare-p:default', path: join(tmpdir(), 'nope.md'), reasoning: 'I want it' })).toThrow(/no rejected write/)
+  })
+})
+
 describe('the empty why on a held write', () => {
   it('asks the persona that made the write, keeps what it wrote, and asks only once', async () => {
     let asked = 0

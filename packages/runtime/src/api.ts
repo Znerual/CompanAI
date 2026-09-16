@@ -241,7 +241,13 @@ export class CompanaiApi {
       const rec = core.store.writeRequests.get(s(p.id, 'id'))
       if (!rec) throw new ProcessError(`write request ${p.id} not found`, 'NOT_FOUND')
       const project = core.store.projects.get(rec.project_id)
-      return { ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root, explaining: core.workspace.explaining(rec) }
+      // The refusal this one asks again about travels with it: deciding an appeal means reading what was refused and
+      // what the persona says has changed, on one page, without hunting for the older request.
+      const refused = rec.supersedes ? core.store.writeRequests.get(rec.supersedes) : undefined
+      return {
+        ...rec, project_name: project?.display_name ?? rec.project_id, root: core.workspace.check(rec.project_id).root, explaining: core.workspace.explaining(rec),
+        ...(refused ? { refused: { id: refused.id, decided_by: refused.decided_by ?? '', decision_reason: refused.decision_reason ?? '', at: refused.updated_at } } : {}),
+      }
     })
     // The `why` is empty on every held write, because nothing ever asked for one. These two ask, detached from the
     // persona's own step: what it says here never returns to the work it is parked in.

@@ -113,6 +113,9 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
   const act = useAction()
   // Approving one path is the default: a held path is a file, and every approval used to quietly open its whole folder.
   const [subtree, setSubtree] = useState(false)
+  // What the persona is told when this is refused. The guard repeats it at its next attempt, so it is written to be
+  // read by the persona rather than filed: "not that folder, use Results/" is worth more than "no".
+  const [reason, setReason] = useState('')
   const r = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!r) return <div className="muted">Reading the request…</div>
@@ -125,8 +128,12 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
     <div className="crumbs"><a href="#/">Inbox</a> › <a href={`#/project/${r.project_id}`}>{r.project_name}</a> › write outside the folder</div>
     <h2>{r.actor} wants to <code>{r.tool}</code> outside the project folder</h2>
     <p className="small muted">Asked {fmtDate(r.created_at)}{r.run_id ? <> · from <a href={`#/run/${r.run_id}`}>the run</a></> : null} · the project folder is <code>{r.root}</code>, and this path is outside it.</p>
+    {r.refused ? <div className="note small" style={{ marginBottom: 10 }}>
+      Asked again. <a href={`#/write/${r.refused.id}`}>{r.refused.decided_by || 'A person'} refused it</a> {fmtDate(r.refused.at)}: <em>{r.refused.decision_reason || 'no reason was given'}</em>
+    </div> : null}
     <table className="kv"><tbody>
       <tr><th>Path</th><td><code>{r.path}</code></td></tr>
+      {r.refused ? <tr><th>What changed</th><td>{r.reason || <span className="faint">nothing was stated</span>}</td></tr> : null}
       <tr><th>Tool</th><td><code>{r.tool}</code></td></tr>
       <tr><th>Who asks</th><td>{r.actor}</td></tr>
       <tr><th>What it does</th><td>{r.explanation ? r.explanation.what : <span className="faint">not asked yet</span>}</td></tr>
@@ -144,9 +151,11 @@ export function WriteRequestPage({ id, tick }: { id: string; tick: number }) {
     </div> : null}
     {decided ? null : <div style={{ marginTop: 12 }}>
       <label className="small" style={{ display: 'block', marginBottom: 6 }}><input type="checkbox" checked={subtree} onChange={e => setSubtree(e.currentTarget.checked)} /> and everything in <code>{folder}</code> from now on</label>
+      <textarea className="small" rows={2} style={{ display: 'block', width: '100%', marginBottom: 6 }} placeholder="Why — the persona is told this when it tries again (optional)"
+        value={reason} onChange={e => setReason(e.currentTarget.value)} />
       <div className="row">
-        <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: 'approved by the human', scope: subtree ? 'subtree' : 'path' }), q.reload)}>Approve this write</button>
-        <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: 'rejected by the human' }), q.reload)}>Reject it</button>
+        <button className="primary" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'approved', reason: reason.trim() || 'approved by the human', scope: subtree ? 'subtree' : 'path' }), q.reload)}>Approve this write</button>
+        <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('workspace.decide_write', { id: r.id, outcome: 'rejected', reason: reason.trim() || 'rejected by the human' }), q.reload)}>Reject it</button>
       </div>
     </div>}
     {act.error ? <div className="error">{act.error}</div> : null}

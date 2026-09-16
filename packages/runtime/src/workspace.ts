@@ -642,7 +642,7 @@ export class Workspace {
       async execute(args) {
         if (!projectId) return 'this run has no project'
         try {
-          const rec = self.appealWrite({ project_id: projectId, actor, path: args.path, reasoning: args.what_changed, run_id: run.id, ...(run.current_step_run_id ? { step_run_id: run.current_step_run_id } : {}) })
+          const rec = self.appealWrite({ project_id: projectId, actor, path: args.path, reasoning: args.what_changed, run_id: run.id })
           return `${rec.id}: asked again, with what you say has changed. A person decides it; carry on with other work.`
         } catch (error) { return error instanceof Error ? error.message : String(error) }
       },
