@@ -521,6 +521,18 @@ export class Workspace {
     if (rec.explanation || this.explaining(rec)) return rec
     const at = Date.now()
     const next = this.store.writeRequests.put({ ...rec, explanation_asks: [...rec.explanation_asks, { at }], updated_at: at })
+    try {
+      this.startExplanation(id, askedBy, rec, at)
+    } catch (error) {
+      // The ask is already on the record, and `explaining()` would report "asking…" for the whole stale window with
+      // nothing behind it. Record why instead, so the person can ask again as soon as the company takes work.
+      const message = error instanceof Error ? error.message : String(error)
+      return this.store.writeRequests.put({ ...next, explanation_asks: [...rec.explanation_asks, { at, error: message }], updated_at: Date.now() })
+    }
+    return next
+  }
+
+  private startExplanation(id: string, askedBy: string, rec: WriteRequest, at: number): void {
     this.core.startJob(EXPLAIN_JOB, `why ${rec.actor} wrote outside the folder`, askedBy, { request_id: rec.id, project_id: rec.project_id }, async () => {
       try {
         await this.explainWrite(id)
@@ -538,7 +550,6 @@ export class Workspace {
         throw e
       }
     })
-    return next
   }
 
   /**

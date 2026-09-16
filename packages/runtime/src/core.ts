@@ -38,8 +38,11 @@ declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
 }
 
-/** Where the "this stop was asked for" mark lives, so it survives the process that set it. */
+/** Where the "this stop was asked for AND was granted" mark lives, so it survives the process that set it. */
 const PLANNED_STOP = 'system.planned_stop'
+
+/** Stands in for a promise that has not settled, so a drain can count what finished without awaiting again. */
+const UNSETTLED = Symbol('unsettled')
 
 /** What a drain found: how much was in flight, how much of it finished, and what is still going if anything. */
 export interface DrainReport {
@@ -729,9 +732,11 @@ export class Companai extends Service {
     const timeoutMs = opts.timeoutMs ?? 120_000
     if (this.drainingAt === undefined) {
       this.drainingAt = Date.now()
-      // Written now rather than at the end: if the process is stopped while still draining, the stop was still asked
-      // for, and the next boot should treat what it finds as paused work rather than as a crash.
-      this.store.kvSet(PLANNED_STOP, true)
+      // Cleared here and only set once the wait has actually succeeded. Asking for a drain is not the same as
+      // getting one: if the wait runs out and a stage is cut off anyway, the next boot must treat that as the
+      // interruption it was, or a permanently stuck stage would be re-entered forever with the crash-loop cap
+      // switched off — which is the safety net this whole change exists to protect.
+      this.store.kvSet(PLANNED_STOP, false)
       this.record('system/draining', 'system', { in_flight: this.inflight.size, timeout_ms: timeoutMs }, undefined)
     }
     const waiting = [...this.inflight]
@@ -744,6 +749,9 @@ export class Companai extends Service {
       timedOut = (await Promise.race([settled, deadline])) === 'timeout'
       if (timer) clearTimeout(timer)
     }
+    // Counted from the snapshot, never from a global query: a `running` row that outlived an earlier boot is not
+    // work this drain waited for, and subtracting it made `finished` go negative.
+    const settledCount = (await Promise.allSettled(waiting.map(p => Promise.race([p, Promise.resolve(UNSETTLED)])))).filter(r => r.status === 'fulfilled' && r.value !== UNSETTLED).length
     const stillRunning = running()
     // Whatever is still going when the wait runs out is parked rather than left to be cut off mid-stage: parking is
     // what the next boot recognises and undoes. Without it the deploy's own stragglers are the one class of work a
@@ -754,10 +762,11 @@ export class Companai extends Service {
         try { opts.park(id); parked.push(id) } catch (error) { this.ctx.logger.warn('companai: could not park %s for the deploy: %o', id, error) }
       }
     }
+    if (!timedOut) this.store.kvSet(PLANNED_STOP, true)
     const report: DrainReport = {
       waited_for: waiting.length,
-      finished: waiting.length - stillRunning.length,
-      still_running: stillRunning.length,
+      finished: settledCount,
+      still_running: waiting.length - settledCount,
       timed_out: timedOut,
       running: stillRunning.map(j => ({ id: j.id, kind: j.kind, title: j.title, ref: j.ref as Record<string, unknown> })),
       parked,
@@ -766,12 +775,27 @@ export class Companai extends Service {
     return report
   }
 
+  private readonly undrainHooks: (() => void)[] = []
+
+  /**
+   * What to re-drive when the company takes work again.
+   *
+   * A drain does not queue what it refuses, it turns it away: an autonomous run whose `autoExecute` returned
+   * quietly is left in `running` with a stage and no job, and nothing comes back for it until the process restarts.
+   * That is fine when the restart is the point and wrong when the deploy was called off, which is the only reason
+   * `undrain` exists. So whoever knows how to restart that work says so here.
+   */
+  onUndrain(hook: () => void): void { this.undrainHooks.push(hook) }
+
   /** Take work again. A deploy that was called off must not leave the company parked for good. */
   undrain(): void {
     if (this.drainingAt === undefined) return
     this.drainingAt = undefined
     this.clearPlannedStop()
     this.record('system/undrained', 'system', {}, undefined)
+    for (const hook of this.undrainHooks) {
+      try { hook() } catch (error) { this.ctx.logger.warn('companai: could not re-drive work after undrain: %o', error) }
+    }
   }
 
   // -- job traces: what a background worker is doing right now (streamed text, tool calls, sessions) -----------------

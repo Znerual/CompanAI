@@ -25,6 +25,15 @@ import type { CompanaiServices } from './index.ts'
 
 export const MAX_RUN_RECOVERIES = 3
 
+/**
+ * How many deploys in a row may park the same run before the company stops re-entering it.
+ *
+ * Its own tally rather than `restart_recoveries`, because the two count different things: that one counts crashes,
+ * and a run parked by a deploy did not crash. But a stage that is never finished by any deploy's drain is a stuck
+ * stage wearing better manners, and re-entering it forever is the crash loop the other cap exists to stop.
+ */
+export const MAX_DEPLOY_PARKS = 3
+
 export interface RecoveryReport {
   recover: boolean
   /** True when the previous stop was a drain someone asked for, rather than a crash or a kill. */
@@ -92,9 +101,16 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
   if (opts.recover) {
     for (const run of core.store.runs.list({ state: 'interrupted' })) {
       if (!String(run.run_context.interrupt_reason ?? '').startsWith(DEPLOY_PARK_REASON)) continue
+      const parks = Number(run.run_context.deploy_parks ?? 0) + 1
       const { interrupt_reason: _parked, ...ctx } = run.run_context
-      core.store.runs.put({ ...run, state: 'running', run_context: ctx, updated_at: now })
-      core.record('process/resumed', 'system', { run_id: run.id, from: 'interrupted', reason: 'parked for a deploy; the deploy is over' }, { kind: 'run', id: run.id })
+      if (parks > MAX_DEPLOY_PARKS) {
+        core.store.runs.put({ ...run, state: 'failed', last_error: `parked by ${MAX_DEPLOY_PARKS} deploys in a row without finishing the stage; not re-entered automatically — resume to retry`, run_context: { ...ctx, deploy_parks: parks }, updated_at: now })
+        core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: `parked by ${parks} deploys; not re-entered automatically` }, { kind: 'run', id: run.id })
+        report.runs_given_up.push(run.id)
+        continue
+      }
+      core.store.runs.put({ ...run, state: 'running', run_context: { ...ctx, deploy_parks: parks }, updated_at: now })
+      core.record('process/resumed', 'system', { run_id: run.id, from: 'interrupted', reason: `parked for a deploy (${parks}/${MAX_DEPLOY_PARKS}); the deploy is over` }, { kind: 'run', id: run.id })
       report.runs_unparked.push(run.id)
     }
   }

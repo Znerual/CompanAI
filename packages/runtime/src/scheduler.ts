@@ -117,8 +117,13 @@ export class Scheduler {
   onMessage(m: Message): Job | undefined {
     if (!this.core.config.collaboration.autoReply || !this.needsReply(m) || this.scheduled.has(m.id)) return undefined
     if (this.store.messages.count({ in_reply_to: m.id }) > 0) return undefined
+    // Marked only once the job exists. Marking first meant a refusal — the company draining, say — left the id in
+    // `scheduled` for good, and both `onMessage` and `resume` short-circuit on it: the message would never be
+    // answered again, not even after the company took work back.
     this.scheduled.add(m.id)
-    const { job } = this.core.startJob('message-reply', `${shortName(m.to!)} answers ${shortName(m.from)}`, 'scheduler', { project_id: m.project_id, message_id: m.id, actor: m.to, from: m.from, run_id: m.run_id ?? null }, async () => {
+    let started
+    try {
+      started = this.core.startJob('message-reply', `${shortName(m.to!)} answers ${shortName(m.from)}`, 'scheduler', { project_id: m.project_id, message_id: m.id, actor: m.to, from: m.from, run_id: m.run_id ?? null }, async () => {
       try {
         if (this.capped(m.to!)) {
           this.scheduled.delete(m.id)
@@ -135,7 +140,14 @@ export class Scheduler {
         if (out.action === 'failed') this.scheduled.delete(m.id)
         return out
       } catch (error) { this.scheduled.delete(m.id); throw error }
-    })
+      })
+    } catch {
+      // The company is not taking work (a drain). Forget that this message was scheduled so it is picked up again
+      // once it is, rather than sitting unanswered for the life of the process.
+      this.scheduled.delete(m.id)
+      return undefined
+    }
+    const { job } = started
     this.core.record('schedule/reply-queued', 'scheduler', { job_id: job.id, message_id: m.id, project_id: m.project_id, actor: m.to, from: m.from, kind: m.kind }, { kind: 'project', id: m.project_id })
     return job
   }

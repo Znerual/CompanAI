@@ -222,7 +222,10 @@ export class MeetingEngine {
       if (!m || !m.prep) return
       if (!['preparing', 'ready', 'scheduled'].includes(m.status)) return
       const refresh = m.status !== 'preparing'
-      this.runRound(meetingId, 'system', { refresh }).done.catch(() => undefined)
+      // `.done.catch` covers the promise, not a synchronous throw — and `startJob` throws outright while the
+      // company is draining. Uncaught inside a timer that is the process, which would kill the very work the
+      // drain is waiting for. The round is re-armed by the next boot, so dropping it here is safe.
+      try { this.runRound(meetingId, 'system', { refresh }).done.catch(() => undefined) } catch { /* draining, or the round is gone */ }
     }, delay)
     timer.unref?.()
     this.prepTimers.set(meetingId, timer)

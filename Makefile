@@ -247,7 +247,8 @@ remote-undrain:
 remote-deploy:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	$(if $(NO_DRAIN),,@$(MAKE) --no-print-directory remote-drain)
-	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui" && sudo systemctl restart companai'
+	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui" && sudo systemctl restart companai' \
+	  || { echo ">> deploy failed after draining; taking work again so the company is not left parked"; $(if $(NO_DRAIN),,$(MAKE) --no-print-directory remote-undrain;) exit 1; }
 	@$(MAKE) --no-print-directory remote-status
 
 ## remote-ui: rebuild only the console on the box. No restart: the API serves ui/dist from disk per request, so a
@@ -255,7 +256,7 @@ remote-deploy:
 remote-ui:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui"'
-	@echo ">> console rebuilt; no restart needed. Reload the page.
+	@echo ">> console rebuilt; no restart needed. Reload the page."
 
 ## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd
 remote-start:

@@ -146,6 +146,14 @@ export function apply(ctx: Context, config: Config): void {
     if (rec.jobs_interrupted || rec.runs_reexecuted.length || rec.meetings_kept_live.length || rec.runs_continued || rec.requests_rescheduled) ctx.logger.info('companai: restart recovery — %d job(s) interrupted, %d run(s) re-executed, %d run(s) continue, %d meeting(s) kept live, %d worker(s) respawned, %d request(s) re-scheduled%s', rec.jobs_interrupted, rec.runs_reexecuted.length, rec.runs_continued, rec.meetings_kept_live.length, rec.workers_respawned.length, rec.requests_rescheduled, rec.runs_given_up.length ? `; given up on ${rec.runs_given_up.join(', ')}` : '')
   })
 
+  // Taking work again after a drain that no restart followed: the runs and messages the drain turned away are
+  // re-driven here, because the drain refused them rather than queueing them and nothing else would come back.
+  core.onUndrain(() => {
+    const runs = engine.resumeAutonomous({ recover: true })
+    const messages = core.scheduler.resume()
+    if (runs || messages) ctx.logger.info('companai: took work again — %d run(s) continued, %d message(s) re-scheduled', runs, messages)
+  })
+
   // Console API + UI when a web server is present (web profile); headless/sdk profiles skip it.
   ctx.inject(['webServer', 'connection'], webCtx => { new CompanaiApi(webCtx, core, engine, decisions, meetings, autonomy).mount() })
 }

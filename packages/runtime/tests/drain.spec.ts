@@ -236,3 +236,83 @@ describe('what a drain could not wait out', () => {
     expect(report.parked).toEqual([])
   })
 })
+
+describe('a drain that did not finish is not a clean stop', () => {
+  it('does not claim the stop was planned when work was still running', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    c.startJob('stage-execution', 'stuck', 'human', {}, async () => { await new Promise(() => undefined) })
+    const report = await c.drain({ timeoutMs: 50 })
+    expect(report.timed_out).toBe(true)
+    expect(c.plannedStop()).toBe(false)
+  })
+
+  it('claims it when everything finished', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    await services.core.drain({ timeoutMs: 1000 })
+    expect(services.core.plannedStop()).toBe(true)
+  })
+
+  it('never reports finishing fewer than none', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    c.store.jobs.put({ id: 'job_ghost', kind: 'stage-execution', title: 'left over', status: 'running', requested_by: 'human', ref: {}, created_at: 0, updated_at: 0 } as never)
+    const report = await c.drain({ timeoutMs: 50 })
+    expect(report.finished).toBeGreaterThanOrEqual(0)
+    expect(report.waited_for).toBe(0)
+  })
+})
+
+describe('a run that is parked by every deploy is eventually given up on', () => {
+  function parkedRun(parks: number) {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    services.core.store.runs.put({ id: 'run_stuck', process_id: 'p', process_version: '1', state: 'running', completed_stages: [], participants: [], run_context: { deploy_parks: parks, restart_recoveries: 4 }, stage_attempt: {}, current_stage_id: 'draft', created_at: 0, updated_at: 0 } as never)
+    services.engine.parkForDeploy('run_stuck')
+    return services
+  }
+
+  it('counts parks on their own tally, not against the crash cap', () => {
+    const s = parkedRun(0)
+    recoverAfterRestart(s, { recover: true })
+    const ctx = s.core.store.runs.require('run_stuck').run_context
+    expect(ctx.deploy_parks).toBe(1)
+    // A run parked by a deploy did not crash, so a crash tally it was already carrying is left untouched.
+    expect(ctx.restart_recoveries).toBe(4)
+  })
+
+  it('stops re-entering it past the cap', () => {
+    const s = parkedRun(3)
+    const report = recoverAfterRestart(s, { recover: true })
+    expect(report.runs_unparked).toEqual([])
+    expect(report.runs_given_up).toEqual(['run_stuck'])
+    expect(s.core.store.runs.require('run_stuck').state).toBe('failed')
+  })
+})
+
+describe('taking work again', () => {
+  it('re-drives what the drain turned away, so an abandoned deploy does not park the company', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    let redriven = 0
+    c.onUndrain(() => { redriven++ })
+    await c.drain({ timeoutMs: 1000 })
+    c.undrain()
+    expect(redriven).toBe(1)
+  })
+
+  it('does not re-drive when there was nothing to take back', () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    let redriven = 0
+    services.core.onUndrain(() => { redriven++ })
+    services.core.undrain()
+    expect(redriven).toBe(0)
+  })
+})
+
+describe('the autonomy loop while draining', () => {
+  it('does nothing, rather than starting work the restart will cut off', async () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    await services.core.drain({ timeoutMs: 1000 })
+    expect(await services.autonomy.tick()).toEqual([])
+  })
+})

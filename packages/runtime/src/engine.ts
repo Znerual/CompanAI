@@ -202,8 +202,8 @@ export class ProcessEngine {
   /** Forget how many restarts this run has survived: the stage it was in the middle of is finished now. */
   clearRestartRecoveries(runId: string): void {
     const run = this.store.runs.get(runId)
-    if (!run || run.run_context.restart_recoveries === undefined) return
-    const { restart_recoveries: _done, ...ctx } = run.run_context
+    if (!run || (run.run_context.restart_recoveries === undefined && run.run_context.deploy_parks === undefined)) return
+    const { restart_recoveries: _done, deploy_parks: _parked, ...ctx } = run.run_context
     this.store.runs.put({ ...run, run_context: ctx, updated_at: Date.now() })
   }
 
@@ -221,6 +221,9 @@ export class ProcessEngine {
 
   /** After a stage of an auto-executing process finished: propose the gate; a `none` gate advances at once and the next stage starts. */
   private async autoAdvance(runId: string): Promise<void> {
+    // Same reason `autoExecute` checks: a draining company is pausing, not failing, and proposing a gate now would
+    // start a jury the restart is about to cut off. The next boot advances the run.
+    if (this.core.draining) return
     try {
       const run0 = this.run(runId)
       await this.proposeGate(runId, { proposer: run0.initiator ?? 'system' })
@@ -856,7 +859,15 @@ export class ProcessEngine {
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
           if (!stepRun) return 'workers are only available inside a process step'
-          const job = collab.spawnWorker({ actor, run, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: proc.id, process_version: proc.version, title: args.title, brief: args.brief, expected: args.expected, allowTools: [] })
+          // A refusal here is the company pausing for a deploy, not a fault in the step. Told plainly, the persona
+          // finishes the step itself and the stage completes — which is exactly what the drain is waiting for.
+          // Thrown instead, the drain would break the work it is politely waiting on.
+          let job
+          try {
+            job = collab.spawnWorker({ actor, run, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: proc.id, process_version: proc.version, title: args.title, brief: args.brief, expected: args.expected, allowTools: [] })
+          } catch {
+            return 'the company is pausing and is not starting new workers; do this part yourself and finish the step'
+          }
           return `worker ${job.id} started; call companai_await_worker with this id when you need the result`
         },
       }),

@@ -45,18 +45,25 @@ try {
 
 // One ssh, one shell, so the cookie jar lives and dies on the box and no token is printed on this machine.
 // `--fail-with-body` keeps curl's exit code honest while still letting us read the error the API sent.
+// The op and the params cross a shell on the way, so they travel base64'd and are decoded there. Interpolated
+// instead, `{"reason":"costs $500"}` arrives as `costs 00`: JSON.stringify escapes quotes, and the remote shell
+// then expands `$5` inside them. `--fail-with-body` keeps curl's exit status honest while still printing what the
+// server said, so an HTTP error from the harness does not masquerade as "not JSON".
+const b64 = v => Buffer.from(v, 'utf8').toString('base64')
 const script = `set -e
 t=$(journalctl -u companai --no-pager -n 5000 | grep -ao 'token=[A-Za-z0-9_-]*' | tail -1)
 if [ -z "$t" ]; then echo '!! no launch token in the journal; is the unit running?' >&2; exit 1; fi
-jar=$(mktemp)
-trap 'rm -f "$jar"' EXIT
+jar=$(mktemp); body=$(mktemp)
+trap 'rm -f "$jar" "$body"' EXIT
+printf %s '${b64(params)}' | base64 -d > "$body"
+op=$(printf %s '${b64(op)}' | base64 -d)
 curl -sS -o /dev/null -c "$jar" -b "$jar" -L "http://127.0.0.1:${PORT}/?$t"
-curl -sS -b "$jar" \\
+curl -sS --fail-with-body -b "$jar" \\
   -H 'content-type: application/json' \\
   -H 'remote-user: policy:deploy' \\
   -H 'remote-groups: companai-admins' \\
-  -X POST "http://127.0.0.1:${PORT}/companai/api/${op}" \\
-  -d ${JSON.stringify(params)}`
+  -X POST "http://127.0.0.1:${PORT}/companai/api/$op" \\
+  -d @"$body"`
 
 let body
 try {

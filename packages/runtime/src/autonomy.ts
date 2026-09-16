@@ -126,6 +126,8 @@ export class Autonomy {
   }
 
   async tick(now = Date.now()): Promise<AutonomyAction[]> {
+    // The company is pausing. Every action this loop takes starts an agent, and the restart would cut it off.
+    if (this.core.draining) return []
     if (!this.core.config.autonomy || this.running) return []
     this.running = true
     const acted: AutonomyAction[] = []
