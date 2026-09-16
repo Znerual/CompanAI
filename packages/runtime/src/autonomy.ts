@@ -271,7 +271,7 @@ export class Autonomy {
       }
       if (run.state === 'blocked_usage') {
         const raised = this.raiseUsageCap(run)
-        if (raised) { out.push({ project_id: project.id, run_id: run.id, action: 'usage-raised', detail: raised }) }
+        if (raised) { out.push({ project_id: project.id, run_id: run.id, ...raised }) }
         else if (!run.run_context.autonomy_stopped) {
           runctx.patch(this.store, run.id, { autonomy_stopped: true })
           out.push({ project_id: project.id, run_id: run.id, action: 'stopped', detail: `the run has had its ${Number(run.run_context.autonomy_usage_raises ?? 0)} usage raises` })
@@ -347,24 +347,35 @@ export class Autonomy {
    * The run stopped because it spent its tokens: its `Usage cap`, or the `Stage split` in force. Resuming changes
    * nothing until the bound that stopped it is raised, so the company doubles that one — bounded, counted, and only
    * the one that actually bit (ADR 0016).
+   *
+   * Unless the bound is gone. A run whose `Usage cap` was cleared to unlimited — what a person or a deploy does to a
+   * run parked by a cap nobody wants any more (ADR 0025) — has nothing to double, and doubling zero is zero. It is
+   * plainly resumed instead, and that costs no raise: the raises exist to bound repeated spending against a wall, and
+   * there is no wall. A `Stage split` is never zero (`setStageUsageCap` clamps it), so only the run's own cap gets here.
    */
-  private raiseUsageCap(run: ProcessRun): string | undefined {
+  private raiseUsageCap(run: ProcessRun): { action: 'usage-raised' | 'run-resumed'; detail: string } | undefined {
     const block = run.run_context.usage_block
     const raises = Number(run.run_context.autonomy_usage_raises ?? 0)
-    if (raises >= this.cfg.maxUsageRaises) return undefined
     // A split a person dropped in the meantime is not the bound any more: the run's own cap is, and raising that is
     // what gets the work moving again. Abandoning a run over a bound that no longer exists is the worse error.
     const split = block?.scope === 'stage' && block.stage_id !== undefined ? (run.run_context.stage_usage_caps ?? {})[block.stage_id] : undefined
     const stage = split !== undefined ? block!.stage_id : undefined
     const current = stage !== undefined ? split! : this.core.runUsageCap(run.id)
-    if (current <= 0) return undefined
+    // Read before the raise counter, not after: a run whose bound is gone is not asking for a raise, and a run that
+    // spent its raises against the old bound would otherwise stay parked behind a wall nobody can point at.
+    if (current <= 0) {
+      runctx.patch(this.store, run.id, { usage_block: undefined })
+      try { this.engine.resume(run.id, 'policy:autonomy') } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error); return undefined }
+      return { action: 'run-resumed', detail: 'the usage cap that stopped it is gone: nothing to raise, resumed' }
+    }
+    if (raises >= this.cfg.maxUsageRaises) return undefined
     const next = Math.min(current * 2, this.cfg.usageCeilingTokens)
     if (next <= current) return undefined
     runctx.patch(this.store, run.id, { autonomy_usage_raises: raises + 1, usage_block: undefined })
     if (stage !== undefined) this.engine.setStageUsageCap(run.id, stage, next, 'policy:autonomy')
     else this.engine.setUsageCap(run.id, next, 'policy:autonomy')
-    this.engine.resume(run.id, 'policy:autonomy')
-    return `${stage !== undefined ? `stage ${stage} split` : 'usage cap'}: ${current.toLocaleString()} → ${next.toLocaleString()} tokens (raise ${raises + 1}/${this.cfg.maxUsageRaises}), then resumed`
+    try { this.engine.resume(run.id, 'policy:autonomy') } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error); return undefined }
+    return { action: 'usage-raised', detail: `${stage !== undefined ? `stage ${stage} split` : 'usage cap'}: ${current.toLocaleString()} → ${next.toLocaleString()} tokens (raise ${raises + 1}/${this.cfg.maxUsageRaises}), then resumed` }
   }
 
   // -- questions nobody is coming to answer ----------------------------------------------------

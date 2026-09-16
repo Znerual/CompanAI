@@ -31,7 +31,7 @@ Whether an Endpoint may serve inference at all. A disabled Endpoint is skipped i
 _Avoid_: Active, on, available
 
 **Free Endpoint**:
-An Endpoint whose tokens cost nothing, because it runs on hardware the company already owns. It produces `Usage` and no `Spend`, so a `Spend cap` never stops it and a `Usage cap` is the only bound that does. Free says something about money and nothing about size: what one of its answers may be long is read off the model, exactly as it is everywhere else.
+An Endpoint whose tokens cost nothing, because it runs on hardware the company already owns. It produces `Usage` and no `Spend`, so a `Spend cap` never stops it, and nothing else stops it either: what rations it is its `Allowance`, a throttle on contended hardware, and a `Usage cap` only where somebody asked for one. Free says something about money and nothing about size: what one of its answers may be long is read off the model, exactly as it is everywhere else.
 _Avoid_: Local provider, self-hosted
 
 **Down**:
@@ -91,7 +91,7 @@ The list-price cost of `Usage`. A `Free Endpoint` produces Usage and no Spend, s
 _Avoid_: Cost, budget, burn
 
 **Usage cap**:
-The tokens one run may spend before it stops — every turn that carries the run, including workers, jury votes and gate assessments, counted as `Usage` is counted. It is the company default unless the run was started with its own, and zero means unlimited, as it does in an `Allowance`. A `Spend cap` and a Usage cap bound the same run for different reasons and neither replaces the other: Spend answers what the month costs, Usage answers what the hardware was asked to do, and on a `Free Endpoint` only the second one ever binds.
+The tokens one run may spend before it stops — every turn that carries the run, including workers, jury votes and gate assessments, counted as `Usage` is counted. Zero means unlimited, as it does in an `Allowance`, and that is what a run gets unless somebody gives it a cap of its own: a bound on work the company owns the hardware for is something a person asks for, never something a run inherits. A `Spend cap` and a Usage cap bound the same run for different reasons and neither replaces the other: Spend answers what the month costs, Usage answers what one piece of work was allowed to ask of the hardware.
 _Avoid_: Token budget, quota, limit
 
 **Stage split**:
@@ -99,7 +99,7 @@ A share of a run's `Usage cap` reserved for one stage. A run need not have any: 
 _Avoid_: Stage budget, allocation, sub-cap
 
 **Out of tokens**:
-Where a run waits when its `Usage cap`, or the `Stage split` in force, is spent. The turn that hit it is given a `Wrap-up` first, so the stage stops with its work published rather than with a step half-done, and the run then waits for a raise — the company's own bounded one, or a person's. It is not where a run waits when it runs out of money: that is the `Spend` cap, and telling them apart is what keeps a raise from adding dollars to a run that never lacked them.
+Where a run waits when the `Usage cap` it was given, or the `Stage split` in force, is spent. A run nobody capped never arrives here. The turn that hit it is given a `Wrap-up` first, so the stage stops with its work published rather than with a step half-done, and the run then waits for a raise — the company's own bounded one, or a person's. It is not where a run waits when it runs out of money: that is the `Spend` cap, and telling them apart is what keeps a raise from adding dollars to a run that never lacked them.
 _Avoid_: Blocked, exhausted, over budget
 
 **Answer ceiling**:
@@ -225,7 +225,7 @@ The role that decides a gate the jury left open, when there is no human to ask. 
 _Avoid_: Override, veto, tie-breaker
 
 **Unstick**:
-What the company does to its own runs rather than waiting: a failed run is resumed, and a run that spent its `Spend` cap or its `Usage cap` gets one raise of whichever it spent. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
+What the company does to its own runs rather than waiting: a failed run is resumed, and a run that spent its `Spend` cap or its `Usage cap` gets one raise of whichever it spent — or a plain resume, where the cap that stopped it has since been cleared and there is nothing left to raise. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
 _Avoid_: Retry, heal, recover
 
 ## Library

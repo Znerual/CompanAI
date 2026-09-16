@@ -129,8 +129,9 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
 
 
 /**
- * The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money. A run that reaches it
- * stops with its work published and waits here for someone to give it more (ADR 0016).
+ * The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money. A run has none unless
+ * somebody gave it one (ADR 0025), and a run that reaches the one it was given stops with its work published and
+ * waits here for someone to raise it.
  */
 function UsageCap({ runId, usage, state, reload }: { runId: string; usage?: Any; state: string; reload: () => void }) {
   const act = useAction()
@@ -140,22 +141,25 @@ function UsageCap({ runId, usage, state, reload }: { runId: string; usage?: Any;
   const blocked = state === 'blocked_usage'
   const block = usage.block as { scope: 'run' | 'stage'; stage_id?: string; cap_tokens: number } | undefined
   const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0
+  // A run whose cap was cleared while it sat here has nothing to double, and inventing one from what it already
+  // spent would re-impose the bound somebody just removed. It is resumed from the Continue button above instead.
+  const raisable = block?.scope === 'stage' ? true : cap > 0
   const raise = () => act.run(() => block?.scope === 'stage' && block.stage_id
     ? call('runs.set_stage_usage_cap', { id: runId, stage_id: block.stage_id, cap_tokens: block.cap_tokens * 2 })
-    : call('runs.set_usage_cap', { id: runId, cap_tokens: (cap || 2_000_000) * 2 }), reload)
+    : call('runs.set_usage_cap', { id: runId, cap_tokens: cap * 2 }), reload)
   return <>
     <span className="small muted" title={cap > 0 ? 'Tokens this run may spend — input, output and cache — before it stops' : 'This run has no Usage cap: nothing bounds its tokens'}>
       {fmtTokens(used)}{cap > 0 ? ` / ${fmtTokens(cap)}` : ''} tokens
     </span>
     {cap > 0 ? <div className="bar" style={{ width: 70 }}><div style={{ width: `${Math.max(2, pct)}%`, background: blocked || pct >= 100 ? 'var(--bad)' : pct > 80 ? 'var(--warn)' : 'var(--accent)' }} /></div> : null}
-    {blocked ? <button className="quiet" disabled={act.busy} title={block?.scope === 'stage' ? `Doubles the split reserved for ${block.stage_id}; the run's own cap is untouched` : 'Doubles the tokens this run may spend'} onClick={raise}>
+    {blocked && raisable ? <button className="quiet" disabled={act.busy} title={block?.scope === 'stage' ? `Doubles the split reserved for ${block.stage_id}; the run's own cap is untouched` : 'Doubles the tokens this run may spend'} onClick={raise}>
       {block?.scope === 'stage' ? `Double the ${block.stage_id} split` : 'Double the tokens'}
     </button> : null}
     {act.error ? <span className="error small">{act.error}</span> : null}
   </>
 }
 
-/** 2,000,000 → "2.0M". A cap is read at a glance; the exact number belongs in the title attribute. */
+/** 2,000,000 → "2.0M". A count is read at a glance; the exact number belongs in the title attribute. */
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1_000) return `${Math.round(n / 1_000)}k`
@@ -164,7 +168,7 @@ function fmtTokens(n: number): string {
 
 /**
  * What this stage wrote, and what it spent. Nothing here is a dial: how long one answer may be is the model's own
- * maximum (ADR 0016), and what bounds the work is the run's `Usage cap` above. It is still worth seeing — a stage
+ * maximum (ADR 0016), and what bounds the work is the run's `Usage cap` above, where one was set. It is still worth seeing — a stage
  * whose longest answer sat at the ceiling, or was cut off by it, is a stage on an Endpoint too narrow for the work.
  */
 function TokenBudget({ tokens }: { tokens?: Any }) {

@@ -237,11 +237,13 @@ export const Config: z<Config> = z.object({
     defaultRunCapUsd: z.number().default(10),
     globalCapUsd: z.number(),
     /**
-     * The `Usage cap` a run gets when it was started without one: the tokens it may spend before it stops. 0 is
-     * unlimited. Spend bounds money and never bites on a `Free Endpoint`, so on local hardware this is the only
-     * bound a runaway run meets.
+     * The `Usage cap` a run gets when it was started without one: the tokens it may spend before it stops. 0 —
+     * the default — is unlimited, which is what a run on a `Free Endpoint` gets: the hardware is the company's
+     * own, so what rations it is the Endpoint's `Allowance`, a throttle that slows the work rather than a wall
+     * that ends it. A cap is still worth setting per run on a paid route or on an experiment somebody wants
+     * bounded (ADR 0025 supersedes the cap half of ADR 0016).
      */
-    defaultRunUsageTokens: z.number().min(0).default(2_000_000),
+    defaultRunUsageTokens: z.number().min(0).default(0),
   }).default({ defaultRunCapUsd: 10 } as never),
   meeting: z.object({
     maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true),

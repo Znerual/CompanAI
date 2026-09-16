@@ -463,6 +463,41 @@ describe('a run that spent its tokens', () => {
     expect((await autonomy.tick()).filter(a => a.action === 'usage-raised')).toHaveLength(0)
   })
 
+  it('is simply resumed when the bound that stopped it is gone: there is nothing left to double', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxUsageRaises: 1 } })
+    const { engine, autonomy, core, decisions } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => ['waiting_gate', 'failed'].includes(engine.run(run.id).state), 'the stage to finish')
+    for (const p of decisions.pending()) decisions.withdraw(p.id, 'human', 'not what this test is about')
+    // Stopped by a cap somebody has since cleared — what every run parked in `blocked_usage` looks like after the
+    // company default went unlimited (ADR 0025). Doubling zero is no raise, so the run would sit there for good.
+    engine.setUsageCap(run.id, 0, 'human')
+    core.store.runs.put({ ...engine.run(run.id), state: 'blocked_usage', last_error: 'run spent its Usage cap', waiting_proposal_id: undefined as never, run_context: { ...engine.run(run.id).run_context, usage_block: { scope: 'run', used_tokens: 100_000, cap_tokens: 100_000 } } })
+
+    const acted = await autonomy.tick()
+    expect(acted.map(a => a.action), 'a plain resume is not reported as a raise that never happened').toContain('run-resumed')
+    expect(acted.map(a => a.action)).not.toContain('usage-raised')
+    expect(engine.run(run.id).state, 'a run nothing bounds is executing, not blocked').not.toBe('blocked_usage')
+    expect(engine.run(run.id).run_context.usage_block, 'the bound it is no longer stopped by is cleared').toBeUndefined()
+    expect(core.runUsageCap(run.id), 'nothing was invented to raise').toBe(0)
+    expect(engine.run(run.id).run_context.autonomy_usage_raises, 'a resume over a dead bound spends no raise').toBeUndefined()
+  })
+
+  it('is resumed over a dead bound even after it spent its raises: the raises bounded a wall that is gone', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxUsageRaises: 1 } })
+    const { engine, autonomy, core, decisions } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => ['waiting_gate', 'failed'].includes(engine.run(run.id).state), 'the stage to finish')
+    for (const p of decisions.pending()) decisions.withdraw(p.id, 'human', 'not what this test is about')
+    engine.setUsageCap(run.id, 0, 'human')
+    core.store.runs.put({ ...engine.run(run.id), state: 'blocked_usage', last_error: 'run spent its Usage cap', waiting_proposal_id: undefined as never, run_context: { ...engine.run(run.id).run_context, autonomy_usage_raises: 1, usage_block: { scope: 'run', used_tokens: 100_000, cap_tokens: 100_000 } } })
+
+    expect((await autonomy.tick()).map(a => a.action)).toContain('run-resumed')
+    expect(engine.run(run.id).state).not.toBe('blocked_usage')
+  })
+
   it('has the stage split raised when that is what bit, and the run cap left alone', async () => {
     const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxUsageRaises: 1 } })
     const { engine, autonomy, core } = services

@@ -19,15 +19,24 @@ const writes: Script = async (call, tools) => {
 const PER_TURN = 1_200
 
 describe('the Usage cap', () => {
-  it('is the company default until the run is given one, and 0 means unlimited', () => {
+  it('is unlimited unless somebody sets one: no run is bounded by tokens it never asked for', () => {
     const { services } = makeServices(writes)
     const { engine, core } = services
     const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
-    expect(core.runUsageCap(run.id)).toBe(core.config.budget.defaultRunUsageTokens)
-    expect(core.usageRemaining(run.id)).toBe(core.config.budget.defaultRunUsageTokens)
-    engine.setUsageCap(run.id, 0, 'human')
+    expect(core.config.budget.defaultRunUsageTokens, 'the company default is no cap at all').toBe(0)
+    expect(core.runUsageCap(run.id)).toBe(0)
     expect(core.usageRemaining(run.id), 'an unlimited run is never out of tokens').toBe(Infinity)
     expect(core.runOutOfTokens(run.id)).toBeUndefined()
+  })
+
+  it('still bounds the run that was given one: unlimited by default is not unlimited by decree', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, 5_000, 'human')
+    expect(core.usageRemaining(run.id)).toBe(5_000)
+    core.store.ledger.add({ kind: 'actual', run_id: run.id, provider: 'test', model: 'fake-model', input_tokens: 5_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    expect(core.runOutOfTokens(run.id)).toMatch(/Usage cap/)
   })
 
   it('counts cache reads and writes, not only the tokens that were sent', () => {
