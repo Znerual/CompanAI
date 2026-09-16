@@ -234,3 +234,69 @@ describe('TraceStore', () => {
     s.close()
   })
 })
+
+describe('adopting orphan frames', () => {
+  it('gives a pointer row back to bytes that lost theirs', () => {
+    const { s } = store()
+    const traces = s.traces!
+    const kept = traces.append(trace())
+    const lost = traces.append(trace())
+    s.db.prepare('DELETE FROM traces WHERE id = ?').run(lost.id)
+    expect(traces.count()).toBe(1)
+
+    expect(traces.adoptOrphans()).toEqual({ shards: 1, adopted: 1 })
+    expect(traces.count()).toBe(2)
+    expect(traces.get(lost.id)?.id).toBe(lost.id)
+    expect(traces.record(lost.id)).toMatchObject({ offset: lost.offset, length: lost.length, shard: lost.shard })
+    expect(traces.get(kept.id)?.id).toBe(kept.id)
+  })
+
+  it('adopts a shard whose rows are all gone, which `shards()` cannot even name', () => {
+    const { s } = store()
+    const traces = s.traces!
+    traces.append(trace())
+    traces.append(trace())
+    s.db.exec('DELETE FROM traces')
+    expect(traces.shards()).toEqual([])
+
+    expect(traces.adoptOrphans().adopted).toBe(2)
+    expect(traces.count()).toBe(2)
+  })
+
+  it('is a no-op the second time, and leaves rows that already point somewhere alone', () => {
+    const { s } = store()
+    const traces = s.traces!
+    traces.append(trace())
+    expect(traces.adoptOrphans()).toEqual({ shards: 0, adopted: 0 })
+    expect(traces.count()).toBe(1)
+  })
+
+  it('finds every frame across a rotation', () => {
+    const { s } = store()
+    const traces = s.traces!
+    traces.maxShardBytes = 1
+    traces.append(trace())
+    traces.rotate()
+    traces.append(trace())
+    s.db.exec('DELETE FROM traces')
+    expect(traces.adoptOrphans()).toEqual({ shards: 2, adopted: 2 })
+  })
+})
+
+describe('reading frames out of a damaged shard', () => {
+  it('reads the frames it can and does not stall on the one it cannot', () => {
+    const { s, dir } = store()
+    const traces = s.traces!
+    const good = traces.append(trace())
+    const path = join(dir, 'traces', good.shard)
+    // A frame cut off mid-stream, as a hard kill during `appendFileSync` would leave it.
+    writeFileSync(path, Buffer.concat([readFileSync(path), readFileSync(path).subarray(0, 12)]))
+    const after = traces.append(trace())
+
+    const started = Date.now()
+    const frames = traces.framesIn(good.shard)
+    expect(Date.now() - started).toBeLessThan(5000)
+    expect(frames.map(f => f.trace.id)).toContain(good.id)
+    expect(frames.map(f => f.trace.id)).toContain(after.id)
+  })
+})

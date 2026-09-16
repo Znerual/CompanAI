@@ -3,6 +3,14 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { CompanaiStore } from '../src/index.ts'
+import { runMigrations } from '../src/migrations.ts'
+import { migrationSteps } from '../src/steps.ts'
+
+/** Run one history step again, the way a fresh database would reach it. The constructor has already run them all. */
+function rerun(s: CompanaiStore, id: string): void {
+  s.db.prepare('DELETE FROM applied_migrations WHERE id = ?').run(id)
+  runMigrations(s.db, migrationSteps(s.traces).filter(m => m.id === id), fn => s.transaction(fn))
+}
 import { JsonRepo } from '../src/repo.ts'
 import { lexicalEmbedding, parseProcessYaml, newId, MeetingTurn } from '@companai/domain'
 
@@ -134,7 +142,7 @@ describe('ledger project booking and catalogue', () => {
     // an old row without project_id (pre-migration shape) is backfilled from its run on the next open
     s['db'].prepare("INSERT INTO ledger (id, ts, kind, run_id, provider, model, cost_usd, data) VALUES ('led_old', ?, 'actual', ?, 'x', 'm', 8, ?)").run(now, run.id, JSON.stringify({ id: 'led_old', ts: now, kind: 'actual', run_id: run.id, provider: 'x', model: 'm', cost_usd: 8 }))
     s.kvSet('ledger.project_backfill', false)
-    s['migrateLedgerProject']()
+    rerun(s, '0003-ledger-project-backfill')
     expect(s.ledger.sum({ project_id: 'proj-a' }).cost_usd).toBe(12)
     expect(s.ledger.list({ project_id: 'proj-a' }).find(e => e.id === 'led_old')?.project_id).toBe('proj-a')
   })
@@ -231,7 +239,7 @@ describe('trace project booking', () => {
     const orphan = s.traces!.append({ request: req, parts: [], finish: 'stop', agent_loop: false } as never)
     s['db'].exec('UPDATE traces SET project_id = NULL')
     s.kvSet('traces.project_backfill', false)
-    s['migrateTracesProject']()
+    rerun(s, '0004-traces-project-backfill')
     const project = (id: string) => (s['db'].prepare('SELECT project_id FROM traces WHERE id = ?').get(id) as { project_id: string | null }).project_id
     expect(project(byRun.id)).toBe('drones')
     expect(project(byMeeting.id)).toBe('library')

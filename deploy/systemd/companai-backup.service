@@ -1,0 +1,17 @@
+# Pulls the box's company data onto this machine. Runs on the laptop, not on the box: the box has no key to push
+# with, and nothing to push to. See scripts/backup.mjs and docs/adr/0026.
+#
+# Install for your own user (no root needed):
+#   make backup-install
+[Unit]
+Description=Back up the CompanAI box to this machine
+After=network-online.target
+
+[Service]
+Type=oneshot
+# %h is this user's home; ExecStart is rewritten by `make backup-install` to point at the checkout.
+ExecStart=/usr/bin/node %h/Code/Privat/CompanAI/scripts/backup.mjs
+# A closed lid or a box on another network is the normal case, and the script exits 0 for it. A non-zero exit here
+# means the copy itself failed, which is worth a journal entry.
+Nice=10
+IOSchedulingClass=idle

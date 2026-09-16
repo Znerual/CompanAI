@@ -25,7 +25,11 @@ import type { WebSearchProvider, WebSearchRequest, WebSearchResult, WebSearchSou
 import { BlockAssembler, LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 
 export const name = 'companai-web-search'
-export const inject = ['web', 'llm']
+// `companai` is injected, not read hopefully. Reading a service cordis was not told about does not return undefined,
+// it throws — and this plugin read `ctx.companai` to book its tokens, so every web search threw after its answer had
+// already arrived, was caught as a retryable provider error, and ran three times. 74 Traces, 25 searches, and not one
+// ledger row. Declaring the dependency is what makes the booking possible; the retry was only the symptom.
+export const inject = ['web', 'llm', 'companai']
 
 export interface Config {
   /** Provider id `web.searchProvider` selects. Default `openrouter-sonar`. */
@@ -209,7 +213,10 @@ export class SonarSearchProvider implements WebSearchProvider {
     // same call carry one key set between them.
     const usage = assembler.usage
     const core = this.ctx.companai
-    if (usage && core) core.meter({ provider: this.o.id, model: this.o.model, usage, sessionId: '' }, core.traces.current() ?? {})
+    if (usage) core.meter({ provider: this.o.id, model: this.o.model, usage, sessionId: '' }, core.traces.current() ?? {})
+    // An envelope with no usage is spend the company cannot see. It is not worth failing the search over, and it is
+    // certainly not worth passing over in silence: the last time this went quiet it stayed quiet for 25 searches.
+    else this.ctx.logger.warn('companai: %s/%s answered without a usage block, so this search is unbooked', this.o.id, this.o.model)
     const text = assembler.blocks().filter(b => b.type === 'text').map(b => (b as { text: string }).text).join('')
     let body: SonarResponse
     try { body = JSON.parse(text) as SonarResponse } catch (error) { throw new SearchError('web search returned no JSON', 'WEB_PROVIDER_ERROR', { final: true }, { cause: error }) }

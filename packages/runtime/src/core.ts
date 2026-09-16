@@ -40,6 +40,8 @@ declare module '@deepseek-ai/cordis' {
 
 export interface Attribution {
   run_id?: string; stage_id?: string; stage_run_id?: string; step_run_id?: string; meeting_id?: string; proposal_id?: string; actor?: string
+  /** The Attempt a judging turn is about. Never the Attempt it belongs to — see `Trace.judges_stage_run_id`. */
+  judges_stage_run_id?: string
   /** Booked project; derived from the run or meeting when absent, else the default-booking Leitprojekt. */
   project_id?: string
 }
@@ -192,7 +194,7 @@ export class Companai extends Service {
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
-    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
+    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, temperature: config.agents.temperature, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
     // Every turn on an Endpoint passes its Allowance: the Window's rate makes a turn wait, the Window's total
     // takes the Endpoint out of candidate selection (docs/adr/0006-endpoint-allowances.md).
     this.runner.admission = this.endpoints.allowances
@@ -215,7 +217,10 @@ export class Companai extends Service {
       this.specialists.tiers = this.models.tiers
       this.specialists.syncTiers()
     }
-    this.runner.configure({ maxTokens: next.agents.maxTokens, stepTimeoutMs: next.agents.stepTimeoutMs, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider, backgroundFloorMs: next.agents.backgroundFloorMs })
+    this.runner.configure({ maxTokens: next.agents.maxTokens, stepTimeoutMs: next.agents.stepTimeoutMs,
+      // Passed unconditionally, including as `undefined`: `configure` merges, so a conditional spread would leave a
+      // temperature pinned forever once set, while the `Sampler` (which reads its thunk fresh) stopped pinning.
+      temperature: next.agents.temperature, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider, backgroundFloorMs: next.agents.backgroundFloorMs })
     this.ctx.logger.info('companai: settings applied — tiers %s', this.models.tiers.map(t => `${t.name}=${t.candidates.map(c => `${c.provider}/${c.model}`).join('|')}`).join(', '))
   }
 

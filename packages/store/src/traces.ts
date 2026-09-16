@@ -12,11 +12,14 @@
  * Nothing here decides what may be trained on. `Export` reads from here, resolves the interned blobs, and takes
  * out what must not leave the machine (ADR 0014).
  */
-import { appendFileSync, mkdirSync, openSync, readSync, closeSync, statSync, existsSync, readdirSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdirSync, openSync, readFileSync, readSync, closeSync, statSync, existsSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import type { DatabaseSync } from 'node:sqlite'
 import { Trace, TraceScore, newId, sha256 } from '@companai/domain'
+
+/** How many magic-number candidates past a frame's start `framesIn` will try before calling that start unreadable. */
+const MAX_FRAME_WIDENING = 8
 
 /** What an interned blob is. Kinds are separate so `Export` can redact a tool result differently from a prompt. */
 export type BlobKind = 'system' | 'tools' | 'messages'
@@ -41,6 +44,13 @@ export interface TraceRecord {
   run_id: string | null
   stage_id: string | null
   stage_run_id: string | null
+  /** The Attempt a judging turn decided, when this turn judged rather than worked. */
+  judges_stage_run_id: string | null
+  /**
+   * Whether the company's own sampler settings reached this call. Null on a row written before the column existed:
+   * unknown, not false — and for the filter that reads it, unknown is the thing being filtered out anyway.
+   */
+  sampler_pinned: number | null
   step_run_id: string | null
   meeting_id: string | null
   proposal_id: string | null
@@ -69,6 +79,7 @@ export interface TraceQuery {
   run_id?: string | null
   stage_id?: string | null
   stage_run_id?: string | null
+  judges_stage_run_id?: string | null
   step_run_id?: string | null
   meeting_id?: string | null
   proposal_id?: string | null
@@ -82,7 +93,7 @@ export interface TraceQuery {
   limit?: number
 }
 
-const COLUMNS = ['origin', 'run_id', 'stage_id', 'stage_run_id', 'step_run_id', 'meeting_id', 'proposal_id', 'project_id', 'actor', 'agent_session_id', 'guidelines_version', 'finish'] as const
+const COLUMNS = ['origin', 'run_id', 'stage_id', 'stage_run_id', 'judges_stage_run_id', 'step_run_id', 'meeting_id', 'proposal_id', 'project_id', 'actor', 'agent_session_id', 'guidelines_version', 'finish'] as const
 
 /** 64 MiB: big enough that a busy day is a handful of files, small enough to copy one out for an experiment. */
 const DEFAULT_MAX_SHARD_BYTES = 64 * 1024 * 1024
@@ -98,10 +109,10 @@ export class TraceStore {
     this.db.exec(`CREATE TABLE IF NOT EXISTS traces (
       id TEXT PRIMARY KEY, at REAL NOT NULL, shard TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
       provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'company',
-      run_id TEXT, stage_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
+      run_id TEXT, stage_id TEXT, stage_run_id TEXT, judges_stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
       actor TEXT, agent_session_id TEXT, guidelines_version TEXT, priority TEXT, agent_loop INTEGER NOT NULL DEFAULT 0,
       system_hash TEXT, tools_hash TEXT, messages_hash TEXT,
-      schema_version INTEGER NOT NULL DEFAULT 0, seq INTEGER);
+      schema_version INTEGER NOT NULL DEFAULT 0, seq INTEGER, sampler_pinned INTEGER);
       CREATE TABLE IF NOT EXISTS trace_blobs (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL, length INTEGER NOT NULL, created_at REAL NOT NULL);
       CREATE TABLE IF NOT EXISTS trace_scores (trace_id TEXT PRIMARY KEY, at REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, answer_logprob REAL NOT NULL, reproduced INTEGER, data BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_traces_at ON traces(at);
@@ -125,6 +136,10 @@ export class TraceStore {
       ['system_hash', 'TEXT'], ['tools_hash', 'TEXT'], ['messages_hash', 'TEXT'],
       // A row written before capture stamped its own shape is version 0, and stood in no turn anyone counted.
       ['schema_version', 'INTEGER NOT NULL DEFAULT 0'], ['seq', 'INTEGER'],
+      // A jury vote is about an Attempt without being part of it, and had nowhere to say so.
+      ['judges_stage_run_id', 'TEXT'],
+      // Export filters on this, so it has to be answerable without decompressing every frame first.
+      ['sampler_pinned', 'INTEGER'],
     ]
     for (const [name, type] of added) if (!have.has(name)) this.db.exec(`ALTER TABLE traces ADD COLUMN ${name} ${type}`)
   }
@@ -158,10 +173,18 @@ export class TraceStore {
     const offset = this.shardBytes
     appendFileSync(join(this.dir, this.shard), frame)
     this.shardBytes += frame.length
-    const rec: TraceRecord = {
-      id: trace.id, at: trace.at, shard: this.shard, offset, length: frame.length,
+    const rec = this.recordFor(trace, this.shard, offset, frame.length)
+    this.insert(rec)
+    return rec
+  }
+
+  /** The pointer row a Trace gets, given where its frame landed. Shared by `append` and by orphan adoption. */
+  private recordFor(trace: Trace, shard: string, offset: number, length: number): TraceRecord {
+    return {
+      id: trace.id, at: trace.at, shard, offset, length,
       provider: trace.request.provider, model: trace.request.model, finish: trace.finish, origin: trace.origin,
-      run_id: trace.run_id ?? null, stage_id: trace.stage_id ?? null, stage_run_id: trace.stage_run_id ?? null, step_run_id: trace.step_run_id ?? null,
+      run_id: trace.run_id ?? null, stage_id: trace.stage_id ?? null, stage_run_id: trace.stage_run_id ?? null,
+      judges_stage_run_id: trace.judges_stage_run_id ?? null, step_run_id: trace.step_run_id ?? null,
       meeting_id: trace.meeting_id ?? null, proposal_id: trace.proposal_id ?? null, project_id: trace.project_id ?? null,
       actor: trace.actor ?? null, agent_session_id: trace.agent_session_id ?? null,
       guidelines_version: trace.guidelines_version ?? null, priority: trace.priority ?? null,
@@ -169,11 +192,86 @@ export class TraceStore {
       system_hash: trace.request.system_hash ?? null, tools_hash: trace.request.tools_hash ?? null,
       messages_hash: trace.request.messages_hash,
       schema_version: trace.schema_version, seq: trace.seq ?? null,
+      sampler_pinned: trace.request.sampler_pinned ? 1 : 0,
     }
-    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash, schema_version, seq)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash, rec.schema_version, rec.seq)
-    return rec
+  }
+
+  private insert(rec: TraceRecord): void {
+    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, judges_stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash, schema_version, seq, sampler_pinned)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.judges_stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash, rec.schema_version, rec.seq, rec.sampler_pinned)
+  }
+
+  /**
+   * Walk a shard's bytes and return every frame it actually contains, whether or not a row points at it.
+   *
+   * Frames are found by their magic number and then proved by decoding: a four-byte sequence can occur inside
+   * compressed data, so a candidate is only a frame if the bytes from it to the next candidate decompress and parse
+   * as a Trace. Candidates that do not are folded into the frame they sit inside, which is why the loop extends the
+   * slice rather than giving up. This is the one read in the store that trusts the file over the database.
+   *
+   * The widening is bounded. Without a bound, a shard truncated mid-frame by a hard kill — or one frame written
+   * under a shape the current `Trace` rejects — makes every later candidate decompress a slice that grows to the
+   * whole file, which on a 64 MiB shard is tens of gigabytes of work to discover that one frame is unreadable. A
+   * false magic inside compressed data is a run of a few bytes, never a run of a hundred frames, so a handful of
+   * candidates is as far as a real frame ever needs to reach.
+   */
+  framesIn(shard: string): { offset: number; length: number; trace: Trace }[] {
+    const path = join(this.dir, shard)
+    if (!existsSync(path)) return []
+    const buf = readFileSync(path)
+    const starts: number[] = []
+    for (let i = 0; i + 4 <= buf.length; i++) {
+      if (buf[i] === 0x28 && buf[i + 1] === 0xb5 && buf[i + 2] === 0x2f && buf[i + 3] === 0xfd) starts.push(i)
+    }
+    const found: { offset: number; length: number; trace: Trace }[] = []
+    let i = 0
+    while (i < starts.length) {
+      let taken = false
+      const limit = Math.min(starts.length, i + MAX_FRAME_WIDENING)
+      for (let j = i + 1; j <= limit; j++) {
+        const end = j < starts.length ? starts[j]! : buf.length
+        try {
+          const trace = Trace.parse(JSON.parse(zstdDecompressSync(buf.subarray(starts[i]!, end)).toString('utf8')))
+          found.push({ offset: starts[i]!, length: end - starts[i]!, trace })
+          i = j
+          taken = true
+          break
+        } catch { /* not a frame boundary yet: widen to the next candidate */ }
+      }
+      if (!taken) i++
+    }
+    return found
+  }
+
+  /**
+   * Give a pointer row back to every frame on disk that has none, and say how many that was.
+   *
+   * The shard is the record and the row is an index into it, so bytes without a row are Traces the company made and
+   * cannot see — 310 of them were found this way on the always-on box, sitting at the front of a shard whose other
+   * 337 frames were addressed normally. Nothing in the code explains how the rows went missing, which is the whole
+   * argument for rebuilding from the bytes rather than deciding the bytes were wrong.
+   *
+   * Shards are read off the filesystem rather than out of `shards()`: a shard whose rows are *all* missing does not
+   * appear in the table at all, and that is exactly the case this has to cover.
+   */
+  adoptOrphans(): { shards: number; adopted: number } {
+    if (!existsSync(this.dir)) return { shards: 0, adopted: 0 }
+    const known = new Set((this.db.prepare('SELECT id FROM traces').all() as unknown as { id: string }[]).map(r => r.id))
+    const files = readdirSync(this.dir).filter(f => f.endsWith('.jsonl.zst')).sort()
+    let adopted = 0
+    let shards = 0
+    for (const shard of files) {
+      let here = 0
+      for (const f of this.framesIn(shard)) {
+        if (known.has(f.trace.id)) continue
+        this.insert(this.recordFor(f.trace, shard, f.offset, f.length))
+        known.add(f.trace.id)
+        here++
+      }
+      if (here) { shards++; adopted += here }
+    }
+    return { shards, adopted }
   }
 
   record(id: string): TraceRecord | undefined {

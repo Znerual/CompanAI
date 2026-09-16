@@ -107,6 +107,13 @@ export const Trace = z.object({
   run_id: z.string().optional(),
   stage_id: z.string().optional(),
   stage_run_id: z.string().optional(),
+  /**
+   * The Attempt this turn passed judgement on, for a turn that judges rather than works — a jury vote, a gate.
+   * Deliberately not `stage_run_id`: ADR 0021 makes the Attempt the unit a `Reward` is about, and a vote that
+   * joined the Trajectory it decided would make the reward partly a function of the turn that assigned it. Kept
+   * separate, the judging turns are addressable without ever becoming members of what they judged.
+   */
+  judges_stage_run_id: z.string().optional(),
   step_run_id: z.string().optional(),
   meeting_id: z.string().optional(),
   proposal_id: z.string().optional(),

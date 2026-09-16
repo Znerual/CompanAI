@@ -65,6 +65,18 @@ export class DecisionChain {
   }
 
   proposal(id: string): Proposal { return this.store.proposals.require(id) }
+
+  /**
+   * The Attempt a gate's jury is judging: the newest `StageRun` of the stage that produced the proposal.
+   *
+   * The highest `attempt` rather than "the one running", because a gate is deliberated after its stage has closed —
+   * the votes land two to four seconds behind it — and a proposal may be discussed again long after the run moved
+   * on. Undefined when the stage has no run at all: a proposal raised outside a stage has no Attempt to judge.
+   */
+  private stageRunJudged(runId: string, stageId: string): string | undefined {
+    const runs = this.store.stageRuns.list({ run_id: runId, stage_id: stageId })
+    return runs.length ? runs.reduce((a, b) => (b.attempt > a.attempt ? b : a)).id : undefined
+  }
   /** Gate-type policy from config plus roles with final authority (front matter). */
   private authority() { return { types: this.core.gateTypes, final_authority: this.core.specialists.rolesWith('final_authority') } }
   pending(): Proposal[] { return this.store.proposals.list({ status: 'pending' }, { orderBy: 'created_at ASC' }) }
@@ -210,6 +222,11 @@ export class DecisionChain {
     // Form reviewers (capability `form_review`, the secretary) check every project-process gate for template and guideline consistency.
     const formRoles = this.core.specialists.rolesWith('form_review')
     const roster = this.core.config.secretaryReviews && proc?.kind === 'project' ? [...base, ...formRoles.filter(fr => !base.some(r => r === fr || r.startsWith(`${fr}:`)))] : base
+    // The Attempt these votes are about. A vote is not part of it — it decides it — so it travels as
+    // `judges_stage_run_id` and never as `stage_run_id` (ADR 0021, and `Trace.judges_stage_run_id`). Without this a
+    // jury vote was the one turn in the company that could not be joined to anything: 259 of the box's 302
+    // unattached Traces were votes, which is to say the judging behaviour was the part we could not look at.
+    const judged = this.stageRunJudged(p.run_id, p.stage_id)
     this.core.record('jury/started', requestedBy, { proposal_id: p.id, actors: roster }, { kind: 'proposal', id: p.id })
     const votes = await mapLimit(roster, this.core.config.agents.maxParallel, async ref => {
       const actor = this.core.specialists.resolveActor(ref, run.project_id)
@@ -223,7 +240,7 @@ export class DecisionChain {
       ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(isForm ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
-      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema, priority: this.core.priorityOf(run) }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor, ...(judged ? { judges_stage_run_id: judged } : {}) }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'
@@ -249,7 +266,8 @@ export class DecisionChain {
     const actor = this.core.specialists.resolveActor(toActor, run.project_id)
     const persona = this.core.specialists.prompt(actor, [{ title: 'Gate under discussion', text: `${p.payload.management_card}\n\n${String(p.payload.artefact_pack).slice(0, 6000)}` }],
       `- Answer in at most 2 sentences (≤ ${ASK_MAX_CHARS} characters): ONE point, precise, citing the artefact it rests on. If other facets matter, name them in three words each so the asker can follow up.`)
-    const result = await this.core.runAgent({ label: `ask/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route('utility')), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [] }, question, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs })
+    const judged = this.stageRunJudged(p.run_id, p.stage_id)
+    const result = await this.core.runAgent({ label: `ask/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route('utility')), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [], priority: this.core.priorityOf(run) }, question, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor, ...(judged ? { judges_stage_run_id: judged } : {}) }, { timeoutMs: this.core.config.agents.askTimeoutMs })
     const answer = (result.text || (result.error ? `(no answer: ${result.error})` : '(no answer)')).slice(0, ASK_MAX_CHARS)
     let jobId: string | undefined
     if (opts.spawnWorker) {

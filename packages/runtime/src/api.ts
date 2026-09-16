@@ -143,9 +143,22 @@ export class CompanaiApi {
       ...(opt(p.guidelines_version) ? { guidelines_version: opt(p.guidelines_version)! } : {}),
       ...(p.answered_only ? { answered_only: true } : {}),
       ...(p.exclude_background ? { exclude_background: true } : {}),
+      ...(p.exclude_unpinned ? { exclude_unpinned: true } : {}),
       ...(num(p.limit) !== undefined ? { limit: num(p.limit)! } : {}),
     }))
-    o('traces.prune', p => pruneTraces(core, { keepUnjudgedDays: num(p.keep_unjudged_days) ?? 90, keepBackgroundDays: num(p.keep_background_days) ?? 7 }))
+    // Rebuilding pointer rows from shard bytes is a repair, not a read: it writes rows, and an Admin asks for it
+    // deliberately. Migration `0006` did it once for the loss we found; this is how it is done the next time,
+    // rather than a rewrite that runs on every open and hides the fact that something went wrong.
+    o('traces.adopt', () => {
+      const traces = core.store.traces
+      if (!traces) throw new ProcessError('this company keeps no traces', 'NOT_FOUND')
+      return traces.adoptOrphans()
+    })
+    o('traces.prune', p => pruneTraces(core, {
+      // No default window: a prune with no argument must not delete anything (ADR on retention).
+      ...(num(p.keep_unjudged_days) !== undefined ? { keepUnjudgedDays: num(p.keep_unjudged_days)! } : {}),
+      ...(num(p.keep_background_days) !== undefined ? { keepBackgroundDays: num(p.keep_background_days)! } : {}),
+    }))
     o('knowledge.search', async p => core.store.knowledge.search(await core.embeddings.embed(s(p.query, 'query')), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 8))
     o('knowledge.list', p => core.store.knowledge.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.limit) ?? 100))
     o('projects.watching', () => core.operators.current()?.watching ?? [])

@@ -8,6 +8,7 @@ import { CompanaiStore } from '@companai/store'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Traces } from '../src/traces.ts'
 import { Sampler, applySampler, pins } from '../src/sampler.ts'
+import { AgentRunner } from '../src/agents.ts'
 
 type Any = Record<string, unknown>
 
@@ -119,5 +120,45 @@ describe('an options object that cannot take a pin', () => {
     const options = { provider: 'ait-internal', model: 'qwen3.8-27b', temperature: 0 } as never
     expect(applySampler(options, { temperature: 0.7 })).toBe(true)
     expect((options as { temperature?: number }).temperature).toBe(0)
+  })
+})
+
+/**
+ * The sampler on the agent path. Neither `agentOptions` nor the `llm/stream` waterfall can carry it — the harness
+ * takes no sampling settings when a session is created, and by the time the waterfall runs the loop has frozen its
+ * request — so it goes on the `agent/request` waterfall, which is what the loop folds its header from.
+ */
+describe('the sampler an agent turn runs under', () => {
+  /** Create an agent far enough to capture what its `agent/request` handler returns. */
+  async function requestConfig(temperature?: number): Promise<Record<string, unknown>> {
+    const handlers: ((p: unknown, next: () => Promise<Any>) => Promise<Any>)[] = []
+    const ctx = new Context()
+    const agentCtx = {
+      systemPrompt: { section: () => undefined, getSectionOrder: () => 0 },
+      tools: { restrict: () => undefined, guard: () => undefined, register: () => undefined },
+      on: (event: string, handler: (p: unknown, next: () => Promise<Any>) => Promise<Any>) => { if (event === 'agent/request') handlers.push(handler) },
+    }
+    ;(ctx as unknown as { agents: unknown }).agents = {
+      create: async (opts: { setup: (c: unknown) => void }) => {
+        opts.setup(agentCtx)
+        throw new Error('stop here: the request config is the thing under test')
+      },
+    }
+    const runner = new AgentRunner(ctx, { maxTokens: 4096, stepTimeoutMs: 1000, cwd: '/tmp', ...(temperature !== undefined ? { temperature } : {}) })
+    await runner.create({ label: 't', persona: 'p', route: { provider: 'ait-internal', model: 'm' } } as never).catch(() => undefined)
+    expect(handlers).toHaveLength(1)
+    return await handlers[0]!({}, async () => ({ provider: 'ait-internal', model: 'm' }))
+  }
+
+  it('puts the company\'s temperature on the request the loop folds its header from', async () => {
+    expect(await requestConfig(0.7)).toMatchObject({ model: 'm', temperature: 0.7 })
+  })
+
+  it('names no temperature when the company pinned none, leaving the endpoint its own', async () => {
+    expect(await requestConfig()).not.toHaveProperty('temperature')
+  })
+
+  it('still carries the answer ceiling, which has always travelled this way', async () => {
+    expect(await requestConfig(0.7)).toHaveProperty('maxTokens')
   })
 })

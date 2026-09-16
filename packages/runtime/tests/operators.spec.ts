@@ -89,7 +89,7 @@ describe('what an Operator acts as', () => {
 
 describe('admin ops', () => {
   it('reserves what changes cost and routing, and leaves the work alone', () => {
-    for (const op of ['endpoints.save', 'endpoints.delete', 'credentials.set', 'settings.mutate', 'models.set_tier', 'guidelines.set', 'runs.set_budget', 'traces.prune', 'operators.rebind']) expect(requiresAdmin(op)).toBe(true)
+    for (const op of ['endpoints.save', 'endpoints.delete', 'credentials.set', 'settings.mutate', 'models.set_tier', 'guidelines.set', 'runs.set_budget', 'traces.prune', 'traces.adopt', 'operators.rebind']) expect(requiresAdmin(op)).toBe(true)
     for (const op of ['inbox.list', 'proposals.decide', 'runs.create', 'meetings.say', 'endpoints.list', 'operators.me']) expect(requiresAdmin(op)).toBe(false)
   })
 

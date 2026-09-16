@@ -314,6 +314,18 @@ _Avoid_: Logprob pass, evaluation, grading
 Asking the same question again, several times, to see the spread of answers one persona gives. Unlike `Scoring` the model writes every time, so a Re-roll costs as many answers as it asks for. It is what the company falls back to when an `Endpoint` will not answer a `Scoring` question.
 _Avoid_: Resample, replay, retry
 
+**Judged attempt**:
+The `Attempt` a judging turn decided, named on that turn rather than on the Attempt. A jury vote is about an Attempt without being part of one: it is not work the Attempt did, and putting it in that `Trajectory` would make the `Reward` partly a function of the turn that assigned it. So the vote carries which Attempt it judged and joins to it from outside.
+_Avoid_: Vote trace, gate turn, review attempt
+
+**Migration**:
+One numbered, forward-only step in the store's history, run once and recorded. Steps are append-only and never reversed: undoing a backfill is guesswork, and what a bad step is recovered from is the `Backup`.
+_Avoid_: Schema sync, upgrade script, patch
+
+**Backup**:
+A copy of the company's data on a machine that is not the one running it. The database travels as a snapshot the database itself made, never as a copy of its file — a file copied while the company writes is assembled from two different databases and reads cleanly until it does not.
+_Avoid_: Mirror, sync, archive
+
 ## Operators
 
 **Operator**:

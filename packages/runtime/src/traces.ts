@@ -218,7 +218,7 @@ export class Traces {
       origin: found ? 'company' : 'unknown',
       ...strip({
         run_id: context.run_id, stage_id: context.stage_id, stage_run_id: context.stage_run_id,
-        step_run_id: context.step_run_id, meeting_id: context.meeting_id, proposal_id: context.proposal_id,
+        judges_stage_run_id: context.judges_stage_run_id, step_run_id: context.step_run_id, meeting_id: context.meeting_id, proposal_id: context.proposal_id,
         project_id: context.project_id, actor: context.actor, role: context.role, tier: context.tier,
         priority: context.priority, guidelines_version: context.guidelines_version,
         wrap_up: context.wrap_up, ceiling_raised: context.ceiling_raised, failover: context.failover,

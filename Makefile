@@ -24,7 +24,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-console
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-console backup backup-check backup-install backup-uninstall
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -247,6 +247,32 @@ remote-start:
 ## remote-stop: stop the harness and the proxy on the box
 remote-stop:
 	@ssh $(REMOTE) 'set -e; cd /srv/companai && sudo systemctl stop companai && docker compose -f deploy/docker-compose.yml down'
+
+## backup: pull the box's company data onto this machine. The box has no backup of its own and cannot push.
+##   The database travels as a `VACUUM INTO` snapshot, never as a file copy: rsyncing a live SQLite produces a
+##   malformed image that still reads shallowly. BACKUP_DIR to put it somewhere else, BACKUP_KEEP for how many
+##   snapshots to keep (KEEP is already the rsync exclude list for the deploy targets).
+BACKUP_DIR  ?= $(HOME)/companai-backups
+BACKUP_KEEP ?= 8
+backup:
+	@COMPANAI_BACKUP_DIR=$(BACKUP_DIR) node scripts/backup.mjs --remote $(REMOTE) --keep $(BACKUP_KEEP) $(if $(DRY),--dry-run,)
+
+## backup-check: say whether the last backup is recent enough. Exits 2 when it is not, so a timer can shout.
+backup-check:
+	@COMPANAI_BACKUP_DIR=$(BACKUP_DIR) node scripts/backup.mjs --check --remote $(REMOTE)
+
+## backup-install: install the weekly user timer on THIS machine (no root). `make backup-uninstall` removes it.
+backup-install:
+	@install -d $(HOME)/.config/systemd/user
+	@sed 's|^ExecStart=.*|ExecStart=/usr/bin/node $(ROOT)/scripts/backup.mjs|' deploy/systemd/companai-backup.service > $(HOME)/.config/systemd/user/companai-backup.service
+	@cp deploy/systemd/companai-backup.timer $(HOME)/.config/systemd/user/companai-backup.timer
+	@systemctl --user daemon-reload && systemctl --user enable --now companai-backup.timer
+	@systemctl --user list-timers companai-backup.timer --no-pager
+
+backup-uninstall:
+	@systemctl --user disable --now companai-backup.timer || true
+	@rm -f $(HOME)/.config/systemd/user/companai-backup.{service,timer}
+	@systemctl --user daemon-reload
 
 remote-status:
 	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps'

@@ -224,7 +224,7 @@ export class AgentRunner {
   private readonly pools = new Map<string, Semaphore>()
   /** The Endpoint Allowances, wired in by the runtime; without one a turn is bounded by the pool alone. */
   admission?: TurnAdmission
-  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number }) {}
+  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; temperature?: number | undefined; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number }) {}
 
   /**
    * Adopt changed defaults (a console edit of `agents.*`). A turn already in flight keeps the timeout it started
@@ -298,8 +298,21 @@ export class AgentRunner {
           return hooks.current.toolsClosed
         })
         for (const tool of spec.scopedTools ?? []) agentCtx.tools.register(tool)
-        // Every request carries the ceiling as it stands now, not as the first request logged it.
-        agentCtx.on('agent/request', async (_payload, next) => ({ ...await next(), maxTokens: answer.ceiling }))
+        // Every request carries the ceiling as it stands now, not as the first request logged it — and the sampler
+        // the company chose, which can only be put on here.
+        //
+        // Not in `agentOptions`: the harness's `AgentOptions` declares provider, model, `reasoningEffort` and
+        // `maxTokens` and nothing else, and the loop's seed config is built from exactly those, so a temperature
+        // passed there is dropped without a word. Not on the `llm/stream` waterfall either: by then the loop has
+        // deep-frozen the request and `applySampler` can only decline (`sampler.ts`). This waterfall is the one
+        // place left — it returns a fresh object, and what it returns becomes the logged request header, so the
+        // loop's own invariant (which compares `options.temperature` against `header.config.temperature`) agrees
+        // with it rather than rejecting it. `maxTokens` has been carried this way all along.
+        agentCtx.on('agent/request', async (_payload, next) => ({
+          ...await next(),
+          maxTokens: answer.ceiling,
+          ...(this.defaults.temperature !== undefined ? { temperature: this.defaults.temperature } : {}),
+        }))
         if (spec.ceilingLimit !== undefined && spec.ceilingLimit > answer.ceiling) agentCtx.tools.register(defineTool({
           name: CEILING_TOOL,
           description: `Raise your Answer ceiling — how many tokens ONE answer of yours may be. An answer that reaches the ceiling is cut off mid-sentence and publishes nothing, so ask for more BEFORE you write the long one, and say what you are about to write. The raise applies to your very next answer. You may not go past ${spec.ceilingLimit} tokens; writing in several shorter artefacts is always allowed instead.`,

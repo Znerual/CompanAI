@@ -47,6 +47,13 @@ export interface ExportSelection {
   /** Leave out work the company ran on itself; learning from it is learning from its own opinions. */
   exclude_background?: boolean
   /**
+   * Leave out calls that went out under whatever their endpoint was configured with. `sampler_pinned: false` means
+   * the sampling distribution of that answer is unknown, which is what makes an off-policy correction unsound —
+   * so a training set can ask for only the calls the company chose the settings for. Capture never makes this
+   * judgement itself (ADR 0013): the fact is recorded, and eligibility is decided here.
+   */
+  exclude_unpinned?: boolean
+  /**
    * Also take the calls that could not be placed as the company's work — another part of the harness talking to a
    * model in the same process, including the person's own chat. Off by default: an export is the company's work
    * leaving the machine, and those calls are not it.
@@ -61,9 +68,24 @@ export interface ExportManifest {
   rows: number
   /** Traces the selection matched but the answer-quality filters removed, by reason. */
   excluded: Record<string, number>
-  /** Rows carrying an `Attempt` the company judged, and rows carrying an Attempt nobody judged. */
-  judged: number
-  unjudged: number
+  /**
+   * Rows — that is, Traces — whose `Attempt` carries an outcome, and rows whose Attempt carries none.
+   *
+   * Rows and Attempts are counted separately and named separately because they are not the same number and reading
+   * one as the other flatters the set: a ten-turn Attempt contributes ten rows and one Attempt. The manifest used to
+   * report only the row counts, under the name `judged`, beside an Attempt count called `attempts`.
+   */
+  judged_rows: number
+  unjudged_rows: number
+  /** The same split over whole `Attempt`s, which is the unit a `Reward` is about (ADR 0021). */
+  judged_attempts: number
+  unjudged_attempts: number
+  /**
+   * Judged Attempts by `Label provenance`. A gate decided in a person's absence is the company's own opinion
+   * (CONTEXT.md), and an outcome alone cannot tell the two apart — so a set that looks judged can be a set the
+   * company graded itself. The split is the only thing in the manifest that says which.
+   */
+  judged_by: Record<string, number>
   /** Rows belonging to no Attempt at all — a facilitator decision, a meeting turn. Still work, never a Reward. */
   unattached: number
   /** Distinct Attempts the set covers: how many whole `Trajectory`s a reader actually has. */
@@ -139,6 +161,9 @@ export class TraceExport {
     let judged = 0
     let unjudged = 0
     let unattached = 0
+    const judgedAttempts = new Set<string>()
+    const unjudgedAttempts = new Set<string>()
+    const judgedBy: Record<string, number> = {}
 
     // The selection first, then the limit, and only then the trajectories: an index computed over rows the export
     // goes on to leave behind would describe a Trajectory nobody receives. `of` must count what is in the file.
@@ -160,15 +185,26 @@ export class TraceExport {
       if (!row.attempt) unattached++
       else {
         attempts.add(row.attempt.stage_run_id)
-        if (row.attempt.outcome) judged++
-        else unjudged++
+        if (row.attempt.outcome) {
+          judged++
+          if (!judgedAttempts.has(row.attempt.stage_run_id)) {
+            judgedAttempts.add(row.attempt.stage_run_id)
+            const by = row.attempt.provenance ?? 'unknown'
+            judgedBy[by] = (judgedBy[by] ?? 0) + 1
+          }
+        } else {
+          unjudged++
+          unjudgedAttempts.add(row.attempt.stage_run_id)
+        }
       }
       rows++
     }
 
     const manifest: ExportManifest = {
       at, selection, rows, excluded, redactions,
-      judged, unjudged, unattached, attempts: attempts.size,
+      judged_rows: judged, unjudged_rows: unjudged,
+      judged_attempts: judgedAttempts.size, unjudged_attempts: unjudgedAttempts.size, judged_by: judgedBy,
+      unattached, attempts: attempts.size,
       models: [...models].sort(), guidelines_versions: [...versions].sort(),
       mixed_models: models.size > 1, mixed_guidelines: versions.size > 1, file,
     }
@@ -203,6 +239,11 @@ export class TraceExport {
         excluded['background'] = (excluded['background'] ?? 0) + 1
         continue
       }
+      // Null is a row written before the column existed: its sampler is unknown, which is the thing this excludes.
+      if (selection.exclude_unpinned && r.sampler_pinned !== 1) {
+        excluded['unpinned-sampler'] = (excluded['unpinned-sampler'] ?? 0) + 1
+        continue
+      }
       yield r
     }
   }
@@ -227,10 +268,16 @@ export class TraceExport {
 }
 
 export interface RetentionPolicy {
-  /** How long unjudged traffic is kept, in days. Work attached to a judged `Attempt` is never pruned by age. */
-  keepUnjudgedDays: number
-  /** How long the company's own background work is kept. Shorter, because it is the least useful to learn from. */
-  keepBackgroundDays: number
+  /**
+   * How long unjudged traffic is kept, in days. Work attached to a judged `Attempt` is never pruned by age.
+   * Optional on purpose: a window nobody named is not a window of zero, so leaving it out keeps that traffic.
+   */
+  keepUnjudgedDays?: number
+  /**
+   * How long the company's own background work is kept. Shorter, because it is the least useful to learn from.
+   * Optional for the same reason as `keepUnjudgedDays`.
+   */
+  keepBackgroundDays?: number
   now?: number
 }
 
@@ -239,6 +286,8 @@ export interface RetentionReport {
   pruned: number
   kept_judged: number
   kept_recent: number
+  /** Set when the call named no window at all, so nothing was even looked at. Absent on a real prune. */
+  no_policy?: true
 }
 
 /**
@@ -252,10 +301,18 @@ export interface RetentionReport {
  *
  * Only the pointer rows are removed here. The shard bytes stay until a shard has no rows left, at which point the
  * whole file goes — a shard is append-only, so there is no such thing as deleting one record from inside it.
+ *
+ * A policy that names no window deletes nothing. The windows used to default to 90 and 7 days at the API, which
+ * made a `traces.prune` typed with no arguments delete every background Trace older than a week — the bulk of the
+ * corpus — without the caller having chosen a number. Deleting is the one thing here that cannot be undone, so it
+ * now takes a stated window, and a call that states none says `no_policy` rather than quietly doing nothing.
  */
 export function pruneTraces(core: Companai, policy: RetentionPolicy): RetentionReport {
   const traces = core.store.traces
   if (!traces) return { considered: 0, pruned: 0, kept_judged: 0, kept_recent: 0 }
+  if (policy.keepUnjudgedDays === undefined && policy.keepBackgroundDays === undefined) {
+    return { considered: 0, pruned: 0, kept_judged: 0, kept_recent: 0, no_policy: true }
+  }
   const now = policy.now ?? Date.now()
   const judged = judgedStages(core)
   const report: RetentionReport = { considered: 0, pruned: 0, kept_judged: 0, kept_recent: 0 }
@@ -265,7 +322,8 @@ export function pruneTraces(core: Companai, policy: RetentionPolicy): RetentionR
     const background = r.priority === 'background'
     if (!background && r.run_id && judged.has(`${r.run_id} ${r.stage_id ?? ''}`)) { report.kept_judged++; continue }
     const days = background ? policy.keepBackgroundDays : policy.keepUnjudgedDays
-    if (now - r.at < days * 86_400_000) { report.kept_recent++; continue }
+    // A kind whose window was not named is kept whatever its age: the caller chose a window for the other kind.
+    if (days === undefined || now - r.at < days * 86_400_000) { report.kept_recent++; continue }
     doomed.push(r.id)
   }
   if (doomed.length) {

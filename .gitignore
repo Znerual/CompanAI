@@ -1,6 +1,9 @@
 # node / build
 node_modules/
 lib/
+# ...but `scripts/lib/` is source, not build output. Its modules are imported by tracked tests, so a clone that
+# does not have them fails at import rather than at run time.
+!scripts/lib/
 ui/dist/
 *.tsbuildinfo
 # runtime data (SQLite, artefact files, agent sessions, logs, cookies)

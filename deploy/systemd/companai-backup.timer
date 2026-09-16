@@ -1,0 +1,12 @@
+# Weekly, and catching up after the laptop was asleep. The staleness check in `scripts/backup.mjs --check` is what
+# turns a run of missed weeks into something visible; the timer alone cannot say it never fired.
+[Unit]
+Description=Weekly CompanAI backup
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

@@ -12,6 +12,8 @@ import {
 } from '@companai/domain'
 import { JsonRepo } from './repo.ts'
 import { TraceStore } from './traces.ts'
+import { runMigrations } from './migrations.ts'
+import { migrationSteps } from './steps.ts'
 import { CatalogueEntry, Job, KnowledgeItem, LedgerEntry, ModelChangeRequest, ProcessRecord, WriteRequest, type CatalogueKind } from './types.ts'
 
 const DAY = 86_400_000
@@ -132,57 +134,16 @@ export class CompanaiStore {
     this.ratings = new JsonRepo(this.db, { table: 'ratings', schema: Rating, indexes: { preferred_id: r => r.preferred_id, rejected_id: r => r.rejected_id ?? null, rated_by: r => r.rated_by, provenance: r => r.provenance, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
     // Operators are looked up by the name the proxy presents, which an admin may rebind; the id is never re-derived.
     this.operators = new JsonRepo(this.db, { table: 'operators', schema: Operator, indexes: { external_name: r => r.external_name, level: r => r.level, disabled: r => r.disabled ? 1 : 0 } })
-    this.db.exec(`CREATE TABLE IF NOT EXISTS audit (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, type TEXT NOT NULL, actor TEXT NOT NULL,
-      ref_kind TEXT, ref_id TEXT, session_id TEXT, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS idx_audit_ref ON audit(ref_id); CREATE INDEX IF NOT EXISTS idx_audit_type ON audit(type);
-      CREATE TABLE IF NOT EXISTS knowledge (id TEXT PRIMARY KEY, scope TEXT, owner TEXT, project_id TEXT, process_id TEXT, kind TEXT, created_at REAL, data TEXT NOT NULL, embedding BLOB, dim INTEGER);
-      CREATE INDEX IF NOT EXISTS idx_knowledge_scope ON knowledge(scope, owner); CREATE INDEX IF NOT EXISTS idx_knowledge_project ON knowledge(project_id);
-      CREATE TABLE IF NOT EXISTS ledger (id TEXT PRIMARY KEY, ts REAL, kind TEXT, run_id TEXT, stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, agent_session_id TEXT, provider TEXT, model TEXT, cost_usd REAL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS idx_ledger_run ON ledger(run_id); CREATE INDEX IF NOT EXISTS idx_ledger_meeting ON ledger(meeting_id); CREATE INDEX IF NOT EXISTS idx_ledger_session ON ledger(agent_session_id);
-      CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS catalogue (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, project_id TEXT, root TEXT, hash TEXT NOT NULL, indexed_at REAL NOT NULL, annotated_at REAL, data TEXT NOT NULL, embedding BLOB, dim INTEGER);
-      CREATE INDEX IF NOT EXISTS idx_catalogue_kind ON catalogue(kind); CREATE INDEX IF NOT EXISTS idx_catalogue_project ON catalogue(project_id); CREATE INDEX IF NOT EXISTS idx_catalogue_root ON catalogue(root);
-      CREATE VIRTUAL TABLE IF NOT EXISTS catalogue_fts USING fts5(id UNINDEXED, path, title, summary, tags, excerpt, tokenize = 'unicode61 remove_diacritics 2');`)
-    this.migrateLedgerProject()
+    // The hand-written tables, the columns later versions added and the backfills that placed old rows all live in
+    // one ordered history now (`steps.ts`), so what shape this database is in is a question with an answer.
     this.traces = options.tracesDir ? new TraceStore(this.db, options.tracesDir) : undefined
-    this.migrateTracesProject()
+    this.migrations = runMigrations(this.db, migrationSteps(this.traces), fn => this.transaction(fn))
   }
 
-  /**
-   * Capture used to write `Attribution.project_id` as it was given, and a persona turn does not give one — the
-   * booking rule fills it in, which the ledger does and capture did not. So Traces written before that was fixed
-   * carry no project, and a `TraceExport` selected by project comes back empty for work that plainly belonged to
-   * one. They are backfilled from the run, then the meeting, then the persona: the order `Companai.bookingProject`
-   * uses. Its last step, the default-booking Leitprojekt, is deliberately not applied — as with the ledger, that
-   * rule is about work metered from then on, and guessing it for an old row would invent an attribution nobody made.
-   */
-  private migrateTracesProject(): void {
-    if (!this.traces || this.kvGet<boolean>('traces.project_backfill')) return
-    this.transaction(() => {
-      this.db.exec(`UPDATE traces SET project_id = (SELECT r.project_id FROM runs r WHERE r.id = traces.run_id) WHERE project_id IS NULL AND run_id IS NOT NULL;
-        UPDATE traces SET project_id = (SELECT m.project_id FROM meetings m WHERE m.id = traces.meeting_id) WHERE project_id IS NULL AND meeting_id IS NOT NULL;
-        UPDATE traces SET project_id = (SELECT p.project_id FROM personas p WHERE p.id = traces.actor AND p.project_id <> 'company') WHERE project_id IS NULL AND actor IS NOT NULL;`)
-      this.kvSet('traces.project_backfill', true)
-    })
-  }
+  /** The steps this open ran, empty on every open after the first. `store.doctor` reports the full list. */
+  readonly migrations: string[]
 
-  /**
-   * The ledger gained `project_id` (Leitprojekt booking). Older rows are backfilled from their run or meeting once; rows
-   * with neither stay unbooked — the default-booking rule applies only to spend metered from then on.
-   */
-  private migrateLedgerProject(): void {
-    const cols = (this.db.prepare('PRAGMA table_info(ledger)').all() as { name: string }[]).map(c => c.name)
-    if (!cols.includes('project_id')) this.db.exec('ALTER TABLE ledger ADD COLUMN project_id TEXT')
-    this.db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_project ON ledger(project_id)')
-    if (this.kvGet<boolean>('ledger.project_backfill')) return
-    this.transaction(() => {
-      this.db.exec(`UPDATE ledger SET project_id = (SELECT r.project_id FROM runs r WHERE r.id = ledger.run_id) WHERE project_id IS NULL AND run_id IS NOT NULL;
-        UPDATE ledger SET project_id = (SELECT m.project_id FROM meetings m WHERE m.id = ledger.meeting_id) WHERE project_id IS NULL AND meeting_id IS NOT NULL;
-        UPDATE ledger SET data = json_set(data, '$.project_id', project_id) WHERE project_id IS NOT NULL AND json_extract(data, '$.project_id') IS NULL;`)
-      this.kvSet('ledger.project_backfill', true)
-    })
-  }
+
 
   static memory(): CompanaiStore { return new CompanaiStore({ path: ':memory:' }) }
 

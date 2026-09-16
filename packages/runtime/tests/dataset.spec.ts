@@ -26,6 +26,15 @@ function put(core: { store: { traces?: { intern: (k: 'system' | 'tools' | 'messa
   } as Omit<Trace, 'id' | 'at'>)
 }
 
+/** A judged Attempt: a stage run, a step run under it, two Traces, and a gate that spoke. */
+function judged(core: Companai, over: { run_id: string; outcome: string; decided_by: string }) {
+  const stageRun = core.store.stageRuns.put({ id: `stg_${over.run_id}`, run_id: over.run_id, stage_id: 'draft', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+  const stepRun = core.store.stepRuns.put({ id: `stp_${over.run_id}`, stage_run_id: stageRun.id, run_id: over.run_id, step_id: 'draft', actor: 'scientific:p:default', state: 'done', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 3, tools_used: {}, tool_errors: 2, tools_failed: { search: 2 }, tool_refusals: 0, started_at: 1 } as never)
+  for (let i = 0; i < 2; i++) put(core as never, { at: 10 + i, seq: i, agent_loop: true, run_id: over.run_id, stage_id: 'draft', stage_run_id: stageRun.id, step_run_id: stepRun.id } as Partial<Trace>)
+  core.store.decisions.append({ proposal_id: `prop_${over.run_id}`, run_id: over.run_id, process_id: 'proc', stage_id: 'draft', outcome: over.outcome as never, decided_by: over.decided_by, reason: 'said so', delta: [] } as never)
+  return stageRun.id
+}
+
 describe('redact', () => {
   it('takes out a bearer token, an api key assignment and a private key', () => {
     const counts: Record<string, number> = {}
@@ -52,14 +61,6 @@ describe('redact', () => {
 })
 
 describe('Export carries what the Attempt was worth', () => {
-  /** A judged Attempt: a stage run, a step run under it, two Traces, and a gate that spoke. */
-  function judged(core: Companai, over: { run_id: string; outcome: string; decided_by: string }) {
-    const stageRun = core.store.stageRuns.put({ id: `stg_${over.run_id}`, run_id: over.run_id, stage_id: 'draft', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
-    const stepRun = core.store.stepRuns.put({ id: `stp_${over.run_id}`, stage_run_id: stageRun.id, run_id: over.run_id, step_id: 'draft', actor: 'scientific:p:default', state: 'done', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 3, tools_used: {}, tool_errors: 2, tools_failed: { search: 2 }, tool_refusals: 0, started_at: 1 } as never)
-    for (let i = 0; i < 2; i++) put(core as never, { at: 10 + i, seq: i, agent_loop: true, run_id: over.run_id, stage_id: 'draft', stage_run_id: stageRun.id, step_run_id: stepRun.id } as Partial<Trace>)
-    core.store.decisions.append({ proposal_id: `prop_${over.run_id}`, run_id: over.run_id, process_id: 'proc', stage_id: 'draft', outcome: over.outcome as never, decided_by: over.decided_by, reason: 'said so', delta: [] } as never)
-    return stageRun.id
-  }
 
   it('puts the Attempt’s label and the call’s place in its trajectory on every row', () => {
     const { core, dir } = services()
@@ -76,7 +77,8 @@ describe('Export carries what the Attempt was worth', () => {
       expect(row.position.of).toBe(2)
     }
     expect(rows.map(r => r.position.index)).toEqual([0, 1])
-    expect(manifest.judged).toBe(2)
+    expect(manifest.judged_rows).toBe(2)
+    expect(manifest.judged_attempts).toBe(1)
     expect(manifest.attempts).toBe(1)
   })
 
@@ -86,9 +88,9 @@ describe('Export carries what the Attempt was worth', () => {
     // A facilitator decision: the company's work, no Attempt behind it.
     put(core as never, { at: 50 })
     const manifest = new TraceExport(core).run(join(dir, 'export'), {})
-    expect(manifest.judged).toBe(2)
+    expect(manifest.judged_rows).toBe(2)
     expect(manifest.unattached).toBe(1)
-    expect(manifest.unjudged).toBe(0)
+    expect(manifest.unjudged_rows).toBe(0)
   })
 
   it('describes a trajectory the file actually holds, when a limit cuts the set short', () => {
@@ -113,8 +115,9 @@ describe('Export carries what the Attempt was worth', () => {
     const row = JSON.parse(execFileSync('zstd', ['-d', '-c', join(out, manifest.file)], { encoding: 'utf8' }).trim())
     expect(row.attempt.attempt).toBe(1)
     expect(row.attempt.outcome).toBeUndefined()
-    expect(manifest.unjudged).toBe(1)
-    expect(manifest.judged).toBe(0)
+    expect(manifest.unjudged_rows).toBe(1)
+    expect(manifest.judged_rows).toBe(0)
+    expect(manifest.unjudged_attempts).toBe(1)
   })
 })
 
@@ -258,5 +261,89 @@ describe('retention', () => {
     put(core as never, { at: now } as never)
     pruneTraces(core, { keepUnjudgedDays: 90, keepBackgroundDays: 7, now })
     expect(traces.blob(lonely)).toBeUndefined()
+  })
+})
+
+describe('retention without a policy', () => {
+  it('deletes nothing when neither window is named, and says so', () => {
+    const { core } = services()
+    const now = Date.now()
+    put(core as never, { at: now - 400 * DAY } as never)
+    put(core as never, { at: now - 400 * DAY, priority: 'background' } as never)
+    const report = pruneTraces(core, { now })
+    expect(report).toMatchObject({ considered: 0, pruned: 0, no_policy: true })
+    expect(core.store.traces!.count()).toBe(2)
+  })
+
+  it('prunes on the one window it was given and leaves the other kind alone', () => {
+    const { core } = services()
+    const now = Date.now()
+    put(core as never, { at: now - 400 * DAY } as never)
+    put(core as never, { at: now - 400 * DAY, priority: 'background' } as never)
+    const report = pruneTraces(core, { keepBackgroundDays: 7, now })
+    expect(report).toMatchObject({ pruned: 1, kept_recent: 1 })
+    expect(report.no_policy).toBeUndefined()
+    expect(core.store.traces!.count()).toBe(1)
+  })
+})
+
+describe('what the manifest counts', () => {
+  it('counts judged Attempts apart from judged rows, because a Trajectory is not a turn', () => {
+    const { core, dir } = services()
+    judged(core, { run_id: 'run_1', outcome: 'approved', decided_by: 'human:you' })
+    const manifest = new TraceExport(core).run(join(dir, 'export'), {})
+    expect(manifest.judged_rows).toBe(2)
+    expect(manifest.judged_attempts).toBe(1)
+  })
+
+  it('splits judged Attempts by who judged them, so the company grading itself is visible', () => {
+    const { core, dir } = services()
+    judged(core, { run_id: 'run_1', outcome: 'approved', decided_by: 'human:you' })
+    judged(core, { run_id: 'run_2', outcome: 'approved', decided_by: 'policy:sla' })
+    judged(core, { run_id: 'run_3', outcome: 'blocked', decided_by: 'management:Drone Detection:default' })
+    const manifest = new TraceExport(core).run(join(dir, 'export'), {})
+    expect(manifest.judged_attempts).toBe(3)
+    expect(manifest.judged_by).toMatchObject({ human: 1, policy: 1 })
+    expect((manifest.judged_by.jury ?? 0) + (manifest.judged_by.role ?? 0)).toBe(1)
+  })
+
+  it('leaves out the turns whose sampler nobody pinned when asked to', () => {
+    const { core, dir } = services()
+    put(core as never, { request: { provider: 'ait-internal', model: 'm', messages_hash: core.store.traces!.intern('messages', '[]'), sampler_pinned: true } } as never)
+    put(core as never, { request: { provider: 'ait-internal', model: 'm', messages_hash: core.store.traces!.intern('messages', '[]'), sampler_pinned: false } } as never)
+    expect(new TraceExport(core).run(join(dir, 'e1'), {}).rows).toBe(2)
+    const manifest = new TraceExport(core).run(join(dir, 'e2'), { exclude_unpinned: true })
+    expect(manifest.rows).toBe(1)
+    expect(manifest.excluded['unpinned-sampler']).toBe(1)
+  })
+})
+
+describe('a filter has to run before the limit and before the trajectory index', () => {
+  const pinned = (core: Companai, over: Partial<Trace> = {}) =>
+    put(core as never, { request: { provider: 'ait-internal', model: 'm', messages_hash: core.store.traces!.intern('messages', '[]'), sampler_pinned: true }, ...over } as never)
+  const unpinned = (core: Companai, over: Partial<Trace> = {}) =>
+    put(core as never, { request: { provider: 'ait-internal', model: 'm', messages_hash: core.store.traces!.intern('messages', '[]'), sampler_pinned: false }, ...over } as never)
+
+  it('fills the limit with rows that survive the filter', () => {
+    const { core, dir } = services()
+    for (let i = 0; i < 3; i++) unpinned(core, { at: 10 + i } as never)
+    for (let i = 0; i < 3; i++) pinned(core, { at: 20 + i } as never)
+    const manifest = new TraceExport(core).run(join(dir, 'export'), { exclude_unpinned: true, limit: 3 })
+    expect(manifest.rows).toBe(3)
+  })
+
+  it('counts a trajectory over what is in the file, not over what was filtered out of it', () => {
+    const { core, dir } = services()
+    const stageRun = core.store.stageRuns.put({ id: 'stg_x', run_id: 'run_x', stage_id: 'draft', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: 1 } as never)
+    unpinned(core, { at: 10, seq: 0, run_id: 'run_x', stage_id: 'draft', stage_run_id: stageRun.id } as never)
+    pinned(core, { at: 11, seq: 1, run_id: 'run_x', stage_id: 'draft', stage_run_id: stageRun.id } as never)
+    pinned(core, { at: 12, seq: 2, run_id: 'run_x', stage_id: 'draft', stage_run_id: stageRun.id } as never)
+
+    const out = join(dir, 'export')
+    const manifest = new TraceExport(core).run(out, { exclude_unpinned: true })
+    const rows = execFileSync('zstd', ['-d', '-c', join(out, manifest.file)], { encoding: 'utf8' }).trim().split('\n').map(l => JSON.parse(l))
+    expect(rows).toHaveLength(2)
+    expect(rows.map(r => r.position.of)).toEqual([2, 2])
+    expect(rows.map(r => r.position.index)).toEqual([0, 1])
   })
 })
