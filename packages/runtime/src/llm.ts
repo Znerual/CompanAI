@@ -134,11 +134,13 @@ export class DirectLlm {
     if (finish.kind === 'error' || finish.kind === 'aborted') throw new DirectCallError('endpoint', `llm ${route.provider}/${route.model} failed: ${finish.failure.code} ${finish.failure.message}`, route)
     const text = assembler.blocks().filter(b => b.type === 'text').map(b => (b as { text: string }).text).join('')
     if (assembler.usage && opts.attribution) this.book?.(assembler.usage, route, opts.attribution)
-    // A reasoning model that answered only in reasoning tokens looks, downstream, exactly like a model that said
-    // nothing — and the JSON parser then blames the prompt. Say what actually happened, and name the budget: the
-    // budget is the fix.
-    if (!text && assembler.blocks().some(b => b.type === 'reasoning')) {
-      throw new DirectCallError('empty', `llm ${route.provider}/${route.model} returned only reasoning, no answer, within its ${maxTokens} token budget`, route)
+    // An answer with nothing in it is a failure, whatever the model spent the budget on: downstream it looks exactly
+    // like a model that said nothing, and the JSON parser then blames the prompt for what the budget did. Say what
+    // actually happened, and name the budget, because the budget is usually the fix. Reasoning is called out when
+    // the Endpoint reported it, but an answer that is empty for any other reason is no better to receive.
+    if (!text) {
+      const reasoned = assembler.blocks().some(b => b.type === 'reasoning')
+      throw new DirectCallError('empty', `llm ${route.provider}/${route.model} returned ${reasoned ? 'only reasoning, no answer' : 'an empty answer'} within its ${maxTokens} token budget (finish: ${finish.kind})`, route)
     }
     return { text, ...(assembler.usage ? { usage: assembler.usage } : {}), route, finish: finish.kind }
   }

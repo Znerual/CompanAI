@@ -60,10 +60,11 @@ describe('a direct call that comes back with nothing to read', () => {
     expect(tried.map(t => t.route)).toEqual(['ait-internal/qwen3.8-27b'])
   })
 
-  it('is not raised when an empty answer carried no reasoning either', async () => {
+  it('is raised for an empty answer that carried no reasoning either', async () => {
     const { llm } = scripted(() => ({}))
-    const r = await llm.text('utility', 'sys', 'user')
-    expect(r.text).toBe('')
+    const err = await llm.text('utility', 'sys', 'user').catch((e: unknown) => e)
+    expect((err as DirectCallError).kind).toBe('empty')
+    expect((err as DirectCallError).message).toMatch(/an empty answer/)
   })
 })
 
