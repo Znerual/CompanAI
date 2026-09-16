@@ -249,7 +249,7 @@ _Avoid_: Guideline version, doctrine snapshot
 ## Workspace
 
 **Write request**:
-A persona's request to write one path outside its project folder, waiting until a person or management says yes. The persona files it deliberately, saying what it will write and why the work needs it there — touching the path does not file one: the write is refused on the spot, and nothing reaches a person until the persona decides the path is worth asking for. An approved Write request allows exactly the path it names, never the folder it sits in.
+A persona's request to write one path outside its project folder, waiting until a person or management says yes. The persona files it deliberately, saying what it will write there — touching the path does not file one: the write is refused on the spot, and nothing reaches a person until the persona decides the path is worth asking for. What it says is context for the decision, not a case anybody judges: unlike a `Write claim`, the question is still only whether that path may be written at all. An approved Write request allows exactly the path it names, never the folder it sits in.
 _Avoid_: Permission request, write approval, access request
 
 **Protected folder**:

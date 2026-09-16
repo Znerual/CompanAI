@@ -2,9 +2,10 @@
  * Workspace — the project folder (`<projectsDir>/<project-id>--<slug>/`), its layout per the
  * `project-folder-structure` guideline, version control, the artefact mirror, and the write gate.
  *
- * Step agents get the harness file tools with the project root as cwd (their personal workspace is a folder in it). A write outside the project folder is
- * not refused outright: it is held as a `WriteRequest` (audited), management approves or rejects it (tool or console),
- * and an approved path prefix is allowed from then on.
+ * Step agents get the harness file tools with the project root as cwd (their personal workspace is a folder in it). A
+ * write outside the project folder is refused in the tool's own result and nothing is filed: a persona that needs the
+ * path asks for it with a reason (`WriteRequest`, audited), a person approves or rejects it (tool or console), an
+ * approved path is allowed from then on, and a rejected one is refused with what the person said until it is appealed.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition, type ToolGuard } from '@deepseek-ai/dsh-tools'
@@ -29,9 +30,18 @@ export class Workspace {
   /**
    * The call a persona was refused for, per project, persona and path, so an ask that follows carries what it was
    * actually trying to write. Best effort and in memory only: the persona's own reason is what a person decides on,
-   * and a restart between the refusal and the ask costs context, never the ask itself.
+   * and a restart between the refusal and the ask costs context, never the ask itself. Bounded and evicted oldest
+   * first, because its keys are paths a persona chose — a typo is a key, and the box runs for weeks.
    */
-  private readonly lastRefusedCall = new Map<string, { tool: string; arguments: string }>()
+  private readonly lastRefusedCall = new Map<string, { tool: string; arguments: string; at: number }>()
+  private refusedCallKey(projectId: string, actor: string, target: string): string { return `${projectId}\u0000${actor}\u0000${target}` }
+  private rememberRefusedCall(projectId: string, actor: string, target: string, call: { tool: string; arguments: string }): void {
+    this.lastRefusedCall.set(this.refusedCallKey(projectId, actor, target), { ...call, at: Date.now() })
+    if (this.lastRefusedCall.size > REFUSED_CALLS_KEPT) {
+      const oldest = [...this.lastRefusedCall.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+      if (oldest) this.lastRefusedCall.delete(oldest[0])
+    }
+  }
 
   // -- paths -------------------------------------------------------------------------------------
   slug(s: string): string { return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project' }
@@ -58,7 +68,7 @@ export class Workspace {
     // The folder is created rather than fallen back from. With the fallback, the step that sets the project up had no
     // writable place at all: the harness sandbox bounds writes by the session cwd (`workspaceDir`), while the guard
     // below bounds them by the project root — two disjoint boundaries, so every write was either refused by the
-    // sandbox or held for management, and the stage could only work through the plugin tools.
+    // sandbox or refused by this guard, and the stage could only work through the plugin tools.
     try { mkdirSync(root, { recursive: true }); return root } catch (error) {
       this.ctx.logger.warn('companai workspace: cannot create the project folder %s: %s', root, String(error))
       return this.core.paths.workspaceDir
@@ -190,7 +200,7 @@ export class Workspace {
   pending(projectId?: string): WriteRequest[] { return this.store.writeRequests.list({ status: 'pending', ...(projectId ? { project_id: projectId } : {}) }, { orderBy: 'created_at ASC' }) }
   requests(projectId: string): WriteRequest[] { return this.store.writeRequests.list({ project_id: projectId }, { orderBy: 'created_at DESC' }) }
 
-  requestWrite(input: { project_id: string; actor: string; tool: string; path: string; reason?: string; arguments?: string; run_id?: string; step_run_id?: string }): WriteRequest {
+  private requestWrite(input: { project_id: string; actor: string; tool: string; path: string; reason?: string; arguments?: string; run_id?: string; step_run_id?: string }): WriteRequest {
     const existing = this.store.writeRequests.list({ project_id: input.project_id, status: 'pending', actor: input.actor }).find(r => r.path === input.path)
     if (existing) return existing
     const now = Date.now()
@@ -242,11 +252,16 @@ export class Workspace {
     const why = input.why.trim()
     if (!why) throw new ProcessError('say what you will write there and why the work needs it', 'BAD_REQUEST')
     if (this.isInside(this.rootFor(input.project_id), target)) throw new ProcessError(`${target} is inside the project folder; write it, nobody needs to approve it`, 'BAD_REQUEST')
+    if (this.isApproved(input.project_id, target)) throw new ProcessError(`${target} is already approved for you; write it`, 'BAD_REQUEST')
     const { rejected, appealed } = this.rulingOn(input.project_id, input.actor, target)
     if (rejected && !appealed) throw new ProcessError(`${target} was refused: ${rejected.decision_reason || 'no reason was given'}. Asking again is companai_appeal_write, and only with what has changed.`, 'BAD_REQUEST')
+    // Asking twice is one ask, but the second telling may be the better one: a persona that has since understood its
+    // own step says so, and a person reads that rather than the first fumbled sentence.
     const pending = this.pendingFor(input.project_id, input.actor, target)
-    if (pending) return pending
-    const attempted = this.lastRefusedCall.get(`${input.project_id}\u0000${input.actor}\u0000${target}`)
+    if (pending) return why === pending.reason ? pending : this.store.writeRequests.put({ ...pending, reason: why, updated_at: Date.now() })
+    const key = this.refusedCallKey(input.project_id, input.actor, target)
+    const attempted = this.lastRefusedCall.get(key)
+    this.lastRefusedCall.delete(key)
     return this.requestWrite({
       project_id: input.project_id, actor: input.actor, tool: attempted?.tool ?? 'write', path: target, reason: why,
       ...(attempted?.arguments ? { arguments: attempted.arguments } : {}),
@@ -607,7 +622,7 @@ export class Workspace {
     return next
   }
 
-  /** Harness tool guard for a step agent: write/edit outside the project folder are held for management. */
+  /** Harness tool guard for a step agent: write/edit outside the project folder are refused, and asked for separately. */
   guardFor(input: { project_id: string; actor: string; cwd: string; run_id?: string; step_run_id?: string }): ToolGuard {
     const root = this.rootFor(input.project_id)
     const self = this
@@ -652,21 +667,25 @@ export class Workspace {
           ...(undecided.length ? [`The rest of this call (${undecided.join(', ')}) was not judged and not held: the call did not run.`] : []),
         ].join('\n')
       }
-      for (const path of outside) this.lastRefusedCall.set(`${input.project_id}\u0000${input.actor}\u0000${path}`, { tool: exec.name, arguments: describeArguments(exec.arguments) })
+      for (const path of outside) self.rememberRefusedCall(input.project_id, input.actor, path, { tool: exec.name, arguments: describeArguments(exec.arguments) })
       // Touching a path is not asking for it. The write is refused here and now — immediately, in this tool's own
       // result, so the persona can write somewhere else in the same breath — and nothing reaches a person's inbox
       // until the persona decides the path is worth asking for and says why. Filing on touch put every fumbled path
       // and every casual `/tmp` write in front of a human as though someone had meant it.
+      // Each path is named for what it actually is. One line for the whole call told a persona that a path it had
+      // already asked for was one nobody had been told about, and sent it to ask a second time.
       const waiting = outside.map(path => ({ path, pending: self.pendingFor(input.project_id, input.actor, path) })).filter(x => x.pending)
-      if (waiting.length === outside.length) {
-        return `${exec.name} targets ${outside.join(', ')}, already asked for and waiting on a person (${waiting.map(x => x.pending!.id).join(', ')}). Nothing to do but work elsewhere until it is decided.`
-      }
-      return `${exec.name} targets a path outside the project folder (${root}${sep}): ${outside.join(', ')}. Not written, and not asked for: nobody has been told you want it. Write inside the project folder instead, or — if this path is genuinely the right place — call companai_request_write with the path and why the work needs it, and carry on with something else while a person decides.`
+      const unasked = outside.filter(p => !waiting.some(w => w.path === p))
+      return [
+        `${exec.name} targets ${outside.length > 1 ? 'paths' : 'a path'} outside the project folder (${root}${sep}), and nothing was written.`,
+        ...(waiting.length ? [`Already asked for and waiting on a person: ${waiting.map(w => `${w.path} (${w.pending!.id})`).join(', ')}. Work elsewhere until it is decided.`] : []),
+        ...(unasked.length ? [`Not asked for — nobody has been told you want ${unasked.length > 1 ? 'them' : 'it'}: ${unasked.join(', ')}. Write inside the project folder instead, or — if the path is genuinely the right place — call companai_request_write with the path and why the work needs it, and carry on with something else while a person decides.`] : []),
+      ].join('\n')
     }
   }
 
   /** Tools for stages that shape the workspace (project-start) and for management to decide held writes. */
-  tools(run: ProcessRun, actor: string): ToolDefinition[] {
+  tools(run: ProcessRun, actor: string, stepRunId?: string): ToolDefinition[] {
     const self = this
     const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
     const fmt = (c: WorkspaceCheck) => `root: ${c.root}\nlayout ${c.ok ? 'OK' : 'INCOMPLETE'} (guideline ${c.guideline ? `${c.guideline.id} v${c.guideline.version}` : 'built-in'}): present ${c.present.join(', ') || '-'}; missing ${c.missing.join(', ') || '-'}\ngit: ${c.git.initialised ? `${c.git.commits} commit(s)${c.git.head ? ` at ${c.git.head}` : ''}${c.git.dirty ? ', uncommitted changes' : ''}` : 'not initialised'}${c.git.error ? ` (${c.git.error})` : ''}`
@@ -700,7 +719,7 @@ export class Workspace {
     )
     if (projectId) list.push(defineTool({
       name: 'companai_request_write',
-      description: 'Ask a person for permission to write one path outside the project folder. Only for a path that is genuinely the right place for the work — the project folder is where your work belongs, and a write refused here is not a write you can make elsewhere under another name. The answer takes as long as a person takes: file it and carry on with other work, never wait for it.',
+      description: 'Ask a person for permission to write one path outside the project folder. Only for a path that is genuinely the right place for the work: the project folder is where your work belongs, and most writes that land outside it are mistakes about where you are. The answer takes as long as a person takes — file it and carry on with other work, never wait for it.',
       parameters: {
         path: { type: 'string', required: true, description: 'The exact path you want to write, absolute or relative to the project folder.' },
         why: { type: 'string', required: true, description: 'What you will write there and why the work needs it outside the project folder.' },
@@ -709,7 +728,7 @@ export class Workspace {
       async execute(args) {
         if (!projectId) return 'this run has no project'
         try {
-          const rec = self.askForWrite({ project_id: projectId, actor, path: args.path, why: args.why, run_id: run.id })
+          const rec = self.askForWrite({ project_id: projectId, actor, path: args.path, why: args.why, run_id: run.id, ...(stepRunId ? { step_run_id: stepRunId } : {}) })
           return `${rec.id}: a person has been asked for ${rec.path}. Carry on with other work; retry the write once it is approved.`
         } catch (error) { return error instanceof Error ? error.message : String(error) }
       },
@@ -725,7 +744,7 @@ export class Workspace {
       async execute(args) {
         if (!projectId) return 'this run has no project'
         try {
-          const rec = self.appealWrite({ project_id: projectId, actor, path: args.path, reasoning: args.what_changed, run_id: run.id })
+          const rec = self.appealWrite({ project_id: projectId, actor, path: args.path, reasoning: args.what_changed, run_id: run.id, ...(stepRunId ? { step_run_id: stepRunId } : {}) })
           return `${rec.id}: asked again, with what you say has changed. A person decides it; carry on with other work.`
         } catch (error) { return error instanceof Error ? error.message : String(error) }
       },
@@ -786,6 +805,8 @@ export type ShellToken = { kind: 'word'; value: string; tilde: boolean } | { kin
 const SHELL_OPS = ['||', '&&', '>>', '<<', '|', '&', ';', '>', '<', '\n']
 const SEGMENT_OPS = new Set(['||', '&&', '|', '&', ';', '\n'])
 const ARGUMENTS_MAX = 2000
+/** How many refused calls are remembered for an ask that may follow. Paths are persona-chosen, so this is a cache, not a record. */
+const REFUSED_CALLS_KEPT = 200
 /** The process a `Write claim` is a run of. Its gate is where the folder's jury judges the stated intent. */
 export const WRITE_CLAIM_PROCESS = 'write-claim'
 /** The process a `Protection proposal` is a run of: protecting a folder, and letting one go.  */

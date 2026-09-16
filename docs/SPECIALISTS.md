@@ -38,7 +38,8 @@ scientist can run reproductions and analyses itself instead of describing them.
 `workspace-write`). On Linux the sandbox is bwrap or, where AppArmor blocks user namespaces (Ubuntu 24.04+), the Landlock
 launcher, which `make setup`/`make sandbox` builds (`scripts/sandbox.sh`, musl-gcc or zig). Without a usable sandbox
 every bash call fails closed with `SANDBOX_UNAVAILABLE`. Writes and commands that target a path outside the project
-folder are additionally held for management by the workspace guard (see WORKSPACE.md). The web-app bundle disables the
+folder are additionally refused by the workspace guard, which files nothing — a persona that needs such a path asks
+for it with `companai_request_write` (see WORKSPACE.md). The web-app bundle disables the
 host-plane file, search, bash and web tool rows, so `companai.dev.patch.yml` (and the generated profile patch) switch
 them back on, raise the glob/grep timeout to 120 s, and route `web_search` through OpenRouter's Perplexity Sonar.
 `tools.available` in the console lists what the harness exposes.

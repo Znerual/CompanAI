@@ -16,8 +16,8 @@ import type { ModelRoute, ModelTier } from './config.ts'
 const DEFAULT_ROLE_TOOLS: Record<string, string[]> = {
   // Every role reads anywhere (read/glob/grep and a read-confined bash) and browses the web; the maker roles
   // (engineering, software engineer) and research (scientific) also write and use the vendored skills.
-  // The harness sandbox (bwrap or Landlock) keeps bash writes inside the session workspace; writes outside a project
-  // folder are held for management by the workspace guard.
+  // The harness sandbox (bwrap or Landlock) keeps bash writes inside the session workspace; a write outside a project
+  // folder is refused by the workspace guard, and a persona that needs one asks for it (`companai_request_write`).
   scientific: ['bash', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search', 'skill'],
   engineering: ['bash', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'web_search', 'skill'],
   // The software engineer owns larger implementations and works through the vendored engineering skills (`skill` tool).

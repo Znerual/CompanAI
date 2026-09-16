@@ -643,7 +643,7 @@ export class ProcessEngine {
       ...(recall ? [{ title: 'Your relevant memory', text: recall }] : []),
       ...(this.core.guidelines.onDemandNote() ? [{ title: 'Guidelines available on demand', text: this.core.guidelines.onDemandNote() }] : []),
       ...(this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) ? [{ title: 'Templates', text: this.core.templates.promptSection({ ...(run.project_id ? { project_id: run.project_id } : {}), process_id: proc.id, stage_id: stage.id, step_id: step.id }) }] : []),
-      ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\` — this is your cwd; relative paths resolve against it. Your personal workspace for notes and scratch files is \`${actor.actor.includes(':') ? relative(this.core.workspace.rootFor(run.project_id), this.core.workspace.personaDir(run.project_id, actor.actor)) : '.'}/\`. Working files, data, code and results live there per the project-folder-structure guideline; writes outside the project folder are held for management.` }] : []),
+      ...(run.project_id ? [{ title: 'Project folder', text: `Project root: \`${this.core.workspace.rootFor(run.project_id)}\` — this is your cwd; relative paths resolve against it. Your personal workspace for notes and scratch files is \`${actor.actor.includes(':') ? relative(this.core.workspace.rootFor(run.project_id), this.core.workspace.personaDir(run.project_id, actor.actor)) : '.'}/\`. Working files, data, code and results live there per the project-folder-structure guideline. A write outside the project folder does not happen and asks nobody: you are told so in the tool's own result, and you either write inside the folder or call companai_request_write with the path and why the work needs it.` }] : []),
       ...(run.project_id && this.core.workspace.protectionBriefing(run.project_id, run.id) ? [{ title: 'Protected folders', text: this.core.workspace.protectionBriefing(run.project_id, run.id) }] : []),
       ...(leitCharter ? [{ title: 'Leitprojekt charter', text: leitCharter }] : []),
     ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
@@ -750,7 +750,7 @@ export class ProcessEngine {
     // A worker has no step run of its own; it is named by the work it was spawned for (`meeting-worker`, `gate-visual`).
     const stepRunId = stepRun?.id ?? step.id
     const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}), onPublished: id => { if (!published.includes(id)) published.push(id) } }))
-    const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor), this.core.scheduler.awaitReplyTool()] : []
+    const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor, stepRunId), this.core.scheduler.awaitReplyTool()] : []
     return [
       ...companyTools,
       ...workspaceTools,
