@@ -1,6 +1,7 @@
 /** Letting the work in flight finish before the process goes away. */
 import { describe, expect, it } from 'vitest'
 import { makeServices } from './harness.ts'
+import { recoverAfterRestart } from '../src/recovery.ts'
 import { ProcessError } from '@companai/domain'
 
 function core() {
@@ -113,5 +114,62 @@ describe('the restart-recovery counter', () => {
     c.store.runs.put({ id: 'run_s', process_id: 'p', process_version: '1', state: 'failed', completed_stages: [], participants: [], run_context: { restart_recoveries: 3 }, stage_attempt: {}, created_at: 0, updated_at: 0 } as never)
     services.engine.resume('run_s', 'human')
     expect(c.store.runs.require('run_s').run_context.restart_recoveries).toBeUndefined()
+  })
+})
+
+describe('a planned stop is not an interruption', () => {
+  /** A company that was drained, then restarted: a fresh boot reading the store the drain left behind. */
+  function drained() {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    return services
+  }
+
+  it('leaves a mark saying the stop was asked for', async () => {
+    const s = drained()
+    expect(s.core.plannedStop()).toBe(false)
+    await s.core.drain({ timeoutMs: 1000 })
+    expect(s.core.plannedStop()).toBe(true)
+  })
+
+  it('takes the mark back when the deploy is called off', async () => {
+    const s = drained()
+    await s.core.drain({ timeoutMs: 1000 })
+    s.core.undrain()
+    expect(s.core.plannedStop()).toBe(false)
+  })
+
+  it('does not count a planned stop against the restart cap', async () => {
+    const s = drained()
+    const run = s.core.store.runs.put({ id: 'run_p', process_id: 'p', process_version: '1', state: 'executing', completed_stages: [], participants: [], run_context: { restart_recoveries: 2 }, stage_attempt: {}, created_at: 0, updated_at: 0 } as never)
+    await s.core.drain({ timeoutMs: 1000 })
+
+    const report = recoverAfterRestart(s, { recover: true })
+    expect(report.planned_stop).toBe(true)
+    expect(report.runs_given_up).toEqual([])
+    expect(report.runs_reexecuted).toContain(run.id)
+    expect(s.core.store.runs.require(run.id).run_context.restart_recoveries).toBe(2)
+  })
+
+  it('still gives up on a run that an unplanned crash caught too often', () => {
+    const s = drained()
+    s.core.store.runs.put({ id: 'run_q', process_id: 'p', process_version: '1', state: 'executing', completed_stages: [], participants: [], run_context: { restart_recoveries: 3 }, stage_attempt: {}, created_at: 0, updated_at: 0 } as never)
+    const report = recoverAfterRestart(s, { recover: true })
+    expect(report.planned_stop).toBe(false)
+    expect(report.runs_given_up).toEqual(['run_q'])
+  })
+
+  it('says the work was paused rather than that it failed', async () => {
+    const s = drained()
+    s.core.store.jobs.put({ id: 'job_p', kind: 'stage-execution', title: 'mid-stage', status: 'running', requested_by: 'human', ref: { run_id: 'run_p' }, created_at: 0, updated_at: 0 } as never)
+    await s.core.drain({ timeoutMs: 1000 })
+    recoverAfterRestart(s, { recover: true })
+    expect(s.core.store.jobs.require('job_p').error).toMatch(/planned/i)
+  })
+
+  it('clears the mark once it has been acted on, so the next crash counts again', async () => {
+    const s = drained()
+    await s.core.drain({ timeoutMs: 1000 })
+    recoverAfterRestart(s, { recover: true })
+    expect(s.core.plannedStop()).toBe(false)
   })
 })

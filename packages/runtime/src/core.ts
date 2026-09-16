@@ -38,6 +38,9 @@ declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
 }
 
+/** Where the "this stop was asked for" mark lives, so it survives the process that set it. */
+const PLANNED_STOP = 'system.planned_stop'
+
 /** What a drain found: how much was in flight, how much of it finished, and what is still going if anything. */
 export interface DrainReport {
   waited_for: number
@@ -699,6 +702,15 @@ export class Companai extends Service {
   get draining(): boolean { return this.drainingAt !== undefined }
 
   /**
+   * Whether the last stop was asked for rather than suffered. Kept in `kv` because it has to outlive the process:
+   * it is written before the stop and read by the next boot, which is the only way recovery can tell a deploy from
+   * a crash. Cleared by `undrain`, and by recovery once it has acted on it — a mark left lying around would excuse
+   * the next real crash too.
+   */
+  plannedStop(): boolean { return this.store.kvGet<boolean>(PLANNED_STOP) === true }
+  clearPlannedStop(): void { this.store.kvSet(PLANNED_STOP, false) }
+
+  /**
    * Stop taking new work and wait for what is already running.
    *
    * A restart costs whatever was mid-flight: `recoverAfterRestart` fails every queued and running job with
@@ -715,6 +727,9 @@ export class Companai extends Service {
     const timeoutMs = opts.timeoutMs ?? 120_000
     if (this.drainingAt === undefined) {
       this.drainingAt = Date.now()
+      // Written now rather than at the end: if the process is stopped while still draining, the stop was still asked
+      // for, and the next boot should treat what it finds as paused work rather than as a crash.
+      this.store.kvSet(PLANNED_STOP, true)
       this.record('system/draining', 'system', { in_flight: this.inflight.size, timeout_ms: timeoutMs }, undefined)
     }
     const waiting = [...this.inflight]
@@ -743,6 +758,7 @@ export class Companai extends Service {
   undrain(): void {
     if (this.drainingAt === undefined) return
     this.drainingAt = undefined
+    this.clearPlannedStop()
     this.record('system/undrained', 'system', {}, undefined)
   }
 

@@ -26,6 +26,8 @@ export const MAX_RUN_RECOVERIES = 3
 
 export interface RecoveryReport {
   recover: boolean
+  /** True when the previous stop was a drain someone asked for, rather than a crash or a kill. */
+  planned_stop: boolean
   jobs_interrupted: number
   runs_reexecuted: string[]
   runs_given_up: string[]
@@ -41,38 +43,45 @@ export interface RecoveryReport {
 
 export function recoverAfterRestart(services: CompanaiServices, opts: { recover: boolean }): RecoveryReport {
   const { core, engine, meetings } = services
-  const report: RecoveryReport = { recover: opts.recover, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
+  // A stop that was asked for is not an interruption. The work is picked up exactly where it was left, nothing is
+  // recorded as a failure, and — the part that matters — it does not count against the crash-loop cap: a company
+  // deployed four times in an afternoon must not end up refusing to re-enter its own work.
+  const planned = core.plannedStop()
+  core.clearPlannedStop()
+  const stopped = planned ? 'paused by a planned drain' : 'interrupted by restart'
+  const report: RecoveryReport = { recover: opts.recover, planned_stop: planned, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
   const now = Date.now()
 
   // 1. In-flight jobs are over; remember them so their work can be re-entered.
   const interrupted: Job[] = []
   for (const job of core.store.jobs.list({ status: ['queued', 'running'] })) {
-    core.store.jobs.put({ ...job, status: 'failed', error: 'interrupted by restart', updated_at: now })
-    core.record('job/failed', 'system', { job_id: job.id, kind: job.kind, title: job.title, error: 'interrupted by restart', ref: job.ref }, job.ref.run_id ? { kind: 'run', id: String(job.ref.run_id) } : job.ref.meeting_id ? { kind: 'meeting', id: String(job.ref.meeting_id) } : undefined)
+    core.store.jobs.put({ ...job, status: 'failed', error: stopped, updated_at: now })
+    core.record('job/failed', 'system', { job_id: job.id, kind: job.kind, title: job.title, error: stopped, ref: job.ref }, job.ref.run_id ? { kind: 'run', id: String(job.ref.run_id) } : job.ref.meeting_id ? { kind: 'meeting', id: String(job.ref.meeting_id) } : undefined)
     interrupted.push(job)
     report.jobs_interrupted++
   }
 
   // 1b. Step and stage runs the dead process left `running` are closed, so the run detail shows what really happened.
-  for (const stepRun of core.store.stepRuns.list({ state: 'running' })) core.store.stepRuns.put({ ...stepRun, state: 'cancelled', error: 'interrupted by restart', ended_at: now })
-  for (const stageRun of core.store.stageRuns.list({ state: 'running' })) core.store.stageRuns.put({ ...stageRun, state: 'cancelled', error: 'interrupted by restart', ended_at: now })
+  for (const stepRun of core.store.stepRuns.list({ state: 'running' })) core.store.stepRuns.put({ ...stepRun, state: 'cancelled', error: stopped, ended_at: now })
+  for (const stageRun of core.store.stageRuns.list({ state: 'running' })) core.store.stageRuns.put({ ...stageRun, state: 'cancelled', error: stopped, ended_at: now })
 
   // 2. Runs caught mid-stage: back to `running`, and — when recovering — the stage is executed again.
   for (const run of core.store.runs.list({ state: 'executing' })) {
-    const recoveries = Number(run.run_context.restart_recoveries ?? 0) + 1
+    // A planned stop leaves the tally alone: it is counting crashes, and this was not one.
+    const recoveries = planned ? Number(run.run_context.restart_recoveries ?? 0) : Number(run.run_context.restart_recoveries ?? 0) + 1
     if (!opts.recover) {
-      core.store.runs.put({ ...run, state: 'failed', last_error: 'stage execution interrupted by restart — resume to retry', updated_at: now })
-      core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: 'interrupted by restart' }, { kind: 'run', id: run.id })
+      core.store.runs.put({ ...run, state: 'failed', last_error: `stage execution ${stopped} — resume to retry`, updated_at: now })
+      core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: stopped }, { kind: 'run', id: run.id })
       continue
     }
-    if (recoveries > MAX_RUN_RECOVERIES) {
+    if (!planned && recoveries > MAX_RUN_RECOVERIES) {
       core.store.runs.put({ ...run, state: 'failed', last_error: `interrupted by ${MAX_RUN_RECOVERIES} restarts in a row while executing a stage; not re-executed automatically — resume to retry`, run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
       core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: `interrupted by restart ${recoveries} times; not re-executed automatically` }, { kind: 'run', id: run.id })
       report.runs_given_up.push(run.id)
       continue
     }
     core.store.runs.put({ ...run, state: 'running', run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
-    core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
+    core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: planned ? 'planned drain: the stage is picked up where it was left' : `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
     report.runs_reexecuted.push(run.id)
   }
   // The stage executions start after the rest of the bookkeeping, so their step runs see a consistent store.
