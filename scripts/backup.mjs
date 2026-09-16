@@ -20,8 +20,12 @@
  *   node scripts/backup.mjs --check     # say whether the last backup is recent enough, copy nothing
  *
  * Exit codes: 0 done or nothing to do, 1 the backup failed, 2 `--check` found the backup stale.
+ *
+ * A file the box will not let this machine read is reported, listed in `unreadable.txt` and counted in the state
+ * file — it is not allowed to fail the run, because a backup that refuses to record 11 GB it did copy is worse
+ * than one that says plainly what it could not.
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -144,8 +148,26 @@ execFileSync('rsync', ['-a', '--partial', `${REMOTE}:${stageDb}.zst`, join(DEST,
 ssh(`rm -rf ${stageDir}`)
 
 // 2. Everything else, as a mirror. Shards are append-only, so --delete only removes what the company removed.
+//
+// A source file the puller cannot read is not a reason to throw away the run. The box owns its data as the
+// `companai` user and some of it is not group-readable, while `sudo -n` there is refused — so rsync exits 23
+// ("partial transfer due to error") on a mirror that is otherwise complete and current. Treated as fatal, that
+// left 11 GB on disk and no record that a backup had happened at all, which is the failure mode this whole
+// script exists to prevent. So 23 and 24 are counted and named, and everything else still fails the run.
 say(`mirroring ${REMOTE_DATA}`)
-execFileSync('rsync', ['-a', '--delete', '--partial', ...excludeArgs, `${REMOTE}:${REMOTE_DATA}/`, join(DEST, 'data') + '/'], { stdio: 'inherit' })
+const mirror = spawnSync('rsync', ['-a', '--delete', '--partial', ...excludeArgs, `${REMOTE}:${REMOTE_DATA}/`, join(DEST, 'data') + '/'], { encoding: 'utf8' })
+const unreadable = (mirror.stderr ?? '').split('\n').filter(l => /failed to open|Permission denied/.test(l))
+if (mirror.status !== 0 && mirror.status !== 23 && mirror.status !== 24) {
+  console.error(`!! the mirror failed (rsync exit ${mirror.status})`)
+  console.error(mirror.stderr ?? '')
+  process.exit(1)
+}
+if (unreadable.length) {
+  console.error(`!! ${unreadable.length} file(s) on the box could not be read and are NOT in this backup:`)
+  for (const line of unreadable.slice(0, 10)) console.error(`   ${line.trim()}`)
+  if (unreadable.length > 10) console.error(`   ... and ${unreadable.length - 10} more (full list in ${join(DEST, 'unreadable.txt')})`)
+  writeFileSync(join(DEST, 'unreadable.txt'), unreadable.join('\n') + '\n')
+}
 
 // 3. Age out old snapshots, never the last one.
 const doomed = expireSnapshots(readdirSync(join(DEST, 'db')), KEEP)
@@ -153,7 +175,7 @@ for (const name of doomed) rmSync(join(DEST, 'db', name))
 if (doomed.length) say(`removed ${doomed.length} snapshot(s) past the last ${KEEP}`)
 
 const size = statSync(join(DEST, 'db', snapshot)).size
-writeFileSync(STATE, JSON.stringify({ at, remote: REMOTE, snapshot, snapshot_bytes: size, mirrored_bytes: bytes, keep: KEEP }, null, 2) + '\n')
+writeFileSync(STATE, JSON.stringify({ at, remote: REMOTE, snapshot, snapshot_bytes: size, mirrored_bytes: bytes, keep: KEEP, unreadable: unreadable.length }, null, 2) + '\n')
 say(`done: ${snapshot} (${(size / 1024 ** 2).toFixed(0)} MB) and a mirror in ${join(DEST, 'data')}`)
 
 if (!existsSync(join(DEST, 'data', 'traces'))) console.error('!! the mirror has no traces/ directory — check --remote-data')

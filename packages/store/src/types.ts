@@ -141,6 +141,14 @@ export const WriteRequest = z.object({
   chat: z.array(z.object({ role: z.enum(['human', 'persona']), text: z.string(), at: z.number() })).default([]),
   run_id: z.string().optional(),
   step_run_id: z.string().optional(),
+  /**
+   * The rejected request this one asks again about, with what the persona says has changed since.
+   *
+   * A rejection is an answer, not a speed bump: the guard refuses the path from then on rather than filing the same
+   * request again. One appeal is allowed, and it carries its own reasoning, so the person deciding sees what is new
+   * rather than the same ask a second time.
+   */
+  supersedes: z.string().optional(),
   status: z.enum(['pending', 'approved', 'rejected']),
   decided_by: z.string().optional(),
   decision_reason: z.string().optional(),

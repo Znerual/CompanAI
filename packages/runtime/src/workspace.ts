@@ -192,6 +192,47 @@ export class Workspace {
     this.core.record('workspace/write-held', input.actor, { request_id: rec.id, project_id: rec.project_id, tool: rec.tool, path: rec.path, reason: rec.reason, run_id: rec.run_id ?? null, step_run_id: rec.step_run_id ?? null }, { kind: 'project', id: rec.project_id })
     return rec
   }
+  /**
+   * The rejection standing against this path, if any: the latest rejected request nobody has appealed yet.
+   *
+   * A rejection that only stopped one tool call is not an answer — the persona retried, a fresh request was filed,
+   * and the same path came back to the inbox as though nothing had been decided. The decision stands until it is
+   * appealed, and the appeal is a separate request carrying what changed.
+   */
+  standingRejection(projectId: string, actor: string, path: string): WriteRequest | undefined {
+    const mine = this.store.writeRequests.list({ project_id: projectId, actor }).filter(r => r.path === path)
+    const rejected = mine.filter(r => r.status === 'rejected').sort((a, b) => b.updated_at - a.updated_at)[0]
+    if (!rejected) return undefined
+    // An appeal already filed answers for itself: the persona is waiting on a person, not on a refusal to repeat.
+    return mine.some(r => r.supersedes === rejected.id) ? undefined : rejected
+  }
+
+  /**
+   * Ask again about a rejected write, once, saying what has changed.
+   *
+   * The persona may not simply retry: the guard refuses a path a person has ruled on, and re-filing the same request
+   * would put the decision back in the inbox unchanged. One appeal carries its own reasoning, so whoever decides
+   * sees what is new beside what they refused, and a second appeal is refused rather than queued.
+   */
+  appealWrite(input: { project_id: string; actor: string; path: string; reasoning: string; run_id?: string; step_run_id?: string }): WriteRequest {
+    const target = resolve(input.path)
+    const mine = this.store.writeRequests.list({ project_id: input.project_id, actor: input.actor }).filter(r => r.path === target)
+    const rejected = mine.filter(r => r.status === 'rejected').sort((a, b) => b.updated_at - a.updated_at)[0]
+    if (!rejected) throw new ProcessError(`no rejected write for ${target}; make the write and it is held for a person in the usual way`, 'BAD_REQUEST')
+    const appealed = mine.find(r => r.supersedes === rejected.id)
+    if (appealed) throw new ProcessError(`${target} was already asked again (${appealed.id}, ${appealed.status}); one is all you get`, 'BAD_REQUEST')
+    const reasoning = input.reasoning.trim()
+    if (!reasoning) throw new ProcessError('say what has changed since it was refused', 'BAD_REQUEST')
+    const now = Date.now()
+    const rec = this.store.writeRequests.put({
+      id: newId('job').replace('job_', 'wrq_'), project_id: input.project_id, actor: input.actor, tool: rejected.tool, path: target,
+      reason: reasoning, scope: 'path', arguments: rejected.arguments, chat: [], explanation_asks: [], supersedes: rejected.id, status: 'pending',
+      created_at: now, updated_at: now, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}),
+    })
+    this.core.record('workspace/write-appealed', input.actor, { request_id: rec.id, supersedes: rejected.id, project_id: rec.project_id, path: rec.path, reasoning, refused_reason: rejected.decision_reason ?? '' }, { kind: 'project', id: rec.project_id })
+    return rec
+  }
+
   decideWrite(id: string, outcome: 'approved' | 'rejected', by: string, reason: string, scope: 'path' | 'subtree' = 'path'): WriteRequest {
     const rec = this.store.writeRequests.require(id)
     if (rec.status !== 'pending') throw new ProcessError(`write request ${id} is ${rec.status}`, 'ALREADY_DECIDED')
@@ -543,6 +584,14 @@ export class Workspace {
       }
       const outside = wanted.filter(t => !self.isInside(root, t) && !self.isInside(input.cwd, t) && !self.isApproved(input.project_id, t))
       if (!outside.length) return undefined
+      // A path a person has already refused is refused here, with what they said, rather than filed again: the
+      // decision is an answer to carry into the work, and re-queueing it would put the same question back in their
+      // inbox as though nobody had answered. Asking again is possible, once, and costs a statement of what changed.
+      const refused = outside.map(path => ({ path, standing: self.standingRejection(input.project_id, input.actor, path) })).filter(x => x.standing)
+      if (refused.length) {
+        return refused.map(({ path, standing }) =>
+          `${exec.name} targets ${path}, which ${standing!.decided_by ?? 'a person'} refused: ${standing!.decision_reason || 'no reason was given'}. Do not write it again. Work with what you have, or — only if something has genuinely changed since — call companai_ask_write_again with that path and what changed.`).join('\n')
+      }
       const args = describeArguments(exec.arguments)
       const reqs = outside.map(path => self.requestWrite({ project_id: input.project_id, actor: input.actor, tool: exec.name, path, arguments: args, ...(input.run_id ? { run_id: input.run_id } : {}), ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}) }))
       return `${exec.name} targets a path outside the project folder (${root}${sep}): ${outside.join(', ')}. Held for management approval (${reqs.map(r => r.id).join(', ')}); keep working inside the project and retry later if approved.`
@@ -582,6 +631,22 @@ export class Workspace {
         },
       }),
     )
+    if (projectId) list.push(defineTool({
+      name: 'companai_ask_write_again',
+      description: 'Ask again about a write outside the project folder that a person refused, saying what has changed since. Only after a refusal, only once per refusal, and never to repeat the same argument — a refusal you cannot answer is an answer. The request goes back to a person; carry on with other work meanwhile.',
+      parameters: {
+        path: { type: 'string', required: true, description: 'The path that was refused, as you asked for it.' },
+        what_changed: { type: 'string', required: true, description: 'What is different now from when it was refused: what you learned, what the refusal did not know, or what you will write instead.' },
+      },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) {
+        if (!projectId) return 'this run has no project'
+        try {
+          const rec = self.appealWrite({ project_id: projectId, actor, path: args.path, reasoning: args.what_changed, run_id: run.id, ...(run.current_step_run_id ? { step_run_id: run.current_step_run_id } : {}) })
+          return `${rec.id}: asked again, with what you say has changed. A person decides it; carry on with other work.`
+        } catch (error) { return error instanceof Error ? error.message : String(error) }
+      },
+    }))
     if (projectId) list.push(defineTool({
       name: 'companai_propose_protection',
       description: 'Propose that a folder of this project become protected, or that a protected one be released. A jury judges it, and silence decides nothing.',
