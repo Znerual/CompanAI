@@ -60,7 +60,9 @@ curl -sS -b "$jar" \\
 
 let body
 try {
-  body = execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', REMOTE, script], { encoding: 'utf8' })
+  // 64 MiB, because the default is 1 MiB and `runs.list` on a busy company blows straight through it — the failure
+  // reads as `spawnSync ssh ENOBUFS`, which says nothing about the answer having been too large.
+  body = execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', REMOTE, script], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 } catch (error) {
   console.error(`!! could not reach ${REMOTE}: ${error.stderr?.toString().trim() || error.message}`)
   process.exit(1)
@@ -77,5 +79,7 @@ if (!parsed.ok) {
   console.error(`!! ${op} failed: ${parsed.error?.code ?? '?'} ${parsed.error?.message ?? JSON.stringify(parsed)}`)
   process.exit(1)
 }
+// `process.exitCode`, never `process.exit(0)`: stdout to a pipe is written asynchronously, and exiting outright
+// truncates whatever has not flushed — which for `runs.list` on a busy company is most of the answer.
 if (!QUIET) console.log(JSON.stringify(parsed.value, null, 2))
-process.exit(0)
+process.exitCode = 0
