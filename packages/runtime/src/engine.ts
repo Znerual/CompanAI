@@ -196,8 +196,23 @@ export class ProcessEngine {
     return out
   }
 
-  /** Company processes run without a human click: execute the current stage in the background. */
+  /** Forget how many restarts this run has survived: the stage it was in the middle of is finished now. */
+  clearRestartRecoveries(runId: string): void {
+    const run = this.store.runs.get(runId)
+    if (!run || run.run_context.restart_recoveries === undefined) return
+    const { restart_recoveries: _done, ...ctx } = run.run_context
+    this.store.runs.put({ ...run, run_context: ctx, updated_at: Date.now() })
+  }
+
+  /**
+   * Company processes run without a human click: execute the current stage in the background.
+   *
+   * A draining company is not a failing one. The run keeps its state and starts when the process comes back, so
+   * this is a pause rather than an error — recording it as `auto-execute-failed` would fill the log with a fault
+   * nobody has, once per autonomous run, for as long as the drain lasts.
+   */
   private autoExecute(runId: string): void {
+    if (this.core.draining) return
     try { this.executeStage(runId, 'system') } catch (error) { this.core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) }
   }
 
@@ -551,6 +566,10 @@ export class ProcessEngine {
         this.core.record(halted ? 'process/stage-halted' : failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed, state: halted ? run.state : undefined }, { kind: 'run', id: run.id })
         return sr
       })
+      // A stage that got all the way through is the evidence the counter was waiting for. Without this reset the
+      // "three restarts in a row" cap counts restarts over the run's whole life instead, so a long-lived run is
+      // eventually failed for good by three unlucky deploys that were weeks apart and each recovered cleanly.
+      if (finished.state === 'done') this.clearRestartRecoveries(runId)
       if (this.autonomous(proc) && finished.state === 'done') void this.autoAdvance(runId)
       return finished
     } catch (error) {
@@ -1252,7 +1271,9 @@ export class ProcessEngine {
     // keeping it would leave the run outside every recovery path for the rest of its life.
     // And whatever bound stopped this run is not stopping it any more: a stale `usage_block` would have the console
     // naming a cap that no longer applies, and the company raising the wrong one.
-    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, ...ctx } = run.run_context
+    // `restart_recoveries` goes too: a person putting the run back to work is not one of the restarts the cap is
+    // counting, and leaving the tally behind means the next deploy inherits a run that is already two strikes down.
+    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, restart_recoveries: _recovered, ...ctx } = run.run_context
     const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: ctx })
     this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
     // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.

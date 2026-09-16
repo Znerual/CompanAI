@@ -28,7 +28,7 @@ export interface IdentityConfig {
  * What only an `Admin` may do: change what the company's work costs, where it runs, what it is told, and who may
  * sign in. Everything else — starting runs, deciding Gates, speaking in meetings — is every Operator's.
  */
-export const ADMIN_OPS = /^(endpoints\.(save|delete|test)|credentials\.[a-z_]+|settings\.mutate|models\.set_tier|guidelines\.(set|retire)|templates\.set|processes\.(register|reload)|workspace\.set_protected_dirs|runs\.(set_budget|set_usage_cap|set_stage_usage_cap)|traces\.(prune|export|adopt)|operators\.(rebind|set_disabled))$/
+export const ADMIN_OPS = /^(endpoints\.(save|delete|test)|credentials\.[a-z_]+|settings\.mutate|models\.set_tier|guidelines\.(set|retire)|templates\.set|processes\.(register|reload)|workspace\.set_protected_dirs|runs\.(set_budget|set_usage_cap|set_stage_usage_cap)|traces\.(prune|export|adopt)|system\.(drain|undrain)|operators\.(rebind|set_disabled))$/
 
 export function requiresAdmin(op: string): boolean {
   return ADMIN_OPS.test(op)

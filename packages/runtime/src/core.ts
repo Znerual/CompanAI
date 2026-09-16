@@ -38,6 +38,16 @@ declare module '@deepseek-ai/cordis' {
   interface Context { companai: Companai }
 }
 
+/** What a drain found: how much was in flight, how much of it finished, and what is still going if anything. */
+export interface DrainReport {
+  waited_for: number
+  finished: number
+  still_running: number
+  /** True when the wait ran out before the work did. The caller decides whether to stop anyway. */
+  timed_out: boolean
+  running: { id: string; kind: string; title: string; ref: Record<string, unknown> }[]
+}
+
 export interface Attribution {
   run_id?: string; stage_id?: string; stage_run_id?: string; step_run_id?: string; meeting_id?: string; proposal_id?: string; actor?: string
   /** The Attempt a judging turn is about. Never the Attempt it belongs to — see `Trace.judges_stage_run_id`. */
@@ -653,6 +663,9 @@ export class Companai extends Service {
   // -- jobs -------------------------------------------------------------------------------
   /** Start a background job; the promise resolves with the job record when it settles. Errors are captured, never thrown. */
   startJob(kind: string, title: string, requestedBy: string, ref: Record<string, unknown>, work: (job: Job) => Promise<Record<string, unknown> | void>): { job: Job; done: Promise<Job> } {
+    // Every background thing the company does passes through here, which is what makes a drain possible at all:
+    // one place to stop taking work, and one place that knows what is still in flight.
+    if (this.drainingAt !== undefined) throw new ProcessError(`the company is draining (since ${new Date(this.drainingAt).toISOString()}) and is not taking new work; undrain to start again`, 'DRAINING')
     const now = Date.now()
     let job = this.store.jobs.put({ id: newId('job'), kind, title, status: 'queued', requested_by: requestedBy, ref, created_at: now, updated_at: now })
     this.record('job/queued', requestedBy, { job_id: job.id, kind, title, ref }, { kind: 'job', id: job.id })
@@ -671,7 +684,66 @@ export class Companai extends Service {
       }
       return job
     })()
+    // Tracked so a drain can wait for it. Removed on settle whichever way it went: a failed job is finished work.
+    this.inflight.add(done)
+    void done.finally(() => this.inflight.delete(done))
     return { job, done }
+  }
+
+  // -- draining: letting what is running finish before the process goes away -----------------------------------------
+
+  private readonly inflight = new Set<Promise<Job>>()
+  private drainingAt: number | undefined
+
+  /** Whether the company has stopped taking new work. */
+  get draining(): boolean { return this.drainingAt !== undefined }
+
+  /**
+   * Stop taking new work and wait for what is already running.
+   *
+   * A restart costs whatever was mid-flight: `recoverAfterRestart` fails every queued and running job with
+   * "interrupted by restart", and a run interrupted three times in a row is given up on entirely
+   * (`MAX_RUN_RECOVERIES`). Twenty-five runs were lost that way in one afternoon of deploys. Draining first turns a
+   * restart from an interruption into a pause.
+   *
+   * The wait is bounded and the report says plainly what did not finish, because a deploy that hangs forever behind
+   * one stuck stage is worse than a deploy that says which stage it is about to interrupt. Note the timeout is
+   * ours, not the process's: the launcher force-exits five seconds after SIGTERM, so a drain is something to do
+   * BEFORE asking systemd to stop, never something to do in response to it.
+   */
+  async drain(opts: { timeoutMs?: number } = {}): Promise<DrainReport> {
+    const timeoutMs = opts.timeoutMs ?? 120_000
+    if (this.drainingAt === undefined) {
+      this.drainingAt = Date.now()
+      this.record('system/draining', 'system', { in_flight: this.inflight.size, timeout_ms: timeoutMs }, undefined)
+    }
+    const waiting = [...this.inflight]
+    const running = () => this.store.jobs.list({ status: 'running' })
+    let timedOut = false
+    if (waiting.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const deadline = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), timeoutMs) })
+      const settled = Promise.allSettled(waiting).then(() => 'done' as const)
+      timedOut = (await Promise.race([settled, deadline])) === 'timeout'
+      if (timer) clearTimeout(timer)
+    }
+    const stillRunning = running()
+    const report: DrainReport = {
+      waited_for: waiting.length,
+      finished: waiting.length - stillRunning.length,
+      still_running: stillRunning.length,
+      timed_out: timedOut,
+      running: stillRunning.map(j => ({ id: j.id, kind: j.kind, title: j.title, ref: j.ref as Record<string, unknown> })),
+    }
+    this.record('system/drained', 'system', { ...report }, undefined)
+    return report
+  }
+
+  /** Take work again. A deploy that was called off must not leave the company parked for good. */
+  undrain(): void {
+    if (this.drainingAt === undefined) return
+    this.drainingAt = undefined
+    this.record('system/undrained', 'system', {}, undefined)
   }
 
   // -- job traces: what a background worker is doing right now (streamed text, tool calls, sessions) -----------------

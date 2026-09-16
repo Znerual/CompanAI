@@ -149,6 +149,9 @@ export class CompanaiApi {
     // Rebuilding pointer rows from shard bytes is a repair, not a read: it writes rows, and an Admin asks for it
     // deliberately. Migration `0006` did it once for the loss we found; this is how it is done the next time,
     // rather than a rewrite that runs on every open and hides the fact that something went wrong.
+    // Draining is how a deploy stops costing work. It is a write, it is deliberate, and it is an Admin's to call.
+    o('system.drain', p => core.drain({ ...(num(p.timeout_ms) !== undefined ? { timeoutMs: num(p.timeout_ms)! } : {}) }))
+    o('system.undrain', () => { core.undrain(); return { draining: core.draining } })
     o('traces.adopt', () => {
       const traces = core.store.traces
       if (!traces) throw new ProcessError('this company keeps no traces', 'NOT_FOUND')

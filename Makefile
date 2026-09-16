@@ -24,7 +24,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-console backup backup-check backup-install backup-uninstall
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-console remote-drain remote-undrain remote-ui backup backup-check backup-install backup-uninstall
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -231,11 +231,31 @@ remote-tailscale:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh -t $(REMOTE) "sudo install -d /srv/companai && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/tailscale/setup.sh"
 
-## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there
+## remote-drain: stop the box taking new work and wait for what is running. DRAIN_TIMEOUT seconds (default 180).
+##   Restarting without this costs whatever was mid-flight, and three restarts in a row give up on the run entirely.
+DRAIN_TIMEOUT ?= 180
+remote-drain:
+	@node scripts/remote-op.mjs system.drain '{"timeout_ms": $(shell expr $(DRAIN_TIMEOUT) \* 1000)}' --remote $(REMOTE)
+
+## remote-undrain: take work again without restarting — for a deploy that was called off after draining.
+remote-undrain:
+	@node scripts/remote-op.mjs system.undrain --remote $(REMOTE)
+
+## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there.
+##   Drains first: `recoverAfterRestart` fails every in-flight job with "interrupted by restart", and a run caught
+##   that way three times running is failed for good. NO_DRAIN=1 skips it when the box is already stopped.
 remote-deploy:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	$(if $(NO_DRAIN),,@$(MAKE) --no-print-directory remote-drain)
 	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui" && sudo systemctl restart companai'
 	@$(MAKE) --no-print-directory remote-status
+
+## remote-ui: rebuild only the console on the box. No restart: the API serves ui/dist from disk per request, so a
+##   rebuilt index.html points at the new hashed assets immediately. Use this for UI-only changes.
+remote-ui:
+	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui"'
+	@echo ">> console rebuilt; no restart needed. Reload the page.
 
 ## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd
 remote-start:
