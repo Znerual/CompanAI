@@ -1,5 +1,5 @@
 id: human-question
-version: 1.0.2
+version: 1.0.3
 display_name: Ask the human?
 kind: company
 company_role: human_question
@@ -16,6 +16,7 @@ description: >
   scientific lead approves the escalation; approved questions land in the human's inbox.
 stages:
   - id: triage
+    ends_line: true
     display_name: Answer inside the company or escalate
     owner: management
     metadata:

@@ -1,5 +1,5 @@
 id: project-template-change
-version: 1.0.2
+version: 1.0.3
 display_name: Adapt a template for a project
 kind: company
 company_role: project_template_change
@@ -14,6 +14,7 @@ description: >
   management gates it as a jury; approval makes the adaptation the template for that project.
 stages:
   - id: adapt
+    ends_line: true
     display_name: Draft the project adaptation
     owner: secretary
     metadata:

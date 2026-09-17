@@ -1,5 +1,5 @@
 id: directory-protection
-version: 1.0.0
+version: 1.0.1
 display_name: Protect a folder, or let one go
 kind: company
 company_role: directory_protection
@@ -12,6 +12,7 @@ description: >
   in two directions, and neither may be settled by nobody turning up: the gate is the jury's alone.
 stages:
   - id: weigh-it
+    ends_line: true
     display_name: Weigh what the change costs
     owner: general
     metadata:

@@ -80,6 +80,18 @@ _Avoid_: Precondition, checklist item, sign-off, manual check
 What an artefact *is* — a legal clearance, a feasibility memo — as opposed to the format it is written in. A `Requirement` names the type it needs and a step declares the types it publishes, so a process that asks for something nothing produces fails when it loads rather than stalling a run later.
 _Avoid_: Artefact kind, category, tag
 
+**Salvage note**:
+What a stage learned before it stopped, published as an artefact under that stage: which steps finished and what they published, which did not and why, and — for a fan-out — who answered. A `Gate` and the stage's next attempt read it with the rest of the work. It is never the work itself: a stage that publishes only a Salvage note produced nothing.
+_Avoid_: Error report, partial result, failure summary
+
+**Stalled rework**:
+Two blocks in a row on deliverables that did not change — same titles, same content hashes. It is the one case where blocking again cannot help, so the run fails to a person instead of reworking. A rework that changed anything is not stalled, however small the change and however many blocks came before it.
+_Avoid_: Retry limit, rework cap, loop breaker
+
+**Continuation gap**:
+A run that reached the last stage of its process without that stage declaring `ends_line`. The work is approved and the run completes; what is missing is a statement that the line of work is finished, so it is reported rather than passing quietly. A stage that genuinely ends a line says so and leaves no gap.
+_Avoid_: Dangling run, incomplete process, dead end
+
 **Unrecoverable gate**:
 A Gate whose outcome cannot be undone, marked `decided_by: human`. It is the one place the company may not decide in a person's absence: when the `Grace` passes with nobody there it is decided on the safe side — blocked, recorded as decided by policy — rather than approved or left open. Says nothing about seniority, which is what `risk` says.
 _Avoid_: Critical gate, high-risk gate, blocking gate

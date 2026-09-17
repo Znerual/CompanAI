@@ -1,5 +1,5 @@
 id: knowledge-index
-version: 1.1.1
+version: 1.1.2
 display_name: Index the company's knowledge (library survey)
 mission: Know what code, publications, documents, datasets and notes we already have, where they are and what they are good for, so no project starts from scratch on something we own.
 owners: [librarian]
@@ -93,6 +93,7 @@ stages:
         max_continuations: 3
 
   - id: index
+    ends_line: true
     display_name: Write the library index
     owner: librarian
     metadata:

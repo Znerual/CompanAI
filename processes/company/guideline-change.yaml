@@ -1,5 +1,5 @@
 id: guideline-change
-version: 1.0.2
+version: 1.0.3
 display_name: Create or update a guideline
 kind: company
 company_role: guideline_change
@@ -13,6 +13,7 @@ description: >
   jury. Approval stores the version and makes it current.
 stages:
   - id: draft
+    ends_line: true
     display_name: Draft the guideline version
     owner: research
     metadata:

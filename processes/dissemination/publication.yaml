@@ -1,5 +1,5 @@
 id: publication
-version: 1.0.0
+version: 1.0.1
 display_name: Publish a paper
 mission: Publish results that are novel, cleared for intellectual property, and placed in the right venue.
 owners: [scientific]
@@ -99,6 +99,7 @@ stages:
         expected_artefact_kinds: [markdown]
 
   - id: submission
+    ends_line: true
     display_name: Internal review and submission
     owner: management
     metadata:

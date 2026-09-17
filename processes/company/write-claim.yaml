@@ -1,5 +1,5 @@
 id: write-claim
-version: 1.0.0
+version: 1.0.1
 display_name: Claim a write into a protected folder
 kind: company
 company_role: write_claim
@@ -13,6 +13,7 @@ description: >
   filed the claim is never let in, because the sandbox resolves what a step may write when the step starts.
 stages:
   - id: state-the-case
+    ends_line: true
     display_name: State the case for the write
     owner: general
     metadata:

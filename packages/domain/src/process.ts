@@ -111,7 +111,6 @@ export const Step = z.object({
    * idle timeout. A process that genuinely needs a deadline still sets one.
    */
   timeout_seconds: z.number().int().min(0).default(0),
-  retry: z.number().int().min(0).default(0),
   /**
    * Long steps: a tool set may report unfinished work after the agent returns (e.g. catalogue entries still without a
    * summary); the step is then run again with that message, at most this many times. Every continuation is its own step run.
@@ -144,6 +143,13 @@ export const Stage = z.object({
   tool_sets: z.array(kebab).default([]),
   entry_criteria: z.string().optional(),
   exit_criteria: z.string().optional(),
+  /**
+   * This stage is where the line of work ends. The engine cannot tell a process that finished from one that ran out
+   * of stages: both arrive at the last stage with nothing after it. A stage that says so here completes its run
+   * quietly; a last stage that does not is reported as a continuation gap, because a run that stops without saying
+   * what comes next is how work disappears.
+   */
+  ends_line: z.boolean().default(false),
 }).superRefine((stage, ctx) => {
   const ids = stage.steps.map(s => s.id)
   if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', message: `duplicate step ids in stage ${stage.id}: ${ids.join(', ')}` })

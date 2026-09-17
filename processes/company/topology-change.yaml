@@ -1,5 +1,5 @@
 id: topology-change
-version: 1.0.2
+version: 1.0.3
 display_name: Change the message topology
 kind: company
 company_role: topology_change
@@ -14,6 +14,7 @@ description: >
   jury of management and budget (unanimous). Approval activates the new topology version.
 stages:
   - id: assess
+    ends_line: true
     display_name: Assess the requested change
     owner: budget
     metadata:

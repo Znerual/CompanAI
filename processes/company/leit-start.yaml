@@ -1,5 +1,5 @@
 id: leit-start
-version: 1.0.0
+version: 1.0.1
 display_name: Leitprojekt start — team, folder, charter and topology
 kind: company
 company_role: leit_start
@@ -68,6 +68,7 @@ stages:
           description: The folder is a git repository with at least one commit.
     on_approve: commit_workspace
   - id: plan
+    ends_line: true
     display_name: Charter and message topology
     owner: management
     metadata:

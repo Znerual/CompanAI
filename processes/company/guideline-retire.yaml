@@ -1,5 +1,5 @@
 id: guideline-retire
-version: 1.0.2
+version: 1.0.3
 display_name: Retire a guideline
 kind: company
 company_role: guideline_retire
@@ -13,6 +13,7 @@ description: >
   chairman gates it as a jury. Approval retires every version; the history stays.
 stages:
   - id: assess
+    ends_line: true
     display_name: Assess the retirement
     owner: management
     metadata:

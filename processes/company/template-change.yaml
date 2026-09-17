@@ -1,5 +1,5 @@
 id: template-change
-version: 1.0.2
+version: 1.0.3
 display_name: Create, update or retire a company template
 kind: company
 company_role: template_change
@@ -14,6 +14,7 @@ description: >
   the chairman gates it; approval makes the version current company-wide.
 stages:
   - id: draft
+    ends_line: true
     display_name: Draft the template version
     owner: secretary
     metadata:
