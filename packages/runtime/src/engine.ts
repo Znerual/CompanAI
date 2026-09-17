@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
-  ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
+  ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
   renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
@@ -504,16 +504,20 @@ export class ProcessEngine {
   }
 
   async executeStageNow(runId: string, jobId?: string): Promise<StageRun> {
-    const { run, proc, stage, stageRun } = await this.withRun(runId, async run => {
+    const { run, proc, stage, stageRun, reworking } = await this.withRun(runId, async run => {
       if (!canExecute(run)) throw new ProcessError(`Run ${runId} cannot execute (state=${run.state})`, 'NOT_RUNNABLE')
       const proc = this.process(run.process_id, run.process_version)
       const stage = getStage(proc, run.current_stage_id!)
       const attempt = (run.stage_attempt[stage.id] ?? 0) + 1
       const stageRun: StageRun = { id: newId('stg'), run_id: run.id, stage_id: stage.id, attempt, state: 'running', artefact_ids: [], cost_usd: 0, started_at: Date.now() }
       this.store.stageRuns.put(stageRun)
-      run = this.save({ ...run, state: 'executing', stage_attempt: { ...run.stage_attempt, [stage.id]: attempt } })
+      // The gate's rework marker is spent here, by the execution it asked for: a rework that itself falls over is
+      // resumed like any other failure, and that resume must keep the steps this attempt got through.
+      const reworking = (run.run_context.rework_stage as string | undefined) === stage.id
+      const { rework_stage: _spent, ...restContext } = run.run_context
+      run = this.save({ ...run, state: 'executing', stage_attempt: { ...run.stage_attempt, [stage.id]: attempt }, ...(reworking ? { run_context: restContext } : {}) })
       this.core.record('process/stage-started', run.initiator ?? 'system', { run_id: run.id, stage_id: stage.id, attempt, stage_run_id: stageRun.id, job_id: jobId }, { kind: 'run', id: run.id })
-      return { run, proc, stage, stageRun }
+      return { run, proc, stage, stageRun, reworking }
     })
 
     const abort = new AbortController()
@@ -534,15 +538,24 @@ export class ProcessEngine {
       const blockedBefore = this.usageBlock(run, stage.id)
       if (blockedBefore) throw blockedBefore
 
-      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
+      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
       // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
       const participants = (run.run_context.participants as string[] | undefined) ?? []
+      // Which fanned-out step came from which declared step: what makes the branches of one fan-out siblings below.
+      const fanOf = new Map<string, string>()
       const steps = declared.flatMap(st => st.for_each === 'participants'
-        ? participants.map(a => ({ ...st, id: `${st.id}@${a}`, agent_role: a as never, parallel_group: st.parallel_group ?? `foreach-${st.id}` }))
+        ? participants.map(a => { const id = `${st.id}@${a}`; fanOf.set(id, st.id); return { ...st, id, agent_role: a as never, parallel_group: st.parallel_group ?? `foreach-${st.id}` } })
         : [st])
       if (declared.some(st => st.for_each) && !participants.length) throw new ProcessError(`stage ${stage.id} fans out over participants but run_context.participants is empty`, 'BAD_REQUEST')
-      const groups = groupSteps(steps)
-      let failed: string[] = []
+      // A stage executed again after it fell over keeps the steps that had already succeeded: their work is done and
+      // their artefacts are published, so running them again spends a persona's turn to produce the same thing twice.
+      // A rework after a blocked gate is the other case and re-runs everything: there the feedback is binding on the
+      // stage as a whole, and a step that passed under the old reading of the work may not pass under the new one.
+      const settled = reworking ? new Set<string>() : this.stepsSettled(run.id, stage.id, stageRun.id)
+      const pending = steps.filter(st => !settled.has(st.id))
+      if (settled.size) this.core.record('process/steps-kept', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, kept: [...settled], rerunning: pending.map(st => st.id) }, { kind: 'run', id: run.id })
+      const groups = groupSteps(pending)
+      const outcomes: StepRun[] = []
       // The stage takes its personas: while it runs, each of them answers at most a few messages per gap between
       // groups, so a busy inbox cannot eat the stage. Leaving gives them back and releases whatever was parked.
       const leaveStage = this.core.scheduler.enterStage(steps.map(st => this.core.specialists.resolveActor(st.agent_role ?? stage.owner, run.project_id).actor))
@@ -553,10 +566,8 @@ export class ProcessEngine {
             const actor = this.core.specialists.resolveActor(step.agent_role ?? stage.owner, run.project_id)
             return this.core.scheduler.actorLock.run(actor.actor, waitedMs => this.runStep(run, proc, stage, stageRun, step, actor, produced, abort.signal, waitedMs))
           })
-          for (const r of results) {
-            produced.push(...r.artefact_ids); cost += r.cost_usd
-            if (r.state === 'failed') failed.push(`${r.step_id}: ${r.error ?? 'failed'}`)
-          }
+          for (const r of results) { produced.push(...r.artefact_ids); cost += r.cost_usd }
+          outcomes.push(...results)
           if (abort.signal.aborted) break
           // Between groups: the turns that just ran may have spent the last of the run's tokens. They wrapped up and
           // published; what stops here is the next group.
@@ -564,6 +575,25 @@ export class ProcessEngine {
           if (out) throw out
         }
       } finally { leaveStage() }
+      // A fan-out is a poll, not a chain. One persona that could not answer does not throw away the answers the
+      // others gave: as long as a branch of the same fan-out published something, the stage has its look-back and
+      // the branches that fell over are recorded rather than fatal. A step that stands alone is fatal as before.
+      const failed: string[] = []
+      const partial: string[] = []
+      for (const r of outcomes) {
+        if (r.state !== 'failed') continue
+        const fan = fanOf.get(r.step_id)
+        const answered = fan !== undefined && outcomes.some(o => fanOf.get(o.step_id) === fan && o.artefact_ids.length > 0)
+        ;(answered ? partial : failed).push(`${r.step_id}: ${r.error ?? 'failed'}`)
+      }
+      if (partial.length) this.core.record('process/stage-partial', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, tolerated: partial, fatal: failed }, { kind: 'run', id: run.id })
+      // What the stage learned before it stopped, written down while it is known. A stage that fails hands the next
+      // attempt a starting point instead of an error string; without this the work of every step that did finish is
+      // reachable only by reading the run's step rows.
+      if (failed.length || partial.length) {
+        const salvaged = this.salvage(run, proc, stage, stageRun, outcomes, failed, partial)
+        if (salvaged) produced.push(salvaged)
+      }
       const finished = await this.withRun(runId, async run => {
         // A human interrupt (or abort) that arrived while the steps ran wins over the stage outcome.
         const halted = run.state === 'interrupted' || run.state === 'aborted' || abort.signal.aborted
@@ -595,6 +625,52 @@ export class ProcessEngine {
     } finally {
       if (this.aborts.get(runId) === abort) this.aborts.delete(runId)
     }
+  }
+
+  /**
+   * The steps of this stage that already finished in an earlier attempt at it. Their artefacts are published and
+   * their work is in the run; what re-running them would buy is a second copy. Only `done` counts — a step that was
+   * cancelled or failed is exactly the one the new attempt exists for.
+   */
+  private stepsSettled(runId: string, stageId: string, exceptStageRunId: string): Set<string> {
+    const out = new Set<string>()
+    for (const sr of this.store.stageRuns.list({ run_id: runId, stage_id: stageId })) {
+      if (sr.id === exceptStageRunId) continue
+      for (const st of this.store.stepRuns.list({ stage_run_id: sr.id })) if (st.state === 'done') out.add(st.step_id)
+    }
+    return out
+  }
+
+  /**
+   * What a stage learned before it stopped, as an artefact the next attempt (and the next stage) can read.
+   *
+   * A failed stage used to leave a single error string on the run, so everything the steps that did finish found was
+   * reachable only by reading step rows nobody reads. The salvage note is the stage's own account of itself: which
+   * steps got through and what they published, which fell over and why, and — for a fan-out — who answered and who
+   * did not. It is published under the stage, so the gate and the next attempt see it with the rest of the work.
+   */
+  private salvage(run: ProcessRun, proc: Process, stage: Stage, stageRun: StageRun, outcomes: StepRun[], failed: string[], partial: string[]): string | undefined {
+    try {
+      const done = outcomes.filter(o => o.state === 'done')
+      const lines = [
+        `# What \`${stage.display_name}\` learned before it stopped`, '',
+        `Attempt ${stageRun.attempt} of stage \`${stage.id}\` in run \`${run.id}\` (${proc.id}).`, '',
+        '## Done', ...(done.length ? done.map(o => `- \`${o.step_id}\` by ${o.actor}: ${o.summary?.slice(0, 600) ?? 'no summary'}${o.artefact_ids.length ? ` — published ${o.artefact_ids.map(id => `\`${id}\``).join(', ')}` : ''}`) : ['- nothing finished']),
+        '', '## Did not finish', ...(failed.length ? failed.map(f => `- ${f}`) : ['- none']),
+        ...(partial.length ? ['', '## Missing from the fan-out (the stage carried on without them)', ...partial.map(f => `- ${f}`)] : []),
+        '', '## For the next attempt',
+        'The steps listed under **Done** have published their work and are not run again unless the gate blocks this stage.',
+        'What is open is the list under **Did not finish**; start there rather than from the beginning.',
+      ]
+      const art = this.core.publishArtefact({
+        process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: 'salvage', run_id: run.id,
+        kind: 'markdown', title: `Salvage — ${stage.display_name} (attempt ${stageRun.attempt})`, content: lines.join('\n'),
+        created_by: 'system', participants: [], lineage: [...stageRun.artefact_ids], tags: ['salvage'],
+        ...(run.project_id ? { project_id: run.project_id } : {}),
+      })
+      this.core.record('process/stage-salvaged', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, artefact_id: art.id, done: done.length, failed: failed.length, partial: partial.length }, { kind: 'run', id: run.id })
+      return art.id
+    } catch (error) { this.ctx.logger.warn('companai: could not write the salvage note for %s/%s: %o', run.id, stage.id, error); return undefined }
   }
 
   /**
@@ -760,7 +836,7 @@ export class ProcessEngine {
     const step: Step = {
       id: work.id, name: work.task, inputs: [], outputs: [],
       timeout_seconds: Math.round((work.budgetMs ?? this.core.config.agents.workerTimeoutMs) / 1000),
-      retry: 0, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [],
+      max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [],
     }
     return this.stepTools(run, proc, stage, step, actor, published)
   }
@@ -1202,11 +1278,29 @@ export class ProcessEngine {
     if (outcome === 'blocked') {
       // Rework: the stage stays current, the feedback becomes binding for the rerun, and the stage executes again on its own.
       const prior = (run.run_context.gate_feedback ?? {})[stage.id] ?? []
-      const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1 }
-      // A block is never a reason to stop: the personas keep reworking until the jury passes it or the budget (run cap,
-      // monthly cap, global cap) says no; only a persona's undecided vote or a reject brings the human in.
+      // What the stage is offering the gate this time, as content rather than as a count: title and content hash of
+      // every deliverable, the salvage note excluded because it names its own attempt and would differ every time.
+      // The latest per title, which is what the gate itself judges — a rework republishes rather than overwrites, so
+      // counting every revision would make an unchanged rework look like a changed one.
+      const fingerprint = stageFingerprint(read.latestPerTitle(artefacts))
+      const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1, fingerprint }
       const reworks = prior.length + 1
-      run = this.save({ ...run, state: 'running', run_context: { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] } } })
+      // A block is not a reason to stop, but an unchanged answer is. The rework loop used to be bounded only by the
+      // run's Usage cap, and once that default went to 0 nothing bounded it at all: a stage could be blocked, rerun
+      // and blocked again on byte-identical deliverables until somebody noticed. If the personas hand the gate
+      // exactly what it just refused, the loop is not converging and the next pass will not converge either, so it
+      // goes to the human with both accounts rather than spending another turn. A rework that changed something —
+      // anything — is the ordinary case and continues.
+      const last = prior.length ? prior[prior.length - 1] : undefined
+      const stalled = !!last?.fingerprint && !!fingerprint && last.fingerprint === fingerprint
+      const context = { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] } }
+      if (stalled) {
+        run = this.save({ ...run, state: 'failed', last_error: `stage ${stage.id} was blocked ${reworks} times and the last rework changed nothing: ${reason.slice(0, 200)}`, run_context: { ...context, autonomy_stopped: true } })
+        this.core.record('process/rework-stalled', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks, fingerprint }, { kind: 'run', id: run.id })
+        return run
+      }
+      // The marker the next execution reads: this one is a rework, so it re-runs the stage's steps whole.
+      run = this.save({ ...run, state: 'running', run_context: { ...context, rework_stage: stage.id } })
       this.core.record('process/gate-blocked', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks }, { kind: 'run', id: run.id })
       if (this.autonomous(proc)) setTimeout(() => this.autoExecute(runId), 0)
       return run
@@ -1241,11 +1335,18 @@ export class ProcessEngine {
   private advance(run: ProcessRun, proc: Process, stage: Stage, reason: string, artefacts: Artefact[], amended = false, decidedBy = 'system'): ProcessRun {
     const abstract = renderAbstract(proc, stage, reason, artefacts.map(a => a.title), amended)
     const next = nextStageId(proc, stage.id)
+    // A run that arrives at a stage with nothing after it has either finished or fallen off the end of its process,
+    // and the engine cannot tell those apart on its own: both look like "no next stage". The stage says which by
+    // declaring `ends_line`. Where it does not, the run still completes — the work is approved, and refusing to
+    // finish it would strand it — but the gap is recorded and put in front of a person, because a line of work that
+    // stops without saying what comes next is how a project quietly ends.
+    const gap = !next && !stage.ends_line
     const updated = this.save({
       ...run, completed_stages: [...run.completed_stages, stage.id], current_stage_id: next as never, state: next ? 'running' : 'completed', waiting_proposal_id: undefined as never,
-      run_context: { ...run.run_context, abstracts: { ...((run.run_context.abstracts as Record<string, string> | undefined) ?? {}), [stage.id]: abstract } },
+      run_context: { ...run.run_context, abstracts: { ...((run.run_context.abstracts as Record<string, string> | undefined) ?? {}), [stage.id]: abstract }, ...(gap ? { continuation_gap: stage.id } : {}) },
     })
     this.core.record(next ? 'process/advanced' : 'process/completed', decidedBy, { run_id: run.id, from_stage: stage.id, to_stage: next ?? null, reason, abstract, artefact_ids: artefacts.map(a => a.id) }, { kind: 'run', id: run.id })
+    if (gap) this.core.record('process/continuation-missing', decidedBy, { run_id: run.id, stage_id: stage.id, process_id: proc.id, reason: `stage ${stage.id} is the last of ${proc.id} and does not declare ends_line: the run stopped without saying what follows` }, { kind: 'run', id: run.id })
     // A finished run means free hands: whoever drives the company decides what comes next now, not at the next tick.
     if (!next) try { this.onRunFinished?.(updated) } catch (error) { this.ctx.logger.warn('companai: run-finished hook failed: %o', error) }
     return updated

@@ -43,7 +43,12 @@ export interface OpenQuestion {
 export interface Steer { text: string; by: string; at: number; stage_id?: string }
 
 /** What a blocked gate said, kept per stage so a rework attempt can be told what to fix. */
-export interface GateFeedback { at: number; by: string; proposal_id?: string; reason: string; feedback: string[]; attempt: number }
+/**
+ * One block a stage was given, and what the stage was offering when it was given. `fingerprint` is the content of
+ * the stage's deliverables at that moment (see `stageFingerprint`): two blocks in a row on the same fingerprint mean
+ * the rework changed nothing, which is the one case where blocking again would not help.
+ */
+export interface GateFeedback { at: number; by: string; proposal_id?: string; reason: string; feedback: string[]; attempt: number; fingerprint?: string }
 
 /** An effect an approved gate asked for that did not run: the run failed and this says what is still owed. */
 export interface PendingEffect { effect: string; stage_id: string; decided_by: string }
@@ -106,6 +111,12 @@ export interface RunContext {
   steers?: Steer[]
   /** This run waits for an idle company instead of starting on creation. */
   deferred?: boolean
+  /**
+   * The stage a blocked gate sent back for rework, read and cleared by that stage's next execution. It is what tells
+   * the difference between the two reasons a stage runs again: a rework re-runs the stage whole, because the gate's
+   * feedback is binding on all of it, while a stage resumed after falling over keeps the steps that got through.
+   */
+  rework_stage?: string
   /** Dead since ADR 0007: requirement id → ticked. Kept so runs written before it still parse; nothing reads them. */
   checklist_done?: Record<string, boolean>
   manual_done?: Record<string, boolean>

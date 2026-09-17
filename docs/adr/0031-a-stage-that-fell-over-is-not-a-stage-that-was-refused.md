@@ -1,0 +1,9 @@
+# A stage that fell over is not a stage that was refused
+
+A stage runs again for two quite different reasons, and it used to treat them the same: re-execute every step, whatever each one did last time. After a crash or a provider timeout that means re-running steps that had already published, which spends a persona's turn to produce a second copy of something the run already has. On 2026-09-13 that was most of the cost of the rework loop.
+
+The two reasons now part company. A stage resumed after it fell over keeps the steps that reached `done` and runs only what did not; their artefacts are published and their work is in the run. A stage sent back by a blocked `Gate` re-runs whole, because the feedback is binding on the stage as a unit — a step that passed under the old reading of the work may not pass under the new one, and the personas cannot act on feedback they never see. The gate writes a marker (`rework_stage`) that the next execution reads and spends, so a rework that itself falls over is resumed like any other failure.
+
+Keeping the settled steps is also what makes ADR 0030's fingerprint sharp. A step that is not re-run republishes nothing, so its contribution to the offer is byte-identical by construction, and a rework that changed nothing anywhere is unambiguous rather than a question about republishing.
+
+What a failed or partly failed stage leaves behind changes with it. It publishes a `Salvage note`: which steps got through and what they published, which did not and why, and — for a fan-out — who answered and who did not. Before, a failed stage left one error string on the run and everything the finished steps found was reachable only through step rows nobody reads. The note is published under the stage, so the next attempt and the Gate both see it with the rest of the work.
