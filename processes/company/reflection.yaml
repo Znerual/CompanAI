@@ -1,5 +1,5 @@
 id: reflection
-version: 1.0.2
+version: 1.0.4
 display_name: Gate reflection
 kind: company
 company_role: reflection
@@ -16,6 +16,7 @@ description: >
   a memory as a global candidate (the psychiatrist gates promotions) or propose a change to the process itself.
 stages:
   - id: reflect
+    ends_line: true
     display_name: Reflect on the gate
     owner: management
     metadata:
@@ -36,6 +37,5 @@ stages:
           holds for the whole company, nominate it with companai_nominate_global_memory. If the process definition
           itself caused the problem, call companai_propose_process_change.
         expected_artefact_kinds: [markdown]
-        timeout_seconds: 300
     gate:
       type: none

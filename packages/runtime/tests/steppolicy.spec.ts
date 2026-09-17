@@ -24,6 +24,19 @@ describe('step policy', () => {
       expect(policy.retryStep(failed('CONTEXT_WINDOW_EXCEEDED', { toolCalls: 9, artefacts: 1 }), 1)).toBe(false)
     })
 
+    it('retries an Endpoint that did not answer in time, whichever layer noticed', () => {
+      // Both of these are one slow model. Only the second used to be retried, and the difference failed 24 runs.
+      expect(policy.retryStep(failed('TIMEOUT: Request timed out.'), 1)).toBe(true)
+      expect(policy.retryStep(failed('TIMEOUT: pi-ai stream idle timeout after 180000ms'), 1)).toBe(true)
+      expect(policy.retryStep(failed('ETIMEDOUT'), 1)).toBe(true)
+    })
+
+    it('does not quietly take a step\'s own clock three times over', () => {
+      // The step was given 300s and used them. Retrying spends 900s on a bound somebody chose deliberately.
+      expect(policy.retryStep(failed('aborted ({"kind":"hook","reason":"companai timeout after 300000ms"})'), 1)).toBe(false)
+      expect(policy.retryStep(failed('agent hung: no idle after 630000ms (cancelled)'), 1)).toBe(false)
+    })
+
     it('never repeats an attempt that already published: the work would be duplicated', () => {
       expect(policy.retryStep(failed('fetch failed', { artefacts: 1 }), 1)).toBe(false)
     })
