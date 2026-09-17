@@ -770,7 +770,6 @@ export class ProcessEngine {
       ...(leitCharter ? [{ title: 'Leitprojekt charter', text: leitCharter }] : []),
     ], undefined, { process_id: proc.id, stage_id: stage.id, explicit: [...proc.guidelines, ...stage.guidelines] })
     const cwd = run.project_id ? this.core.workspace.cwdFor(run.project_id, actor.actor) : undefined
-    const fileTools = run.project_id ? ['read', 'write', 'edit', 'bash', 'glob', 'grep'] : []
     const guard = run.project_id ? this.core.workspace.guardFor({ project_id: run.project_id, actor: actor.actor, cwd: cwd!, run_id: run.id, step_run_id: stepRun.id }) : undefined
     const readOnlyRoots = run.project_id ? this.core.workspace.readOnlyRootsFor(run.project_id, run.id) : []
     if (run.project_id) this.core.collaboration.ensureTopology(run.project_id)
@@ -781,7 +780,7 @@ export class ProcessEngine {
     const maxTokens = this.core.maxTokensFor(route)
     const before = this.core.store.ledger.sum({ step_run_id: stepRun.id })
     const result = await this.core.runAgent(
-      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools, ...fileTools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}), ...(readOnlyRoots.length ? { readOnlyRoots } : {}),
+      { label: `${run.id}/${stage.id}/${step.id}`, persona, route, ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: [...new Set([...actor.role.tools, ...step.allowed_tools])], scopedTools: tools, outputSchema: STEP_RESULT_SCHEMA, parentSession: undefined as never, priority: this.core.priorityOf(run), maxTokens, ...(cwd ? { cwd } : {}), ...(guard ? { guard } : {}), ...(readOnlyRoots.length ? { readOnlyRoots } : {}),
         // The tokens this stage may spend, watched from inside the turn: an answer that crosses the cap closes the
         // turn's tools, so the step publishes what it has and the run stops before the *next* turn (ADR 0016).
         outOfTokens: this.outOfTokensFor(run, stage.id),

@@ -9,10 +9,10 @@
 |---|---|---|---|
 | `scientific` | `specialists_configs/scientific.md` | evidence, papers, validation gates, reproduction scripts and analysis | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
 | `engineering` | `specialists_configs/engineering.md` | contracts, review, prototyping, tests | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
-| `business` | `specialists_configs/business.md` | exploitation, market | web_search, web_fetch, read |
-| `budget` | `specialists_configs/budget.md` | budget gates, veto | read |
-| `management` | `specialists_configs/management.md` | synthesis, management gates | bash, read, glob, grep, web_search, web_fetch |
-| `librarian` | `specialists_configs/librarian.md` (tier medium) | the company library: catalogue of repos, publications, documents, datasets, notes; Leitprojekt `knowledge-index` (`docs/LEITPROJEKTE.md`) | bash, read, glob, grep, web_search, web_fetch |
+| `business` | `specialists_configs/business.md` | exploitation, market | bash, read, write, edit, glob, grep, web_search, web_fetch |
+| `budget` | `specialists_configs/budget.md` | budget gates, veto | bash, read, write, edit, glob, grep, web_search, web_fetch |
+| `management` | `specialists_configs/management.md` | synthesis, management gates | bash, read, write, edit, glob, grep, web_search, web_fetch |
+| `librarian` | `specialists_configs/librarian.md` (tier medium) | the company library: catalogue of repos, publications, documents, datasets, notes; Leitprojekt `knowledge-index` (`docs/LEITPROJEKTE.md`) | bash, read, write, edit, glob, grep, web_search, web_fetch |
 | `software_engineer` | `specialists_configs/software_engineer.md` (tier medium) | larger code changes and implementations: plans with the vendored engineering skills, then builds test-first; `engineering` sets contracts and reviews | bash, read, write, edit, glob, grep, web_fetch, web_search, skill |
 
 A role file may start with YAML front matter:
@@ -30,10 +30,13 @@ file; `roles.reload` (console: Personas → reload) re-reads files and guideline
 
 ## Tools
 
-`tools:` in the role front matter names harness tools the role may use (unknown names are dropped). Every role reads
-anywhere (`read`, `glob`, `grep`, `bash`) and browses (`web_search`, `web_fetch`); the maker roles (engineering,
-software engineer) and research (scientific) also get `write`/`edit` plus the vendored `skill` catalogue, so the
-scientist can run reproductions and analyses itself instead of describing them.
+`tools:` in the role front matter names harness tools the role may use (unknown names are dropped). What a role
+declares there is the whole truth about its harness allowlist: nothing widens it at run time, in a project or out of
+one (ADR 0035). Every role reads anywhere (`read`, `glob`, `grep`, `bash`), writes (`write`, `edit`) and browses
+(`web_search`, `web_fetch`); the maker roles (engineering, software engineer) and research (scientific) also get the
+vendored `skill` catalogue, so the scientist can run reproductions and analyses itself instead of describing them.
+Writing is not the boundary between the roles and never was — where a write may land is the workspace guard's
+question, so every role writes and the guard says where.
 `bash` runs under the harness process sandbox: reads anywhere, writes only inside the session workspace (mode
 `workspace-write`). On Linux the sandbox is bwrap or, where AppArmor blocks user namespaces (Ubuntu 24.04+), the Landlock
 launcher, which `make setup`/`make sandbox` builds (`scripts/sandbox.sh`, musl-gcc or zig). Without a usable sandbox

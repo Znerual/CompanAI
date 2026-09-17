@@ -66,6 +66,32 @@ _Avoid_: Throttled, blocked, capped
 A model call the company makes itself, outside any agent session: a facilitator decision, a summary, a JSON extraction, an `Explanation`. It names a `Tier` rather than one model and walks that Tier's Candidates like a turn does, but it is not a turn — it has no tools, no session, and nothing to resume, so the failure modes it must survive are its own (ADR 0027).
 _Avoid_: Utility call, one-shot call, helper call
 
+## Tools
+
+**Harness tool**:
+A tool the harness owns and every agent everywhere shares, named but never defined by this company: `read`, `bash`, `web_search`, `skill` and the rest. A turn is given a subset of them by name, and a name nothing provides is dropped in silence.
+_Avoid_: Global tool, builtin, native tool
+
+**Scoped tool**:
+A `companai_*` tool this company defines and hands to one turn, built for that turn and gone when it ends. One name may carry several definitions — what `companai_read_artefact` says and takes is not the same in a step, a meeting and a jury — because the wording that helps a persona is the wording of the place it is standing in.
+_Avoid_: Custom tool, local tool, company tool
+
+**Tool set**:
+A named bundle of `Scoped tools` a process, stage or step asks for by name. It is a statement about the kind of work, not about the persona: `topology` is asked for by the stage that staffs a team, whoever is staffing it.
+_Avoid_: Tool group, bundle, toolkit, permission set
+
+**Core tool set**:
+The `Scoped tools` every step gets without asking: publishing an artefact, reading one, asking for a bigger model, and reporting a result. Everything else a step sees, it either declared or earned by its situation.
+_Avoid_: Base tools, default tools, standard tools
+
+**Tool surface**:
+Every tool one turn can actually call: its `Harness tools`, its `Core tool set`, the `Tool sets` it declared, and the tools its situation granted it. What a role declares is the floor of its surface, never the ceiling of it.
+_Avoid_: Tool list, allowlist, available tools, tool context
+
+**Situational tool**:
+A `Scoped tool` granted by the state of the run rather than by a declaration: a workspace tool where there is a project, `companai_decide_write` where the actor may approve writes, a messaging tool where there is somebody to message. A situational tool is absent, not refused — a turn is never told about a tool it cannot call.
+_Avoid_: Conditional tool, gated tool, dynamic tool
+
 ## Gates
 
 **Gate**:

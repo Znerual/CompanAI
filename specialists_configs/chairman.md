@@ -1,6 +1,6 @@
 ---
 display_name: Chairman (CEO)
-tools: [bash, read, read_image, glob, grep, web_search, web_fetch]
+tools: [bash, read, read_image, write, edit, glob, grep, web_search, web_fetch]
 scope: company
 capabilities: [approve_writes, final_authority]
 default_tier: top

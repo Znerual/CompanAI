@@ -65,17 +65,19 @@ function spawnDescription(spec: AgentSpec): string {
 }
 
 describe('personas use their own tools and skills', () => {
-  it('role files grant skill/write/edit only to engineering roles; every role reads and browses', () => {
+  it('role files grant skill only to engineering roles; every role reads, writes and browses', () => {
     const { services } = makeServices(script)
     const { core } = services
     const roles = core.specialists.listRoles().map(r => r.role)
     expect(roles).toEqual(expect.arrayContaining(['scientific', 'engineering', 'software_engineer', 'business', 'budget', 'management', 'chairman', 'librarian']))
     const withSkill = roles.filter(r => core.specialists.role(r).tools.includes('skill')).sort()
     expect(withSkill).toEqual(['engineering', 'scientific', 'software_engineer'])
-    const withWrite = roles.filter(r => core.specialists.role(r).tools.includes('write')).sort()
-    expect(withWrite).toEqual(['engineering', 'scientific', 'software_engineer'])
-    const withEdit = roles.filter(r => core.specialists.role(r).tools.includes('edit')).sort()
-    expect(withEdit).toEqual(['engineering', 'scientific', 'software_engineer'])
+    // every role writes: what a role declares is the whole truth about its allowlist, and where a write may
+    // land is the workspace guard's question, not the allowlist's (ADR 0035)
+    for (const r of roles) {
+      expect(core.specialists.role(r).tools, `${r} must hold write`).toContain('write')
+      expect(core.specialists.role(r).tools, `${r} must hold edit`).toContain('edit')
+    }
     for (const r of roles) {
       const tools = core.specialists.role(r).tools
       for (const t of ['bash', 'read', 'glob', 'grep', 'web_search', 'web_fetch']) expect(tools, `${r} must ${t}`).toContain(t)
@@ -128,7 +130,9 @@ describe('personas use their own tools and skills', () => {
 
     const decide = byStep(calls, 'decide-step')
     expect([...decide.allowTools ?? []].sort()).toEqual([...new Set([...core.specialists.role('management').tools, 'todo_write'])].sort())
-    for (const t of ['skill', 'write', 'edit']) expect(decide.allowTools, `management must not hold ${t}`).not.toContain(t)
+    // every role writes — the workspace guard, not the allowlist, says where a write may land (ADR 0035)
+    for (const t of ['write', 'edit']) expect(decide.allowTools, `management must hold ${t}`).toContain(t)
+    expect(decide.allowTools, 'management must not hold skill').not.toContain('skill')
     expect(decide.persona).toContain('Council')
 
     // each persona is told exactly what its workers inherit: the concrete list, not a vague promise
@@ -136,12 +140,12 @@ describe('personas use their own tools and skills', () => {
     for (const t of core.specialists.role('software_engineer').tools) expect(sweSpawn, `swe worker description must name ${t}`).toContain(t)
     const mgmtSpawn = spawnDescription(decide)
     expect(mgmtSpawn).toContain('read')
-    // Management role does not have skill/write/edit tools, so the concrete list must not include them
+    // Management role has no skill tool, so the concrete list must not name it
     const mgmtToolList = mgmtSpawn.match(/inherits YOUR tools in a fresh context \(([^)]+)\)/)?.[1] ?? ''
-    for (const t of ['skill', 'write', 'edit']) expect(mgmtToolList, `management worker tool list must not include ${t}`).not.toContain(t)
+    expect(mgmtToolList, 'management worker tool list must not include skill').not.toContain('skill')
 
-    // workers inherit their own persona's role tools: the software engineer worker writes and uses
-    // skills, the management worker synthesises with read-only tools — and the audit says what each held
+    // workers inherit their own persona's role tools: the software engineer worker uses the vendored
+    // skills, the management worker does not — and the audit says what each held
     const workerSpecs = calls.map(c => c.spec).filter(s => s.label.startsWith('worker/'))
     expect(workerSpecs).toHaveLength(2)
     const sweWorker = workerSpecs.find(w => w.label.includes('/build-step/'))!
@@ -151,7 +155,7 @@ describe('personas use their own tools and skills', () => {
     const mgmtWorker = workerSpecs.find(w => w.label.includes('/decide-step/'))!
     expect(mgmtWorker).toBeDefined()
     expect([...mgmtWorker.allowTools ?? []].sort()).toEqual([...core.specialists.role('management').tools].sort())
-    for (const t of ['skill', 'write', 'edit']) expect(mgmtWorker.allowTools, `management worker must not hold ${t}`).not.toContain(t)
+    expect(mgmtWorker.allowTools, 'management worker must not hold skill').not.toContain('skill')
     const spawned = core.store.audit.list({ type: 'worker/spawned' }) as { payload: { allow_tools?: string[] } }[]
     expect(spawned).toHaveLength(2)
     for (const e of spawned) expect(e.payload.allow_tools?.length).toBeGreaterThan(0)
@@ -203,7 +207,7 @@ describe('personas use their own tools and skills', () => {
     expect(engSpawn).toContain('skill')
     const partMgmtSpawn = spawnDescription(participant('management'))
     expect(partMgmtSpawn).toContain('read')
-    for (const t of ['skill', 'write', 'edit']) expect(partMgmtSpawn, `management meeting worker description must not promise ${t}`).not.toContain(t)
+    expect(partMgmtSpawn, 'management meeting worker description must not promise skill').not.toContain('skill')
 
     const { done } = meetings.spawnWorker(meeting.id, 'engineering', 'Summarise the build risks as a memo.', 'human')
     await done
