@@ -235,7 +235,14 @@ export class Workspace {
    */
   private rulingOn(projectId: string, actor: string, path: string): { rejected?: WriteRequest; appealed?: WriteRequest } {
     const mine = this.store.writeRequests.list({ project_id: projectId, actor }).filter(r => r.path === path)
-    const rejected = mine.filter(r => r.status === 'rejected').sort((a, b) => b.updated_at - a.updated_at)[0]
+    const refusals = mine.filter(r => r.status === 'rejected')
+    // Newest by the chain, not by the clock. An appeal and the refusal it supersedes are decided in the same
+    // millisecond often enough that `updated_at` alone picked between them arbitrarily, and the two answers are
+    // different rules: the end of the chain is "asked twice, that is the answer", an earlier link is "an appeal is
+    // already pending". The row nothing supersedes is the newest, whatever the clock says.
+    const superseded = new Set(mine.map(r => r.supersedes).filter((id): id is string => !!id))
+    const byRecency = (a: WriteRequest, b: WriteRequest) => b.updated_at - a.updated_at
+    const rejected = refusals.filter(r => !superseded.has(r.id)).sort(byRecency)[0] ?? refusals.sort(byRecency)[0]
     if (!rejected) return {}
     return { rejected, ...(mine.find(r => r.supersedes === rejected.id) ? { appealed: mine.find(r => r.supersedes === rejected.id)! } : {}) }
   }
