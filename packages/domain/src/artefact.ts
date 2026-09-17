@@ -56,6 +56,21 @@ export function artefactContentHash(content: string): string {
   return shortHash(content, 16)
 }
 
+/**
+ * What a stage is offering, as content. Title and content hash of every deliverable, ordered so that publishing the
+ * same set in another order reads as the same offer. Salvage notes are left out: they name the attempt that wrote
+ * them, so including them would make every rework look like a change.
+ *
+ * Used to tell a rework that changed something from one that handed the gate back exactly what it refused.
+ */
+export function stageFingerprint(artefacts: Pick<Artefact, 'title' | 'content_hash' | 'step_id' | 'tags'>[]): string {
+  const parts = artefacts
+    .filter(a => a.step_id !== 'salvage' && !a.tags.includes('salvage'))
+    .map(a => `${artefactTitleKey(a.title)}:${a.content_hash}`)
+    .sort()
+  return parts.length ? shortHash(parts.join('|'), 16) : ''
+}
+
 export const ARTEFACT_EXT: Record<ArtefactKind, string> = {
   text: 'txt', markdown: 'md', html: 'html', image: 'png.b64', table: 'md', mermaid: 'mmd', json: 'json', video: 'json', diff: 'diff',
 }

@@ -1,0 +1,192 @@
+/**
+ * What a stage does when part of it fails, and what a gate does when a rework changes nothing.
+ *
+ * These are the two loops that stopped the company on 2026-09-14: a fan-out where one persona's timeout threw away
+ * the other personas' answers, and a gate that blocked the same deliverables over and over because the only bound on
+ * the rework loop was a Usage cap that no longer exists.
+ */
+import { describe, expect, it } from 'vitest'
+import { makeServices, type Script } from './harness.ts'
+
+const PROC = `
+id: rework-probe
+version: 1.0.0
+display_name: Rework probe
+kind: company
+auto_execute: false
+human_start: true
+reflect: false
+stages:
+  - id: poll
+    display_name: Poll everyone
+    owner: management
+    metadata: { description: Ask every participant, expected_artefacts: [note] }
+    steps:
+      - id: look_back
+        name: Look back
+        for_each: participants
+        expected_artefact_kinds: [markdown]
+    gate: { type: none }
+  - id: pair
+    display_name: Two steps in order
+    owner: management
+    metadata: { description: One after the other, expected_artefacts: [note] }
+    steps:
+      - id: first
+        name: First
+        agent_role: scientific
+        expected_artefact_kinds: [markdown]
+      - id: second
+        name: Second
+        agent_role: engineering
+        expected_artefact_kinds: [markdown]
+    gate: { type: management, decided_by: human, require_artefact: false }
+    ends_line: true
+`
+
+/** Publishes one artefact per step, except where `failing` says the turn fails. `content` fixes what it publishes. */
+function script(failing: (label: string) => boolean, content: (label: string) => string = () => 'the same note every time', error = 'TIMEOUT: Request timed out.'): Script {
+  return async (call, tools) => {
+    if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+    if (failing(call.spec.label)) return { error }
+    const publish = tools.get('companai_publish_artefact')
+    if (publish) await (publish as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }).execute({ kind: 'markdown', title: `Note ${call.spec.label.split('/').pop()}`, content: content(call.spec.label) }, {})
+    return { structured: { summary: `done ${call.spec.label}` } }
+  }
+}
+
+const PARTICIPANTS = ['scientific:probe-p:default', 'engineering:probe-p:default', 'business:probe-p:default']
+
+function setup(s: Script) {
+  const { services, calls } = makeServices(s)
+  services.engine.registerProcess(PROC, 'test', 'human')
+  const run = services.engine.createRun({ process_id: 'rework-probe', initiator: 'human', run_context: { topic: 'x', participants: PARTICIPANTS } })
+  return { ...services, calls, run }
+}
+
+describe('a fan-out that lost one branch', () => {
+  it('keeps the answers it got when one participant fails', async () => {
+    const { engine, core, run } = setup(script(l => l.includes('look_back') && l.includes('business')))
+    const stage = await engine.executeStageNow(run.id)
+    expect(stage.state, 'two of three answered, so the stage has its poll').toBe('done')
+    expect(engine.run(run.id).state).not.toBe('failed')
+    const partial = core.store.audit.list({ ref_id: run.id }).filter(e => e.type === 'process/stage-partial')
+    expect(partial.length, 'the branch that fell over is recorded, not silent').toBe(1)
+    expect((partial[0]!.payload as { tolerated: string[] }).tolerated.join(' ')).toContain('business')
+  })
+
+  it('fails the stage when every branch of the fan-out fails', async () => {
+    const { engine, run } = setup(script(l => l.includes('look_back')))
+    const stage = await engine.executeStageNow(run.id)
+    expect(stage.state, 'nobody answered, so there is no poll').toBe('failed')
+    expect(engine.run(run.id).state).toBe('failed')
+  })
+
+  it('writes down what the stage learned before it stopped', async () => {
+    const { engine, core, run } = setup(script(l => l.includes('look_back') && l.includes('business')))
+    await engine.executeStageNow(run.id)
+    const salvage = core.store.artefacts.list({ run_id: run.id }).find(a => a.step_id === 'salvage')
+    expect(salvage, 'a failure leaves a starting point, not just an error string').toBeDefined()
+    expect(salvage!.content).toContain('Missing from the fan-out')
+    expect(salvage!.content).toContain('business')
+  })
+})
+
+describe('a stage that runs again', () => {
+  it('keeps the steps that already succeeded when it is resumed after a failure', async () => {
+    let failSecond = true
+    // A failure the step policy does not retry, so the count below is about re-execution and not about retries.
+    const { engine, calls, run } = setup(script(l => failSecond && l.includes('/second'), () => 'a note', 'the artefact contradicts the template'))
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id) // the poll's gate is `none`: proposing it advances the run
+    expect(engine.run(run.id).current_stage_id).toBe('pair')
+    expect((await engine.executeStageNow(run.id)).state).toBe('failed')
+    const firstRuns = () => calls.filter(c => c.spec.label.endsWith('/first')).length
+    const before = firstRuns()
+    expect(before).toBe(1)
+    failSecond = false
+    engine.resume(run.id)
+    expect((await engine.executeStageNow(run.id)).state).toBe('done')
+    expect(firstRuns(), 'the step that succeeded is not run a second time').toBe(before)
+    expect(calls.filter(c => c.spec.label.endsWith('/second')).length, 'and the one that failed is').toBe(2)
+  })
+
+  it('runs the whole stage again when a gate blocked it, because the feedback is binding on all of it', async () => {
+    let n = 0
+    const { engine, decisions, calls, run } = setup(script(() => false, () => `note ${++n}`))
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const p = await engine.proposeGate(run.id)
+    await decisions.decide(p!.id, 'blocked', 'human:chair', 'the method section is missing')
+    expect(engine.run(run.id).run_context.rework_stage).toBe('pair')
+    const before = calls.filter(c => c.spec.label.endsWith('/first')).length
+    await engine.executeStageNow(run.id)
+    expect(calls.filter(c => c.spec.label.endsWith('/first')).length, 'a rework redoes the stage, not only what failed').toBe(before + 1)
+    expect(engine.run(run.id).run_context.rework_stage, 'the marker is spent by the execution it asked for').toBeUndefined()
+  })
+})
+
+describe('a rework that changed nothing', () => {
+  it('goes to the human instead of round again', async () => {
+    const { engine, decisions, core, run } = setup(script(() => false))
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const first = await engine.proposeGate(run.id)
+    await decisions.decide(first!.id, 'blocked', 'human:chair', 'not concrete enough')
+    expect(engine.run(run.id).state, 'the first block is an ordinary rework').toBe('running')
+    await engine.executeStageNow(run.id)
+    const second = await engine.proposeGate(run.id)
+    await decisions.decide(second!.id, 'blocked', 'human:chair', 'still not concrete enough')
+    const after = engine.run(run.id)
+    expect(after.state, 'byte-identical deliverables twice means the loop is not converging').toBe('failed')
+    expect(after.last_error).toMatch(/changed nothing/)
+    expect(after.run_context.autonomy_stopped, 'and autonomy may not simply resume it into the same loop').toBe(true)
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/rework-stalled')).toBe(true)
+  })
+
+  it('carries on when the rework changed something', async () => {
+    let n = 0
+    const { engine, decisions, run } = setup(script(() => false, () => `note ${++n}`))
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const first = await engine.proposeGate(run.id)
+    await decisions.decide(first!.id, 'blocked', 'human:chair', 'not concrete enough')
+    await engine.executeStageNow(run.id)
+    const second = await engine.proposeGate(run.id)
+    await decisions.decide(second!.id, 'blocked', 'human:chair', 'better, still not there')
+    expect(engine.run(run.id).state, 'a rework that moved is the ordinary case').toBe('running')
+  })
+})
+
+describe('a run that reached the end of its process', () => {
+  it('completes quietly when the last stage says the line ends there', async () => {
+    const { engine, decisions, core, run } = setup(script(() => false))
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const p = await engine.proposeGate(run.id)
+    await decisions.decide(p!.id, 'approved', 'human:chair', 'good')
+    const done = engine.run(run.id)
+    expect(done.state).toBe('completed')
+    expect(done.run_context.continuation_gap).toBeUndefined()
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/continuation-missing')).toBe(false)
+  })
+
+  it('reports a continuation gap when the last stage never said so', async () => {
+    const { engine, decisions, core, run } = setup(script(() => false))
+    const proc = core.store.processes.require('rework-probe')
+    core.store.processes.put({ ...proc, stages: proc.stages.map(s => s.id === 'pair' ? { ...s, ends_line: false } : s) })
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const p = await engine.proposeGate(run.id)
+    await decisions.decide(p!.id, 'approved', 'human:chair', 'good')
+    const done = engine.run(run.id)
+    expect(done.state, 'the work is approved, so the run still finishes').toBe('completed')
+    expect(done.run_context.continuation_gap, 'but it is not a quiet finish').toBe('pair')
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/continuation-missing')).toBe(true)
+  })
+})

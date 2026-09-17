@@ -6,7 +6,7 @@ import {
   parseProcessYaml, parseProcess, ProcessValidationError, renderManagementCard, renderProcessOverview, nextStageId,
   evaluatePolicy, synthesizeVotes, violatesAuthorReviewer, isAuthorizedDecider, deltaDiff, renderAbstract,
   computeAuditHash, verifyAuditChain, type AuditEvent,
-  lexicalEmbedding, cosine, detectTemplate, extractMarkedDeltas, buildPersonaPrompt, costUsd, DEFAULT_PRICING, canonicalJson,
+  lexicalEmbedding, cosine, detectTemplate, extractMarkedDeltas, buildPersonaPrompt, costUsd, DEFAULT_PRICING, canonicalJson, stageFingerprint,
 } from '../src/index.ts'
 
 const root = resolve(import.meta.dirname, '../../..')
@@ -193,5 +193,27 @@ describe('a gate that waits for a person', () => {
   it('tells the reader of the card that the company may not decide an unrecoverable gate', () => {
     const proc = parseProcess({ ...base([]), stages: [{ ...base([]).stages[0], gate: { type: 'chairman', decided_by: 'human', requires: [] } }] })
     expect(renderManagementCard(proc.stages[0]!)).toMatch(/cannot be undone, so only a person may take it/)
+  })
+})
+
+describe('what a stage is offering a gate', () => {
+  const art = (title: string, hash: string, over: Record<string, unknown> = {}) => ({ title, content_hash: hash, step_id: 'work', tags: [] as string[], ...over })
+
+  it('is the same offer however the deliverables are ordered', () => {
+    expect(stageFingerprint([art('A', 'h1'), art('B', 'h2')])).toBe(stageFingerprint([art('B', 'h2'), art('A', 'h1')]))
+  })
+
+  it('changes when any deliverable changes', () => {
+    expect(stageFingerprint([art('A', 'h1')])).not.toBe(stageFingerprint([art('A', 'h2')]))
+    expect(stageFingerprint([art('A', 'h1')])).not.toBe(stageFingerprint([art('A', 'h1'), art('B', 'h2')]))
+  })
+
+  it('ignores the salvage note, which names the attempt that wrote it', () => {
+    const withSalvage = [art('A', 'h1'), art('Salvage — Design (attempt 2)', 'h9', { step_id: 'salvage', tags: ['salvage'] })]
+    expect(stageFingerprint(withSalvage)).toBe(stageFingerprint([art('A', 'h1')]))
+  })
+
+  it('is empty when the stage has nothing to offer, which is never equal to an offer', () => {
+    expect(stageFingerprint([])).toBe('')
   })
 })
