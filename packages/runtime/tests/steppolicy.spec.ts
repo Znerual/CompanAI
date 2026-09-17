@@ -148,3 +148,17 @@ describe('the answer ceiling a persona may raise', () => {
     expect(grantCeiling(64_000, 32_768, 32_768)).toEqual({ granted: 32_768, capped: true })
   })
 })
+
+describe('the company being torn down', () => {
+  it('is recognised wherever the harness phrases it', () => {
+    expect(policy.shuttingDown('no agent factory registered (load an agent-loop plugin)')).toBe(true)
+    expect(policy.shuttingDown('agent initiator scope is disposed')).toBe(true)
+    expect(policy.shuttingDown('aborted ({"kind":"disposed"})')).toBe(true)
+  })
+
+  it('is not confused with the work going wrong', () => {
+    expect(policy.shuttingDown('TIMEOUT: Request timed out.')).toBe(false)
+    expect(policy.shuttingDown('step produced no artefact')).toBe(false)
+    expect(policy.shuttingDown(undefined)).toBe(false)
+  })
+})

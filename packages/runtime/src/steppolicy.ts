@@ -84,3 +84,14 @@ export function continues(outcome: StepOutcome, opts: { after: string | undefine
   if (opts.aborted) return false
   return outcome.state === 'done' && !!opts.after && opts.n <= opts.maxContinuations
 }
+
+/**
+ * The company being torn down, as it reaches a turn that was still running.
+ *
+ * A turn that asks the harness for an agent while the plugin tree is disposing is told there is no agent factory,
+ * or that its scope is gone. Neither says anything about the work: the same stage on the next boot runs normally.
+ * They are recognised by their text because they arrive as ordinary errors from inside the harness.
+ */
+export function shuttingDown(message: string | undefined): boolean {
+  return !!message && /no agent factory registered|scope is disposed|\{"kind":"disposed"\}/i.test(message)
+}

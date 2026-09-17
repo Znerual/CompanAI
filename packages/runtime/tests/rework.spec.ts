@@ -239,3 +239,21 @@ describe('the reason a run stopped', () => {
     await again
   })
 })
+
+describe('a stage caught by the company shutting down', () => {
+  it('is stopped, not failed, so the next boot picks it up', async () => {
+    const down: Script = async call => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      throw new Error('no agent factory registered (load an agent-loop plugin)')
+    }
+    const { engine, core, run } = setup(down)
+    const stageRun = await engine.executeStageNow(run.id)
+    expect(stageRun.state, 'the stage run records the stop').toBe('cancelled')
+    expect(stageRun.error).toMatch(/shutting down/)
+    const after = engine.run(run.id)
+    expect(after.state, 'the run is left where recovery looks for it on the next boot').toBe('executing')
+    expect(after.last_error ?? 'none', 'a stop of the box is not the run going wrong').toBe('none')
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-stopped')).toBe(true)
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-failed')).toBe(false)
+  })
+})

@@ -627,13 +627,20 @@ export class ProcessEngine {
       return this.withRun(runId, async run => {
         const blocked = error instanceof BudgetExceededError
         const outOfTokens = error instanceof UsageExceededError
+        // The company going down is not the stage failing. A turn that asks for an agent while the plugin tree is
+        // being torn down is told there is no agent factory, or that its scope is disposed, and that error used to
+        // be written onto the run as its reason for failing — so every stop of the box left a page of runs that
+        // read as broken work and had to be resumed by hand. The stage run records what happened; the run is left
+        // `executing`, which is exactly what `recovery.ts` looks for on the next boot.
+        const shutdown = policy.shuttingDown(message)
         const halted = run.state === 'interrupted' || run.state === 'aborted'
         // A stage stopped by a Usage cap keeps what its turns published — the wrap-up is why there is something there
         // — but it is `cancelled`, never `done`: later step groups never ran, and `done` is what tells a restart the
         // stage is ready to propose its gate.
-        const sr = this.store.stageRuns.put({ ...stageRun, state: outOfTokens ? 'cancelled' : 'failed', artefact_ids: [...stageRun.artefact_ids, ...produced], cost_usd: cost, ended_at: Date.now(), error: message })
-        if (!halted) this.save({ ...run, state: outOfTokens ? 'blocked_usage' : blocked ? 'blocked_budget' : 'failed', last_error: message, ...(outOfTokens ? { run_context: { ...run.run_context, usage_block: (error as UsageExceededError).details } as never } : {}) })
-        this.core.record(outOfTokens ? 'process/blocked-usage' : blocked ? 'process/blocked-budget' : 'process/stage-failed', 'system', { run_id: run.id, stage_id: stage.id, error: message, ...(blocked ? (error as BudgetExceededError).details : outOfTokens ? (error as UsageExceededError).details : {}) }, { kind: 'run', id: run.id })
+        const sr = this.store.stageRuns.put({ ...stageRun, state: outOfTokens || shutdown ? 'cancelled' : 'failed', artefact_ids: [...stageRun.artefact_ids, ...produced], cost_usd: cost, ended_at: Date.now(), error: shutdown ? `stopped while the company was shutting down: ${message}` : message })
+        if (!halted && !shutdown) this.save({ ...run, state: outOfTokens ? 'blocked_usage' : blocked ? 'blocked_budget' : 'failed', last_error: message, ...(outOfTokens ? { run_context: { ...run.run_context, usage_block: (error as UsageExceededError).details } as never } : {}) })
+        if (shutdown) this.core.record('process/stage-stopped', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, error: message, artefact_ids: produced }, { kind: 'run', id: run.id })
+        else this.core.record(outOfTokens ? 'process/blocked-usage' : blocked ? 'process/blocked-budget' : 'process/stage-failed', 'system', { run_id: run.id, stage_id: stage.id, error: message, ...(blocked ? (error as BudgetExceededError).details : outOfTokens ? (error as UsageExceededError).details : {}) }, { kind: 'run', id: run.id })
         return sr
       })
     } finally {
