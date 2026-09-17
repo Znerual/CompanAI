@@ -10,7 +10,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { DEFAULT_BACKGROUND_FLOOR_MS, Semaphore } from './mutex.ts'
-import type { Reservation } from './allowance.ts'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
@@ -170,12 +169,6 @@ export interface TurnHooks {
   toolsClosed?: string
 }
 
-/**
- * The `Allowance` gate a turn passes on its way into an Endpoint: it waits for the Window's rate and concurrency,
- * charges an estimate, and hands back the reservation the turn settles with what the provider really reported.
- */
-export interface TurnAdmission { reserve(route: string, estimateTokens: number): Promise<Reservation> }
-
 export interface TurnResult {
   sessionId: string
   text: string
@@ -222,8 +215,6 @@ export class AgentRunner {
 
   /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
   private readonly pools = new Map<string, Semaphore>()
-  /** The Endpoint Allowances, wired in by the runtime; without one a turn is bounded by the pool alone. */
-  admission?: TurnAdmission
   constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; temperature?: number | undefined; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number }) {}
 
   /**
@@ -407,11 +398,8 @@ export class AgentRunner {
         // One slot per Endpoint for the whole turn: many personas at once must not turn into a request storm on a local model.
         const queuedAt = Date.now()
         const release = await runner.pool(spec.route, spec.label).acquire(spec.priority ?? 'foreground')
-        // Then the Endpoint's Allowance: a rate makes this turn wait here, holding its pool slot. The estimate is
-        // deliberately pessimistic (this prompt, plus everything the turn is allowed to write), and is reconciled
-        // below with what the provider reported — under-using a rationed Endpoint is the safe direction of error.
-        const estimate = Math.ceil(prompt.length / 4) + answer.ceiling
-        const reservation = await runner.admission?.reserve(spec.route.provider, estimate)
+        // The Endpoint's Allowance is not claimed here. A turn is not a unit a provider bills in — it is as many
+        // requests as its tool loop needs — so the rate is claimed per request, around each one, in `admission.ts`.
         const queuedMs = Date.now() - queuedAt
         // The clock starts when the Endpoint admits the turn, not when it joins the queue: a background turn held
         // back by the floor would otherwise spend its whole timeout waiting and be cancelled the moment it got in.
@@ -429,9 +417,6 @@ export class AgentRunner {
           spec.onIncident?.({ kind: 'error', detail: `time watchdog at ${Math.round(wrap.timeFraction * 100)}% of ${timeoutMs}ms — tools closed, asked for the result`, sessionId })
           ctx.logger.info('companai agent %s: time watchdog — tools closed with %dms left', spec.label, Math.round(timeoutMs * (1 - wrap.timeFraction)))
         }, Math.max(1_000, Math.floor(timeoutMs * wrap.timeFraction))) : undefined
-        // Set once the turn is over and its real usage is about to be read; while it is false the reservation is
-        // settled at the estimate instead, so a throw on the way in never leaks tokens out of the Window.
-        let finished = false
         try {
           agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: 'user' } }))
           // Hard bound: cancel at the timeout, then give the loop a grace period to drain; never wait forever on a
@@ -440,9 +425,7 @@ export class AgentRunner {
             hung = !(await Promise.race([agent.whenIdle().then(() => true), new Promise<boolean>(r => setTimeout(() => r(false), timeoutMs + 30_000))]))
             if (hung) agent.cancel({ kind: 'hook', reason: 'companai hard timeout' })
           } else await agent.whenIdle()
-          finished = true
         } finally {
-          if (!finished) reservation?.settle(estimate)
           release()
           if (timer) clearTimeout(timer)
           if (wrapTimer) clearTimeout(wrapTimer)
@@ -453,7 +436,6 @@ export class AgentRunner {
         const events = agent.session.snapshotEvents(startSeq as never)
         // The refusals this turn could have issued: the two watchdogs, and whatever the caller closed the tools with.
         const result = summarize(events, sessionId, spec.route, startSeq, endSeq, [WRAPUP_CONTEXT, WRAPUP_TIME, turnHooks.toolsClosed].filter((r): r is string => Boolean(r)))
-        reservation?.settle(result.usage.input_tokens + result.usage.output_tokens)
         result.queuedMs = queuedMs
         if (hung) result.error = `agent hung: no idle after ${timeoutMs + 30_000}ms (cancelled)`
         else if (ac.signal.aborted && !result.error) result.error = `timeout after ${timeoutMs}ms`

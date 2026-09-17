@@ -16,6 +16,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 
 const MINUTE = 60_000
+const HOUR = 3_600_000
+
+/** Which wall-clock hour a moment falls in. The rate bucket starts every one of them full (see `fill`). */
+function hourOf(ts: number): number { return Math.floor(ts / HOUR) }
 /** How long a turn waiting on a rate sleeps before it looks at the clock again, so a Window that opens under it is seen. */
 const WAKE_MS = 1_000
 
@@ -193,8 +197,22 @@ export class Allowances {
 
   private sleep(ms: number): Promise<void> { return new Promise(r => { setTimeout(r, ms) }) }
 
+  /**
+   * Refill the rate bucket, and start each hour from a full one.
+   *
+   * The bucket goes into debt whenever a turn used more than it reserved, and it only climbs back at the rate — so a
+   * single turn that overshot by a million tokens bought days of waiting, and the Endpoint sat idle through all of
+   * it. Debt that outlives the hour it was incurred in is not pacing, it is an outage. On the hour the bucket is
+   * simply full again: what the Endpoint owes the institute is that it stays inside its rate over an hour, not that
+   * it repays a spike forever.
+   */
   private fill(st: RouteState, w: ScheduleWindow): void {
     const now = this.now()
+    if (hourOf(now) !== hourOf(st.filledAt)) {
+      st.filledAt = now
+      st.tokens = w.rate
+      return
+    }
     const gained = ((now - st.filledAt) / MINUTE) * w.rate
     st.filledAt = now
     st.tokens = Math.min(w.rate, st.tokens + gained)

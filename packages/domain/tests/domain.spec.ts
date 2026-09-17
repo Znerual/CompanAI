@@ -26,13 +26,15 @@ describe('process DSL', () => {
     expect(nextStageId(proc, 'ideation')).toBe('validation')
   })
   it('gives a step no wall clock unless its process asks for one', () => {
-    const yaml = readFileSync(resolve(root, 'processes/company/reflection.yaml'), 'utf8')
-    const withClock = parseProcessYaml(yaml).stages.flatMap(st => st.steps).filter(st => st.timeout_seconds > 0)
-    // reflection is the process that deliberately keeps a short one.
+    // A clock is opt-in and rare. The long housekeeping processes keep one because their steps grind through a
+    // corpus and a runaway is worth cutting; `reflection` used to and no longer does — its 300s cut off a look-back
+    // that had made 39 tool calls and was still working, and a cut-off step publishes nothing.
+    const withClock = parseProcessYaml(readFileSync(resolve(root, 'processes/leit/knowledge-index.yaml'), 'utf8')).stages.flatMap(st => st.steps).filter(st => st.timeout_seconds > 0)
     expect(withClock.length).toBeGreaterThan(0)
-    const plain = parseProcessYaml(readFileSync(resolve(root, 'processes/company/project-start.yaml'), 'utf8'))
-    // Everything else runs until the work is done: a cut-off step publishes nothing, so a clock destroys what it bounds.
-    for (const st of plain.stages.flatMap(x => x.steps)) expect(st.timeout_seconds).toBe(0)
+    for (const file of ['processes/company/project-start.yaml', 'processes/company/reflection.yaml']) {
+      const plain = parseProcessYaml(readFileSync(resolve(root, file), 'utf8'))
+      for (const st of plain.stages.flatMap(x => x.steps)) expect(st.timeout_seconds, `${file} step ${st.id}`).toBe(0)
+    }
   })
 
   it('parses the linked follow-up process with gate requirements', () => {

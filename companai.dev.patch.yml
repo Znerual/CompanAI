@@ -219,13 +219,16 @@
           # written down. `rate` makes a turn wait rather than fall over to the paid Candidate behind it, which is the
           # asymmetry docs/adr/0006-endpoint-allowances.md exists to explain. No `total` and no `concurrency`: a total
           # would take the Endpoint out of candidate selection and quietly convert a busy afternoon into Mistral spend.
-          # 800 tokens/minute is under the 1200 that 20 tokens/second would be, and the effective rate runs lower still,
-          # because a turn reserves its answer ceiling at admission and only gives the difference back afterwards.
+          # The rate is sized from what a request actually costs, not from tokens per second of output. It was 800,
+          # a number reasoned from "20 tokens/second" while admission was claimed per turn and therefore never bit;
+          # once the rate was claimed per request (ADR 0032) that value served about one request every half hour,
+          # because a single request costs 24,000-106,000 tokens. 300,000/minute paces the company to roughly half
+          # the ~600,000/minute it draws at full speed, so the institute's share is real and no turn starves.
           ait-internal:
             free: true
             displayName: AIT LLM Hosting (internal)
             schedule:
-              - { days: [mon, tue, wed, thu, fri], from: '07:30', to: '18:00', closed: false, rate: 800, total: 0, concurrency: 0, label: Office hours }
+              - { days: [mon, tue, wed, thu, fri], from: '07:30', to: '18:00', closed: false, rate: 300000, total: 0, concurrency: 0, label: Office hours }
         embeddings:
           # LM Studio serves embeddings on the same endpoint; set COMPANAI_EMBEDDINGS_PROVIDER=lexical to disable.
           # In this process (@huggingface/transformers on onnxruntime): ~7 s to load once, then ~0.01 s per text on

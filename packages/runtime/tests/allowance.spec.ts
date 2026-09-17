@@ -88,6 +88,22 @@ describe('Allowances', () => {
     first.settle(60_000)
   })
 
+  it('starts every hour with a full bucket, so an overshoot is not repaid forever', async () => {
+    // One turn reserved 1k and used 500k: the bucket owes 499k, which at 1k/min is over eight hours of waiting.
+    // The Endpoint has to stay inside its rate over an hour, not repay a spike until tomorrow.
+    const { allowances } = setup([win({ rate: 1_000 })])
+    const big = await allowances.reserve('lmstudio', 1_000)
+    big.settle(500_000)
+    let admitted = false
+    const next = allowances.reserve('lmstudio', 1_000).then(r => { admitted = true; return r })
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(admitted, 'still inside the hour the debt was incurred in').toBe(false)
+    vi.setSystemTime(at(0, 10, 0))
+    await vi.advanceTimersByTimeAsync(1_000)
+    await next
+    expect(admitted, 'the hour turned and the bucket is full again').toBe(true)
+  })
+
   it('admits a turn larger than a minute of rate rather than deadlocking', async () => {
     const { allowances } = setup([win({ rate: 1_000 })])
     const r = await allowances.reserve('lmstudio', 50_000)

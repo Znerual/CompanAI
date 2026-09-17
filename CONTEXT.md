@@ -80,6 +80,10 @@ _Avoid_: Precondition, checklist item, sign-off, manual check
 What an artefact *is* — a legal clearance, a feasibility memo — as opposed to the format it is written in. A `Requirement` names the type it needs and a step declares the types it publishes, so a process that asks for something nothing produces fails when it loads rather than stalling a run later.
 _Avoid_: Artefact kind, category, tag
 
+**Allowance debt**:
+The rate bucket of an `Endpoint` after a request used more than it reserved. It is repaid by refilling at the rate, and it never outlives the hour it was incurred in: on the hour the bucket is full again. Pacing is what an Endpoint owes over an hour, not a spike repaid forever — debt that outlasts its hour is an outage, not an Allowance.
+_Avoid_: Rate limit, quota, throttle backlog
+
 **Salvage note**:
 What a stage learned before it stopped, published as an artefact under that stage: which steps finished and what they published, which did not and why, and — for a fan-out — who answered. A `Gate` and the stage's next attempt read it with the rest of the work. It is never the work itself: a stage that publishes only a Salvage note produced nothing.
 _Avoid_: Error report, partial result, failure summary

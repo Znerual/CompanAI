@@ -10,6 +10,7 @@ import {
   runPriority, ratingProvenance, type Rating, type Artefact, type ArtefactKind, type ParticipantSnapshot, type Priority, type ProcessRun, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
+import { paceRequests } from './admission.ts'
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
 import { Backends } from './backends.ts'
 import { Endpoints, classifyFailure } from './endpoints.ts'
@@ -213,9 +214,11 @@ export class Companai extends Service {
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
     this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, temperature: config.agents.temperature, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
-    // Every turn on an Endpoint passes its Allowance: the Window's rate makes a turn wait, the Window's total
-    // takes the Endpoint out of candidate selection (docs/adr/0006-endpoint-allowances.md).
-    this.runner.admission = this.endpoints.allowances
+    // Every model request passes its Endpoint's Allowance: the Window's rate makes a request wait, the Window's
+    // total takes the Endpoint out of candidate selection (docs/adr/0006-endpoint-allowances.md). The rate is
+    // claimed per request rather than per turn, because a turn is not a unit the provider bills in — see
+    // `admission.ts` and ADR 0032.
+    paceRequests(ctx, this.endpoints.allowances, () => this.config.agents.maxTokens)
     ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
     ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))
   }

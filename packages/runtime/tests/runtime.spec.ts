@@ -565,7 +565,10 @@ describe('meetings (scripted agents)', () => {
     expect(endpoints['ait-internal']!.free, 'institute hardware bills nothing').toBe(true)
     const schedule = endpoints['ait-internal']!.schedule ?? []
     expect(schedule).toHaveLength(1)
-    expect(schedule[0]).toMatchObject({ days: ['mon', 'tue', 'wed', 'thu', 'fri'], from: '07:30', to: '18:00', closed: false, rate: 800, label: 'Office hours' })
+    expect(schedule[0]).toMatchObject({ days: ['mon', 'tue', 'wed', 'thu', 'fri'], from: '07:30', to: '18:00', closed: false, label: 'Office hours' })
+    // The rate is claimed per request (ADR 0032), so a minute of it has to cover a request: one costs 24k-106k
+    // tokens, and a rate below that serves one request every half hour instead of pacing the company.
+    expect(schedule[0]!.rate, 'a minute of rate must admit more than one request').toBeGreaterThan(150_000)
     // A total would take the Endpoint out of candidate selection and convert a busy afternoon into Mistral spend;
     // the rate only makes a turn wait. That asymmetry is the point, so guard it rather than leave it to a comment.
     expect(schedule[0]!.total, 'the throttle must not cause failover to the paid Candidate').toBe(0)
