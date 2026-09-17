@@ -190,3 +190,52 @@ describe('a run that reached the end of its process', () => {
     expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/continuation-missing')).toBe(true)
   })
 })
+
+describe('a stage execution that outlived its gate', () => {
+  it('does not write a run that has moved on back to its old stage', async () => {
+    // The shape seen on the box: an attempt at a stage is still in flight when that stage's gate is settled and the
+    // run advances. The straggler lands afterwards. It must not resurrect the stage the run has finished with —
+    // doing so wrote a completed run back to `running`, and the auto-advance that followed failed it for having no
+    // current stage, so a run that was approved read as broken.
+    let release = () => {}
+    const held = new Promise<void>(r => { release = r })
+    let first = true
+    const blocking: Script = async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      const publish = tools.get('companai_publish_artefact')
+      if (publish) await (publish as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }).execute({ kind: 'markdown', title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
+      if (first && call.spec.label.includes('look_back')) { first = false; await held }
+      return { structured: { summary: 'done' } }
+    }
+    const { engine, core, run } = setup(blocking)
+    const inFlight = engine.executeStageNow(run.id)
+    await new Promise(r => setTimeout(r, 20))
+    // The gate settled and advanced the run while this execution was held.
+    const moved = core.store.runs.require(run.id)
+    core.store.runs.put({ ...moved, state: 'completed', current_stage_id: undefined as never, completed_stages: ['poll', 'pair'] })
+    release()
+    const stageRun = await inFlight
+    expect(stageRun.state, 'the straggler is cancelled, not done: this stage was judged already').toBe('cancelled')
+    expect(stageRun.error).toMatch(/already moved on/)
+    const after = engine.run(run.id)
+    expect(after.state, 'a run that was approved is not broken by a late execution').toBe('completed')
+    expect(after.last_error ?? 'none').toBe('none')
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-late')).toBe(true)
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/auto-advance-failed'), 'the end of a process is not an auto-advance failure').toBe(false)
+  })
+})
+
+describe('the reason a run stopped', () => {
+  it('goes with the attempt that answers it, not only with a resume', async () => {
+    let failFirst = true
+    const { engine, run } = setup(script(l => failFirst && l.includes('look_back'), () => 'a note', 'the artefact contradicts the template'))
+    expect((await engine.executeStageNow(run.id)).state).toBe('failed')
+    expect(engine.run(run.id).last_error, 'the failure says why').toBeTruthy()
+    failFirst = false
+    engine.resume(run.id)
+    const again = engine.executeStageNow(run.id)
+    // Read while the attempt is in flight: the stale reason is gone the moment the stage runs again, not once it ends.
+    expect(engine.run(run.id).last_error ?? 'none', 'a run being worked on does not display the reason it stopped').toBe('none')
+    await again
+  })
+})

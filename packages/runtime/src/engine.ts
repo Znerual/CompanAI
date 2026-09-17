@@ -226,6 +226,9 @@ export class ProcessEngine {
     if (this.core.draining) return
     try {
       const run0 = this.run(runId)
+      // A run with no current stage has nothing to propose: it reached the end of its process. Asking anyway threw
+      // `Stage undefined not found`, which the catch below then wrote onto the run as a failure.
+      if (!run0.current_stage_id) return
       await this.proposeGate(runId, { proposer: run0.initiator ?? 'system' })
       const run = this.run(runId)
       if (run.state === 'running' && run.current_stage_id) this.autoExecute(runId)
@@ -515,7 +518,11 @@ export class ProcessEngine {
       // resumed like any other failure, and that resume must keep the steps this attempt got through.
       const reworking = (run.run_context.rework_stage as string | undefined) === stage.id
       const { rework_stage: _spent, ...restContext } = run.run_context
-      run = this.save({ ...run, state: 'executing', stage_attempt: { ...run.stage_attempt, [stage.id]: attempt }, ...(reworking ? { run_context: restContext } : {}) })
+      // The reason the run stopped last time goes with the attempt that answers it. It used to be cleared only by
+      // `resume`, so a run executed again from the console kept displaying the error that killed it days earlier —
+      // one of them named a `Requirement` that had been removed from the process in the meantime, and read as a
+      // live block on a stage that nothing was blocking.
+      run = this.save({ ...run, state: 'executing', last_error: undefined as never, stage_attempt: { ...run.stage_attempt, [stage.id]: attempt }, ...(reworking ? { run_context: restContext } : {}) })
       this.core.record('process/stage-started', run.initiator ?? 'system', { run_id: run.id, stage_id: stage.id, attempt, stage_run_id: stageRun.id, job_id: jobId }, { kind: 'run', id: run.id })
       return { run, proc, stage, stageRun, reworking }
     })
@@ -597,9 +604,16 @@ export class ProcessEngine {
       const finished = await this.withRun(runId, async run => {
         // A human interrupt (or abort) that arrived while the steps ran wins over the stage outcome.
         const halted = run.state === 'interrupted' || run.state === 'aborted' || abort.signal.aborted
-        const sr = this.store.stageRuns.put({ ...stageRun, state: halted ? 'cancelled' : failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(halted ? { error: `stage ${run.state} before it finished` } : failed.length ? { error: failed.join('; ') } : {}) })
-        if (!halted) this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
-        this.core.record(halted ? 'process/stage-halted' : failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed, state: halted ? run.state : undefined }, { kind: 'run', id: run.id })
+        // So does the run having moved on. A stage execution can outlive the gate that judged its stage — a restart
+        // re-executes a stage whose earlier attempt is still in flight, and the straggler lands after the gate was
+        // approved and the run advanced or completed. Its artefacts are kept on its own stage run, but it may not
+        // write the run back to `running`: doing so resurrected a completed run, and the auto-advance that followed
+        // then failed it for having no current stage, so a run that did its job and was approved read as broken.
+        const late = !halted && (run.current_stage_id !== stage.id || run.state === 'completed')
+        const sr = this.store.stageRuns.put({ ...stageRun, state: halted || late ? 'cancelled' : failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(halted ? { error: `stage ${run.state} before it finished` } : late ? { error: `the run had already moved on to ${run.current_stage_id ?? 'the end of its process'}` } : failed.length ? { error: failed.join('; ') } : {}) })
+        if (!halted && !late) this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
+        if (late) this.core.record('process/stage-late', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, run_state: run.state, current_stage_id: run.current_stage_id ?? null }, { kind: 'run', id: run.id })
+        else this.core.record(halted ? 'process/stage-halted' : failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed, state: halted ? run.state : undefined }, { kind: 'run', id: run.id })
         return sr
       })
       // A stage that got all the way through is the evidence the counter was waiting for. Without this reset the
