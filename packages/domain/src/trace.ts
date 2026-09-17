@@ -20,8 +20,10 @@ import { z } from 'zod'
  *
  * 0 — everything written before capture recorded its own shape.
  * 1 — the sampler is recorded in full and said to be pinned or not; a call carries its place in its turn (`seq`).
+ * 2 — a request says whether `Compaction` had shortened the history it was built from, and every Trace carries the
+ *     version of the code that produced it.
  */
-export const TRACE_SCHEMA_VERSION = 1
+export const TRACE_SCHEMA_VERSION = 2
 
 /**
  * One piece of an answer, as the model emitted it. `reasoning` is the thinking a model returns beside its text
@@ -155,6 +157,24 @@ export const Trace = z.object({
   ceiling_raised: z.boolean().optional(),
   /** This answer came from a `Failover`: a different Candidate than the turn started on. */
   failover: z.boolean().optional(),
+  /**
+   * `Compaction` had already shortened this turn's history: what the persona was shown is a `Stub` where a tool
+   * result stood. It is an eligibility fact for the same reason `wrap_up` is — an answer written from a compacted
+   * history is an answer to a different question than the full history would have asked, and a training set that
+   * cannot tell the two apart is learning from two distributions without knowing it.
+   */
+  compacted: z.boolean().optional(),
+  /** How many tool results had been elided by the time this answer was written, and what that freed. */
+  compaction_elided: z.number().int().optional(),
+  compaction_chars_freed: z.number().int().optional(),
+  /** How many of those elisions carry a summarizing `Direct call`'s words rather than the plain `Stub`. */
+  compaction_summarized: z.number().int().optional(),
+  /**
+   * The company's own code as it stood when this call was made: the commit, `-dirty` when the tree had uncommitted
+   * changes. The tool *schemas* a call offered are already recoverable by `tools_hash`, but two builds can serve
+   * identical schemas and behave differently, and repeating a run means knowing which build answered.
+   */
+  code_version: z.string().optional(),
 })
 export type Trace = z.infer<typeof Trace>
 

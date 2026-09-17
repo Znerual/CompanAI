@@ -2,6 +2,7 @@
 import z from '@deepseek-ai/schemastery'
 import { DEFAULT_BACKGROUND_FLOOR_MS } from './mutex.ts'
 import type { ScheduleWindow } from './allowance.ts'
+import type { CompactionSettings } from './compaction.ts'
 
 export interface ModelRoute { provider: string; model: string }
 /** One place a Tier may run: an Endpoint (by route key) and the model that Endpoint serves. */
@@ -116,6 +117,8 @@ export interface Config {
      */
     maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number
     wrapUpContextFraction: number; wrapUpTimeFraction: number; answerSoftFraction: number; answerCeilingRaiseMax: number
+    /** `Compaction`: when a turn shortens its own history rather than being wrapped up (`compaction.ts`). */
+    compaction: CompactionSettings
     /** Turns in flight per model provider (steps, replies, votes, meeting turns). Workers spawned from a turn use their own pool so a parent waiting on its worker never blocks it. */
     maxConcurrentPerProvider: number; workerConcurrentPerProvider: number
     /** A spawned worker's wall clock. Longer than a step: it browses, downloads and reads before it can answer. */
@@ -287,7 +290,7 @@ export const Config: z<Config> = z.object({
      * window, and at this share of the turn's wall clock. Both exist because a runaway step used to end as a refused
      * request or a cancelled turn, publishing nothing at all.
      */
-    wrapUpContextFraction: z.number().min(0.1).max(0.99).default(0.75),
+    wrapUpContextFraction: z.number().min(0.1).max(0.99).default(0.8),
     wrapUpTimeFraction: z.number().min(0.1).max(0.99).default(0.8),
     /**
      * The soft `Answer ceiling`: at this share of it a persona is told that its next answer may be cut off, and how
@@ -296,6 +299,32 @@ export const Config: z<Config> = z.object({
      */
     answerSoftFraction: z.number().min(0.1).max(0.99).default(0.9),
     answerCeilingRaiseMax: z.number().min(1).default(4),
+    /**
+     * `Compaction`: what a turn does before it is wrapped up. At `contextFraction` of the room one request has, the
+     * oldest tool results are replaced by a `Stub` and the step carries on; `wrapUpContextFraction` above is the
+     * share at which it stops instead. Compaction has to trigger well below it, because the loop derives a
+     * request's messages before the pass runs and a pass therefore reaches the request after the one that
+     * triggered it (`compaction.ts`).
+     */
+    compaction: z.object({
+      enabled: z.boolean().default(true),
+      contextFraction: z.number().min(0.1).max(0.99).default(0.7),
+      /** Where a pass tries to get back to. Below `contextFraction`, or a pass would have nothing to free. */
+      targetFraction: z.number().min(0.05).max(0.99).default(0.5),
+      /** A pass that frees less than this is a pass with nothing left to take: the turn wraps up instead. */
+      minFreedChars: z.number().default(2_000),
+      /** Results this size or smaller are left alone: the stub would cost more than the body saves. */
+      minBodyChars: z.number().default(1_000),
+      /** The most recent results are never elided — they are what the persona is working with. */
+      protectRecent: z.number().min(0).default(3),
+      /** Bodies at least this long are worth a summarizing `Direct call` on the utility tier. */
+      summarizeMinChars: z.number().default(4_000),
+      /** How many elided results one turn may read back, and how much of one it gets. */
+      maxRecallCalls: z.number().min(0).default(2),
+      recallSliceChars: z.number().default(4_000),
+      /** How many summarizing `Direct call`s one pass may make: the persona's own request waits behind them. */
+      maxSummaries: z.number().min(0).default(3),
+    }).default({} as never),
     temperature: z.number(),
     topP: z.number(),
     topK: z.number(),

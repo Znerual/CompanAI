@@ -11,6 +11,12 @@ import {
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { paceRequests } from './admission.ts'
+import { CharsPerToken, type AgentCompaction, type CompactionPass } from './compaction.ts'
+
+/** Where the `CharsPerToken` calibration is kept between restarts. */
+const CHARS_PER_TOKEN_KEY = 'compaction.chars_per_token'
+/** How much of an elided body the summarizing `Direct call` is shown. A summary of the first pages is still a summary. */
+const COMPACTION_SUMMARY_INPUT_CHARS = 24_000
 import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
 import { Backends } from './backends.ts'
 import { Endpoints, classifyFailure } from './endpoints.ts'
@@ -23,6 +29,7 @@ import { DirectLlm } from './llm.ts'
 // back at a module that imports this one; it is referenced inside a method body, never while either is evaluating.
 import { ProcessError } from './engine.ts'
 import { Traces, type TraceContext } from './traces.ts'
+import { codeVersion } from './codeversion.ts'
 import { Sampler } from './sampler.ts'
 import { Specialists } from './specialists.ts'
 import { Staffing } from './staffing.ts'
@@ -189,6 +196,9 @@ export class Companai extends Service {
     if (config.agents.temperature !== undefined) this.llm.temperature = config.agents.temperature
     // Every model call the company makes is traced at the one waterfall they all pass through (ADR 0013), and
     // answered under the sampler the company chose rather than whatever its endpoint held that day.
+    // Read once, here, rather than on the first Trace: it shells out to git, and the first Trace is written in the
+    // `finally` of a live stream.
+    ctx.logger.info('companai build %s', codeVersion() ?? 'unknown')
     this.traces = new Traces(ctx, this.store)
     ctx.effect(() => this.traces.install(), 'companai: trace capture')
     this.sampler = new Sampler(ctx, () => ({
@@ -354,6 +364,20 @@ export class Companai extends Service {
     }
   }
 
+  /**
+   * What each model really does with characters, learned from what it reported and kept across restarts: without
+   * it every estimate is the same flat four-to-one, which is wrong in both directions depending on the model.
+   */
+  private charsPerTokenMemo?: CharsPerToken
+  private get charsPerToken(): CharsPerToken {
+    // Built on first use rather than as a field: a field initializer runs before the constructor opens the store.
+    this.charsPerTokenMemo ??= new CharsPerToken(
+      () => this.store.kvGet<Record<string, number>>(CHARS_PER_TOKEN_KEY),
+      all => this.store.kvSet(CHARS_PER_TOKEN_KEY, all),
+    )
+    return this.charsPerTokenMemo
+  }
+
   private async runAgentTraced(spec: Omit<AgentSpec, 'onUsage' | 'onIncident' | 'onSession' | 'onWrapUp'>, prompt: string, attribution: Attribution, hooks: TurnHooks = {}, context: TraceContext = this.traceContext(spec, attribution)): Promise<TurnResult> {
     const ref = attribution.run_id ? { kind: 'run', id: attribution.run_id } : attribution.meeting_id ? { kind: 'meeting', id: attribution.meeting_id } : undefined
     const attempt = async (route: ModelRoute): Promise<TurnResult> => {
@@ -369,6 +393,7 @@ export class Companai extends Service {
         onCeilingRaise: (maxTokens, reason) => { context.ceiling_raised = true; spec.onCeilingRaise?.(maxTokens, reason) },
         maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
         answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
+        compaction: this.compactionFor(route, attribution, () => context, ref),
         onUsage: r => this.meter(r, attribution),
         onIncident: i => {
           this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail)
@@ -411,6 +436,10 @@ export class Companai extends Service {
       // closed the tools of the attempt we threw away says nothing about this one.
       delete context.wrap_up
       delete context.ceiling_raised
+      delete context.compacted
+      delete context.compaction_elided
+      delete context.compaction_chars_freed
+      delete context.compaction_summarized
       context.failover = true
       result = await attempt(next)
       from = next
@@ -436,6 +465,9 @@ export class Companai extends Service {
     const make = (route: ModelRoute) => this.runner.create({
       ...spec, route, maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
       answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
+      // A meeting agent lives for many rounds on one session, so `turn` is reassigned per round: the pass reads
+      // whichever keys object is current rather than the one this agent was created with.
+      compaction: this.compactionFor(route, attribution, () => turn, ref),
       onUsage: r => this.meter(r, attribution),
       onSession: id => this.traces.bind(id, turn),
       onWrapUp: reason => { turn.wrap_up = reason },
@@ -581,6 +613,51 @@ export class Companai extends Service {
   ceilingLimitFor(route: ModelRoute, staffed: number): number {
     // What the model itself can write is the real bound; without a reported number, the multiple is.
     return Math.max(staffed, this.clampCeiling(route, staffed * this.config.agents.answerCeilingRaiseMax))
+  }
+
+  /**
+   * `Compaction` for one turn: the settings, this route's own chars-per-token, the summarizer, and where a pass is
+   * written down. The keys object is the turn's `Trace` context, so an answer written after a pass carries that
+   * fact and the ones written before it do not — the same rule the `Wrap-up` follows.
+   */
+  private compactionFor(route: ModelRoute, attribution: Attribution, keys: () => TraceContext, ref?: { kind: string; id: string }): AgentCompaction {
+    const key = CharsPerToken.key(route.provider, route.model)
+    const configured = this.config.agents.compaction
+    // A target at or above the trigger asks a pass to free nothing, and a pass that frees nothing reports itself
+    // exhausted — which would close the research tools of every turn that so much as reached the threshold. The
+    // two fractions are written independently in the settings, so they are held apart here rather than trusted.
+    const settings = { ...configured, targetFraction: Math.min(configured.targetFraction, Math.max(0.05, configured.contextFraction - 0.05)) }
+    return {
+      settings,
+      charsPerToken: () => this.charsPerToken.get(key),
+      observe: (chars, inputTokens) => this.charsPerToken.observe(key, chars, inputTokens),
+      // The utility tier, not the persona's: summarizing text somebody already wrote is the cheapest work there
+      // is, and paying the persona's Tier for it makes a long turn subsidize its own bookkeeping. A failure here
+      // is caught by the pass, which writes the plain `Stub` instead — compaction must not be able to fail.
+      summarize: async (body, tool) => {
+        const answer = await this.llm.text('utility',
+          'You summarize a tool result that is about to be removed from an agent\'s context, so the agent can tell whether it needs to read part of it back. Two sentences at most. Name what the result contained and the concrete facts in it — numbers, names, file paths, outcomes. Do not editorialize and do not address the agent.',
+          `The result came from the tool \`${tool}\`. Summarize it:\n\n${body.slice(0, COMPACTION_SUMMARY_INPUT_CHARS)}`,
+          { attribution, maxTokens: 300, temperature: 0, reasoning: 'off', timeoutMs: 60_000 })
+        return answer.text.trim() || undefined
+      },
+      // What the turn's keys say is set when the shortened history actually reaches a request (`onApplied`), not
+      // when the pass ran: the request that triggered a pass is the last one built from the full history.
+      onApplied: totals => {
+        // Read now, not when the agent was created: a meeting agent gets a fresh keys object every round.
+        const current = keys()
+        current.compacted = true
+        current.compaction_elided = (current.compaction_elided ?? 0) + totals.elided
+        current.compaction_chars_freed = (current.compaction_chars_freed ?? 0) + totals.chars_freed
+        current.compaction_summarized = (current.compaction_summarized ?? 0) + totals.summarized
+      },
+      onPass: (pass: CompactionPass) => {
+        this.record('agent/compacted', attribution.actor ?? 'agent', {
+          route, elided: pass.elided, chars_freed: pass.chars_freed, summarized: pass.summarized,
+          refs: pass.refs, exhausted: pass.exhausted, ...strip(attribution),
+        }, ref)
+      },
+    }
   }
 
   /** When a turn's tools are closed and the result is asked for. */

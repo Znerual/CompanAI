@@ -131,8 +131,32 @@ A persona lifting its own `Answer ceiling`, up to a bounded multiple of what it 
 _Avoid_: Bump, extend, override
 
 **Wrap-up**:
-What a turn is told when its tools are closed early — the context is nearly full, or the wall clock nearly spent. The research tools go; publishing and reporting stay. It is why a long step ends in an artefact with open questions rather than in a refused request or a cancelled turn.
+What a turn is told when its tools are closed early — the context is nearly full, or the wall clock nearly spent. The research tools go; publishing and reporting stay. It is why a long step ends in an artefact with open questions rather than in a refused request or a cancelled turn. It is the move after `Compaction`, not instead of it: a turn is shortened first and ended only when there is nothing left to shorten.
 _Avoid_: Cutoff, deadline, abort
+
+**Compaction**:
+Shortening a turn's history so the turn can carry on. A turn resends everything it has said and been told, every time, so a long step grows its own request until the `Endpoint` refuses it; a pass of Compaction replaces the oldest tool results with `Stub`s and the step goes on with room it did not have. It is about surviving, where a `Wrap-up` is about ending, and a pass that frees too little asks for the Wrap-up itself. Nothing a persona wrote is ever compacted — what a persona wrote is what the company keeps `Trace`s to learn from.
+_Avoid_: Compression, truncation, pruning, summarization
+
+**Elision**:
+One tool result taken out of a turn's history by `Compaction` and replaced by its `Stub`. The result itself is not deleted: it stays where it was written, which is what `Rehydration` reads and what the console keeps showing a person.
+_Avoid_: Drop, trim, cut
+
+**Stub**:
+What stands where an elided tool result stood: which tool produced it, how long it was, the `Ref` it can be read back by, and — where one was worth asking for — two sentences saying what was in it. A Stub is never elided again; there is nothing left in it to take.
+_Avoid_: Placeholder, marker, summary
+
+**Ref**:
+The name an elided tool result keeps, derived from the result itself rather than from where it stood. Two results that are the same text have the same Ref, and a result's Ref never changes because something ahead of it was elided.
+_Avoid_: Id, handle, pointer, index
+
+**Pin**:
+A persona saying that one tool result must not be elided for the rest of its turn. It may pin at any time, including before anything has been elided, because only the persona knows that the specification it read in its first step is the thing it is still writing against in its ninth.
+_Avoid_: Keep, lock, protect
+
+**Rehydration**:
+A persona reading part of an elided tool result back. It gets a slice — around a phrase it names, or from an offset it gives — never the whole result, because the whole result is what had to go, and only a few times per turn. A turn that has elided nothing is not offered it at all.
+_Avoid_: Restore, expand, uncompact, recall
 
 **Bucket**:
 One slice of the time axis Usage is summed over — an hour, a day or a week — aligned to the reader's own calendar, not to UTC.

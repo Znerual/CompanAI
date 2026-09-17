@@ -17,6 +17,8 @@ import { PERSONA_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { defineTool, ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext, type ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ModelRoute } from './config.ts'
 import type { Priority } from '@companai/domain'
+import { TurnCompaction, type AgentCompaction, type SessionLike } from './compaction.ts'
+export type { AgentCompaction } from './compaction.ts'
 
 export const SUBMIT_TOOL = 'companai_submit'
 /**
@@ -102,6 +104,12 @@ export interface AgentSpec {
    * which is a fact a later training set has to be able to see.
    */
   onWrapUp?: (reason: 'context' | 'time' | 'usage') => void
+  /**
+   * `Compaction`: shorten this turn's history when the request grows past a share of the window, so the step goes
+   * on rather than being wrapped up (see `compaction.ts`). Absent means the turn is never compacted, which is what
+   * a turn on an Endpoint that reports no context window gets.
+   */
+  compaction?: AgentCompaction
 }
 
 /** The tool a persona calls when its answer does not fit the `Answer ceiling`. */
@@ -267,11 +275,37 @@ export class AgentRunner {
       ceiling: wrapUpCeiling(spec.contextWindow, spec.maxTokens ?? this.defaults.maxTokens, wrap.contextFraction),
     }
 
+    /**
+     * `Compaction` for this agent. It reads the live session through `live`, which is set the moment the harness
+     * hands the agent back — the pass only ever runs inside a turn, long after that.
+     */
+    let scope: Context | undefined
+    const compaction = new TurnCompaction({
+      spec: () => spec.compaction,
+      session: () => live?.session as unknown as SessionLike | undefined,
+      answerCeiling: () => answer.ceiling,
+      contextWindow: () => spec.contextWindow,
+      scope: () => scope,
+      // Nothing left to take means the next request will not fit either: the turn publishes now rather than
+      // spending one more full-price request to find that out.
+      onExhausted: () => {
+        if (watchdog.closed) return
+        watchdog.closed = WRAPUP_CONTEXT
+        spec.onWrapUp?.('context')
+        spec.onIncident?.({ kind: 'error', detail: 'compaction freed too little — tools closed, asked for the result', sessionId })
+      },
+      onError: error => {
+        ctx.logger.warn('companai agent %s: compaction pass failed, the turn continues uncompacted: %o', spec.label, error)
+        spec.onIncident?.({ kind: 'error', detail: `compaction failed: ${String(error).slice(0, 200)}`, sessionId })
+      },
+    })
+
     const handle: AgentHandle = await ctx.agents.create({
       sessionId,
       meta: { cwd: spec.cwd ?? this.defaults.cwd, ...(spec.parentSession ? { parentSession: SessionId(spec.parentSession) } : {}) },
       agentOptions: { provider: spec.route.provider, model: spec.route.model, maxTokens: spec.maxTokens ?? this.defaults.maxTokens },
       setup: (agentCtx: Context) => {
+        scope = agentCtx
         agentCtx.systemPrompt.section({ name: PERSONA_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA'), text: spec.persona })
         // A persona is a member of a company, not a user of this harness. The harness's own openers told it that it
         // is an AI agent powered by DeepSeek Harness, where the harness checkout lives, and how the Web GUI's HMR
@@ -299,11 +333,20 @@ export class AgentRunner {
         // place left — it returns a fresh object, and what it returns becomes the logged request header, so the
         // loop's own invariant (which compares `options.temperature` against `header.config.temperature`) agrees
         // with it rather than rejecting it. `maxTokens` has been carried this way all along.
-        agentCtx.on('agent/request', async (_payload, next) => ({
-          ...await next(),
-          maxTokens: answer.ceiling,
-          ...(this.defaults.temperature !== undefined ? { temperature: this.defaults.temperature } : {}),
-        }))
+        agentCtx.on('agent/request', async (_payload, next) => {
+          const config = await next()
+          // `Compaction` happens here because this is the last await before the loop sends, and because the pass
+          // writes to the session rather than to the request: the loop derived this request's messages already, so
+          // what a pass frees reaches the request after it (see `compaction.ts`).
+          await compaction.run()
+          return {
+            ...config,
+            maxTokens: answer.ceiling,
+            ...(this.defaults.temperature !== undefined ? { temperature: this.defaults.temperature } : {}),
+          }
+        })
+        if (spec.compaction) compaction.registerPin(agentCtx)
+
         if (spec.ceilingLimit !== undefined && spec.ceilingLimit > answer.ceiling) agentCtx.tools.register(defineTool({
           name: CEILING_TOOL,
           description: `Raise your Answer ceiling — how many tokens ONE answer of yours may be. An answer that reaches the ceiling is cut off mid-sentence and publishes nothing, so ask for more BEFORE you write the long one, and say what you are about to write. The raise applies to your very next answer. You may not go past ${spec.ceilingLimit} tokens; writing in several shorter artefacts is always allowed instead.`,
@@ -335,6 +378,9 @@ export class AgentRunner {
             // What the last request actually cost in context: the input plus whatever was read from cache is the whole prompt.
             const u = event.data.usage as unknown as { inputTokens?: number; input_tokens?: number; cacheReadTokens?: number; cache_read_tokens?: number; outputTokens?: number; output_tokens?: number }
             const prompt = (u.inputTokens ?? u.input_tokens ?? 0) + (u.cacheReadTokens ?? u.cache_read_tokens ?? 0)
+            // What that request was really worth: the characters the pass measured, and the tokens the provider
+            // counted for them. One division per answer is the whole calibration.
+            compaction.observeUsage(prompt)
             const out = (u.outputTokens ?? u.output_tokens ?? 0)
             // The soft Answer ceiling: this answer came close, so the next one is warned before it is cut off.
             if (!answer.warned && out >= Math.floor(answer.ceiling * softFraction)) {
@@ -386,6 +432,7 @@ export class AgentRunner {
       async send(prompt, turnHooks = {}) {
         hooks.current = turnHooks
         capture?.reset()
+        compaction.resetTurn()
         delete watchdog.closed
         const startSeq = agent.session.seq as number
         const ac = new AbortController()

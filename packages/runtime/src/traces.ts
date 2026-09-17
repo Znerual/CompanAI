@@ -30,6 +30,7 @@ import { BlockAssembler, isAgentLoopRequest, type ContentBlock, type GenerateOpt
 import { strip, TRACE_SCHEMA_VERSION, type TracePart, type TraceFinish, type TraceRequest, type TraceUsage } from '@companai/domain'
 import type { CompanaiStore } from '@companai/store'
 import type { Attribution } from './core.ts'
+import { codeVersion } from './codeversion.ts'
 import type { Priority } from '@companai/domain'
 
 /** Whose work a model call is. The ledger's keys, plus what a training set partitions on. */
@@ -46,6 +47,15 @@ export interface TraceContext extends Attribution {
   wrap_up?: 'context' | 'time' | 'usage'
   ceiling_raised?: boolean
   failover?: boolean
+  /**
+   * What `Compaction` had done to this turn's history by the time the call was made. Counts rather than a flag,
+   * because "one old search result was elided" and "half the turn is stubs" are not the same answer to the
+   * question a training set asks of it.
+   */
+  compacted?: boolean
+  compaction_elided?: number
+  compaction_chars_freed?: number
+  compaction_summarized?: number
   /**
    * How many calls this turn has already made. Kept on the context rather than in a map beside it, because the
    * context is already the one object per turn that every call of the turn finds — through its session or through
@@ -222,6 +232,9 @@ export class Traces {
         project_id: context.project_id, actor: context.actor, role: context.role, tier: context.tier,
         priority: context.priority, guidelines_version: context.guidelines_version,
         wrap_up: context.wrap_up, ceiling_raised: context.ceiling_raised, failover: context.failover,
+        compacted: context.compacted, compaction_elided: context.compaction_elided,
+        compaction_chars_freed: context.compaction_chars_freed, compaction_summarized: context.compaction_summarized,
+        code_version: codeVersion(),
       }),
     })
   }
