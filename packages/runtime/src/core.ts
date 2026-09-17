@@ -11,7 +11,7 @@ import {
 import { CompanaiStore, type Job } from '@companai/store'
 import { AgentRunner, clampCeiling, isInfrastructureFailure, type AgentSpec, type PersonaAgent, type TurnHooks, type TurnResult, type UsageReport } from './agents.ts'
 import { paceRequests } from './admission.ts'
-import { CharsPerToken, type AgentCompaction, type CompactionPass } from './compaction.ts'
+import { CharsPerToken, type AgentCompaction, type CompactionPass, type RouteCalibration } from './compaction.ts'
 
 /** Where the `CharsPerToken` calibration is kept between restarts. */
 const CHARS_PER_TOKEN_KEY = 'compaction.chars_per_token'
@@ -372,7 +372,7 @@ export class Companai extends Service {
   private get charsPerToken(): CharsPerToken {
     // Built on first use rather than as a field: a field initializer runs before the constructor opens the store.
     this.charsPerTokenMemo ??= new CharsPerToken(
-      () => this.store.kvGet<Record<string, number>>(CHARS_PER_TOKEN_KEY),
+      () => this.store.kvGet<Record<string, RouteCalibration>>(CHARS_PER_TOKEN_KEY),
       all => this.store.kvSet(CHARS_PER_TOKEN_KEY, all),
     )
     return this.charsPerTokenMemo
@@ -622,15 +622,14 @@ export class Companai extends Service {
    */
   private compactionFor(route: ModelRoute, attribution: Attribution, keys: () => TraceContext, ref?: { kind: string; id: string }): AgentCompaction {
     const key = CharsPerToken.key(route.provider, route.model)
-    const configured = this.config.agents.compaction
-    // A target at or above the trigger asks a pass to free nothing, and a pass that frees nothing reports itself
-    // exhausted — which would close the research tools of every turn that so much as reached the threshold. The
-    // two fractions are written independently in the settings, so they are held apart here rather than trusted.
-    const settings = { ...configured, targetFraction: Math.min(configured.targetFraction, Math.max(0.05, configured.contextFraction - 0.05)) }
+    // The two fractions are written independently in the settings; `pressure` holds them apart on every read.
+    const settings = this.config.agents.compaction
     return {
       settings,
       charsPerToken: () => this.charsPerToken.get(key),
+      overheadTokens: () => this.charsPerToken.overhead(key),
       observe: (chars, inputTokens) => this.charsPerToken.observe(key, chars, inputTokens),
+      observePrompt: (chars, inputTokens) => this.charsPerToken.observePrompt(key, chars, inputTokens),
       // The utility tier, not the persona's: summarizing text somebody already wrote is the cheapest work there
       // is, and paying the persona's Tier for it makes a long turn subsidize its own bookkeeping. A failure here
       // is caught by the pass, which writes the plain `Stub` instead — compaction must not be able to fail.

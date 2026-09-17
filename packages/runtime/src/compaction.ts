@@ -57,26 +57,50 @@ export const RECALL_TOOL = 'companai_recall_result'
  */
 export const DEFAULT_CHARS_PER_TOKEN = 4
 
+/** What one route's requests are worth, as its own Endpoint counts them. */
+export interface RouteCalibration {
+  /** Characters of history per token, the lowest ratio observed. */
+  ratio: number
+  /** Tokens a request carries before any history does: the system prompt and the tool-schema block. */
+  overhead: number
+}
+
 /**
  * What a model's tokenizer really does with this company's text, learned from the provider's own count.
  *
  * A local tokenizer is not available — LM Studio serves models this process has no tokenizer for — but every
- * response reports how many input tokens the request it answered was worth, and the request's own character count
- * is known here. One division is a better number than 4, per `Endpoint` and model.
+ * response reports how many input tokens the request it answered was worth, and the characters of the history in
+ * that request are known here. Two numbers come out of that, and a turn needs both.
  *
- * The estimate is kept at the *minimum* ratio observed, never the mean: a low chars-per-token over-estimates the
- * prompt, which compacts a little early, and a high one under-estimates it, which overruns the window and loses
- * the turn. Those two errors are not worth the same.
+ * The **ratio** is measured on the difference between two consecutive requests of one turn. A request also
+ * carries a system prompt and a tool-schema block this end does not measure, so a straight ratio charges their
+ * tokens against characters nothing counted and lands low — permanently, since the lowest ratio is what is kept.
+ * Between two requests those fixed parts are identical and cancel.
+ *
+ * The **overhead** is what that cancelling then leaves out, and leaving it out is not free: a request is its
+ * history *plus* those fixed parts, and on a 32k local model they are a bigger share of the window than the gap
+ * between compacting and wrapping up. It is read straight off one request — the tokens reported, less what the
+ * history it carried is worth at the current ratio.
+ *
+ * Both are kept at the value that over-estimates a request rather than under-estimates it: the lowest ratio, the
+ * highest overhead. Over-estimating compacts a little early; under-estimating overruns the window and loses the
+ * turn, and those two errors are not worth the same.
  */
 export class CharsPerToken {
-  private readonly ratios = new Map<string, number>()
-  constructor(private readonly load?: () => Record<string, number> | undefined, private readonly save?: (all: Record<string, number>) => void) {
-    for (const [key, value] of Object.entries(this.load?.() ?? {})) if (Number.isFinite(value) && value > 0) this.ratios.set(key, value)
+  private readonly routes = new Map<string, RouteCalibration>()
+  constructor(private readonly load?: () => Record<string, number | RouteCalibration> | undefined, private readonly save?: (all: Record<string, RouteCalibration>) => void) {
+    for (const [key, value] of Object.entries(this.load?.() ?? {})) {
+      // A bare number is what the first version of this stored: a ratio, and no overhead yet.
+      const held = typeof value === 'number' ? { ratio: value, overhead: 0 } : value
+      if (Number.isFinite(held?.ratio) && held.ratio > 0) this.routes.set(key, { ratio: held.ratio, overhead: Math.max(0, held.overhead ?? 0) })
+    }
   }
 
   static key(provider: string, model: string): string { return `${provider}/${model}` }
 
-  /** What one request was really worth, as the answer reported it. Ignores a call that reported nothing usable. */
+  /**
+   * What the history that grew between two requests was worth. Ignores a step that cannot be a tokenizer result.
+   */
   observe(key: string, chars: number, inputTokens: number): void {
     if (chars <= 0 || inputTokens <= 0) return
     const ratio = chars / inputTokens
@@ -84,13 +108,31 @@ export class CharsPerToken {
     // cached prefix it did not re-read). Taking it would make every later estimate wildly pessimistic and compact
     // a turn that had all the room it needed.
     if (ratio < 1) return
-    const held = this.ratios.get(key)
-    if (held !== undefined && held <= ratio) return
-    this.ratios.set(key, ratio)
-    this.save?.(Object.fromEntries(this.ratios))
+    const held = this.routes.get(key)
+    if (held !== undefined && held.ratio <= ratio) return
+    this.routes.set(key, { ratio, overhead: held?.overhead ?? 0 })
+    this.persist()
   }
 
-  get(key: string): number { return this.ratios.get(key) ?? DEFAULT_CHARS_PER_TOKEN }
+  /**
+   * What one whole request cost beyond its history: the system prompt and the tool schemas, in tokens. Kept at
+   * the largest seen, because a turn that gains a tool gains overhead and never gives it back within that turn.
+   */
+  observePrompt(key: string, chars: number, inputTokens: number): void {
+    if (chars <= 0 || inputTokens <= 0) return
+    const held = this.routes.get(key)
+    const ratio = held?.ratio ?? DEFAULT_CHARS_PER_TOKEN
+    const overhead = Math.round(inputTokens - chars / ratio)
+    // A negative number says the ratio is still too low for this route, not that the request had no system prompt.
+    if (overhead <= (held?.overhead ?? 0)) return
+    this.routes.set(key, { ratio, overhead })
+    this.persist()
+  }
+
+  private persist(): void { this.save?.(Object.fromEntries(this.routes)) }
+
+  get(key: string): number { return this.routes.get(key)?.ratio ?? DEFAULT_CHARS_PER_TOKEN }
+  overhead(key: string): number { return this.routes.get(key)?.overhead ?? 0 }
 }
 
 /** When a turn is compacted, how hard, and what is kept whatever happens. */
@@ -182,13 +224,30 @@ export function planElisions(results: readonly SurfaceResult[], need: number, se
   return plan
 }
 
-/** How much of a request's room is already spent, and how much a pass would have to free to reach the target. */
-export function pressure(input: { chars: number; contextWindow: number | undefined; answerCeiling: number; charsPerToken: number; settings: CompactionSettings }): { room: number; estimateTokens: number; over: boolean; need: number } {
+/**
+ * How much of a request's room is already spent, and how much a pass would have to free to reach the target.
+ *
+ * What is compared is the whole request, history plus the fixed overhead the system prompt and tool schemas cost,
+ * because that is what the `Wrap-up` watchdog compares: it reads the provider's own reported prompt against its
+ * own fraction of the same room. An estimate that counted only the history would put compaction's threshold at
+ * `0.7 × room + overhead` in the terms the watchdog uses, and on a 32k local model the overhead is larger than
+ * the gap between the two fractions — so the tools would be closed before a pass ever ran, on exactly the
+ * Endpoints this was built for.
+ */
+export function pressure(input: { chars: number; contextWindow: number | undefined; answerCeiling: number; charsPerToken: number; overheadTokens?: number; settings: CompactionSettings }): { room: number; estimateTokens: number; over: boolean; need: number } {
   const room = (input.contextWindow ?? 0) - input.answerCeiling
-  const estimateTokens = input.chars / Math.max(1, input.charsPerToken)
+  const ratio = Math.max(1, input.charsPerToken)
+  const overhead = Math.max(0, input.overheadTokens ?? 0)
+  const estimateTokens = input.chars / ratio + overhead
   if (room <= 0) return { room: 0, estimateTokens, over: false, need: 0 }
+  // Held apart here rather than trusted from the settings: a target at or above the trigger asks a pass to free
+  // nothing, and a pass that frees nothing reports itself exhausted, which would close the research tools of
+  // every turn that so much as reached the threshold.
+  const target = Math.min(input.settings.targetFraction, Math.max(0.05, input.settings.contextFraction - 0.05))
   const over = estimateTokens >= room * input.settings.contextFraction
-  const targetChars = room * input.settings.targetFraction * input.charsPerToken
+  // The overhead is not history, so it cannot be freed: what a pass has to give back is measured against what is
+  // left of the target once the fixed part has taken its share.
+  const targetChars = Math.max(0, room * target - overhead) * ratio
   return { room, estimateTokens, over, need: Math.max(0, Math.ceil(input.chars - targetChars)) }
 }
 
@@ -275,6 +334,8 @@ export interface CompactionInput {
   contextWindow: number | undefined
   answerCeiling: number
   charsPerToken: number
+  /** What a request costs before any history does, as this route reported it (`CharsPerToken.overhead`). */
+  overheadTokens?: number
   settings: CompactionSettings
   pinned: ReadonlySet<string>
   /** A summarizing `Direct call`. Optional, and allowed to fail: a summary is a convenience over the stub. */
@@ -299,7 +360,7 @@ export function historyChars(session: SessionLike): number {
 export async function compact(input: CompactionInput): Promise<CompactionPass | undefined> {
   if (!input.settings.enabled) return undefined
   const chars = input.chars ?? historyChars(input.session)
-  const state = pressure({ chars, contextWindow: input.contextWindow, answerCeiling: input.answerCeiling, charsPerToken: input.charsPerToken, settings: input.settings })
+  const state = pressure({ chars, contextWindow: input.contextWindow, answerCeiling: input.answerCeiling, charsPerToken: input.charsPerToken, ...(input.overheadTokens !== undefined ? { overheadTokens: input.overheadTokens } : {}), settings: input.settings })
   if (!state.over) return undefined
   const plan = planElisions(surfaceResults(input.session), state.need, input.settings, input.pinned)
   // The summaries are asked for together and bounded, because each one is a `Direct call` the persona's own
@@ -313,6 +374,7 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
   }))
   let freed = 0
   let elided = 0
+  let summarized = 0
   const refs: string[] = []
   for (const elision of plan) {
     const summary = summaries.get(elision.ref)
@@ -337,12 +399,13 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
       continue
     }
     elided++
+    if (summary) summarized++
     refs.push(elision.ref)
     freed += elision.chars - text.length
   }
   // A pass that reached what it needed is not exhausted, however little that turned out to be. What exhausted
   // means is "there is nothing left here to take", and that is the question the `Wrap-up` hangs off.
-  return { elided, chars_freed: freed, summarized: summaries.size, refs, exhausted: freed < Math.min(state.need, input.settings.minFreedChars) }
+  return { elided, chars_freed: freed, summarized, refs, exhausted: freed < Math.min(state.need, input.settings.minFreedChars) }
 }
 
 // -- one turn's compaction ----------------------------------------------------------------------------
@@ -352,8 +415,12 @@ export interface AgentCompaction {
   settings: CompactionSettings
   /** What this route's model really does with characters, learned from what it reported ({@link CharsPerToken}). */
   charsPerToken: () => number
-  /** Tell the calibration what a request was worth: characters of history sent, input tokens reported. */
+  /** What a request on this route costs before any history does: system prompt and tool schemas, in tokens. */
+  overheadTokens: () => number
+  /** Tell the calibration what the history that grew between two requests was worth. */
   observe?: (chars: number, inputTokens: number) => void
+  /** Tell the calibration what one whole request cost: the history it carried, and the tokens reported for it. */
+  observePrompt?: (chars: number, inputTokens: number) => void
   /** The summarizing `Direct call`. Allowed to fail; the plain `Stub` stands in its place. */
   summarize?: (body: string, tool: string) => Promise<string | undefined>
   /** Every pass, as it happens: the `Audit` log, which records what the company did when it did it. */
@@ -427,11 +494,14 @@ export class TurnCompaction {
     const chars = this.lastRequestChars
     const previous = this.lastSample
     this.lastSample = { chars, tokens: inputTokens }
+    const spec = this.deps.spec()
+    // The whole request, for the fixed overhead: what it cost, less what its history is worth at the ratio held.
+    if (chars > 0) spec?.observePrompt?.(chars, inputTokens)
     if (!previous || chars <= previous.chars) return
     const deltaTokens = inputTokens - previous.tokens
     // Too small a step is noise — a cached prefix, a rounding difference — not a measurement of a tokenizer.
     if (deltaTokens < MIN_CALIBRATION_TOKENS) return
-    this.deps.spec()?.observe?.(chars - previous.chars, deltaTokens)
+    spec?.observe?.(chars - previous.chars, deltaTokens)
   }
 
   /** Run one pass, if this turn is under pressure. Never throws: a failed pass leaves the wrap-up to catch the turn. */
@@ -450,6 +520,7 @@ export class TurnCompaction {
         contextWindow: this.deps.contextWindow(),
         answerCeiling: this.deps.answerCeiling(),
         charsPerToken: spec.charsPerToken(),
+        overheadTokens: spec.overheadTokens(),
         settings: spec.settings,
         pinned: this.pinned,
         ...(spec.summarize ? { summarize: spec.summarize } : {}),

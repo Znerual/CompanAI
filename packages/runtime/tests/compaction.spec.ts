@@ -287,19 +287,21 @@ describe('reading the surface', () => {
 describe('the tools a compacted turn gains', () => {
   const settingsForTurn = { ...settings, maxRecallCalls: 1, recallSliceChars: 100 }
 
-  function turn(fake: FakeSession, overrides: Partial<{ contextWindow: number }> = {}) {
+  function turn(fake: FakeSession, overrides: Partial<{ contextWindow: number; overheadTokens: number }> = {}) {
     const registered: { name: string; execute: (args: Record<string, unknown>) => Promise<string> }[] = []
     const scope = { tools: { register: (tool: unknown) => { registered.push(tool as never); return () => {} } } }
     const wrapped: string[] = []
     const passes: { elided: number }[] = []
     const applied: { elided: number }[] = []
     const observed: [number, number][] = []
+    const prompts: [number, number][] = []
     const compaction = new TurnCompaction({
       spec: () => ({
-        settings: settingsForTurn, charsPerToken: () => 4,
+        settings: settingsForTurn, charsPerToken: () => 4, overheadTokens: () => overrides.overheadTokens ?? 0,
         onPass: pass => passes.push(pass),
         onApplied: totals => applied.push(totals),
         observe: (chars, tokens) => observed.push([chars, tokens]),
+        observePrompt: (chars, tokens) => prompts.push([chars, tokens]),
       }),
       session: () => asSession(fake),
       answerCeiling: () => 2_000,
@@ -310,7 +312,7 @@ describe('the tools a compacted turn gains', () => {
     })
     compaction.registerPin(scope as never)
     const tool = (name: string) => registered.find(t => t.name === name)
-    return { compaction, tool, registered, wrapped, passes, applied, observed }
+    return { compaction, tool, registered, wrapped, passes, applied, observed, prompts }
   }
 
   it('offers the pin tool from the first request and the recall tool only once something was elided', async () => {
@@ -405,6 +407,17 @@ describe('the tools a compacted turn gains', () => {
     expect(state.observed[0]![1]).toBe(2_000)
     expect(state.observed[0]![0]).toBeGreaterThan(7_000)
     expect(state.observed[0]![0]).toBeLessThan(9_000)
+  })
+
+  it('tells the calibration what a whole request cost, not only what grew', async () => {
+    const fake = session([{ tool: 'read', text: body(40_000) }])
+    const state = turn(fake, { contextWindow: 1_000_000 })
+    await state.compaction.run()
+    state.compaction.observeUsage(12_000)
+    // The delta needs two requests; the whole-request measurement is available from the first.
+    expect(state.observed).toEqual([])
+    expect(state.prompts).toHaveLength(1)
+    expect(state.prompts[0]![1]).toBe(12_000)
   })
 
   it('never lets a broken session fail the turn', async () => {
@@ -504,5 +517,83 @@ describe('a pass that met what it needed', () => {
     expect(asked).toHaveLength(2)
     expect(pass!.elided).toBeGreaterThan(2)
     expect(pass?.summarized).toBe(2)
+  })
+})
+
+describe('the fixed cost of a request', () => {
+  it('learns what a request costs beyond its history, and keeps the largest', () => {
+    const calibration = new CharsPerToken()
+    calibration.observe('a/b', 8_000, 2_000)
+    expect(calibration.get('a/b')).toBe(4)
+    // 12,000 characters of history is 3,000 tokens at four to one; the answer said 4,200, so 1,200 is the rest.
+    calibration.observePrompt('a/b', 12_000, 4_200)
+    expect(calibration.overhead('a/b')).toBe(1_200)
+    calibration.observePrompt('a/b', 12_000, 3_500)
+    expect(calibration.overhead('a/b')).toBe(1_200)
+    calibration.observePrompt('a/b', 12_000, 5_000)
+    expect(calibration.overhead('a/b')).toBe(2_000)
+  })
+
+  it('reads back what an earlier version stored as a bare ratio', () => {
+    const disk = { 'a/b': 3 } as Record<string, number>
+    const calibration = new CharsPerToken(() => disk)
+    expect(calibration.get('a/b')).toBe(3)
+    expect(calibration.overhead('a/b')).toBe(0)
+  })
+
+  it('counts the overhead against the window, so a pass still runs before the wrap-up on a small model', () => {
+    // A 32k local model with an 8k ceiling: room is 24,000 tokens, the wrap-up watchdog closes the tools at 80% of
+    // it, and the system prompt and tool schemas are 2,500 tokens before any history.
+    const small = { contextWindow: 32_000, answerCeiling: 8_000, charsPerToken: 4, settings }
+    const realPromptAtWrapUp = 24_000 * 0.8
+    const historyChars = (24_000 * 0.7 - 2_500) * 4
+    const state = pressure({ ...small, overheadTokens: 2_500, chars: historyChars })
+    expect(state.over).toBe(true)
+    expect(state.estimateTokens).toBeLessThan(realPromptAtWrapUp)
+    // Counting only the history is what would let the watchdog get there first.
+    expect(pressure({ ...small, chars: historyChars }).over).toBe(false)
+  })
+
+  it('asks a pass to free only what history can free', () => {
+    const state = pressure({ contextWindow: 10_000, answerCeiling: 2_000, charsPerToken: 4, overheadTokens: 1_000, settings, chars: 40_000 })
+    // room 8,000, target 4,000 tokens, of which 1,000 is overhead nothing can elide: 3,000 tokens of history left.
+    expect(state.need).toBe(40_000 - 12_000)
+  })
+})
+
+describe('the fractions are held apart wherever they are read', () => {
+  it('never asks for nothing when the target is written at or above the trigger', () => {
+    const broken = { ...settings, contextFraction: 0.7, targetFraction: 0.9 }
+    const state = pressure({ contextWindow: 10_000, answerCeiling: 2_000, charsPerToken: 4, settings: broken, chars: 40_000 })
+    expect(state.over).toBe(true)
+    expect(state.need).toBeGreaterThan(0)
+  })
+})
+
+describe('a pass the session partly refuses', () => {
+  it('counts and summarizes only what it actually wrote', async () => {
+    const fake = session([
+      { tool: 'read', text: body(30_000) },
+      { tool: 'read', text: body(30_000, 'y') },
+      { tool: 'read', text: body(10, 'z') },
+    ])
+    const refused: string[] = []
+    const first = fake.nodes[0]!
+    const append = fake.append.bind(fake)
+    fake.append = (type, data, opts) => {
+      if (opts.surfaceOp.start === first) throw new Error('tool/result surface replacement may change only content')
+      append(type, data, opts)
+    }
+    const pass = await compact({
+      session: asSession(fake), contextWindow: 10_000, answerCeiling: 2_000, charsPerToken: 4,
+      settings: { ...settings, summarizeMinChars: 1_000 }, pinned: new Set<string>(),
+      summarize: async () => 'a summary',
+      onRefused: (elision, error) => refused.push(`${elision.ref}: ${String(error)}`),
+    })
+    expect(refused).toHaveLength(1)
+    expect(pass?.elided).toBe(1)
+    expect(pass?.refs).toHaveLength(1)
+    // What the audit row and the Trace report must not exceed what stands in the history.
+    expect(pass!.summarized).toBeLessThanOrEqual(pass!.elided)
   })
 })
