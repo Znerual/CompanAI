@@ -48,6 +48,7 @@ stages:
     steps:
       - id: layout
         name: Folder layout and git
+        tool_sets: [workspace]
         description: >
           Call companai_init_workspace to create the required layout (idempotent, initialises git), then adapt: write
           README.md (mission, standing questions, roots, layout), .gitignore, and Library/README.md if this Leitprojekt
@@ -71,6 +72,7 @@ stages:
     ends_line: true
     display_name: Charter and message topology
     owner: management
+    tool_sets: [workspace]
     metadata:
       description: The charter in PM/ and the message topology proposal.
       expected_artefacts: [charter, topology proposal]

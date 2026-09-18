@@ -58,20 +58,6 @@ export type ToolSetFactory = (ctx: { run: ProcessRun; proc: Process; stage: Stag
 /** After a step's agent returns: a sentence naming work the tool set can see is still undone, or undefined when the step is complete. */
 export type ToolSetCheck = (ctx: { run: ProcessRun; proc: Process; stage: Stage; step: Step; actor: string }) => string | undefined
 
-/** Definitions stored before `tool_sets` existed keep working: the mapping the engine used to hard-code, keyed by process id. */
-const LEGACY_TOOL_SETS: Record<string, (stageId: string) => string[]> = {
-  'project-start': () => ['topology', 'project_templates'],
-  'topology-change': () => ['topology'],
-  reflection: () => ['reflection'],
-  'memory-review': stage => (stage === 'curate' ? ['memory_review'] : []),
-  'process-change': () => ['process_change'],
-  'guideline-change': () => ['guidelines'],
-  'guideline-retire': () => ['guidelines'],
-  'human-question': () => ['triage'],
-  'template-change': () => ['templates'],
-  'project-template-change': () => ['templates'],
-}
-
 /** How a run parked by a deploy says so, and what recovery matches on to bring it back. */
 export const DEPLOY_PARK_REASON = 'paused for deploy'
 
@@ -260,12 +246,14 @@ export class ProcessEngine {
   registerToolSet(name: string, description: string, factory: ToolSetFactory, check?: ToolSetCheck): void { this.toolSets.set(name, { description, factory, ...(check ? { check } : {}) }) }
   listToolSets(): { name: string; description: string; used_by: string[] }[] {
     const procs = this.store.processes.list()
-    return [...this.toolSets].map(([name, t]) => ({ name, description: t.description, used_by: procs.filter(p => p.tool_sets.includes(name) || p.stages.some(st => st.tool_sets.includes(name))).map(p => p.id) }))
+    return [...this.toolSets].map(([name, t]) => ({ name, description: t.description, used_by: procs.filter(p => p.tool_sets.includes(name) || p.stages.some(st => st.tool_sets.includes(name) || st.steps.some(step => step.tool_sets.includes(name)))).map(p => p.id) }))
   }
-  /** Process-level sets plus the stage's own, deduplicated. Older definitions without `tool_sets` fall back to the historical per-process mapping. */
-  private toolSetsFor(proc: Process, stage: Stage): string[] {
-    const declared = [...new Set([...proc.tool_sets, ...stage.tool_sets])]
-    const names = declared.length ? declared : (LEGACY_TOOL_SETS[proc.id]?.(stage.id) ?? [])
+  /**
+   * Process-level sets plus the stage's and the step's own, deduplicated. A step that asks for nothing gets nothing
+   * beyond the core: what a step may reach is what it declared or what its situation earned it (ADR 0035).
+   */
+  private toolSetsFor(proc: Process, stage: Stage, step?: Step): string[] {
+    const names = [...new Set([...proc.tool_sets, ...stage.tool_sets, ...(step?.tool_sets ?? [])])]
     const unknown = names.filter(n => !this.toolSets.has(n))
     if (unknown.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknown.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
     return names
@@ -407,7 +395,7 @@ export class ProcessEngine {
 
   /** Names a definition uses that nothing registered (checked when loading and when a run starts). */
   unknownToolSets(proc: Process): string[] {
-    const names = new Set([...proc.tool_sets, ...proc.stages.flatMap(st => st.tool_sets)])
+    const names = new Set([...proc.tool_sets, ...proc.stages.flatMap(st => [...st.tool_sets, ...st.steps.flatMap(step => step.tool_sets)])])
     return [...names].filter(n => !this.toolSets.has(n))
   }
   /** One abort controller per executing run: `interrupt()` cancels the step agents instead of letting them finish silently. */
@@ -545,7 +533,7 @@ export class ProcessEngine {
       const blockedBefore = this.usageBlock(run, stage.id)
       if (blockedBefore) throw blockedBefore
 
-      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
+      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, max_continuations: 0, allowed_tools: [], tool_sets: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
       // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
       const participants = (run.run_context.participants as string[] | undefined) ?? []
       // Which fanned-out step came from which declared step: what makes the branches of one fan-out siblings below.
@@ -711,7 +699,7 @@ export class ProcessEngine {
       // is done (deterministic check). While the check reports progress the step is run again — same step, same persona,
       // the message in the prompt, its own step run — bounded by the step's max_continuations. A step run that moved the
       // check but published nothing is progress, not a failure: the tool set's rows are the work product.
-      const sets = this.toolSetsFor(proc, stage).map(name => this.toolSets.get(name)!)
+      const sets = this.toolSetsFor(proc, stage, step).map(name => this.toolSets.get(name)!)
       const hasCheck = sets.some(t => t.check)
       const check = () => sets.map(t => t.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
       let before = check()
@@ -856,7 +844,7 @@ export class ProcessEngine {
     const step: Step = {
       id: work.id, name: work.task, inputs: [], outputs: [],
       timeout_seconds: Math.round((work.budgetMs ?? this.core.config.agents.workerTimeoutMs) / 1000),
-      max_continuations: 0, allowed_tools: [], expected_artefact_kinds: [], expected_artefact_types: [],
+      max_continuations: 0, allowed_tools: [], tool_sets: [], expected_artefact_kinds: [], expected_artefact_types: [],
     }
     return this.stepTools(run, proc, stage, step, actor, published)
   }
@@ -870,11 +858,16 @@ export class ProcessEngine {
     const projectId = run.project_id
     // A worker has no step run of its own; it is named by the work it was spawned for (`meeting-worker`, `gate-visual`).
     const stepRunId = stepRun?.id ?? step.id
-    const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}), onPublished: id => { if (!published.includes(id)) published.push(id) } }))
-    const workspaceTools: ToolDefinition[] = projectId ? [...this.core.workspace.tools(run, actor, stepRunId), this.core.scheduler.awaitReplyTool()] : []
+    const companyTools: ToolDefinition[] = this.toolSetsFor(proc, stage, step).flatMap(name => this.toolSets.get(name)!.factory({ run, proc, stage, step, actor, ...(stepRun ? { stepRun } : {}), onPublished: id => { if (!published.includes(id)) published.push(id) } }))
+    // Whether a persona is shown the messaging tools is a question about who else is there, not about what the step
+    // said: no step definition in the company names a messaging action, and a solo-persona project has nobody to
+    // write to whatever its YAML declares (ADR 0035). The topology is ensured first because this is the earliest
+    // thing in a step that asks it who the colleagues are.
+    if (projectId) collab.ensureTopology(projectId)
+    const hasColleagues = projectId ? collab.contacts(projectId, actor).length > 0 : false
     return [
       ...companyTools,
-      ...workspaceTools,
+      ...this.core.workspace.escalationTools(run, actor, stepRunId),
       this.core.guidelines.readTool(),
       ...this.core.templates.readTools(projectId),
       ...(companyTools.some(t => t.name === 'companai_catalogue_search') ? [] : [this.core.catalogue.searchTool(), this.core.catalogue.indexTool()]),
@@ -916,6 +909,40 @@ export class ProcessEngine {
           return r.status === 'applied' ? `Demoted to tier ${r.to_tier}; it applies from your next task. ${r.budget_view}` : `Promotion to tier ${r.to_tier} requested (${r.id}); ${r.decider} decides. ${r.budget_view} Continue on the current model for now.`
         },
       }),
+      // Delegation is a persona working with itself in a fresh context, so it turns on the step run it needs and
+      // nothing else. Messaging turns on whether there is anybody to message.
+      defineTool({
+        name: 'companai_spawn_worker',
+        description: `Spawn a short, specialised worker (your own persona, fresh context) for ONE narrow sub-task, e.g. "extract the table from artefact X" or "check prior art for Y". The worker inherits YOUR tools in a fresh context (${self.core.specialists.toolsFor(actor).join(', ') || 'none'}) plus artefact publish/read tools — only delegate work those tools can actually do (a software engineer worker writes code and uses skills; other roles stay within theirs). Use it to keep your own context small; you remain responsible for the step. Returns a job id; collect the result with companai_await_worker.`,
+        parameters: { title: { type: 'string', required: true }, brief: { type: 'string', required: true, description: 'Exact sub-task, inputs (artefact ids) and the expected output.' }, expected: { type: 'string', required: true, description: 'What the worker must hand back (summary, a table artefact, ...).' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          if (!stepRun) return 'workers are only available inside a process step'
+          // A refusal here is the company pausing for a deploy, not a fault in the step. Told plainly, the persona
+          // finishes the step itself and the stage completes — which is exactly what the drain is waiting for.
+          // Thrown instead, the drain would break the work it is politely waiting on.
+          let job
+          try {
+            job = collab.spawnWorker({ actor, run, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: proc.id, process_version: proc.version, title: args.title, brief: args.brief, expected: args.expected, allowTools: [] })
+          } catch {
+            return 'the company is pausing and is not starting new workers; do this part yourself and finish the step'
+          }
+          return `worker ${job.id} started; call companai_await_worker with this id when you need the result`
+        },
+      }),
+      defineTool({
+        name: 'companai_await_worker',
+        description: 'Wait for a worker you spawned and get its summary and artefact ids.',
+        parameters: { job_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'give up after this long; omit to wait until the worker is done' } },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          const j = await collab.awaitWorker(args.job_id, Math.max(0, args.timeout_seconds ?? 0) * 1000)
+          if (j.status === 'done') return `worker ${j.id} done.\nSummary: ${String(j.result?.summary ?? '')}\nArtefacts: ${((j.result?.artefact_ids as string[] | undefined) ?? []).join(', ') || 'none'}`
+          if (j.status === 'failed') return `worker ${j.id} failed: ${j.error ?? 'unknown error'}`
+          return `worker ${j.id} still ${j.status}; wait again or continue without it`
+        },
+      }),
+      ...(hasColleagues ? [
       defineTool({
         name: 'companai_send_message',
         description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). kind=request or handoff schedules the colleague to answer (they may decline); info/finding are read in their next task. Unsure which kind? Read guideline message-types (companai_read_guideline). Use companai_await_reply when you must wait for the answer.',
@@ -949,37 +976,6 @@ export class ProcessEngine {
         },
       }),
       defineTool({
-        name: 'companai_spawn_worker',
-        description: `Spawn a short, specialised worker (your own persona, fresh context) for ONE narrow sub-task, e.g. "extract the table from artefact X" or "check prior art for Y". The worker inherits YOUR tools in a fresh context (${self.core.specialists.toolsFor(actor).join(', ') || 'none'}) plus artefact publish/read tools — only delegate work those tools can actually do (a software engineer worker writes code and uses skills; other roles stay within theirs). Use it to keep your own context small; you remain responsible for the step. Returns a job id; collect the result with companai_await_worker.`,
-        parameters: { title: { type: 'string', required: true }, brief: { type: 'string', required: true, description: 'Exact sub-task, inputs (artefact ids) and the expected output.' }, expected: { type: 'string', required: true, description: 'What the worker must hand back (summary, a table artefact, ...).' } },
-        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) {
-          if (!stepRun) return 'workers are only available inside a process step'
-          // A refusal here is the company pausing for a deploy, not a fault in the step. Told plainly, the persona
-          // finishes the step itself and the stage completes — which is exactly what the drain is waiting for.
-          // Thrown instead, the drain would break the work it is politely waiting on.
-          let job
-          try {
-            job = collab.spawnWorker({ actor, run, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id, stage_run_id: stepRun.stage_run_id, process_id: proc.id, process_version: proc.version, title: args.title, brief: args.brief, expected: args.expected, allowTools: [] })
-          } catch {
-            return 'the company is pausing and is not starting new workers; do this part yourself and finish the step'
-          }
-          return `worker ${job.id} started; call companai_await_worker with this id when you need the result`
-        },
-      }),
-      defineTool({
-        name: 'companai_await_worker',
-        description: 'Wait for a worker you spawned and get its summary and artefact ids.',
-        parameters: { job_id: { type: 'string', required: true }, timeout_seconds: { type: 'integer', description: 'give up after this long; omit to wait until the worker is done' } },
-        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) {
-          const j = await collab.awaitWorker(args.job_id, Math.max(0, args.timeout_seconds ?? 0) * 1000)
-          if (j.status === 'done') return `worker ${j.id} done.\nSummary: ${String(j.result?.summary ?? '')}\nArtefacts: ${((j.result?.artefact_ids as string[] | undefined) ?? []).join(', ') || 'none'}`
-          if (j.status === 'failed') return `worker ${j.id} failed: ${j.error ?? 'unknown error'}`
-          return `worker ${j.id} still ${j.status}; wait again or continue without it`
-        },
-      }),
-      defineTool({
         name: 'companai_request_topology_change',
         description: 'Request a change of the project message topology (e.g. a new channel between you and a colleague you cannot reach). Management and the budget controller decide; the human can override. Give the complete new channel list.',
         parameters: {
@@ -995,6 +991,9 @@ export class ProcessEngine {
           } catch (error) { return error instanceof Error ? error.message : String(error) }
         },
       }),
+        // Waiting for an answer belongs with the messaging that asks for one.
+        core.scheduler.awaitReplyTool(),
+      ] : []),
       defineTool({
         name: 'companai_read_artefact',
         description: 'Read a prior artefact of this run (or any artefact by id) in full.',

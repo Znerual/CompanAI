@@ -1493,7 +1493,7 @@ describe('a write outside the project folder', () => {
     const { core } = services
     core.workspace.cwdFor('tool-p', 'engineering:tool-p:default')
     const run = { id: 'run_tool', project_id: 'tool-p', run_context: {}, process_id: 'p', process_version: '1' } as never
-    const tools = new Map(core.workspace.tools(run, 'engineering:tool-p:default', 'stp_tool').map(t => [t.name, t]))
+    const tools = new Map(core.workspace.escalationTools(run, 'engineering:tool-p:default', 'stp_tool').map(t => [t.name, t]))
     expect([...tools.keys()], 'the persona can reach the ask at all — the whole point of refusing rather than filing').toContain('companai_request_write')
 
     const said = String(await callTool(tools, 'companai_request_write', { path: join(tmpdir(), 'companai-tool', 'probe.md'), why: 'the other project reads the table from there' }))

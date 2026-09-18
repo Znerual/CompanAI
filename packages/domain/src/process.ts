@@ -117,6 +117,12 @@ export const Step = z.object({
    */
   max_continuations: z.number().int().min(0).default(3),
   allowed_tools: z.array(z.string()).default([]),
+  /**
+   * Named tool sets this step asks for, on top of the stage's and the process's. A step declares the ones its own
+   * work needs — `workspace` for a step that lays a project folder out — rather than the whole stage carrying them
+   * for the one step that uses them (ADR 0035).
+   */
+  tool_sets: z.array(kebab).default([]),
   /** Artefact formats this step must publish; empty = at least one artefact of any format. */
   expected_artefact_kinds: z.array(z.string()).default([]),
   /** What this step publishes (`feasibility-memo`), so a gate can require it by name. Independent of the format. */
@@ -232,7 +238,7 @@ export class ProcessValidationError extends Error {
  * migrated on read rather than by a store migration — a stored row that fails to parse takes its whole process out of
  * the library, with no way back from inside the app.
  */
-export function migrateLegacyRequirements(data: unknown, warn: (message: string) => void = () => {}): unknown {
+export function migrateLegacyDefinition(data: unknown, warn: (message: string) => void = () => {}): unknown {
   const proc = data as { id?: unknown; stages?: unknown }
   if (!proc || typeof proc !== 'object' || !Array.isArray(proc.stages)) return data
   const procId = typeof proc.id === 'string' ? proc.id : 'process'
@@ -257,11 +263,48 @@ export function migrateLegacyRequirements(data: unknown, warn: (message: string)
     }
     stage.gate!.requires = kept
   }
+  backfillToolSets(proc, procId, warn)
   return data
 }
 
+/**
+ * Definitions stored before a process declared its tool sets carried the mapping the engine used to hard-code. The
+ * engine no longer has that fallback — what a step may reach is what it declared (ADR 0035) — so the mapping is
+ * written into the definition as it is read, once, and a row saved afterwards carries it for good.
+ */
+const LEGACY_TOOL_SETS: Record<string, string[]> = {
+  'project-start': ['topology', 'project_templates'],
+  'topology-change': ['topology'],
+  reflection: ['reflection'],
+  'process-change': ['process_change'],
+  'guideline-change': ['guidelines'],
+  'guideline-retire': ['guidelines'],
+  'human-question': ['triage'],
+  'template-change': ['templates'],
+  'project-template-change': ['templates'],
+}
+
+function backfillToolSets(proc: { id?: unknown; tool_sets?: unknown; stages?: unknown }, procId: string, warn: (message: string) => void): void {
+  const declared = Array.isArray(proc.tool_sets) ? proc.tool_sets : []
+  const stages = (proc.stages ?? []) as { id?: unknown; tool_sets?: unknown }[]
+  const anywhere = declared.length || stages.some(st => Array.isArray(st?.tool_sets) && st.tool_sets.length)
+  if (anywhere) return
+  // `memory-review` only ever wanted its set on one stage, so it is backfilled there rather than on the process.
+  if (procId === 'memory-review') {
+    const curate = stages.find(st => st?.id === 'curate')
+    if (!curate) return
+    curate.tool_sets = ['memory_review']
+    warn(`${procId}: backfilled stage curate tool_sets [memory_review] from the historical mapping (ADR 0035)`)
+    return
+  }
+  const legacy = LEGACY_TOOL_SETS[procId]
+  if (!legacy) return
+  proc.tool_sets = [...legacy]
+  warn(`${procId}: backfilled tool_sets [${legacy.join(', ')}] from the historical mapping (ADR 0035)`)
+}
+
 export function parseProcess(data: unknown, opts: { onWarning?: (message: string) => void } = {}): Process {
-  const result = Process.safeParse(migrateLegacyRequirements(data, opts.onWarning))
+  const result = Process.safeParse(migrateLegacyDefinition(data, opts.onWarning))
   if (!result.success) {
     const lines = result.error.issues.map(i => `  - ${i.path.join('.') || '<root>'}: ${i.message}`)
     throw new ProcessValidationError(`Invalid process definition:\n${lines.join('\n')}`, result.error.issues)

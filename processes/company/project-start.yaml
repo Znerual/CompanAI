@@ -56,6 +56,7 @@ stages:
     steps:
       - id: layout
         name: Folder layout and git
+        tool_sets: [workspace]
         description: >
           Call companai_init_workspace to create the required layout (it is idempotent and initialises git), then adapt:
           write README.md (project, team, layout, extra folders), .gitignore, Data/README.md, and one folder under
@@ -82,6 +83,7 @@ stages:
     ends_line: true
     display_name: Project management and message topology
     owner: management
+    tool_sets: [workspace]
     metadata:
       description: First PM documents (charter, financial plan, market analysis, risk register) in PM/ and the message topology proposal.
       expected_artefacts: [project charter, financial plan, market analysis, risk register, topology proposal]

@@ -702,8 +702,13 @@ export class Workspace {
     }
   }
 
-  /** Tools for stages that shape the workspace (project-start) and for management to decide held writes. */
-  tools(run: ProcessRun, actor: string, stepRunId?: string): ToolDefinition[] {
+  /**
+   * The `workspace` tool set: shaping the project folder, committing it, entering a protected part of it, and
+   * deciding a held write. A step asks for this set by name — most steps are not about the workspace and used to
+   * carry it anyway (ADR 0035). The tools that answer a refusal are not here; they are always on, see
+   * `escalationTools`.
+   */
+  tools(run: ProcessRun, actor: string): ToolDefinition[] {
     const self = this
     const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
     const fmt = (c: WorkspaceCheck) => `root: ${c.root}\nlayout ${c.ok ? 'OK' : 'INCOMPLETE'} (guideline ${c.guideline ? `${c.guideline.id} v${c.guideline.version}` : 'built-in'}): present ${c.present.join(', ') || '-'}; missing ${c.missing.join(', ') || '-'}\ngit: ${c.git.initialised ? `${c.git.commits} commit(s)${c.git.head ? ` at ${c.git.head}` : ''}${c.git.dirty ? ', uncommitted changes' : ''}` : 'not initialised'}${c.git.error ? ` (${c.git.error})` : ''}`
@@ -735,7 +740,35 @@ export class Workspace {
         },
       }),
     )
-    if (projectId) list.push(defineTool({
+    if (this.core.collaboration.engine.runHasRole(run, 'project_start') || this.core.collaboration.engine.runHasRole(run, 'leit_start')) list.push(defineTool({
+      name: 'companai_init_workspace',
+      description: 'Create the required project folder layout (per the project-folder-structure guideline), personal workspaces for the team, README/.gitignore templates, and initialise git with a first commit. Idempotent; adapt the result afterwards.',
+      parameters: {},
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute() { return projectId ? fmt(self.init(projectId, actor, run.id)) : 'this run has no project' },
+    }))
+    if (this.core.specialists.hasCapability(actor, 'approve_writes')) list.push(defineTool({
+      name: 'companai_decide_write',
+      description: 'Approve or reject a held write outside the project folder (management only). Approval allows that exact path from now on; scope=subtree allows the folder it sits in and everything below.',
+      parameters: { request_id: { type: 'string', required: true }, outcome: { type: 'string', enum: ['approved', 'rejected'], required: true }, reason: { type: 'string', required: true }, scope: { type: 'string', enum: ['path', 'subtree'] } },
+      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+      async execute(args) { try { const r = self.decideWrite(args.request_id, args.outcome as 'approved' | 'rejected', actor, args.reason, args.scope === 'subtree' ? 'subtree' : 'path'); return `${r.id}: ${r.status} (${r.path}${r.scope === 'subtree' ? ` and everything in ${dirname(r.path)}` : ''})` } catch (error) { return error instanceof Error ? error.message : String(error) } },
+    }))
+    return list
+  }
+
+
+  /**
+   * The three tools a write refusal names, on every step of a project run whatever it declared. The workspace guard
+   * refuses a write by telling the persona to ask; a refusal pointing at a tool the persona cannot see is a dead end,
+   * and being able to ask was the whole reason for refusing rather than silently filing the write elsewhere.
+   */
+  escalationTools(run: ProcessRun, actor: string, stepRunId?: string): ToolDefinition[] {
+    const self = this
+    const projectId = run.project_id ?? (run.run_context.project_id as string | undefined)
+    const list: ToolDefinition[] = []
+    if (!projectId) return list
+    list.push(defineTool({
       name: 'companai_request_write',
       description: 'Ask a person for permission to write one path outside the project folder. Only for a path that is genuinely the right place for the work: the project folder is where your work belongs, and most writes that land outside it are mistakes about where you are. The answer takes as long as a person takes — file it and carry on with other work, never wait for it.',
       parameters: {
@@ -751,7 +784,7 @@ export class Workspace {
         } catch (error) { return error instanceof Error ? error.message : String(error) }
       },
     }))
-    if (projectId) list.push(defineTool({
+    list.push(defineTool({
       name: 'companai_appeal_write',
       description: 'Ask again about a write outside the project folder that a person refused, saying what has changed since. Only after a refusal, only once per refusal, and never to repeat the same argument — a refusal you cannot answer is an answer. The request goes back to a person; carry on with other work meanwhile.',
       parameters: {
@@ -767,7 +800,7 @@ export class Workspace {
         } catch (error) { return error instanceof Error ? error.message : String(error) }
       },
     }))
-    if (projectId) list.push(defineTool({
+    list.push(defineTool({
       name: 'companai_propose_protection',
       description: 'Propose that a folder of this project become protected, or that a protected one be released. A jury judges it, and silence decides nothing.',
       parameters: { path: { type: 'string', required: true }, action: { type: 'string', enum: ['protect', 'release'], required: true }, reason: { type: 'string', required: true }, jury: { type: 'array', items: { type: 'string' }, description: 'Roles that should judge entry to the folder.' } },
@@ -776,20 +809,6 @@ export class Workspace {
         if (!projectId) return 'this run has no project'
         try { const r = self.proposeProtection({ project_id: projectId, actor, path: args.path, action: args.action as 'protect' | 'release', reason: args.reason, ...(Array.isArray(args.jury) ? { jury: args.jury as string[] } : {}) }); return `${r.id}: proposed; a jury decides it` } catch (error) { return error instanceof Error ? error.message : String(error) }
       },
-    }))
-    if (this.core.collaboration.engine.runHasRole(run, 'project_start') || this.core.collaboration.engine.runHasRole(run, 'leit_start')) list.push(defineTool({
-      name: 'companai_init_workspace',
-      description: 'Create the required project folder layout (per the project-folder-structure guideline), personal workspaces for the team, README/.gitignore templates, and initialise git with a first commit. Idempotent; adapt the result afterwards.',
-      parameters: {},
-      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-      async execute() { return projectId ? fmt(self.init(projectId, actor, run.id)) : 'this run has no project' },
-    }))
-    if (this.core.specialists.hasCapability(actor, 'approve_writes')) list.push(defineTool({
-      name: 'companai_decide_write',
-      description: 'Approve or reject a held write outside the project folder (management only). Approval allows that exact path from now on; scope=subtree allows the folder it sits in and everything below.',
-      parameters: { request_id: { type: 'string', required: true }, outcome: { type: 'string', enum: ['approved', 'rejected'], required: true }, reason: { type: 'string', required: true }, scope: { type: 'string', enum: ['path', 'subtree'] } },
-      output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-      async execute(args) { try { const r = self.decideWrite(args.request_id, args.outcome as 'approved' | 'rejected', actor, args.reason, args.scope === 'subtree' ? 'subtree' : 'path'); return `${r.id}: ${r.status} (${r.path}${r.scope === 'subtree' ? ` and everything in ${dirname(r.path)}` : ''})` } catch (error) { return error instanceof Error ? error.message : String(error) } },
     }))
     return list
   }

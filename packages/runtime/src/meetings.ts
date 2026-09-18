@@ -16,7 +16,7 @@ import {
   type DeltaKind, type GuidelineDelta, type Meeting, type MeetingParticipant, type MeetingPrep, type MeetingPurpose, type MeetingTurn,
 } from '@companai/domain'
 import { meetingPriority, type Commitment } from '@companai/domain'
-import type { Message } from '@companai/domain'
+import type { Message, ProcessRun } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { PersonaAgent } from './agents.ts'
 import type { Companai } from './core.ts'
@@ -1026,12 +1026,12 @@ export class MeetingEngine {
     return core.startJob('meeting-worker', task.slice(0, 80), requestedBy, { meeting_id: m.id, ...(projectOfMeeting(core, m) ? { project_id: projectOfMeeting(core, m) } : {}), actor, task, ...extraRef }, async job => {
             const a = core.specialists.resolveActor(actor, m.project_id)
             const run = m.linked_run_id ? engine.run(m.linked_run_id) : undefined
-            const proc = run ? engine.process(run.process_id, run.process_version) : undefined
-            const stage = run ? engine.currentStage(run) : undefined
             const published: string[] = []
-            const tools = run && proc && stage
-              ? engine.actorTools({ kind: 'worker', id: 'meeting-worker', task, run, proc, stage, actor: a.actor, published })
-              : self.standaloneWorkerTools(m, a.actor, published)
+            // Every worker in the company gets the same narrow surface. A meeting worker on a linked run used to be
+            // handed the whole step surface through a synthesised step, which made it the one worker anywhere that
+            // could message, spawn and touch the workspace; the run only decides what its artefacts are filed
+            // under (ADR 0035).
+            const tools = self.workerTools(m, a.actor, published, run)
             const persona = core.specialists.prompt(a, [{ title: 'Meeting', text: `${m.title}\n\n${m.agenda_md}` }, { title: 'Linked context', text: self.linkedContext(m).slice(0, 10000) }])
             // A worker spawned during preparation has until the meeting opens: its artefact is only worth anything if a
             // later round can still fold it into a Pre-read.
@@ -1058,13 +1058,14 @@ export class MeetingEngine {
     })
   }
 
-  /** The surface for a worker of a meeting that has no linked run: no process context, so no run tools. */
-  private standaloneWorkerTools(m: Meeting, actor: string, published: string[]): ToolDefinition[] {
+  /** The surface for a worker of a meeting: search, read, publish. A linked run changes only what its work is filed under. */
+  private workerTools(m: Meeting, actor: string, published: string[], run?: ProcessRun): ToolDefinition[] {
     const core = this.core
+    const projectId = run?.project_id ?? m.project_id
     return [
       core.catalogue.searchTool(), core.catalogue.indexTool(),
-      ...core.documents.tools(m.project_id ? { projectRoot: core.workspace.rootFor(m.project_id) } : {}),
-      publishArtefactTool(core, actor, { kind: 'meeting', process_id: m.linked_process_id ?? 'meeting', stage_id: m.linked_stage_id ?? m.id, meeting_id: m.id, ...(m.project_id ? { project_id: m.project_id } : {}) }, published),
+      ...core.documents.tools(projectId ? { projectRoot: core.workspace.rootFor(projectId) } : {}),
+      publishArtefactTool(core, actor, { kind: 'meeting', process_id: run?.process_id ?? m.linked_process_id ?? 'meeting', stage_id: run?.current_stage_id ?? m.linked_stage_id ?? m.id, meeting_id: m.id, ...(run ? { run_id: run.id } : {}), ...(projectId ? { project_id: projectId } : {}) }, published),
       readArtefactTool(core),
     ]
   }
