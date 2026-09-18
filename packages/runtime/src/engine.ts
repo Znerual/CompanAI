@@ -874,15 +874,15 @@ export class ProcessEngine {
       ...this.core.documents.tools(projectId ? { projectRoot: this.core.workspace.rootFor(projectId) } : {}),
       defineTool({
         name: 'companai_publish_artefact',
-        description: 'Publish a human-readable artefact for this stage (markdown report, table, mermaid diagram, json). This is the ONLY way your findings enter the company. Returns the artefact id.',
+        description: 'Publish an artefact for this stage. The ONLY way your findings enter the company. Returns the artefact id.',
         parameters: {
-          kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true, description: 'Format the artefact is written in.' },
-          artefact_type: { type: 'string', description: 'What this artefact is, e.g. "feasibility-memo" — use the type your step was asked to publish.' },
+          kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true, description: 'Format it is written in.' },
+          artefact_type: { type: 'string', description: 'What it is, e.g. "feasibility-memo" — the type your step was asked for.' },
           title: { type: 'string', required: true, description: 'Short human title, e.g. "Problem canvas".' },
-          content: { type: 'string', required: true, description: 'Full content. Markdown for reports; a markdown table for kind=table; mermaid source for kind=mermaid.' },
+          content: { type: 'string', required: true, description: 'Full content, in the format named by kind.' },
           lineage: { type: 'array', items: { type: 'string' }, description: 'Ids of artefacts this one builds on.' },
-          template_id: { type: 'string', description: 'The template this artefact follows (from the Templates section), or "none" with a reason in the content.' },
-          deviation: { type: 'string', description: 'If you deviated from the template: what and why (one line).' },
+          template_id: { type: 'string', description: 'The template it follows (see Templates), or "none" with a reason in the content.' },
+          deviation: { type: 'string', description: 'Deviated from the template? What and why, one line.' },
         },
         output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, hash: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published artefact ${v.artefact_id} (hash ${v.hash}).` }] },
         async execute(args, exec) {
@@ -900,7 +900,7 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_request_model_change',
-        description: 'Change the model tier you run on. direction=down applies immediately (use when the task is routine and a smaller model suffices). direction=up files a promotion request that your manager decides, with the budget controller\'s cost view attached.',
+        description: 'Change the model tier you run on. down applies at once, for routine work a smaller model handles. up files a request your manager decides.',
         parameters: { direction: { type: 'string', enum: ['up', 'down'], required: true }, reason: { type: 'string', required: true, description: 'Why this task needs more (or less) model capability.' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
@@ -945,11 +945,11 @@ export class ProcessEngine {
       ...(hasColleagues ? [
       defineTool({
         name: 'companai_send_message',
-        description: 'Message a colleague on this project along the message topology (a shared channel is required; the prompt lists whom you can reach). kind=request or handoff schedules the colleague to answer (they may decline); info/finding are read in their next task. Unsure which kind? Read guideline message-types (companai_read_guideline). Use companai_await_reply when you must wait for the answer.',
+        description: 'Message a colleague along the message topology (the prompt lists whom you can reach). kind=request/handoff schedules them to answer; info/finding are read in their next task. Which kind? Read guideline message-types. To wait for the answer, use companai_await_reply.',
         parameters: {
-          to: { type: 'string', required: true, description: 'Persona id of the colleague (e.g. engineering:proj:default) or "human".' },
+          to: { type: 'string', required: true, description: 'Persona id (e.g. engineering:proj:default) or "human".' },
           kind: { type: 'string', enum: ['info', 'finding', 'request', 'answer', 'handoff'], required: true },
-          text: { type: 'string', required: true, description: 'Concrete and short: what, why, what you need back (if anything).' },
+          text: { type: 'string', required: true, description: 'Short and concrete: what, why, what you need back.' },
           artefact_ids: { type: 'array', items: { type: 'string' }, description: 'Artefacts the message points at.' },
           in_reply_to: { type: 'string', description: 'Message id you are answering.' },
         },
@@ -977,10 +977,10 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_request_topology_change',
-        description: 'Request a change of the project message topology (e.g. a new channel between you and a colleague you cannot reach). Management and the budget controller decide; the human can override. Give the complete new channel list.',
+        description: 'Request a change of the project message topology, e.g. a channel to a colleague you cannot reach. Management and budget decide. Give the complete new channel list.',
         parameters: {
           rationale: { type: 'string', required: true },
-          channels: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string', required: true }, name: { type: 'string', required: true }, kind: { type: 'string', enum: ['pair', 'group', 'report', 'broadcast'], required: true }, members: { type: 'array', items: { type: 'string' }, required: true }, purpose: { type: 'string' } } }, description: 'Full new topology: keep existing channels you still need.' },
+          channels: { type: 'array', required: true, items: { type: 'object', additionalProperties: false, properties: { id: { type: 'string', required: true }, name: { type: 'string', required: true }, kind: { type: 'string', enum: ['pair', 'group', 'report', 'broadcast'], required: true }, members: { type: 'array', items: { type: 'string' }, required: true }, purpose: { type: 'string' } } }, description: 'The whole topology: keep the channels you still need.' },
         },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
@@ -1016,7 +1016,7 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_remember',
-        description: 'Store a durable note in your private memory. specificity=stage → recalled only in this stage of this process; process → in this process; general → whenever relevant. Keep memories few and sharp; the psychiatrist prunes them later.',
+        description: 'Store a durable note in your private memory. specificity: stage = recalled only in this stage, process = in this process, general = whenever relevant. Keep memories few and sharp.',
         parameters: { title: { type: 'string', required: true }, content: { type: 'string', required: true }, tags: { type: 'array', items: { type: 'string' } }, significance: { type: 'number', description: '0..1, default 0.5' }, specificity: { type: 'string', enum: ['stage', 'process', 'general'], description: 'default general' }, scope: { type: 'string', enum: ['personal', 'role', 'project'], description: 'default personal; role = every persona of your role; project = everyone on this project' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {

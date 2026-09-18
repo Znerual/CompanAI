@@ -98,6 +98,7 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
       uses: "tool:paper_search"   # hint shown to the agent (which approach/tool to prefer)
       agent_role: scientific       # which specialist executes (resolved to the project's persona instance)
       allowed_tools: [web_search]  # extra harness tools for this step (on top of the role's allowlist)
+      tool_sets: [workspace]       # extra tool sets for this step (on top of the stage's and the process's)
       expected_artefact_kinds: [markdown, table]   # formats: the step fails unless it publishes these
       expected_artefact_types: [evidence-spec]     # what it publishes, so a gate can require it by name
       parallel_group: research     # steps sharing a group run concurrently; others run in order
@@ -160,21 +161,26 @@ reflection. Definitions from before these fields are recognised by their histori
 
 Steps get the harness tools their role allows plus, for company processes, **tool sets**: named bundles registered in
 code (`packages/runtime/src/toolsets.ts`) and asked for by name in the YAML — `tool_sets: [topology]` on the process,
-or on one stage when only that stage needs them (`memory-review` gives `memory_review` to `curate` only). The name is
+on one stage when only that stage needs them (`memory-review` gives `memory_review` to `curate` only), or on one step
+when only that step does (`project-start` gives `workspace` to its `layout` step). The three are unioned. The name is
 the whole contract: the console lists registered sets and their users (`processes.tool_sets`), loading a definition that
 names an unregistered set records a warning, and starting a run from it fails with the registered names. Because the
 list lives in the definition, it is versioned and changed like everything else about a process (process-change), and a
-new set is one `registerToolSet` line. Definitions stored before this field existed fall back to the mapping the engine
-used to hard-code.
+new set is one `registerToolSet` line. A step that asks for nothing gets nothing beyond the baseline below (ADR 0035);
+definitions stored before this field existed have the historical mapping written into them as they are read.
 
-Registered sets: `topology`, `project_templates`, `reflection`, `memory_review`, `process_change`, `guidelines`, `triage`, `templates`, `catalogue` (Leitprojekt library survey: scan the charter roots, annotate, write the index; see `docs/LEITPROJEKTE.md`). A set may also register a *check* that names unfinished work after a step; the engine then continues the step (`max_continuations` per step, default 3).
+Registered sets: `topology`, `project_templates`, `reflection`, `memory_review`, `process_change`, `guidelines`, `triage`, `templates`, `workspace` (lay the project folder out, commit it, enter a protected part of it, decide a held write), `catalogue` (Leitprojekt library survey: scan the charter roots, annotate, write the index; see `docs/LEITPROJEKTE.md`). A set may also register a *check* that names unfinished work after a step; the engine then continues the step (`max_continuations` per step, default 3).
 
 ## Execution
 
 Every step is executed by a real specialist agent (harness session) with the role's tool allowlist plus the CompanAI
-tools `companai_publish_artefact`, `companai_read_artefact`, `companai_search_knowledge`, `companai_remember`. The
-agent must finish with `companai_submit {summary, artefact_ids, open_questions}`; a step that publishes no artefact
-fails the stage (steerable: fix the instruction with `steer`, then execute again).
+tools `companai_publish_artefact`, `companai_read_artefact`, `companai_request_model_change`,
+`companai_search_knowledge`, `companai_remember`, the guideline/template/catalogue/document read tools, and
+`companai_spawn_worker`/`companai_await_worker`. On top of that it gets the tool sets its definition asked for and the
+tools its situation earns it: the messaging tools where the project topology has somebody to message, and the three
+tools a write refusal names where there is a project (ADR 0035). The agent must finish with
+`companai_submit {summary, artefact_ids, open_questions}`; a step that publishes no artefact fails the stage
+(steerable: fix the instruction with `steer`, then execute again).
 
 ## Lifecycle
 

@@ -181,11 +181,11 @@ export class Documents {
     })] : []
     return [defineTool({
       name: 'companai_read_pdf',
-      description: `Read a PDF: the text of a page range (default pages 1-${PDF_RENDER_MAX_PAGES}) with page markers, and the pages as images when you need the figures, tables or a scanned page (mode=render), or automatically for pages without a text layer (mode=auto, the default). Rendering is capped at ${PDF_RENDER_MAX_PAGES} pages per call at ${PDF_RENDER_DPI} dpi; call again with pages="5-8" to continue. Requires an image-capable model for the images; text works everywhere.`,
+      description: `Read a PDF: the text of a page range (default 1-${PDF_RENDER_MAX_PAGES}) with page markers, plus the pages as images for figures, tables or a scan (mode=render; mode=auto, the default, renders only pages without a text layer). Capped at ${PDF_RENDER_MAX_PAGES} pages per call at ${PDF_RENDER_DPI} dpi; call again with pages="5-8". Images need an image-capable model; text works everywhere.`,
       parameters: {
         path: { type: 'string', required: true, description: 'Absolute path of the PDF (~ allowed).' },
         pages: { type: 'string', description: 'Page selection like "1-3" or "2,5". Default: the first four pages.' },
-        mode: { type: 'string', enum: ['text', 'render', 'auto'], description: 'text = text layer only; render = pages as images; auto = text, images for pages without text.' },
+        mode: { type: 'string', enum: ['text', 'render', 'auto'], description: 'text = text layer only; render = pages as images; auto = both where needed.' },
       },
       output: {
         schema: {

@@ -843,14 +843,14 @@ export class MeetingEngine {
       }),
       defineTool({
         name: 'companai_propose_run',
-        description: `Put on the record what this meeting decided to start: the process, the brief its first stage works from, the cap it may spend and who should staff it. When the meeting is closed the company starts exactly this — so propose it once the room agrees, and call it again to correct it (the last proposal wins). Processes you can name: ${core.store.processes.list().filter(p => p.kind !== 'company').map(p => p.id).join(', ') || 'none'}.`,
+        description: `Record the run this meeting decided to start. The company starts exactly this at close, so propose it once the room agrees; calling it again corrects it (last one wins). Processes: ${core.store.processes.list().filter(p => p.kind !== 'company').map(p => p.id).join(', ') || 'none'}.`,
         parameters: {
           process_id: { type: 'string', required: true, description: 'Id of the process to run, exactly as listed.' },
-          brief: { type: 'string', required: true, description: 'What the run is for, in the words its first stage should work from.' },
-          budget_cap_usd: { type: 'number', description: 'What this run may spend. Leave out for the company default.' },
+          brief: { type: 'string', required: true, description: 'What the run is for, in the words its first stage works from.' },
+          budget_cap_usd: { type: 'number', description: 'What this run may spend; omit for the company default.' },
           staffing: { type: 'array', items: { type: 'string' }, description: 'Roles or persona ids that should work on it.' },
           rationale: { type: 'string', description: 'One sentence: why this process and this cap.' },
-          start: { type: 'string', enum: ['now', 'at_close'], description: 'now = the company starts it while this meeting runs (use it when the room already knows the work is needed); at_close = when the meeting ends. Default at_close.' },
+          start: { type: 'string', enum: ['now', 'at_close'], description: 'now = started while this meeting runs, for work the room already knows is needed. Default at_close.' },
         },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
@@ -864,7 +864,7 @@ export class MeetingEngine {
       }),
       defineTool({
         name: 'companai_assign_task',
-        description: 'Give one piece of work to one colleague. They are asked for it directly, so this is how a meeting turns into work rather than into minutes: use it for anything a person must do afterwards. It starts when the meeting is closed, or at once with start=now.',
+        description: 'Give one piece of work to one colleague, asked of them directly. This is how a meeting turns into work rather than minutes: use it for anything somebody must do afterwards.',
         parameters: {
           to: { type: 'string', required: true, description: 'The colleague: @handle, a role (engineering) or a persona id.' },
           task: { type: 'string', required: true, description: 'What exactly they must do, and what they should come back with.' },
