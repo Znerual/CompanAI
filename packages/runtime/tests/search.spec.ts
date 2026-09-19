@@ -155,3 +155,125 @@ describe('SearchEngine', () => {
     })
   })
 })
+
+describe('SearchEngine repair', () => {
+  function broken(c: Companai, r: ProcessRun) {
+    const tree = c.search.open({ question: 'detector config', metric: 'map50_95', direction: 'max', run_id: r.id })
+    const [node] = c.search.propose(tree.id, undefined, [{ move: 'yolov8s @ 1280, batch 32' }, { move: 'yolov8s @ 640, batch 32' }], { run: r, actor: 'engineering' })
+    c.search.start(node!.id)
+    c.search.signal(node!.id, { kind: 'error', at_step: 'epoch 0', text: 'CUDA out of memory. Tried to allocate 2.20 GiB' })
+    c.search.settle(node!.id, 'failed', { cost: { gpu_ms: 40_000, evaluations: 1 }, actor: 'engineering' })
+    return { tree, node: node! }
+  }
+
+  it('repairs what broke, inheriting its configuration and changing what the fix names', () => {
+    const c = core()
+    const r = run(c)
+    const tree = c.search.open({ question: 'q', metric: 'm', direction: 'max', run_id: r.id })
+    const [node] = c.search.propose(tree.id, undefined, [{ move: 'batch 32', config: { batch: 32, resolution: 1280, model: 'yolov8s' } }], { run: r, actor: 'engineering' })
+    c.search.signal(node!.id, { kind: 'error', text: 'CUDA out of memory' })
+    c.search.settle(node!.id, 'failed', { actor: 'engineering' })
+
+    const fixed = c.search.repair(node!.id, { move: 'batch 32 -> 8 after OOM', config: { batch: 8 }, diagnosis: 'out of memory at allocation, not a property of the configuration under test', actor: 'engineering', run: r })
+    expect(fixed.origin).toBe('repair')
+    expect(fixed.parent_id).toBe(node!.id)
+    expect(fixed.depth).toBe(1)
+    expect(fixed.state).toBe('proposed')
+    expect(fixed.diagnosis).toContain('out of memory')
+    // Everything the broken candidate was, with the one field the repair changes.
+    expect(fixed.config).toEqual({ batch: 8, resolution: 1280, model: 'yolov8s' })
+  })
+
+  it('refuses to repair a candidate that was abandoned rather than broken', () => {
+    const c = core()
+    const r = run(c)
+    const tree = c.search.open({ question: 'q', metric: 'm', direction: 'max', run_id: r.id })
+    const [node] = c.search.propose(tree.id, undefined, [{ move: 'one' }, { move: 'two' }], { run: r, actor: 'engineering' })
+    c.search.signal(node!.id, { kind: 'progress', at_step: 'epoch 5', value: 0.1, text: '' })
+    c.search.settle(node!.id, 'abandoned', { reason: 'flat by epoch 5', actor: 'engineering' })
+    expect(() => c.search.repair(node!.id, { move: 'try again', diagnosis: 'it was fine really', actor: 'engineering' })).toThrow(/takes back the decision/)
+  })
+
+  it('refuses to repair a candidate that is still running, or one that scored', () => {
+    const c = core()
+    const r = run(c)
+    const tree = c.search.open({ question: 'q', metric: 'm', direction: 'max', run_id: r.id })
+    const [a, b] = c.search.propose(tree.id, undefined, [{ move: 'one' }, { move: 'two' }], { run: r, actor: 'engineering' })
+    c.search.start(a!.id)
+    expect(() => c.search.repair(a!.id, { move: 'x', diagnosis: 'y', actor: 'engineering' })).toThrow(/this one is running/)
+    c.search.settle(b!.id, 'scored', { score: 0.4, actor: 'engineering' })
+    expect(() => c.search.repair(b!.id, { move: 'x', diagnosis: 'y', actor: 'engineering' })).toThrow(/this one is scored/)
+  })
+
+  it('refuses a repair of a candidate that recorded nothing about how it died', () => {
+    const c = core()
+    const r = run(c)
+    const tree = c.search.open({ question: 'q', metric: 'm', direction: 'max', run_id: r.id })
+    const [node] = c.search.propose(tree.id, undefined, [{ move: 'one' }, { move: 'two' }], { run: r, actor: 'engineering' })
+    c.search.settle(node!.id, 'failed', { actor: 'engineering' })
+    expect(() => c.search.repair(node!.id, { move: 'guess', diagnosis: 'probably memory', actor: 'engineering' })).toThrow(/how it broke/)
+  })
+
+  it('stops after two repairs of the same candidate', () => {
+    const c = core()
+    const r = run(c)
+    const { node } = broken(c, r)
+    const first = c.search.repair(node.id, { move: 'batch 32 -> 16', diagnosis: 'oom', actor: 'engineering', run: r })
+    c.search.signal(first.id, { kind: 'error', text: 'CUDA out of memory' })
+    c.search.settle(first.id, 'failed', { cost: { gpu_ms: 30_000 }, actor: 'engineering' })
+    const second = c.search.repair(first.id, { move: 'batch 16 -> 8', diagnosis: 'oom again', actor: 'engineering', run: r })
+    c.search.signal(second.id, { kind: 'error', text: 'CUDA out of memory' })
+    c.search.settle(second.id, 'failed', { cost: { gpu_ms: 30_000 }, actor: 'engineering' })
+    expect(() => c.search.repair(second.id, { move: 'batch 8 -> 4', diagnosis: 'oom yet again', actor: 'engineering', run: r })).toThrow(/repaired 2 times already/)
+  })
+
+  it('counts a repair as spent budget and not as a choice the search made', () => {
+    const c = core()
+    const r = run(c)
+    const { tree, node } = broken(c, r)
+    const fixed = c.search.repair(node.id, { move: 'batch 32 -> 8', diagnosis: 'oom', actor: 'engineering', run: r })
+    c.search.settle(fixed.id, 'scored', { score: 0.58, cost: { gpu_ms: 8_000_000, evaluations: 1 }, actor: 'engineering' })
+    const sibling = c.search.nodes(tree.id).find(n => n.move === 'yolov8s @ 640, batch 32')!
+    c.search.settle(sibling.id, 'scored', { score: 0.51, cost: { gpu_ms: 2_000_000, evaluations: 1 }, actor: 'engineering' })
+
+    const s = c.search.summary(tree.id)
+    expect(s.best).toBe(0.58)
+    expect(s.cost.gpu_ms).toBe(10_040_000)
+    // The broken candidate has exactly one child and it is a repair, which is a complete record, not a gap.
+    expect(s.defects).toEqual([])
+  })
+
+  describe('step tools', () => {
+    const call = (tools: ReturnType<Companai['search']['tools']>) => async (name: string, args: Record<string, unknown>) =>
+      await ((tools.find(t => t.name === name)!.execute) as (a: never) => Promise<string>)(args as never)
+
+    it('reads a broken candidate and repairs it', async () => {
+      const c = core()
+      const r = run(c)
+      const { node } = broken(c, r)
+      const t = call(c.search.tools(r, 'engineering'))
+
+      const read = await t('companai_read_candidate', { candidate_id: node.id })
+      expect(read).toContain('failed')
+      expect(read).toContain('CUDA out of memory')
+      expect(read).toContain('explore')
+
+      const made = await t('companai_repair_candidate', { candidate_id: node.id, diagnosis: 'allocation failure, not a property of the configuration', move: 'batch 32 -> 8', config: { batch: 8 } })
+      const id = made.split('  ')[0]!
+      expect(c.store.searchNodes.get(id)?.origin).toBe('repair')
+      expect(await t('companai_read_candidate', { candidate_id: id })).toContain('repair 1 of 2')
+      expect(await t('companai_read_search', { search_id: node.tree_id })).toContain('[repair]')
+    })
+
+    it('says why a repair was refused rather than failing the step', async () => {
+      const c = core()
+      const r = run(c)
+      const t = call(c.search.tools(r, 'engineering'))
+      const tree = c.search.open({ question: 'q', metric: 'm', direction: 'max', run_id: r.id })
+      const [node] = c.search.propose(tree.id, undefined, [{ move: 'one' }, { move: 'two' }], { run: r, actor: 'engineering' })
+      c.search.settle(node!.id, 'failed', { actor: 'engineering' })
+      expect(await t('companai_repair_candidate', { candidate_id: node!.id, diagnosis: 'd', move: 'm' })).toContain('not accepted: nothing on this candidate says how it broke')
+      expect(await t('companai_read_candidate', { candidate_id: 'node_nope' })).toContain('not found')
+    })
+  })
+})

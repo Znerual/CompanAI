@@ -418,6 +418,10 @@ _Avoid_: Log, metric, telemetry, intermediate result
 A `Search node` the search decided not to spend more on. It is kept apart from a candidate that broke, because abandoning is the decision a `Replay` second-guesses while breaking says nothing about the policy that chose the candidate — counted together, a policy is blamed for the crashes it had no part in.
 _Avoid_: Failed, pruned, killed, rejected
 
+**Repair**:
+A candidate tried again after somebody read why it broke: a smaller batch for the one that ran out of memory, a lower rate for the one that diverged. It is a child of what it repairs and it is never counted as a choice the search made, because it had no alternatives — what it answers is an accident, not a question. A repair is bounded, and only ever made from a candidate that broke: one that was `Abandoned` was a decision, and repairing it is that decision being taken back.
+_Avoid_: Retry, fix, rerun, patch
+
 **Exploration policy**:
 Executable code deciding how a search spends its budget: how wide to fan out, which sibling to expand, when to abandon a line, when to ask for a bigger `Tier`. It is versioned, published as an `Artefact`, and judged by `Replay` rather than by opinion. A policy is never the work — a run whose only output is a better policy produced nothing for the project it was charged to.
 _Avoid_: Strategy, heuristic, controller, search config

@@ -15,7 +15,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { SearchNode, SearchTree, bestScore, childrenOf, newId, replayDefects, treeCost, type ProcessRun, type SearchSignal } from '@companai/domain'
+import { REPAIR_LIMIT, SearchNode, SearchTree, bestScore, childrenOf, newId, repairAllowed, repairDepth, replayDefects, treeCost, type ProcessRun, type SearchSignal } from '@companai/domain'
 import type { Companai } from './core.ts'
 
 /** What a settled candidate consumed, as a step reports it. Everything is optional: an unmeasured cost is zero, not a guess. */
@@ -79,6 +79,53 @@ export class SearchEngine {
     })))
     this.store.searchTrees.put({ ...tree, updated_at: now })
     this.core.record('search/proposed', by.actor, { tree_id: treeId, parent_id: parentId ?? null, count: made.length, moves: made.map(n => n.move) }, { kind: 'search', id: treeId })
+    return made
+  }
+
+  /**
+   * The same candidate again, after a diagnosis. Three refusals, each of them a thing that would otherwise turn a
+   * repair into a way of avoiding the search's own decisions.
+   *
+   * A repair is for a candidate that **broke**. Abandoning is a decision the search made about a branch that was
+   * not paying, and repairing it is not a repair — it is that decision being taken back by the persona that has
+   * just seen it go badly, which is exactly the move a budget exists to prevent.
+   *
+   * A repair needs evidence. A candidate that recorded nothing about how it died is a candidate nobody diagnosed,
+   * and the edit that follows is a guess with a fresh evaluation attached to it.
+   *
+   * And a repair is bounded. Past `REPAIR_LIMIT` the thing being repaired is a different candidate wearing the
+   * first one's name, spending budget the siblings did not get.
+   */
+  repair(nodeId: string, input: { move: string; config?: Record<string, unknown>; diagnosis: string; actor: string; run?: ProcessRun; step_run_id?: string }): SearchNode {
+    const broken = this.requireNode(nodeId)
+    const tree = this.require(broken.tree_id)
+    if (tree.state === 'closed') throw new Error(`search ${tree.id} is closed`)
+    if (broken.state !== 'failed') throw new Error(broken.state === 'abandoned'
+      ? 'that candidate was abandoned, not broken; repairing it takes back the decision to stop spending on it'
+      : `only a failed candidate is repaired; this one is ${broken.state}`)
+    const nodes = this.nodes(tree.id)
+    if (!broken.signals.some(s => s.kind === 'error' || s.kind === 'diagnostic')) throw new Error('nothing on this candidate says how it broke; record the failure as a signal first')
+    if (!repairAllowed(nodes, broken)) throw new Error(`this candidate has been repaired ${repairDepth(nodes, broken)} times already`)
+    const made = this.store.searchNodes.put(SearchNode.parse({
+      id: newId('node'),
+      tree_id: tree.id,
+      parent_id: broken.id,
+      depth: broken.depth + 1,
+      move: input.move,
+      origin: 'repair',
+      diagnosis: input.diagnosis,
+      // A repair starts from what broke and changes part of it, so the config it inherits is the one being repaired.
+      config: { ...broken.config, ...(input.config ?? {}) },
+      state: 'proposed',
+      cost: {},
+      ...(broken.chosen_by_policy ? { chosen_by_policy: broken.chosen_by_policy } : {}),
+      ...(tree.project_id ? { project_id: tree.project_id } : {}),
+      ...(input.run ? { run_id: input.run.id } : {}),
+      ...(input.step_run_id ? { step_run_id: input.step_run_id } : {}),
+      created_at: Date.now(),
+    }))
+    this.store.searchTrees.put({ ...tree, updated_at: made.created_at })
+    this.core.record('search/repaired', input.actor, { tree_id: tree.id, node_id: made.id, repairs: broken.id, attempt: repairDepth(this.nodes(tree.id), made), move: input.move, diagnosis: input.diagnosis }, { kind: 'search', id: tree.id })
     return made
   }
 
@@ -240,6 +287,42 @@ export class SearchEngine {
         },
       }),
       defineTool({
+        name: 'companai_repair_candidate',
+        description: 'Try a candidate again after diagnosing why it broke — a smaller batch for one that ran out of memory, a lower rate for one that diverged. Only for a candidate that failed: one you abandoned was a decision, not an accident. Record what it died on first; the repair inherits its configuration and changes what you name.',
+        parameters: {
+          candidate_id: { type: 'string', required: true, description: 'The candidate that broke.' },
+          diagnosis: { type: 'string', required: true, description: 'What went wrong, read off its signals.' },
+          move: { type: 'string', required: true, description: 'The fix in one line, e.g. "batch 32 -> 8 after OOM".' },
+          config: { type: 'object', additionalProperties: true, description: 'Only the fields the repair changes.' },
+        },
+        output: text,
+        async execute(args) {
+          try {
+            const made = self.repair(args.candidate_id, { move: args.move, ...(args.config ? { config: args.config as Record<string, unknown> } : {}), diagnosis: args.diagnosis, actor, run })
+            return `${made.id}  ${made.move} (repair of ${args.candidate_id})`
+          } catch (e) { return `not accepted: ${(e as Error).message}` }
+        },
+      }),
+      defineTool({
+        name: 'companai_read_candidate',
+        description: 'One candidate in full: its configuration, what it scored or how it ended, and every signal it produced in order. Read this before repairing anything.',
+        parameters: { candidate_id: { type: 'string', required: true } },
+        output: text,
+        async execute(args) {
+          const node = self.store.searchNodes.get(args.candidate_id)
+          if (!node) return `not accepted: candidate ${args.candidate_id} not found`
+          const repairs = repairDepth(self.nodes(node.tree_id), node)
+          const lines = [
+            `${node.move} — ${node.state}${node.score === undefined ? '' : ` at ${node.score}`}${node.abandoned_reason ? ` (${node.abandoned_reason})` : ''}`,
+            `${node.origin}${node.diagnosis ? `: ${node.diagnosis}` : ''}${repairs ? `, repair ${repairs} of ${REPAIR_LIMIT}` : ''}`,
+            `config ${JSON.stringify(node.config)}`,
+            `cost ${JSON.stringify(node.cost)}`,
+            ...(node.signals.length ? node.signals.map(s => `${s.kind}${s.at_step ? ` @ ${s.at_step}` : ''}${s.value === undefined ? '' : ` = ${s.value}`}${s.text ? `: ${s.text}` : ''}`) : ['no signals recorded']),
+          ]
+          return lines.join('\n')
+        },
+      }),
+      defineTool({
         name: 'companai_read_search',
         description: 'The search so far: what each candidate scored and cost, what is still open, and whether the record is complete enough to learn from.',
         parameters: { search_id: { type: 'string', required: true } },
@@ -251,7 +334,7 @@ export class SearchEngine {
             const lines = [`${s.tree.question} — ${s.tree.objective.metric} (${s.tree.objective.direction}), ${s.tree.state}`, `best ${s.best ?? 'none yet'}, ${s.nodes} candidate(s), ${s.unsettled} still open`]
             const walk = (parentId: string | undefined, indent: string): void => {
               for (const n of childrenOf(nodes, parentId)) {
-                lines.push(`${indent}${n.id}  ${n.move} — ${n.state}${n.score === undefined ? '' : ` ${n.score}`}${n.abandoned_reason ? ` (${n.abandoned_reason})` : ''}`)
+                lines.push(`${indent}${n.id}  ${n.move} — ${n.state}${n.score === undefined ? '' : ` ${n.score}`}${n.abandoned_reason ? ` (${n.abandoned_reason})` : ''}${n.origin === 'repair' ? ' [repair]' : ''}`)
                 walk(n.id, `${indent}  `)
               }
             }

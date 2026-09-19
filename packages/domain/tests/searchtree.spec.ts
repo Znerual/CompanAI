@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { SearchNode, bestScore, better, childrenOf, isSettled, newId, replayDefects, treeCost, type SearchObjective } from '../src/index.ts'
+import { REPAIR_LIMIT, SearchNode, bestScore, better, childrenOf, isSettled, newId, repairAllowed, repairDepth, replayDefects, treeCost, type SearchObjective } from '../src/index.ts'
 
 const MAP: SearchObjective = { metric: 'map50_95', direction: 'max' }
 const LATENCY: SearchObjective = { metric: 'wall_ms', direction: 'min' }
@@ -102,5 +102,55 @@ describe('search tree', () => {
     expect(fresh.config).toEqual({})
     expect(fresh.cost).toEqual({ tokens: 0, wall_ms: 0, evaluations: 0, cost_usd: 0 })
     expect(fresh.depth).toBe(0)
+  })
+
+  it('counts the unbroken run of repairs ending at a candidate', () => {
+    const nodes = [
+      node({ id: 'a', state: 'failed' }),
+      node({ id: 'r1', parent_id: 'a', origin: 'repair', state: 'failed', diagnosis: 'out of memory' }),
+      node({ id: 'r2', parent_id: 'r1', origin: 'repair', state: 'scored', score: 0.5, diagnosis: 'still out of memory' }),
+      // A fresh candidate below a repair: its own repair budget is untouched by what was spent above it.
+      node({ id: 'b', parent_id: 'r2', score: 0.6 }),
+    ]
+    const at = (id: string) => nodes.find(n => n.id === id)!
+    expect(repairDepth(nodes, at('a'))).toBe(0)
+    expect(repairDepth(nodes, at('r1'))).toBe(1)
+    expect(repairDepth(nodes, at('r2'))).toBe(2)
+    expect(repairDepth(nodes, at('b'))).toBe(0)
+  })
+
+  it('stops repairing a candidate at the limit', () => {
+    expect(REPAIR_LIMIT).toBe(2)
+    const nodes = [
+      node({ id: 'a', state: 'failed' }),
+      node({ id: 'r1', parent_id: 'a', origin: 'repair', state: 'failed' }),
+      node({ id: 'r2', parent_id: 'r1', origin: 'repair', state: 'failed' }),
+    ]
+    const at = (id: string) => nodes.find(n => n.id === id)!
+    expect(repairAllowed(nodes, at('a'))).toBe(true)
+    expect(repairAllowed(nodes, at('r1'))).toBe(true)
+    expect(repairAllowed(nodes, at('r2'))).toBe(false)
+    expect(repairAllowed(nodes, at('r1'), 1)).toBe(false)
+  })
+
+  it('does not ask a repair to have had siblings', () => {
+    // A repair is what was done about a candidate that broke, not an option chosen over other options, so a lone
+    // repair is the complete record of that moment.
+    const nodes = [
+      node({ id: 'a', score: 0.5 }),
+      node({ id: 'b', parent_id: 'a', state: 'failed' }),
+      node({ id: 'c', parent_id: 'a', score: 0.61 }),
+      node({ id: 'r1', parent_id: 'b', origin: 'repair', score: 0.55, diagnosis: 'out of memory' }),
+    ]
+    expect(replayDefects(nodes)).toEqual([])
+  })
+
+  it('still reports an explore child that stood alone beside a repair', () => {
+    const nodes = [
+      node({ id: 'a', state: 'failed' }),
+      node({ id: 'r1', parent_id: 'a', origin: 'repair', state: 'failed', diagnosis: 'oom' }),
+      node({ id: 'b', parent_id: 'r1', score: 0.4 }),
+    ]
+    expect(replayDefects(nodes)).toEqual([{ kind: 'only_child', node_id: 'r1' }])
   })
 })

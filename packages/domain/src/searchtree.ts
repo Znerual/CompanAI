@@ -94,6 +94,19 @@ export const SearchNodeState = z.enum(['proposed', 'running', 'scored', 'abandon
 export type SearchNodeState = z.infer<typeof SearchNodeState>
 
 /**
+ * Why a candidate exists. An `explore` node is one of the options a search was choosing between. A `repair` node is
+ * the same candidate after a diagnosis — a smaller batch for the one that ran out of memory, a lower rate for the
+ * one that diverged — and it is a child of what it repairs.
+ *
+ * The distinction is load-bearing rather than descriptive. A repair had no alternatives; it is what was done about
+ * a candidate that broke, not a choice made among siblings. Counted as exploration it would make a replay believe
+ * the search preferred the repair over options that never existed, and it would make a parent with one repair look
+ * like a parent whose losing siblings went unrecorded.
+ */
+export const SearchNodeOrigin = z.enum(['explore', 'repair'])
+export type SearchNodeOrigin = z.infer<typeof SearchNodeOrigin>
+
+/**
  * One candidate. Not an `Attempt` and not a `Trace`: a node is a thing that was tried, whatever machinery tried it,
  * and it points at both so the reader can get from the shape of the search back to the work itself.
  */
@@ -106,6 +119,9 @@ export const SearchNode = z.object({
   depth: z.number().int().default(0),
   /** What was changed to get here, in one line a person can read: `resolution 640 -> 1280`, `swap assigner to simota`. */
   move: z.string(),
+  origin: SearchNodeOrigin.default('explore'),
+  /** What the repair was for, in the repairer's words. Only ever set on a `repair` node. */
+  diagnosis: z.string().optional(),
   /** The candidate itself, in whatever shape its evaluator takes — a config, a patch, a program. */
   config: z.record(z.string(), z.unknown()).default({}),
   state: SearchNodeState,
@@ -199,6 +215,39 @@ export function childrenOf(nodes: readonly SearchNode[], parentId: string | unde
   return nodes.filter(n => n.parent_id === parentId).sort((a, b) => a.created_at - b.created_at)
 }
 
+/**
+ * How many times one candidate may be repaired before the search gives up on it.
+ *
+ * There is no number in the literature that transfers, so this is a judgement: two. One repair covers the common
+ * case, which is a candidate that broke on something incidental to what made it interesting — a batch that did not
+ * fit, a worker count the loader could not sustain. A third repair is a different candidate wearing the first one's
+ * name, and the budget it spends is budget the siblings did not get.
+ *
+ * It is a policy knob, and it lives here only until the `Exploration policy` is an artefact the company rewrites
+ * for itself. At that point this constant becomes its default rather than the rule.
+ */
+export const REPAIR_LIMIT = 2
+
+/**
+ * The repairs already made to this candidate: the unbroken run of `repair` nodes ending at it. It stops at the
+ * first `explore` ancestor, because that node is a different candidate and its repairs were spent on itself.
+ */
+export function repairDepth(nodes: readonly SearchNode[], node: SearchNode): number {
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  let depth = 0
+  let cursor: SearchNode | undefined = node
+  while (cursor && cursor.origin === 'repair') {
+    depth += 1
+    cursor = cursor.parent_id === undefined ? undefined : byId.get(cursor.parent_id)
+  }
+  return depth
+}
+
+/** Whether a candidate may be repaired again, under `limit` repairs per candidate. */
+export function repairAllowed(nodes: readonly SearchNode[], node: SearchNode, limit = REPAIR_LIMIT): boolean {
+  return repairDepth(nodes, node) < limit
+}
+
 /** Why a tree cannot be replayed, or an empty list when it can be. */
 export type ReplayDefect =
   | { kind: 'no_settled_nodes' }
@@ -214,6 +263,10 @@ export type ReplayDefect =
  * child recorded a decision nobody could have made otherwise, which usually means the losing siblings were dropped
  * at write time rather than that the search genuinely had one option. It is reported for every such parent because
  * a tree can be mostly sound and wrong in one stage, and a caller that only learns "unreplayable" cannot tell.
+ *
+ * Repairs are not counted as children here. A repair is what was done about a candidate that broke rather than an
+ * option chosen over other options, so a lone repair is the complete record of that moment and reporting it would
+ * train searchers to invent siblings for it.
  */
 export function replayDefects(nodes: readonly SearchNode[]): ReplayDefect[] {
   const defects: ReplayDefect[] = []
@@ -224,6 +277,7 @@ export function replayDefects(nodes: readonly SearchNode[]): ReplayDefect[] {
   for (const n of nodes) {
     if (n.parent_id === undefined) continue
     if (!byId.has(n.parent_id)) defects.push({ kind: 'orphan', node_id: n.id, parent_id: n.parent_id })
+    if (n.origin === 'repair') continue
     childCount.set(n.parent_id, (childCount.get(n.parent_id) ?? 0) + 1)
   }
   for (const [parentId, count] of childCount) {
