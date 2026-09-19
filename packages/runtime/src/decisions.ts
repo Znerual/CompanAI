@@ -133,6 +133,9 @@ export class DecisionChain {
     }
     // Reflection: everyone who worked towards this gate (and the decider) looks back; runs in the background.
     if (this.core.config.memory.reflect) { try { this.core.memory.reflectOnGate(p, rec) } catch (error) { this.ctx.logger.warn('companai: reflection start failed for %s: %o', p.id, error) } }
+    // The dream cycle asks a different question of the same moment: not what the personas learned, but what the
+    // budget bought. It starts only where the stage actually recorded a search (see `onStageClosed`).
+    try { this.core.dream.onStageClosed(p, rec) } catch (error) { this.ctx.logger.warn('companai: dream cycle start failed for %s: %o', p.id, error) }
     return rec
   }
 

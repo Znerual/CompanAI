@@ -287,3 +287,78 @@ describe('code policies', () => {
     expect(await call({ version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'perl', source: 'x' })).toContain('language must be cel, javascript or none')
   })
 })
+
+/**
+ * The trigger is evidence, not configuration: a stage that recorded a replayable search starts a cycle when its
+ * gate closes, and a stage that recorded nothing does not — whatever process it belonged to.
+ */
+describe('starting a cycle when a stage closes', () => {
+  function closed(c: Companai, over: { stageRecords: boolean; replayable?: boolean; dream?: boolean } ) {
+    const now = Date.now()
+    const r = c.store.runs.put({ id: newId('run'), process_id: 'experiment-series', process_version: '1.1.0', state: 'running', completed_stages: [], participants: [], run_context: {}, stage_attempt: {}, project_id: 'drones', created_at: now, updated_at: now })
+    const stageRun = c.store.stageRuns.put({ id: newId('stg'), run_id: r.id, stage_id: 'pilot', attempt: 1, state: 'done', artefact_ids: [], cost_usd: 0, started_at: now })
+    if (over.stageRecords) {
+      const tree = c.search.open({ question: 'detector config', metric: 'map50_95', direction: 'max', run_id: r.id })
+      const made = c.search.propose(tree.id, undefined, [{ move: 'a' }, { move: 'b' }], { run: r, actor: 'engineering' })
+      // A parent with one recorded child is the unreplayable shape: nothing says what that child was chosen over.
+      if (over.replayable === false) made.push(...c.search.propose(tree.id, made[0]!.id, [{ move: 'the only one we kept' }], { run: r, actor: 'engineering' }))
+      for (const n of made) {
+        c.store.searchNodes.put({ ...c.store.searchNodes.get(n.id)!, stage_run_id: stageRun.id })
+        c.search.settle(n.id, 'scored', { score: 0.5, cost: { evaluations: 1 }, actor: 'engineering' })
+      }
+    }
+    const proposal = { id: newId('prop'), run_id: r.id, process_id: 'experiment-series', stage_id: 'pilot' } as never
+    const decision = { id: newId('dec'), proposal_id: 'p', run_id: r.id, process_id: 'experiment-series', stage_id: 'pilot', outcome: 'approved' } as never
+    return { r, proposal, decision }
+  }
+
+  const cycles = (c: Companai) => c.store.runs.list({ process_id: 'dream-cycle' })
+
+  it('starts one for a stage that recorded a replayable search', () => {
+    const c = core()
+    const { proposal, decision } = closed(c, { stageRecords: true })
+    const started = c.dream.onStageClosed(proposal, decision)
+    expect(started).toBeDefined()
+    expect(cycles(c)).toHaveLength(1)
+    expect(started!.run_context.searches).toHaveLength(1)
+  })
+
+  it('starts none for a stage that recorded no search at all', () => {
+    const c = core()
+    const { proposal, decision } = closed(c, { stageRecords: false })
+    expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
+    expect(cycles(c)).toHaveLength(0)
+  })
+
+  it('starts none for a search whose record cannot be replayed', () => {
+    const c = core()
+    const { proposal, decision } = closed(c, { stageRecords: true, replayable: false })
+    expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
+    expect(cycles(c)).toHaveLength(0)
+  })
+
+  it('starts none while a cycle is already open', () => {
+    const c = core()
+    const first = closed(c, { stageRecords: true })
+    expect(c.dream.onStageClosed(first.proposal, first.decision)).toBeDefined()
+    const second = closed(c, { stageRecords: true })
+    expect(c.dream.onStageClosed(second.proposal, second.decision)).toBeUndefined()
+    expect(cycles(c)).toHaveLength(1)
+  })
+
+  it('starts none for a process that opted out', () => {
+    const c = core()
+    const { proposal, decision } = closed(c, { stageRecords: true })
+    const proc = c.store.processes.require('experiment-series')
+    c.store.processes.put({ ...proc, version: '9.9.9', dream: false })
+    c.store.runs.put({ ...c.store.runs.require((proposal as unknown as { run_id: string }).run_id), process_version: '9.9.9' })
+    expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
+  })
+
+  it('starts none when the company turned the trigger off', () => {
+    const c = core()
+    const { proposal, decision } = closed(c, { stageRecords: true })
+    ;(c.config as { dream: { auto: boolean } }).dream.auto = false
+    expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
+  })
+})

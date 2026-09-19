@@ -6,6 +6,8 @@ company_role: dream_cycle
 trigger: after a project stage that recorded a search closes, or on request
 tool_sets: [dream]
 auto_execute: true
+# The shadow round records a search of its own. Dreaming about it would be the cycle reading its own homework.
+dream: false
 mission: Find where a search budget went that did not have to, and change the policy rather than the advice.
 description: >
   The company replays its own recorded searches. Candidate exploration policies are walked over trees that were

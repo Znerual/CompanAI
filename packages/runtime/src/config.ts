@@ -83,6 +83,8 @@ export interface Config {
     prepWrapupTimeoutMs: number
   }
   memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
+  /** `auto`: a stage that recorded a search starts a dream cycle when its gate closes. */
+  dream: { auto: boolean }
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
   /** Runs execute and gates are proposed without a human click; the human steers, decides when a jury cannot, interrupts. */
   autonomy: boolean
@@ -269,6 +271,7 @@ export const Config: z<Config> = z.object({
     prepWrapupTimeoutMs: z.number().default(300_000),
   }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
+  dream: z.object({ auto: z.boolean().default(true) }).default({} as never),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().min(0).default(0) }).default({} as never),
   autonomy: z.boolean().default(true),
   autonomyPolicy: z.object({

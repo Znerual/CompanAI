@@ -20,7 +20,7 @@ export type Escalation = z.infer<typeof Escalation>
 export const RequirementKind = z.enum(['artefact', 'knowledge', 'workspace', 'git', 'file', 'templates'])
 export type RequirementKind = z.infer<typeof RequirementKind>
 
-export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general', 'secretary', 'librarian', 'software_engineer'] as const
+export const ROLE_NAMES = ['scientific', 'engineering', 'business', 'budget', 'management', 'chairman', 'psychiatrist', 'research', 'general', 'secretary', 'librarian', 'software_engineer', 'dreamer'] as const
 export const RoleName = z.enum(ROLE_NAMES)
 export type RoleName = z.infer<typeof RoleName>
 
@@ -201,6 +201,14 @@ export const Process = z.object({
   trigger: z.string().optional(),
   /** false: gates of this process do not start a reflection (housekeeping). */
   reflect: z.boolean().default(true),
+  /**
+   * false: closing a stage of this process never starts a `dream-cycle`, whatever it recorded.
+   *
+   * The default is true and costs nothing on its own, because what actually decides is whether the stage left a
+   * settled `Search node` behind. A process that searches without wanting its budget second-guessed — and the
+   * dream cycle itself, which would otherwise dream about its own shadow round — says so here.
+   */
+  dream: z.boolean().default(true),
   /** Guideline ids every step of this process must follow (injected into prompts, shown in the process view). */
   guidelines: z.array(z.string()).default([]),
   /** Named tool sets every step of this process gets (registered in code, listed by `processes.tool_sets`; e.g. `topology`, `guidelines`). */

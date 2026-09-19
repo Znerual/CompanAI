@@ -12,10 +12,10 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { AbandonRule, ExplorationPolicy, PolicyCode, canonicalJson, compareReplays, compareSemver, newId, policyContexts, replay, replayDefects, sha256, treeCost, type ProcessRun, type ReplayResult, type SearchTree } from '@companai/domain'
+import { AbandonRule, ExplorationPolicy, PolicyCode, canonicalJson, compareReplays, compareSemver, hasCompanyRole, newId, policyContexts, replay, replayDefects, sha256, treeCost, type DecisionRecord, type ProcessRun, type Proposal, type ReplayResult, type SearchTree } from '@companai/domain'
 import { PolicyRefused, run as runInSandbox, sandboxStatus } from './sandbox.ts'
 import type { Companai } from './core.ts'
-import { ProcessError } from './engine.ts'
+import { ProcessError, type ProcessEngine } from './engine.ts'
 import * as runctx from './runcontext.ts'
 
 /** The policy every search runs under until the company has written itself a better one. */
@@ -47,6 +47,7 @@ interface PolicyDraft {
 }
 
 export class DreamEngine {
+  engine!: ProcessEngine
   constructor(readonly ctx: Context, private readonly core: Companai) {}
   private get store() { return this.core.store }
 
@@ -138,6 +139,67 @@ export class DreamEngine {
       ...(draft.code ? { code: draft.code } : {}),
       created_by: draft.by,
     })
+  }
+
+
+  // -- when a cycle starts -------------------------------------------------------------------------
+
+  /**
+   * A stage closed. Start a dream cycle if — and only if — that stage actually recorded a search.
+   *
+   * The trigger is evidence rather than configuration, which is the whole design of it. Wiring this to every gate
+   * would start a cycle after a feasibility memo, whose stage has nothing to replay and whose harvest would say
+   * so at the cost of a run; wiring it to a list of process ids would go stale the first time somebody wrote a
+   * new process that searches. What makes a stage worth dreaming about is that it left settled `Search node`s
+   * behind, and that is a question the store can answer.
+   *
+   * Three refusals on top. A process may opt out (`dream: false`), which is how the dream cycle avoids dreaming
+   * about its own shadow round. A cycle already open means this one has nothing new to say — the trees it would
+   * harvest are the trees that one is harvesting. And a tree that cannot be replayed at all does not justify a
+   * run: `only_child` everywhere ranks every policy the same, so the finding is about how searches are recorded,
+   * and it belongs in the next `harvest` rather than in a run of its own.
+   */
+  onStageClosed(p: Proposal, rec: DecisionRecord): ProcessRun | undefined {
+    if (!this.core.config.dream.auto) return undefined
+    const run = this.store.runs.get(p.run_id)
+    if (!run) return undefined
+    const source = this.store.processes.get(p.process_id, run.process_version)
+    if (source && (!source.dream || hasCompanyRole(source, 'dream_cycle'))) return undefined
+
+    // The gate names the stage, not the attempt, so the attempt is the latest stage run of that stage — which is
+    // the one that just reached this gate.
+    const stageRun = this.store.stageRuns.list({ run_id: run.id, stage_id: p.stage_id }).sort((a, b) => b.started_at - a.started_at)[0]
+    if (!stageRun) return undefined
+    const settled = this.store.searchNodes.list({ stage_run_id: stageRun.id })
+      .filter(n => n.state === 'scored' || n.state === 'abandoned' || n.state === 'failed')
+    if (!settled.length) return undefined
+
+    const trees = [...new Set(settled.map(n => n.tree_id))]
+    const replayable = trees.filter(id => !replayDefects(this.store.searchNodes.list({ tree_id: id })).length)
+    if (!replayable.length) {
+      this.core.record('policy/cycle-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, trees, reason: 'no tree from this stage can be replayed' }, { kind: 'run', id: run.id })
+      return undefined
+    }
+
+    const open = this.store.runs.list({ process_id: this.engine.companyProcessId('dream_cycle') })
+      .filter(r => r.state !== 'completed' && r.state !== 'failed' && r.state !== 'aborted')
+    if (open.length) {
+      this.core.record('policy/cycle-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, reason: `dream cycle ${open[0]!.id} is already open` }, { kind: 'run', id: run.id })
+      return undefined
+    }
+
+    // Deferred for the same reason a reflection is: this is housekeeping, and it must not take a persona's lock
+    // ahead of the project work that just produced the tree it wants to read.
+    const cycle = this.engine.createRun({
+      process_id: this.engine.companyProcessId('dream_cycle'), initiator: 'system', deferred: true,
+      run_context: {
+        topic: `The ${p.stage_id} stage of ${p.process_id} recorded ${settled.length} settled candidate(s) across ${trees.length} search(es). Read what the budget bought.`,
+        searches: replayable,
+        source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, stage_run_id: stageRun.id, decision_id: rec.id },
+      },
+    })
+    this.core.record('policy/cycle-started', 'system', { cycle_run_id: cycle.id, source_run_id: run.id, stage_id: p.stage_id, searches: replayable, settled: settled.length }, { kind: 'run', id: run.id })
+    return cycle
   }
 
   // -- step tools ----------------------------------------------------------------------------------
