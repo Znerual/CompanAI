@@ -72,7 +72,7 @@ export function Inbox({ tick }: { tick: number }) {
                     if (o.confirm && !confirm(o.confirm)) return
                     let reason: string | undefined
                     if (o.needs_reason) { const r = prompt(reasonPrompt(o)); if (r === null) return; if (!r.trim()) { alert('A decision needs a reason. It is what the audit chain keeps and what the personas read.'); return } reason = r.trim() }
-                    act.run(() => call(o.op, { ...o.args, ...(reason !== undefined ? { reason, decided_by: 'human:you' } : {}) }), () => q.reload())
+                    act.run(() => call(o.op, { ...o.args, ...(reason !== undefined ? { reason } : {}) }), () => q.reload())
                   }}>{o.label}</button>)}
                 <a className="small faint" onClick={() => openTask(t)}>details</a>
               </div> : null}

@@ -419,16 +419,22 @@ function renderSourceQuestions(qs: { text: string; answer?: string; needs_human?
 
 /** The vote tally that decides a jury gate: substantive jurors only, decided by majority. */
 export function tallyJury(votes: JuryVote[], formRoles: Set<string>): { verdict: 'approved' | 'blocked' | 'rejected' | 'undecided'; approve: number; block: number; reject: number; unanimous: boolean } {
-  const substantive = votes.filter(v => !formRoles.has(v.role) && (v.vote === 'approve' || v.vote === 'block' || v.vote === 'reject'))
+  const substantive = votes.filter(v => !formRoles.has(v.role) && v.vote !== 'abstain')
   const approve = substantive.filter(v => v.vote === 'approve').length
   const block = substantive.filter(v => v.vote === 'block').length
   const reject = substantive.filter(v => v.vote === 'reject').length
+  const discuss = substantive.filter(v => v.vote === 'needs_discussion').length
   const unanimous = votes.length > 0 && votes.every(v => v.vote === 'approve')
-  if (!substantive.length) return { verdict: 'undecided', approve, block, reject, unanimous }
-  if (reject > substantive.length / 2) return { verdict: 'rejected', approve, block, reject, unanimous }
-  // A tie is not a majority for approval: two jurors who disagree send the stage back with both accounts.
-  if (approve > substantive.length / 2) return { verdict: 'approved', approve, block, reject, unanimous }
-  return { verdict: 'blocked', approve, block, reject, unanimous }
+  const n = substantive.length
+  if (!n) return { verdict: 'undecided', approve, block, reject, unanimous }
+  if (reject > n / 2) return { verdict: 'rejected', approve, block, reject, unanimous }
+  // A juror who asked for a person counts against approval: `needs_discussion` means the jury could not judge with
+  // what it had, and a majority of the rest does not change that. It does not stop a block — a rework can bring
+  // the evidence the discussion would have asked for.
+  if (approve > n / 2) return { verdict: 'approved', approve, block, reject, unanimous }
+  if (block + reject > 0 && block + reject >= approve) return { verdict: 'blocked', approve, block, reject, unanimous }
+  void discuss
+  return { verdict: 'undecided', approve, block, reject, unanimous }
 }
 
 /**
