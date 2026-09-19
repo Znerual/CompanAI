@@ -287,6 +287,12 @@ export type ReplayDefect =
  * at write time rather than that the search genuinely had one option. It is reported for every such parent because
  * a tree can be mostly sound and wrong in one stage, and a caller that only learns "unreplayable" cannot tell.
  *
+ * A single root is not reported, although a replay does slice the roots by `fan_out` and one root is therefore a
+ * forced move. It is a constant across every policy rather than a distortion between them, and a search seeded
+ * from one baseline is the ordinary healthy shape — flagging it would mark nearly every real tree unreplayable
+ * and teach the reader to skip this list. What `only_child` catches is different in kind: alternatives to a
+ * decision that was actually made, missing from the record.
+ *
  * Repairs are not counted as children here. A repair is what was done about a candidate that broke rather than an
  * option chosen over other options, so a lone repair is the complete record of that moment and reporting it would
  * train searchers to invent siblings for it.

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { newId, type ProcessRun } from '@companai/domain'
+import { bestScore } from '@companai/domain'
 import { makeServices } from './harness.ts'
 import type { Companai } from '../src/core.ts'
 
@@ -47,6 +48,19 @@ describe('SearchEngine', () => {
     expect(settled.cost.gpu_ms).toBe(1_500_000)
     expect(settled.signals).toHaveLength(1)
     expect(settled.settled_at).toBeGreaterThan(0)
+  })
+
+  it('drops the score when a candidate that had one is settled again as failed', () => {
+    const c = core()
+    const r = run(c)
+    const tree = c.search.open({ question: 'q', metric: 'map50_95', direction: 'max', run_id: r.id })
+    const [node] = c.search.propose(tree.id, undefined, [{ move: 'one' }, { move: 'two' }], { run: r, actor: 'engineering' })
+    c.search.settle(node!.id, 'scored', { score: 0.61, actor: 'engineering' })
+    // The evaluation turned out to be wrong and the candidate is re-settled as broken. Keeping 0.61 on it would
+    // have `bestScore` report a result this search never reached.
+    const failed = c.search.settle(node!.id, 'failed', { actor: 'engineering' })
+    expect(failed.score).toBeUndefined()
+    expect(bestScore(c.search.nodes(tree.id), tree.objective)).toBeUndefined()
   })
 
   it('refuses a scored candidate with no number', () => {

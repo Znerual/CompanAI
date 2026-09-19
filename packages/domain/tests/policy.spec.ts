@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ExplorationPolicy, SearchNode, compareReplays, replay, type SearchObjective } from '../src/index.ts'
+import { ExplorationPolicy, SearchNode, compareReplays, policyContexts, replay, type SearchObjective } from '../src/index.ts'
 
 const MAP: SearchObjective = { metric: 'map50_95', direction: 'max' }
 const LATENCY: SearchObjective = { metric: 'wall_ms', direction: 'min' }
@@ -157,7 +157,33 @@ describe('compareReplays', () => {
     expect(compareReplays({ ...base, best: 0.6 }, { ...base, best: 0.7, cost: { ...base.cost, evaluations: 20, gpu_ms: 20 } }, MAP).verdict).toBe('traded')
   })
 
+  it('calls fewer evaluations for more GPU time a trade, not a regression', () => {
+    const v = compareReplays(
+      { ...base, best: 0.6 },
+      { ...base, best: 0.6, cost: { ...base.cost, evaluations: 4, gpu_ms: 40 } },
+      MAP,
+    )
+    expect(v.verdict).toBe('traded')
+    expect(v.reason).toContain('cheaper in one cost and dearer in another')
+  })
+
   it('says so when nothing moved', () => {
     expect(compareReplays({ ...base, best: 0.6 }, { ...base, best: 0.6 }, MAP)).toEqual({ verdict: 'equal', reason: 'same score, same cost' })
+  })
+})
+
+describe('policyContexts', () => {
+  it('numbers a candidate among its explore siblings, the way fan_out slices them', () => {
+    const nodes = [
+      node({ id: 'root', score: 0.5 }),
+      node({ id: 'a', parent_id: 'root', state: 'failed' }),
+      node({ id: 'r1', parent_id: 'root', origin: 'repair', state: 'scored', score: 0.3, diagnosis: 'oom' }),
+      node({ id: 'b', parent_id: 'root', score: 0.6 }),
+    ]
+    const ctx = policyContexts(nodes, MAP, 'epoch 5')
+    // `b` is the second thing a policy may expand, although three children sit under the root.
+    expect(ctx.get('b')!.candidate.index).toBe(1)
+    expect(ctx.get('a')!.candidate.index).toBe(0)
+    expect(ctx.get('r1')).toBeUndefined()
   })
 })

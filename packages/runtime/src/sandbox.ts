@@ -43,17 +43,28 @@ function runnerPath(): string {
 }
 
 /**
- * Where the runner's imports come from. `cel-js` lives in the workspace root's `node_modules`, so the child is
- * given read access to that tree and to nothing else of this repository — not the store, not the workspace, not
- * a project's files.
+ * Where the runner's imports come from: the `node_modules` that actually holds `cel-js`, which in a pnpm
+ * workspace is the root's and not the package's.
+ *
+ * The nearest one is the wrong answer and was the first version of this. `packages/runtime/node_modules` exists,
+ * so the walk stopped there, the child was given read access to a tree without `cel-js` in it, and every code
+ * policy on every machine failed with `Access to this API has been restricted` — the feature was dead on arrival
+ * and the sandbox status cached the corpse. So the search looks for the dependency rather than for the folder.
  */
 function modulesRoot(): string | undefined {
   let dir = dirname(runnerPath())
-  for (let up = 0; up < 6; up++) {
-    if (existsSync(resolve(dir, 'node_modules'))) return resolve(dir, 'node_modules')
-    dir = dirname(dir)
+  let fallback: string | undefined
+  for (let up = 0; up < 8; up++) {
+    const candidate = resolve(dir, 'node_modules')
+    if (existsSync(candidate)) {
+      fallback ??= candidate
+      if (existsSync(resolve(candidate, 'cel-js'))) return candidate
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
   }
-  return undefined
+  return fallback
 }
 
 function bwrapArgs(node: string, runner: string, modules: string): string[] {
@@ -123,15 +134,17 @@ export function run(request: PolicyRequest): boolean[] {
     if (err.code === 'ENOENT') throw new PolicyRefused('bwrap is not installed, so no code policy can run here')
     if (err.signal === 'SIGTERM') throw new PolicyRefused(`the policy did not finish within ${SANDBOX_LIMITS.timeoutMs} ms`)
     if (err.code === 'ENOBUFS') throw new PolicyRefused(`the policy wrote more than ${SANDBOX_LIMITS.outputBytes} bytes`)
-    // A non-zero exit means the child ran, so this is the policy failing rather than the machine refusing to
-    // host one. The two used to read the same, which sent a reader looking at bwrap for a bug in an expression.
+    const stderr = (err.stderr ?? '').trim()
+    // bwrap names itself on every failure of its own, and it exits non-zero exactly as a failing runner does.
+    // Without this line the laptop reported `the policy ended without answering (exit 1)` for a machine that
+    // never started one, which sends the next reader looking for a bug in an expression that ran nowhere.
+    if (stderr.includes('bwrap:')) throw new PolicyRefused(`the sandbox would not start: ${stderr.split('\n').filter(l => l.includes('bwrap:')).pop()}`)
     const status = (err as { status?: number | null }).status
     // 2 is the runner's own code for a policy that kept working after it answered — it started something, and a
     // decision made by something still running is not a decision this company acts on.
     if (status === 2) throw new PolicyRefused('the policy was still doing something after it answered')
     if (typeof status === 'number') throw new PolicyRefused(`the policy ended without answering (exit ${status})`)
-    const detail = (err.stderr ?? '').trim().split('\n').pop()
-    throw new PolicyRefused(`the sandbox would not start: ${detail || err.message}`)
+    throw new PolicyRefused(`the sandbox would not start: ${stderr.split('\n').pop() || err.message}`)
   }
   let answer: { ok: boolean; results?: { id: string; value: boolean }[]; error?: string; at?: string }
   try {

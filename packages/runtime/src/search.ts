@@ -149,8 +149,11 @@ export class SearchEngine {
     const node = this.requireNode(nodeId)
     if (outcome === 'scored' && input.score === undefined) throw new Error('a scored candidate needs a score')
     if (outcome !== 'scored' && input.score !== undefined) throw new Error(`a ${outcome} candidate has no score; what it reached before it stopped is a progress signal`)
+    // `score` is deleted rather than left alone: a node settled again as failed used to keep the score of the
+    // run before it, which `bestScore` then counted as a result the search reached. A failed node has no score.
+    const { score: _previous, ...rest } = node
     const settled = this.store.searchNodes.put({
-      ...node,
+      ...rest,
       state: outcome,
       ...(input.score === undefined ? {} : { score: input.score }),
       ...(outcome === 'abandoned' && input.reason ? { abandoned_reason: input.reason } : {}),

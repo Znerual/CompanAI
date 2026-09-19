@@ -101,6 +101,8 @@ stages:
   - id: shadow
     display_name: One live round at the old budget
     owner: engineering
+    # The one stage here that runs a real search, so it is the one stage that needs the tools to record one.
+    tool_sets: [search]
     metadata:
       description: Run one real search under the proposed policy and report what it reached against what the replay predicted.
       purpose: A policy that only ever beat the record it was written from has learned that record and nothing else.

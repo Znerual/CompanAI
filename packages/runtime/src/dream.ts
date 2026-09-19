@@ -156,16 +156,24 @@ export class DreamEngine {
       budget_gpu_ms: { type: 'number' as const },
     }
     const codeArgs = {
-      language: { type: 'string' as const, description: 'cel | javascript. Omit both of these to propose knobs rather than code.' },
+      language: { type: 'string' as const, description: 'cel | javascript, or none to go back to the knobs. Omit it to keep whatever the policy in force uses.' },
       source: { type: 'string' as const, description: 'A CEL expression, or a JavaScript function body over `context` that returns a boolean. True stops the candidate.' },
     }
-    /** The code a caller named, hashed, or a refusal. Undefined when they named none. */
+    /**
+     * The code this policy should carry: what the caller named, or the incumbent's where they named nothing.
+     *
+     * Inheriting matters as much here as it does for the knobs, and for a sharper reason: a knobs-only proposal
+     * against a code incumbent used to be *replayed* with the code — because the replay draft spread the
+     * incumbent — and *adopted* without it. The persona's evidence and the adopted policy were then two
+     * different policies. `language: none` is how a policy goes back to the knobs, deliberately and in writing.
+     */
     const codeFrom = (args: Record<string, unknown>): PolicyCode | undefined | string => {
       const language = args.language as string | undefined
       const source = args.source as string | undefined
-      if (!language && !source) return undefined
+      if (language === 'none') return undefined
+      if (!language && !source) return self.current().code
       if (!language || !source) return 'not accepted: a code policy needs both language and source'
-      if (language !== 'cel' && language !== 'javascript') return 'not accepted: language must be cel or javascript'
+      if (language !== 'cel' && language !== 'javascript') return 'not accepted: language must be cel, javascript or none'
       return PolicyCode.parse({ language, source, hash: sha256(source) })
     }
     /** A candidate policy built from the incumbent plus whatever the caller named. Absent knobs keep their current values. */
@@ -182,7 +190,10 @@ export class DreamEngine {
         max_depth: (args.max_depth as number | undefined) ?? base.max_depth,
         repair_limit: (args.repair_limit as number | undefined) ?? base.repair_limit,
         abandon: { rule, ...(atStep ? { at_step: atStep } : {}), margin: (args.abandon_margin as number | undefined) ?? base.abandon.margin },
+        // Spread the incumbent's budget first: this used to be rebuilt from the arguments alone, so a replay of
+        // a fan_out change ran unbudgeted against a budgeted incumbent and credited fan_out with the difference.
         budget: {
+          ...base.budget,
           ...(args.budget_evaluations === undefined ? {} : { evaluations: args.budget_evaluations as number }),
           ...(args.budget_gpu_ms === undefined ? {} : { gpu_ms: args.budget_gpu_ms as number }),
         },
@@ -222,7 +233,7 @@ export class DreamEngine {
           try {
             const incumbent = self.current()
             const was = self.over(args.search_id, incumbent)
-            const now = self.over(args.search_id, code ? { ...candidate, code } : candidate)
+            const now = self.over(args.search_id, code ? { ...candidate, code } : { ...candidate, code: undefined })
             const tree = self.store.searchTrees.get(args.search_id)!
             const verdict = compareReplays(was, now, tree.objective)
             const lines = [
@@ -280,6 +291,7 @@ export class DreamEngine {
           const same = candidate.fan_out === current.fan_out && candidate.max_depth === current.max_depth && candidate.repair_limit === current.repair_limit
             && candidate.abandon.rule === current.abandon.rule && candidate.abandon.at_step === current.abandon.at_step && candidate.abandon.margin === current.abandon.margin
             && (code?.hash ?? null) === (current.code?.hash ?? null)
+            && canonicalJson(candidate.budget) === canonicalJson(current.budget)
           if (same) return 'not accepted: this is the policy already in force; a version that changes nothing is not a proposal'
           if (code) {
             const status = sandboxStatus()

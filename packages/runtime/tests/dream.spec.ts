@@ -103,6 +103,28 @@ describe('DreamEngine', () => {
       expect(await t('companai_replay_policy', { search_id: treeId, abandon_rule: 'sideways' })).toContain('must be never, below_sibling_median or below_best')
     })
 
+    it('keeps the incumbent\'s budget on a knob a caller did not name', async () => {
+      const c = core()
+      const r = run(c)
+      c.dream.current()
+      c.dream.put({ ...BASELINE_POLICY, version: '1.1.0', title: 'budgeted', budget: { evaluations: 200 }, created_by: 'dreamer' })
+      const t = call(c, r)
+      // A replay of a fan_out change used to run unbudgeted against a budgeted incumbent, which credited fan_out
+      // with a difference that was really the missing budget.
+      expect(await t('companai_propose_policy', { version: '1.2.0', title: 'narrower', rationale: 'r', expectation: 'e', fan_out: 2 })).toContain('becomes current')
+      c.dream.applyPolicyEffect(c.store.runs.require(r.id), 'scientific')
+      expect(c.dream.current().budget).toEqual({ evaluations: 200 })
+      expect(c.dream.current().fan_out).toBe(2)
+    })
+
+    it('lets a budget be the only thing a proposal changes', async () => {
+      const c = core()
+      const r = run(c)
+      const t = call(c, r)
+      expect(await t('companai_propose_policy', { version: '1.1.0', title: 'capped', rationale: 'r', expectation: 'e', budget_evaluations: 50 }))
+        .toContain('becomes current when the gate approves')
+    })
+
     it('refuses a proposal that changes nothing, or that does not move the version', async () => {
       const c = core()
       const r = run(c)
@@ -262,6 +284,6 @@ describe('code policies', () => {
     const tools = c.dream.tools(r, 'dreamer')
     const call = async (args: Record<string, unknown>) => await ((tools.find(t => t.name === 'companai_propose_policy')!.execute) as (a: never) => Promise<string>)(args as never)
     expect(await call({ version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'cel' })).toContain('needs both language and source')
-    expect(await call({ version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'perl', source: 'x' })).toContain('language must be cel or javascript')
+    expect(await call({ version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'perl', source: 'x' })).toContain('language must be cel, javascript or none')
   })
 })

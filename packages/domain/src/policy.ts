@@ -196,7 +196,9 @@ export function policyContexts(nodes: readonly SearchNode[], objective: SearchOb
     out.set(node.id, {
       candidate: {
         move: node.move, depth: node.depth,
-        index: childrenOf(nodes, node.parent_id).findIndex(n => n.id === node.id),
+        // Among the explore siblings only, because `fan_out` slices the explore children: an index counted over
+        // repairs too would have a policy stopping a different candidate than the one it named.
+        index: childrenOf(nodes, node.parent_id).filter(n => n.origin === 'explore').findIndex(n => n.id === node.id),
         repairs: repairDepth(nodes, node),
         ...(value === undefined ? {} : { value }),
         progress,
@@ -336,7 +338,10 @@ export function compareReplays(incumbent: ReplayResult, candidate: ReplayResult,
   if (scoreDown) return { verdict: 'traded', reason: `cheaper, but scored ${candidate.best} against ${incumbent.best}` }
   if (scoreUp && !dearer) return { verdict: 'better', reason: `scored ${candidate.best} against ${incumbent.best}` }
   if (scoreUp) return { verdict: 'traded', reason: `scored ${candidate.best} against ${incumbent.best}, and cost more` }
-  if (cheaper && !dearer) return { verdict: 'better', reason: `same score for ${candidate.cost.evaluations} evaluations against ${incumbent.cost.evaluations}` }
+  // Fewer evaluations for more GPU time is a trade like any other. It used to read as a regression, because the
+  // two costs were tested one after the other rather than together, and the second one won.
+  if (cheaper && dearer) return { verdict: 'traded', reason: 'same score, cheaper in one cost and dearer in another' }
+  if (cheaper) return { verdict: 'better', reason: `same score for ${candidate.cost.evaluations} evaluations against ${incumbent.cost.evaluations}` }
   if (dearer) return { verdict: 'worse', reason: 'same score, and cost more' }
   return { verdict: 'equal', reason: 'same score, same cost' }
 }
