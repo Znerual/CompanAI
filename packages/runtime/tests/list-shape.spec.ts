@@ -104,3 +104,22 @@ describe('the Inbox asking whether a stage produced anything', () => {
     expect(await kinds()).toContain('propose')
   })
 })
+
+describe('runs.get', () => {
+  it('brings the sibling runs with it, so the page needs one round trip and not two', async () => {
+    const { call, core } = api()
+    await call('projects.create', { id: 'drones', display_name: 'drones' })
+    const first = await call('runs.create', { process_id: 'research-to-product', project_id: 'drones' }) as { id: string }
+    const second = await call('runs.create', { process_id: 'research-to-product', project_id: 'drones' }) as { id: string }
+    // Another process, and the same process in another project: neither is a sibling of this run.
+    await call('runs.create', { process_id: 'experiment-series', project_id: 'drones' })
+    await call('projects.create', { id: 'library', display_name: 'library' })
+    await call('runs.create', { process_id: 'research-to-product', project_id: 'library' })
+
+    const detail = await call('runs.get', { id: first.id }) as { siblings: Row[] }
+    expect(detail.siblings.map(s => s.id)).toEqual([second.id])
+    // Three fields, because that is what the header renders: which run, when, and how it ended.
+    expect(Object.keys(detail.siblings[0]!).sort()).toEqual(['created_at', 'id', 'state'])
+    void core
+  })
+})

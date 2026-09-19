@@ -64,6 +64,9 @@ export const DEPLOY_PARK_REASON = 'paused for deploy'
 /** How many runs a list returns when the caller names no number. Above this, a console wants a filter, not more rows. */
 export const LIST_RUNS_LIMIT = 200
 
+/** How many other runs of the same process a run's header mentions. It names one and counts the rest. */
+export const SIBLING_RUNS_LIMIT = 25
+
 export class ProcessEngine {
   private readonly locks = new KeyedMutex()
   decisions!: DecisionChain
@@ -1571,6 +1574,14 @@ export class ProcessEngine {
       // Derived here rather than in the browser: one answer per question, one current version per deliverable,
       // one account of where each stage stands.
       questions: read.questionBuckets(questions),
+      // The other runs of this process in this project, which the header shows as "a newer run exists" or the
+      // list of older ones. It used to be a second call the browser could not start until this one answered —
+      // `runs.list` needs `process_id`, which only arrives with the run — so opening a run cost two round trips
+      // in series and refetched a whole process's runs on every event. Three fields each, decided here.
+      siblings: this.store.runs
+        .list({ process_id: run.process_id, ...(run.project_id ? { project_id: run.project_id } : {}) }, { orderBy: 'created_at DESC', limit: SIBLING_RUNS_LIMIT })
+        .filter(r => r.id !== runId)
+        .map(r => ({ id: r.id, state: r.state, created_at: r.created_at })),
       by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, stageUsage: this.stageUsageViews(run, proc) }),
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
       // The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money.

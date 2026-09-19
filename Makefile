@@ -270,13 +270,16 @@ remote-deploy:
 ## remote-sandbox: prove on the box that a code Exploration policy cannot reach anything (ADR 0037).
 ##   Exit 2 means there is no sandbox there, so code policies are refused and the knobs keep working; exit 1 means
 ##   a probe got through, which is the one result that should stop a deploy being trusted.
+##   `ssh -t` because the check runs as `companai` and sudo needs somewhere to ask for a password. Without the
+##   TTY it dies with `sudo: A terminal is required to authenticate`, which is how it failed at the end of a
+##   deploy: the deploy's own ssh had a TTY and this one did not.
 remote-sandbox:
-	@ssh $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COMPANAI_ROOT=/srv/companai bash /srv/companai/deploy/sandbox-check.sh'
+	@ssh -t $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COMPANAI_ROOT=/srv/companai bash /srv/companai/deploy/sandbox-check.sh'
 
 ## remote-test: run the suite on the box, where the sandbox tests are not skipped. Needs the dev dependencies,
 ##   which the deploy install already puts there.
 remote-test:
-	@ssh $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm vitest run packages/runtime/tests/dream.spec.ts packages/runtime/tests/search.spec.ts"'
+	@ssh -t $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm vitest run packages/runtime/tests/dream.spec.ts packages/runtime/tests/search.spec.ts"'
 
 ## remote-ui: rebuild only the console on the box. No restart: the API serves ui/dist from disk per request, so a
 ##   rebuilt index.html points at the new hashed assets immediately. Use this for UI-only changes.

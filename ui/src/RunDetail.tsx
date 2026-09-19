@@ -13,9 +13,10 @@ type Any = Record<string, any>
 /** One run: graph first, then only the selected stage or gate — everything else behind a click. */
 export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage, focusStep, focusQuestions }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; proposalId?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
   const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
-  // Other runs of the same process in the same project: a newer one supersedes this run, an older one is history. (Hooks before any early return.)
-  const sibKey = d.data ? `${d.data.run.process_id}|${d.data.run.project_id ?? ''}` : ''
-  const siblings = useAsync(() => sibKey ? call<Any[]>('runs.list', { process_id: sibKey.split('|')[0], ...(sibKey.split('|')[1] ? { project_id: sibKey.split('|')[1] } : {}) }) : Promise.resolve([] as Any[]), [sibKey, tick])
+  // Other runs of the same process in the same project — a newer one supersedes this run, an older one is
+  // history — come back with the run itself. They used to be a second call that could not even start until this
+  // one answered, because it needed the process id: two round trips in series before the page could finish.
+  const siblings: Any[] = d.data?.siblings ?? []
   const [live, setLive] = useState<string[]>([])
   const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null)
   const [steer, setSteer] = useState('')
@@ -58,7 +59,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
   return (
     <div>
       <div className="header" style={{ marginBottom: 6 }}>
-        <div><div className="title">{process.display_name}</div><div className="meta">{run.topic ? `“${String(run.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings.data ?? []} /></div></div>
+        <div><div className="title">{process.display_name}</div><div className="meta">{run.topic ? `“${String(run.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings} /></div></div>
         <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div><UsageCap runId={id} usage={usage} state={run.state} reload={refresh} /></div>
       </div>
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
