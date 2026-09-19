@@ -396,6 +396,40 @@ _Avoid_: Schema sync, upgrade script, patch
 A copy of the company's data on a machine that is not the one running it. The database travels as a snapshot the database itself made, never as a copy of its file — a file copied while the company writes is assembled from two different databases and reads cleanly until it does not.
 _Avoid_: Mirror, sync, archive
 
+## Search
+
+**Search tree**:
+Every candidate one search considered, with the edges that produced them — including the candidates nobody expanded and the ones that were given up. A `Trace` says what one call was, an `Attempt` says what one stage did; a Search tree says what else was on the table at the time, which is the only record from which the company can be asked whether it spent its budget well. A tree that kept only its winner answers that question for no policy but the one that ran.
+_Avoid_: Search log, history, run tree, trajectory
+
+**Search node**:
+One candidate: the `Move` that produced it, the configuration it stands for, what it scored, what it cost, and what it emitted while it ran. A node is written when it is proposed rather than when it succeeds — a candidate recorded only on success is a candidate that cost nothing, and a tree of those prices exploration at zero.
+_Avoid_: Trial, sample, branch, experiment
+
+**Move**:
+What was changed to get from a `Search node` to its child, in one line a person can read: `resolution 640 -> 1280`, `swap assigner to simota`. It is the edge of the tree, and it is prose rather than a diff because what a replay needs is to tell two siblings apart, not to reconstruct either.
+_Avoid_: Mutation, edit, change, action
+
+**Signal**:
+What a candidate produced before it was finished: the objective measured at an epoch, the error it died on, a resource ceiling it hit. It exists because a final score says a candidate lost without saying it was going to lose by epoch five or that a smaller batch would have saved it, and those facts are gone by the time the score is written.
+_Avoid_: Log, metric, telemetry, intermediate result
+
+**Abandoned**:
+A `Search node` the search decided not to spend more on. It is kept apart from a candidate that broke, because abandoning is the decision a `Replay` second-guesses while breaking says nothing about the policy that chose the candidate — counted together, a policy is blamed for the crashes it had no part in.
+_Avoid_: Failed, pruned, killed, rejected
+
+**Exploration policy**:
+Executable code deciding how a search spends its budget: how wide to fan out, which sibling to expand, when to abandon a line, when to ask for a bigger `Tier`. It is versioned, published as an `Artefact`, and judged by `Replay` rather than by opinion. A policy is never the work — a run whose only output is a better policy produced nothing for the project it was charged to.
+_Avoid_: Strategy, heuristic, controller, search config
+
+**Replay**:
+Scoring an `Exploration policy` by walking a recorded `Search tree` and making the choices that policy would have made, reading each node's stored score and cost instead of calling a model or an evaluator again. It is what makes comparing many policies affordable: the counterfactual was paid for when the tree was recorded. It is not a `Re-roll`, which asks a model the same question again and pays for every answer.
+_Avoid_: Simulation, backtest, dry run, re-roll
+
+**Dream cycle**:
+The company's own pass over its `Search tree`s: harvest, `Replay`, a rewritten `Exploration policy`, a `Gate`. It runs offline and costs almost nothing, and it promotes a policy only on a replay improvement together with one live round at the old budget — a policy that only ever beat the record it was written from has learned the shape of that history and nothing about the problem.
+_Avoid_: Self-improvement loop, optimisation pass, meta-learning
+
 ## Operators
 
 **Operator**:
