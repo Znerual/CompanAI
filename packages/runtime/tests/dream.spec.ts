@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { newId, type ProcessRun } from '@companai/domain'
+import { newId, sha256, type ProcessRun } from '@companai/domain'
 import { makeServices } from './harness.ts'
 import { BASELINE_POLICY } from '../src/dream.ts'
+import { sandboxStatus } from '../src/sandbox.ts'
 import type { Companai } from '../src/core.ts'
 
 function core(): Companai {
@@ -159,5 +160,108 @@ describe('DreamEngine', () => {
       c.search.settle(child!.id, 'scored', { score: 1, actor: 'engineering' })
       expect(await call(c, r)('companai_list_searches', {})).toContain('not replayable: only_child')
     })
+  })
+})
+
+/**
+ * Code policies run in ADR 0037's sandbox, which exists on the always-on box and not on a laptop whose kernel
+ * forbids unprivileged user namespaces. So these tests assert the behaviour that machine actually has: where the
+ * sandbox runs, a code policy decides; where it does not, it is refused with the reason and the declarative
+ * policy is untouched. Neither outcome is skipped — the refusal is a supported outcome, not an absent test.
+ */
+describe('code policies', () => {
+  const status = sandboxStatus()
+
+  it('reports whether this machine can host one at all, and says why not', () => {
+    expect(typeof status.ok).toBe('boolean')
+    if (!status.ok) expect(status.reason.length).toBeGreaterThan(0)
+  })
+
+  it.runIf(status.ok)('lets a CEL expression stop the candidates that were behind their siblings', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const source = 'candidate.value < siblings.median'
+    const policy = { ...c.dream.current(), abandon: { rule: 'never' as const, at_step: 'epoch 5', margin: 0 }, code: { language: 'cel' as const, source, hash: sha256(source) } }
+    const out = c.dream.over(treeId, policy)
+    // c and d were behind at epoch 5; each is charged the 200_000 it had spent by then instead of 4_000_000.
+    expect(out.abandoned).toBe(2)
+    expect(out.best).toBe(0.61)
+    expect(out.cost.gpu_ms).toBe(1_000_000 + 4_000_000 + 4_000_000 + 200_000 + 200_000)
+  })
+
+  it.runIf(status.ok)('lets a JavaScript policy decide the same thing', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const source = 'return context.candidate.value !== undefined && context.siblings.median !== undefined && context.candidate.value < context.siblings.median'
+    const policy = { ...c.dream.current(), abandon: { rule: 'never' as const, at_step: 'epoch 5', margin: 0 }, code: { language: 'javascript' as const, source, hash: sha256(source) } }
+    expect(c.dream.over(treeId, policy).abandoned).toBe(2)
+  })
+
+  it.runIf(status.ok)('refuses a policy whose answers are not a function of the search', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const source = 'return Math.random() < 0.5'
+    const policy = { ...c.dream.current(), code: { language: 'javascript' as const, source, hash: sha256(source) } }
+    expect(() => c.dream.over(treeId, policy)).toThrow(/not a function of the search/)
+  })
+
+  it.runIf(status.ok)('refuses a policy that cannot answer for one of the candidates', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const source = 'candidate.nothing_here > 1'
+    const policy = { ...c.dream.current(), code: { language: 'cel' as const, source, hash: sha256(source) } }
+    expect(() => c.dream.over(treeId, policy)).toThrow(/on candidate node_/)
+  })
+
+  it.runIf(status.ok)('refuses a policy that does not finish', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const source = 'while (true) {}'
+    const policy = { ...c.dream.current(), code: { language: 'javascript' as const, source, hash: sha256(source) } }
+    expect(() => c.dream.over(treeId, policy)).toThrow(/did not finish within/)
+  }, 30_000)
+
+  it.runIf(status.ok)('refuses source that does not match the hash it was stored under', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const policy = { ...c.dream.current(), code: { language: 'cel' as const, source: 'true', hash: sha256('something else') } }
+    expect(() => c.dream.over(treeId, policy)).toThrow(/does not match the hash/)
+  })
+
+  it.runIf(!status.ok)('refuses a code policy where the sandbox will not start, naming the reason', () => {
+    const c = core()
+    const r = run(c)
+    const treeId = searched(c, r)
+    const source = 'true'
+    const policy = { ...c.dream.current(), code: { language: 'cel' as const, source, hash: sha256(source) } }
+    expect(() => c.dream.over(treeId, policy)).toThrow(/no code policy runs on this machine/)
+    // The declarative policy is untouched by any of that.
+    expect(c.dream.over(treeId, c.dream.current()).expanded).toBe(5)
+  })
+
+  it('will not let a persona propose a code policy on a machine that cannot run one', async () => {
+    const c = core()
+    const r = run(c)
+    const tools = c.dream.tools(r, 'dreamer')
+    const out = await ((tools.find(t => t.name === 'companai_propose_policy')!.execute) as (a: never) => Promise<string>)({
+      version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'cel', source: 'candidate.value < siblings.median',
+    } as never)
+    if (status.ok) expect(out).toContain('becomes current when the gate approves')
+    else expect(out).toContain('no code policy runs on this machine')
+  })
+
+  it('refuses half a code policy', async () => {
+    const c = core()
+    const r = run(c)
+    const tools = c.dream.tools(r, 'dreamer')
+    const call = async (args: Record<string, unknown>) => await ((tools.find(t => t.name === 'companai_propose_policy')!.execute) as (a: never) => Promise<string>)(args as never)
+    expect(await call({ version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'cel' })).toContain('needs both language and source')
+    expect(await call({ version: '1.1.0', title: 't', rationale: 'r', expectation: 'e', language: 'perl', source: 'x' })).toContain('language must be cel or javascript')
   })
 })

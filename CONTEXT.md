@@ -434,6 +434,14 @@ _Avoid_: Simulation, backtest, dry run, re-roll
 A reason one `Replay`'s numbers are not exact, carried with the result rather than footnoted next to it. Every caveat makes the replay conservative and never flattering: a stop the tree never priced is charged in full, a candidate that measured nothing where the rule judges is run to the end. A replay without caveats is one whose savings are real as stated.
 _Avoid_: Warning, note, uncertainty, error bar
 
+**Policy code**:
+An `Exploration policy` written as something the company executes rather than as knobs: a CEL expression, which has no loops and no way to name a file or a socket, or a JavaScript function body, which has both and therefore runs behind a wall. Either way it answers one question about one candidate — stop it or do not — and it is given the candidate's facts and its siblings' reduced to numbers, never the search's running best, because a decision that depends on how far the walk had got is not a function of the search.
+_Avoid_: Script, program, custom policy, rule
+
+**Sandbox**:
+Where `Policy code` runs: a child process with no network, no writable filesystem, no subprocesses and a clock its parent enforces (ADR 0037). A machine that cannot start one refuses code policies and says what failed, rather than running them anyway — which is the always-on box's answer and the laptop's, permanently and in that order.
+_Avoid_: Jail, container, isolate, VM
+
 **Dream cycle**:
 The company's own pass over its `Search tree`s: harvest, `Replay`, a rewritten `Exploration policy`, a `Gate`. It runs offline and costs almost nothing, and it promotes a policy only on a replay improvement together with one live round at the old budget — a policy that only ever beat the record it was written from has learned the shape of that history and nothing about the problem.
 _Avoid_: Self-improvement loop, optimisation pass, meta-learning

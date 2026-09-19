@@ -12,7 +12,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { AbandonRule, ExplorationPolicy, compareReplays, compareSemver, newId, replay, replayDefects, treeCost, type ProcessRun, type ReplayResult, type SearchTree } from '@companai/domain'
+import { AbandonRule, ExplorationPolicy, PolicyCode, canonicalJson, compareReplays, compareSemver, newId, policyContexts, replay, replayDefects, sha256, treeCost, type ProcessRun, type ReplayResult, type SearchTree } from '@companai/domain'
+import { PolicyRefused, run as runInSandbox, sandboxStatus } from './sandbox.ts'
 import type { Companai } from './core.ts'
 import { ProcessError } from './engine.ts'
 import * as runctx from './runcontext.ts'
@@ -40,6 +41,7 @@ interface PolicyDraft {
   repair_limit: number
   abandon: AbandonRule
   budget: ExplorationPolicy['budget']
+  code?: PolicyCode
   expectation: string
   by: string
 }
@@ -81,11 +83,34 @@ export class DreamEngine {
       .sort((a, b) => b.updated_at - a.updated_at)
   }
 
-  /** Replay one policy over one tree. */
+  /** Replay one policy over one tree. A policy written as code is asked first, in the sandbox, once per replay. */
   over(treeId: string, policy: ExplorationPolicy): ReplayResult {
     const tree = this.store.searchTrees.get(treeId)
     if (!tree) throw new Error(`search ${treeId} not found`)
-    return replay(this.store.searchNodes.list({ tree_id: treeId }), tree.objective, policy)
+    const nodes = this.store.searchNodes.list({ tree_id: treeId })
+    if (!policy.code) return replay(nodes, tree.objective, policy)
+    return replay(nodes, tree.objective, policy, { abandon: this.decide(policy.code, nodes, tree.objective, policy.abandon.at_step) })
+  }
+
+  /**
+   * Which candidates a code policy stops, decided in one sandboxed child and checked for determinism.
+   *
+   * The check is the cheap half of ADR 0037: the same question is asked twice and the answers are hashed. A
+   * policy whose decisions are not a function of its input cannot be compared against the incumbent at all,
+   * because whatever made it look better was not the policy — and two identical runs cost two walks of a table.
+   */
+  decide(code: PolicyCode, nodes: Parameters<typeof policyContexts>[0], objective: Parameters<typeof policyContexts>[1], atStep: string | undefined): Set<string> {
+    const status = sandboxStatus()
+    if (!status.ok) throw new PolicyRefused(`no code policy runs on this machine: ${status.reason}`)
+    if (sha256(code.source) !== code.hash) throw new PolicyRefused('the policy source does not match the hash it was stored under')
+    const contexts = [...policyContexts(nodes, objective, atStep)].map(([id, context]) => ({ id, context }))
+    const request = { language: code.language, source: code.source, contexts }
+    const first = runInSandbox(request)
+    const second = runInSandbox(request)
+    if (canonicalJson(first) !== canonicalJson(second)) throw new PolicyRefused('the policy answered differently twice on the same input, so its decisions are not a function of the search')
+    const stopped = new Set<string>()
+    first.forEach((value, i) => { if (value) stopped.add(contexts[i]!.id) })
+    return stopped
   }
 
   /**
@@ -110,6 +135,7 @@ export class DreamEngine {
       repair_limit: draft.repair_limit,
       abandon: draft.abandon,
       budget: draft.budget,
+      ...(draft.code ? { code: draft.code } : {}),
       created_by: draft.by,
     })
   }
@@ -128,6 +154,19 @@ export class DreamEngine {
       abandon_margin: { type: 'number' as const, description: 'How far below the comparison a candidate must be, in the objective\'s units.' },
       budget_evaluations: { type: 'number' as const },
       budget_gpu_ms: { type: 'number' as const },
+    }
+    const codeArgs = {
+      language: { type: 'string' as const, description: 'cel | javascript. Omit both of these to propose knobs rather than code.' },
+      source: { type: 'string' as const, description: 'A CEL expression, or a JavaScript function body over `context` that returns a boolean. True stops the candidate.' },
+    }
+    /** The code a caller named, hashed, or a refusal. Undefined when they named none. */
+    const codeFrom = (args: Record<string, unknown>): PolicyCode | undefined | string => {
+      const language = args.language as string | undefined
+      const source = args.source as string | undefined
+      if (!language && !source) return undefined
+      if (!language || !source) return 'not accepted: a code policy needs both language and source'
+      if (language !== 'cel' && language !== 'javascript') return 'not accepted: language must be cel or javascript'
+      return PolicyCode.parse({ language, source, hash: sha256(source) })
     }
     /** A candidate policy built from the incumbent plus whatever the caller named. Absent knobs keep their current values. */
     const draftFrom = (args: Record<string, unknown>): ExplorationPolicy | string => {
@@ -172,16 +211,18 @@ export class DreamEngine {
       }),
       defineTool({
         name: 'companai_replay_policy',
-        description: 'Walk a policy over a recorded search and report what it would have reached and paid, next to the policy in force. Costs nothing: no model runs and no candidate is evaluated again. Name only the knobs you are changing.',
-        parameters: { search_id: { type: 'string', required: true }, ...knobs },
+        description: 'Walk a policy over a recorded search and report what it would have reached and paid, next to the policy in force. Costs nothing: no model runs and no candidate is evaluated again. Name only the knobs you are changing, or give `language` and `source` to try a policy written as code.',
+        parameters: { search_id: { type: 'string', required: true }, ...knobs, ...codeArgs },
         output: text,
         async execute(args) {
           const candidate = draftFrom(args as Record<string, unknown>)
           if (typeof candidate === 'string') return candidate
+          const code = codeFrom(args as Record<string, unknown>)
+          if (typeof code === 'string') return code
           try {
             const incumbent = self.current()
             const was = self.over(args.search_id, incumbent)
-            const now = self.over(args.search_id, candidate)
+            const now = self.over(args.search_id, code ? { ...candidate, code } : candidate)
             const tree = self.store.searchTrees.get(args.search_id)!
             const verdict = compareReplays(was, now, tree.objective)
             const lines = [
@@ -196,7 +237,7 @@ export class DreamEngine {
               else lines.push(`stopped early: the ${c.on} budget ran out`)
             }
             return lines.join('\n')
-          } catch (e) { return `not accepted: ${(e as Error).message}` }
+          } catch (e) { return `${e instanceof PolicyRefused ? 'policy refused' : 'not accepted'}: ${(e as Error).message}` }
         },
       }),
       defineTool({
@@ -210,6 +251,7 @@ export class DreamEngine {
           return [
             `${cur.policy_id}@${cur.version} — ${cur.title}`,
             `fan_out ${cur.fan_out}, max_depth ${cur.max_depth}, repair_limit ${cur.repair_limit}, abandon ${cur.abandon.rule}${cur.abandon.at_step ? ` at ${cur.abandon.at_step}` : ''}${cur.abandon.margin ? ` margin ${cur.abandon.margin}` : ''}`,
+            ...(cur.code ? [`${cur.code.language} policy ${cur.code.hash.slice(0, 12)}:`, cur.code.source] : []),
             cur.rationale,
             ...(history.length ? ['', 'before it:', ...history.map(p => `  ${p.version} — ${p.title}`)] : []),
           ].join('\n')
@@ -220,6 +262,7 @@ export class DreamEngine {
         description: 'Submit the policy this run proposes. It becomes the policy in force when the gate approves, and not before. Say in `expectation` what you expect the live round to show and what would make you wrong — a policy is fitted to the searches it was written from, and that sentence is how anyone later tells a finding from a coincidence.',
         parameters: {
           version: { type: 'string', required: true, description: 'semver, higher than the current one' },
+          ...codeArgs,
           title: { type: 'string', required: true },
           rationale: { type: 'string', required: true, description: 'The waste this was written against, in numbers off the replays.' },
           expectation: { type: 'string', required: true },
@@ -232,13 +275,20 @@ export class DreamEngine {
           if (compareSemver(args.version, current.version) <= 0) return `not accepted: version must be higher than the current ${current.version}`
           const candidate = draftFrom(args as Record<string, unknown>)
           if (typeof candidate === 'string') return candidate
+          const code = codeFrom(args as Record<string, unknown>)
+          if (typeof code === 'string') return code
           const same = candidate.fan_out === current.fan_out && candidate.max_depth === current.max_depth && candidate.repair_limit === current.repair_limit
             && candidate.abandon.rule === current.abandon.rule && candidate.abandon.at_step === current.abandon.at_step && candidate.abandon.margin === current.abandon.margin
+            && (code?.hash ?? null) === (current.code?.hash ?? null)
           if (same) return 'not accepted: this is the policy already in force; a version that changes nothing is not a proposal'
+          if (code) {
+            const status = sandboxStatus()
+            if (!status.ok) return `not accepted: no code policy runs on this machine (${status.reason}); propose it where the sandbox runs, or propose the knobs instead`
+          }
           const draft: PolicyDraft = {
             version: args.version, title: args.title, rationale: args.rationale, expectation: args.expectation,
             fan_out: candidate.fan_out, max_depth: candidate.max_depth, repair_limit: candidate.repair_limit,
-            abandon: candidate.abandon, budget: candidate.budget, by: actor,
+            abandon: candidate.abandon, budget: candidate.budget, ...(code ? { code } : {}), by: actor,
           }
           runctx.patch(self.store, run.id, { proposed_policy: draft })
           self.core.record('policy/proposed', actor, { run_id: run.id, version: args.version, title: args.title, fan_out: draft.fan_out, max_depth: draft.max_depth, repair_limit: draft.repair_limit, abandon: draft.abandon }, { kind: 'run', id: run.id })

@@ -20,14 +20,14 @@
     "check": "pnpm typecheck && pnpm test && pnpm build:ui"
   },
   "devDependencies": {
-    "typescript": "6.0.3",
-    "vitest": "4.1.8",
+    "@types/node": "22.20.0",
     "tsdown": "0.22.2",
     "tsx": "4.22.4",
-    "@types/node": "22.20.0",
+    "typescript": "6.0.3",
     "vite-tsconfig-paths": "^5.1.4",
-    "zod": "^4.4.3",
-    "yaml": "^2.8.0"
+    "vitest": "4.1.8",
+    "yaml": "^2.8.0",
+    "zod": "^4.4.3"
   },
   "companai": {
     "harnessDir": "../deepseek-harness",
@@ -55,5 +55,8 @@
       "@deepseek-ai/dsh-web": "packages/web/web",
       "@deepseek-ai/schemastery": "vendor/schemastery"
     }
+  },
+  "dependencies": {
+    "cel-js": "^0.8.2"
   }
 }

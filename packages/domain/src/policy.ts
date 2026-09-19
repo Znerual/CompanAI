@@ -22,7 +22,7 @@
  * one result this machinery must not be able to manufacture.
  */
 import { z } from 'zod'
-import { SearchCost, childrenOf, better, isSettled, type PartialCost, type SearchNode, type SearchObjective, type SearchSignal } from './searchtree.ts'
+import { SearchCost, childrenOf, better, isSettled, repairDepth, type PartialCost, type SearchNode, type SearchObjective, type SearchSignal } from './searchtree.ts'
 
 /**
  * When a policy gives up on a candidate that is still running.
@@ -39,6 +39,47 @@ export const AbandonRule = z.object({
   margin: z.number().default(0),
 })
 export type AbandonRule = z.infer<typeof AbandonRule>
+
+/**
+ * A policy expressed as something to run, in one of two languages that trade expressiveness for safety very
+ * differently.
+ *
+ * `cel` is the Common Expression Language: no loops, no recursion, no I/O, and — in the implementation this
+ * company uses — no comprehension macros either, so an expression is a predicate over facts the host computed
+ * and handed in. It cannot fail to terminate and it cannot reach anything.
+ *
+ * `javascript` is a function body, and it is the reason ADR 0037 exists. It can loop forever, allocate until the
+ * machine complains and try to open a socket, so it runs where none of that reaches anything: a child with no
+ * network namespace, no writable filesystem and a clock its parent enforces.
+ *
+ * Both are executed the same way from here — a batch of contexts in, a list of booleans out — so a policy can be
+ * moved from one to the other without anything downstream noticing.
+ */
+export const PolicyCode = z.object({
+  language: z.enum(['cel', 'javascript']),
+  source: z.string().min(1),
+  /** sha256 of the source, so a run can say which text it executed rather than which version claimed to hold it. */
+  hash: z.string(),
+})
+export type PolicyCode = z.infer<typeof PolicyCode>
+
+/**
+ * What a policy is asked about one candidate. Everything it could want is computed by the host and passed in,
+ * which is what lets a CEL expression work without comprehension and what keeps a JavaScript policy from needing
+ * the tree itself.
+ *
+ * There is no running best here, deliberately. A decision that depends on what the search had found by that
+ * moment depends on the order the walk happened to take, and two replays of the same policy over the same tree
+ * would then differ for a reason that is not the policy. The declarative `below_best` rule keeps that behaviour
+ * for the case where it is wanted; code judges a candidate against itself and its siblings.
+ */
+export interface PolicyContext {
+  /** The candidate's own facts. `value` is its progress at `at_step`, absent where it measured nothing there. */
+  candidate: { move: string; depth: number; index: number; repairs: number; value?: number; progress: Record<string, number>; spent: PartialCost }
+  /** The same facts about the candidates proposed beside it, already reduced. */
+  siblings: { count: number; median?: number; best?: number; worst?: number; values: number[] }
+  objective: { metric: string; direction: 'min' | 'max'; at_step?: string }
+}
 
 /**
  * What a policy is, for now: a handful of numbers rather than a program.
@@ -63,6 +104,12 @@ export const ExplorationPolicy = z.object({
   /** How many times one candidate may be repaired. A repair is not a choice, so it never counts against `fan_out`. */
   repair_limit: z.number().int().min(0),
   abandon: AbandonRule,
+  /**
+   * A policy written as something the company executes rather than as knobs, run under ADR 0037's sandbox.
+   * Where it is present it decides what `abandon` would have decided, and `abandon` stays on the record as the
+   * rule this one replaced. Absent on every policy a person could have written by hand, which is most of them.
+   */
+  code: PolicyCode.optional(),
   /** What the whole search may spend. A replay stops when either is reached and says so. */
   budget: z.object({ evaluations: z.number().optional(), gpu_ms: z.number().optional() }).default({}),
   current: z.boolean().default(false),
@@ -125,7 +172,59 @@ function siblingMedianAt(nodes: readonly SearchNode[], node: SearchNode, atStep:
  * reorders siblings is expressing a preference the tree cannot price — nothing in the record says what the second
  * candidate would have shown had it run first.
  */
-export function replay(nodes: readonly SearchNode[], objective: SearchObjective, policy: ExplorationPolicy): ReplayResult {
+export interface ReplayOptions {
+  /**
+   * The candidates a `PolicyCode` decided to stop, decided before the walk because code judges a candidate
+   * against its siblings rather than against the walk's progress. Required when `policy.code` is set: a code
+   * policy replayed without its decisions would silently fall back to the rule it replaced and report a number
+   * that belongs to neither.
+   */
+  abandon?: ReadonlySet<string>
+}
+
+/** The facts a `PolicyCode` is given about one candidate, computed here so both languages see the same thing. */
+export function policyContexts(nodes: readonly SearchNode[], objective: SearchObjective, atStep: string | undefined): Map<string, PolicyContext> {
+  const out = new Map<string, PolicyContext>()
+  for (const node of nodes) {
+    if (node.origin !== 'explore') continue
+    const siblings = childrenOf(nodes, node.parent_id).filter(n => n.id !== node.id && n.origin === 'explore')
+    const values = atStep === undefined ? [] : siblings.map(n => progressAt(n, atStep)).filter((v): v is number => v !== undefined).sort((a, b) => a - b)
+    const progress: Record<string, number> = {}
+    for (const sig of node.signals) if (sig.kind === 'progress' && sig.at_step && sig.value !== undefined) progress[sig.at_step] = sig.value
+    const value = atStep === undefined ? undefined : progressAt(node, atStep)
+    const mid = Math.floor(values.length / 2)
+    out.set(node.id, {
+      candidate: {
+        move: node.move, depth: node.depth,
+        index: childrenOf(nodes, node.parent_id).findIndex(n => n.id === node.id),
+        repairs: repairDepth(nodes, node),
+        ...(value === undefined ? {} : { value }),
+        progress,
+        spent: latestSpend(node),
+      },
+      siblings: {
+        count: siblings.length,
+        values,
+        ...(values.length ? { median: values.length % 2 ? values[mid]! : (values[mid - 1]! + values[mid]!) / 2 } : {}),
+        ...(values.length ? { best: objective.direction === 'max' ? values[values.length - 1]! : values[0]! } : {}),
+        ...(values.length ? { worst: objective.direction === 'max' ? values[0]! : values[values.length - 1]! } : {}),
+      },
+      objective: { metric: objective.metric, direction: objective.direction, ...(atStep ? { at_step: atStep } : {}) },
+    })
+  }
+  return out
+}
+
+/** What a candidate had spent at the last point anything recorded it. Empty where nothing ever did. */
+function latestSpend(node: SearchNode): PartialCost {
+  for (let i = node.signals.length - 1; i >= 0; i--) {
+    const priced = node.signals[i]!.cost_so_far
+    if (priced) return priced
+  }
+  return {}
+}
+
+export function replay(nodes: readonly SearchNode[], objective: SearchObjective, policy: ExplorationPolicy, options: ReplayOptions = {}): ReplayResult {
   const cost: SearchCost = { tokens: 0, wall_ms: 0, evaluations: 0, cost_usd: 0 }
   const result: ReplayResult = { cost, expanded: 0, abandoned: 0, skipped: 0, path: [], caveats: [] }
   const touched = new Set<string>()
@@ -141,6 +240,14 @@ export function replay(nodes: readonly SearchNode[], objective: SearchObjective,
   /** Whether the policy would have stopped this candidate early, and what it had cost by then. */
   const stopEarly = (node: SearchNode): { at_step: string; spent: SearchSignal['cost_so_far'] } | undefined => {
     const { rule, at_step: atStep, margin } = policy.abandon
+    if (policy.code) {
+      // A code policy decided before the walk started. It is priced at the last point the tree recorded a spend,
+      // exactly as a declarative stop is, and charged in full where it recorded none.
+      if (!options.abandon?.has(node.id)) return undefined
+      const priced = [...node.signals].reverse().find(sig => sig.cost_so_far)
+      if (!priced) { result.caveats.push({ kind: 'unpriced_stop', node_id: node.id, at_step: atStep ?? 'the policy\'s own point' }) }
+      return { at_step: atStep ?? 'code', spent: priced?.cost_so_far }
+    }
     if (rule === 'never' || !atStep) return undefined
     const signal = node.signals.find(s => s.kind === 'progress' && s.at_step === atStep && s.value !== undefined)
     if (!signal || signal.value === undefined) {
