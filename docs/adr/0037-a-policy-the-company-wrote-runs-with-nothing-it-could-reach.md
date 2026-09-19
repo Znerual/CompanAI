@@ -56,6 +56,29 @@ Root does one thing for this. Ubuntu restricts unprivileged user namespaces, whi
 and applies it. That is a real loosening of a hardening default, taken deliberately on a machine whose whole job
 is to run this company, and persisted because a reboot would otherwise disable code policies silently.
 
+## Why not the Landlock launcher the harness already ships
+
+The harness builds `landlock-run` for the personas' bash tool, precisely because bwrap is blocked for
+unprivileged users on Ubuntu, and it works on both machines: `--probe` reports `landlock: fully enforced` on the
+laptop (6.17) and on the box (7.0). Reusing it here would have made code policies work everywhere with no kernel
+setting touched, which is a real advantage and the reason it was checked rather than assumed.
+
+It does not fit, for one reason. Its ruleset is filesystem-only: `struct landlock_ruleset_attr` carries
+`handled_access_fs` and nothing else, and the source says as much where it lists the bits — `ABI 3 (ABI 4 added
+TCP bits only)` — negotiating ABI 1 through 5 for file accesses and never asking for the network ones. So a
+policy under it could not read a file and could still open a socket, which is the half of the threat that
+matters: a policy is written from a tree it has already been handed, and what it must not do is send that tree
+somewhere and take instructions back.
+
+Nothing cheap closes that gap on a laptop. Node has no network permission to pair with `--permission`; a network
+namespace needs a user namespace, which is the thing AppArmor is blocking; and a seccomp filter over `socket(2)`
+would mean changing a launcher that belongs to the harness rather than to this company. The sysctl on a machine
+that exists to run this company is the smaller change, which is what the section below says.
+
+Worth stating because it is true beyond this ADR: the personas' bash tool is confined for files and not for the
+network. That is the harness's decision and predates any of this, but anybody reading this document for what the
+company can reach should know it.
+
 ## The box, and only the box
 
 Executable policies run on the always-on box and nowhere else, by decision. The box has root available to it through provisioning and the sysctl above; a laptop does not get the same treatment, because loosening a kernel hardening default on a personal machine buys only the ability to run nightly work on something that is usually shut. There, `bwrap` fails at `loopback: Failed RTM_NEWADDR: Operation not permitted` and the check reports exit 2. So the refusal is the laptop's permanent path rather than a temporary one, and the code carries it as a first-class outcome: a machine that cannot start the sandbox says what failed, refuses code policies, and keeps running the declarative one. The tests are written the same way — the refusal is asserted where the sandbox is absent rather than skipped.
