@@ -207,7 +207,18 @@ fi
 # Reachability from outside the LAN — Tailscale, the one DNS name, the firewall. Its own script because it is the
 # part you run again after joining the tailnet, and rebuilding the company to rewrite one DNS record is a poor
 # trade. It grants reachability and changes nothing about who may sign in (ADR 0023).
-COMPANAI_HOSTNAME="$HOSTNAME_FQDN" bash "$SRV/deploy/tailscale/setup.sh"
+#
+# COMPANAI_SKIP_TAILSCALE=1 leaves it alone, for a box that lives on the same network as the people using it. A
+# tailnet that cannot make a direct connection relays through a DERP server, and that path measured 400 ms per
+# round trip against 4 ms of server work — worth avoiding when the LAN is right there.
+if [ "${COMPANAI_SKIP_TAILSCALE:-0}" = 1 ]; then
+  say "tailscale (skipped)"
+  echo "COMPANAI_SKIP_TAILSCALE=1 — not joining the tailnet and not touching its DNS."
+  echo "The console is reachable at whatever address this box has on its own network;"
+  echo "$HOSTNAME_FQDN resolves only where something answers for it (the router's DNS, or /etc/hosts per device)."
+else
+  COMPANAI_HOSTNAME="$HOSTNAME_FQDN" bash "$SRV/deploy/tailscale/setup.sh"
+fi
 
 say "done"
 echo "console:  https://$HOSTNAME_FQDN/companai/"

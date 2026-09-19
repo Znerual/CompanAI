@@ -24,7 +24,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-sandbox remote-test remote-console remote-drain remote-undrain remote-ui backup backup-check backup-install backup-uninstall
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-sandbox remote-test remote-ip remote-console remote-drain remote-undrain remote-ui backup backup-check backup-install backup-uninstall
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -211,9 +211,20 @@ stack-logs:
 # ---- the always-on machine -----------------------------------------------------------------------
 # REMOTE is the host to reach over SSH; it is the same name the console is served under unless you say otherwise.
 #   make remote-start REMOTE=companai.lan
+#
+# Over the LAN instead of the tailnet — the box on the same network as this machine, which is faster and does not
+# relay — point both at its address and tell provisioning to leave Tailscale alone:
+#   make remote-deploy    REMOTE=ruzickal@192.168.0.42 HOSTNAME=192.168.0.42
+#   make remote-provision REMOTE=ruzickal@192.168.0.42 HOSTNAME=192.168.0.42 TAILSCALE=0
+# `make remote-ip` prints the box's LAN address if you can already reach it any other way. HOSTNAME is what the
+# console is served under, so it must be a name or address the browser can resolve: over the tailnet that is
+# companai.lan, answered by the box's own dnsmasq; over the LAN it is the address, or companai.lan again once the
+# router's DNS points at it.
 
 ## remote-provision: copy both checkouts to the box and install everything there. Asks for the box's sudo password.
 ##   make remote-provision REMOTE=ruzickal@192.0.2.30
+##   TAILSCALE=0 skips joining the tailnet — for a box reached over the LAN, where relaying through DERP is the
+##   slow path rather than the only one.
 remote-provision:
 	@echo ">> copying the checkouts to $(REMOTE)"
 	@ssh $(REMOTE) 'sudo -n true 2>/dev/null || echo ">> you will be asked for your sudo password on the box"'
@@ -221,7 +232,7 @@ remote-provision:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude packages/companai-bridge $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
 	@commit=$$(git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo 0000000)
-	ssh -t $(REMOTE) "sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) DSH_CLIENT_COMMIT_HASH=$$commit bash /srv/companai/deploy/provision.sh"
+	ssh -t $(REMOTE) "sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) COMPANAI_SKIP_TAILSCALE=$(if $(filter 0,$(TAILSCALE)),1,0) DSH_CLIENT_COMMIT_HASH=$$commit bash /srv/companai/deploy/provision.sh"
 
 ## remote-tailscale: install and configure remote access on the box — Tailscale, the DNS name, the firewall.
 ## Copies the current tree first, then runs deploy/tailscale/setup.sh there. `ssh -t` because joining the tailnet
@@ -244,10 +255,14 @@ remote-undrain:
 ## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there.
 ##   Drains first: `recoverAfterRestart` fails every in-flight job with "interrupted by restart", and a run caught
 ##   that way three times running is failed for good. NO_DRAIN=1 skips it when the box is already stopped.
+##   NO_INSTALL=1 skips `pnpm install` and `build:ui` on the box. The service runs TypeScript from source through
+##   tsx, so a change that touches no dependency and no console asset needs neither — and on a box whose link to
+##   the registry is unreliable, an install it did not need is the step most likely to fail the deploy. Leave it
+##   off whenever package.json, the lockfile or ui/ changed.
 remote-deploy:
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
 	$(if $(NO_DRAIN),,@$(MAKE) --no-print-directory remote-drain)
-	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui" && sudo systemctl restart companai' \
+	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && $(if $(NO_INSTALL),echo ">> NO_INSTALL=1: leaving node_modules and ui/dist as they are",sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui") && sudo systemctl restart companai' \
 	  || { echo ">> deploy failed after draining; taking work again so the company is not left parked"; $(if $(NO_DRAIN),,$(MAKE) --no-print-directory remote-undrain;) exit 1; }
 	@$(MAKE) --no-print-directory remote-status
 	@$(MAKE) --no-print-directory remote-sandbox || true
@@ -306,6 +321,12 @@ backup-uninstall:
 	@systemctl --user disable --now companai-backup.timer || true
 	@rm -f $(HOME)/.config/systemd/user/companai-backup.{service,timer}
 	@systemctl --user daemon-reload
+
+## remote-ip: the box's own address on the network it is actually on — what to pass as REMOTE and HOSTNAME when
+##   the tailnet is the slow way round. Prints the source address of its default route, not `hostname -I`, which
+##   lists tailscale0's 100.x among the rest in an order nothing guarantees.
+remote-ip:
+	@ssh $(REMOTE) 'ip -4 route get 1.1.1.1 2>/dev/null | sed -n "s/.* src \\([0-9.]*\\).*/\\1/p" | head -1'
 
 remote-status:
 	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps'
