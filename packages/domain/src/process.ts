@@ -166,7 +166,7 @@ export type Stage = z.infer<typeof Stage>
 
 const SEMVER_RE = /^\d+\.\d+\.\d+$/
 
-export const CompanyRole = z.enum(['project_start', 'leit_start', 'topology_change', 'reflection', 'memory_review', 'process_change', 'guideline_change', 'guideline_retire', 'human_question', 'template_change', 'project_template_change', 'write_claim', 'directory_protection'])
+export const CompanyRole = z.enum(['project_start', 'leit_start', 'topology_change', 'reflection', 'memory_review', 'process_change', 'guideline_change', 'guideline_retire', 'human_question', 'template_change', 'project_template_change', 'write_claim', 'directory_protection', 'dream_cycle'])
 export type CompanyRole = z.infer<typeof CompanyRole>
 /** Definitions from before `company_role` existed are recognised by their historical id. */
 export function legacyCompanyProcessId(role: CompanyRole): string { return role.replace(/_/g, '-') }

@@ -71,6 +71,7 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   engine.registerEffect('promote_memories', core.memory.promoteMemoriesEffect)
   engine.registerEffect('apply_process_version', core.memory.applyProcessVersionEffect)
   core.guidelines.engine = engine
+  engine.registerEffect('apply_exploration_policy', core.dream.applyPolicyEffect)
   engine.registerEffect('apply_guideline', core.guidelines.applyGuidelineEffect)
   engine.registerEffect('retire_guideline', core.guidelines.retireGuidelineEffect)
   engine.registerEffect('commit_workspace', core.workspace.commitEffect)

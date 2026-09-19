@@ -1,0 +1,134 @@
+id: dream-cycle
+version: 1.0.0
+display_name: Rewrite how the company spends a search budget
+kind: company
+company_role: dream_cycle
+trigger: after a project stage that recorded a search closes, or on request
+tool_sets: [dream]
+auto_execute: true
+mission: Find where a search budget went that did not have to, and change the policy rather than the advice.
+description: >
+  The company replays its own recorded searches. Candidate exploration policies are walked over trees that were
+  already paid for, which costs nothing, and the one that would have reached the same answer for less is put in
+  front of a jury with a live round beside it. Nothing here is about what the searches were for: the dreamer
+  proposes how many candidates run at once, which are expanded, when one is stopped and how many repairs a broken
+  one gets, and never what to try next.
+global_context: |
+  A policy is fitted to the searches it was written from. A replay improvement is a reason to try it, never a
+  reason to adopt it — the live round is what decides. Every caveat on a replay makes its saving smaller than
+  stated, so read them before the totals.
+stages:
+  - id: harvest
+    display_name: What there is to learn from
+    owner: dreamer
+    metadata:
+      description: List the searches with settled candidates and say which of them can be replayed at all.
+      purpose: Separate the record that supports a conclusion from the record that only looks like it does.
+      comments: |
+        A tree with `only_child` defects ranks every policy identically. If most of the corpus is like that, the
+        finding is about how searches are being recorded and this run should say so and stop.
+      key_questions:
+        - Which searches recorded their losing candidates, and which only their winners?
+        - How much of the total budget sits in candidates that were run to the end?
+      expected_artefacts:
+        - "table: Searches, candidates, cost, replayability"
+      checklist:
+        - Every listed search says whether it is replayable and why not
+      budget_hint: tiny — no model call does any of the arithmetic
+    steps:
+      - id: list
+        name: Survey the recorded searches
+        description: >
+          Use companai_list_searches. Publish a table of the searches, their cost and their defects. Say plainly
+          how much of the corpus supports a replay and how much does not.
+        agent_role: dreamer
+        expected_artefact_kinds: [table]
+
+  - id: replay
+    display_name: Replay candidate policies
+    owner: dreamer
+    metadata:
+      description: Walk candidate policies over the replayable searches and record what each would have reached and paid.
+      purpose: Turn a hunch about waste into a number taken from work that actually happened.
+      comments: |
+        Change one knob at a time. Two moved together is two findings that cannot be separated later.
+      key_questions:
+        - Which knob accounts for the waste, and how much of it?
+        - How much of the claimed saving rests on stops the tree never priced?
+      expected_artefacts:
+        - "table: Policy, search, best score, cost, verdict, caveats"
+      checklist:
+        - Each row names the incumbent's numbers beside the candidate's
+        - Unpriced stops are counted, not mentioned in passing
+      budget_hint: tiny
+    steps:
+      - id: sweep
+        name: Replay the candidates
+        description: >
+          Read the policy in force with companai_read_policy. For each replayable search, use
+          companai_replay_policy with one knob changed at a time. Publish the table, including the runs where the
+          candidate did worse.
+        agent_role: dreamer
+        expected_artefact_kinds: [table]
+
+  - id: rewrite
+    display_name: Write the next policy
+    owner: dreamer
+    metadata:
+      description: Propose one policy, with the measured waste it was written against and what the live round is expected to show.
+      purpose: Make the proposal falsifiable before it is judged.
+      comments: |
+        Reject a rationale that argues from the totals without its caveats, and one whose expectation cannot come
+        out false.
+      key_questions:
+        - What number, on the live round, would say this policy is wrong?
+        - Is the change the smallest one that accounts for the waste?
+      expected_artefacts:
+        - "markdown: Policy proposal and rationale"
+      checklist:
+        - The rationale names counts and costs, not adjectives
+        - The expectation says what would falsify it
+      budget_hint: small
+    steps:
+      - id: propose
+        name: Propose the policy
+        description: >
+          Submit it with companai_propose_policy. Publish a memo holding the rationale, the replay evidence and the
+          expectation. Do not read the projects the searches belonged to.
+        agent_role: dreamer
+        expected_artefact_kinds: [markdown]
+
+  - id: shadow
+    display_name: One live round at the old budget
+    owner: engineering
+    metadata:
+      description: Run one real search under the proposed policy and report what it reached against what the replay predicted.
+      purpose: A policy that only ever beat the record it was written from has learned that record and nothing else.
+      comments: |
+        This is the stage that costs money, and it is the only evidence that is not circular. A run that skips it
+        has replaced a measurement with an opinion about a measurement.
+      key_questions:
+        - Did the live round reach what the replay predicted, or did it not?
+        - What did it cost against what the incumbent would have cost?
+      expected_artefacts:
+        - "table: Live round against the replay's prediction"
+      checklist:
+        - The prediction is quoted from the proposal, not restated afterwards
+      budget_hint: heavy — this is a real search
+    steps:
+      - id: live
+        name: Run it once for real
+        description: >
+          Run one search under the proposed policy, recording it with the search tools as any search is recorded.
+          Publish the comparison against the expectation written in the proposal.
+        agent_role: engineering
+        expected_artefact_kinds: [table]
+    gate:
+      type: peer_review
+      reviewers: [scientific, budget]
+      decided_by: jury
+      jury: [scientific, budget]
+      sla_seconds: 172800
+      escalation: escalate
+      require_artefact: true
+    on_approve: apply_exploration_policy

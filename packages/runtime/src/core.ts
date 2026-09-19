@@ -37,6 +37,7 @@ import { Collaboration } from './collaboration.ts'
 import { MemoryEngine } from './memory.ts'
 import { GuidelineEngine } from './guidelines.ts'
 import { SearchEngine } from './search.ts'
+import { DreamEngine } from './dream.ts'
 import { Workspace } from './workspace.ts'
 import { Scheduler } from './scheduler.ts'
 import { TemplateEngine } from './templates.ts'
@@ -131,6 +132,7 @@ export class Companai extends Service {
   readonly templates: TemplateEngine
   readonly catalogue: Catalogue
   readonly search: SearchEngine
+  readonly dream: DreamEngine
   readonly documents: Documents
   pricing: PricingTable
   models: ResolvedModels
@@ -222,6 +224,7 @@ export class Companai extends Service {
     this.workspace = new Workspace(ctx, this)
     this.catalogue = new Catalogue(this)
     this.search = new SearchEngine(ctx, this)
+    this.dream = new DreamEngine(ctx, this)
     this.documents = new Documents(ctx)
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)

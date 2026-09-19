@@ -18,5 +18,6 @@ export function registerCompanyToolSets(engine: ProcessEngine, core: Companai): 
   engine.registerToolSet('catalogue', 'Survey the charter roots of a Leitprojekt, annotate what was found and write the library index.', ({ run, actor, onPublished }) => core.catalogue.tools(run, actor, onPublished), ({ run, step }) => core.catalogue.unfinished(run, step))
   engine.registerToolSet('templates', 'Read the current templates and propose a company or project version.', ({ run, actor }) => core.templates.tools(run, actor))
   engine.registerToolSet('search', 'Record a search: open it, propose the candidates you are choosing between, signal what they produce, settle each one.', ({ run, actor }) => core.search.tools(run, actor))
+  engine.registerToolSet('dream', 'Read the company\'s recorded searches, replay exploration policies over them, and propose the next one.', ({ run, actor }) => core.dream.tools(run, actor))
   engine.registerToolSet('workspace', 'Lay out the project folder, commit it, enter a protected part of it, decide a held write.', ({ run, actor }) => core.workspace.tools(run, actor))
 }
