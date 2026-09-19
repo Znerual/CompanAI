@@ -21,6 +21,39 @@ import type { Companai } from './core.ts'
 /** What a settled candidate consumed, as a step reports it. Everything is optional: an unmeasured cost is zero, not a guess. */
 interface ReportedCost { tokens?: number; wall_ms?: number; gpu_ms?: number; evaluations?: number; cost_usd?: number }
 
+/** One candidate of a search that already happened, as a log reader reconstructs it. */
+export interface ImportedCandidate {
+  /** How this candidate is named inside the import, so its children can point at it. Never stored. */
+  key: string
+  parent?: string
+  move: string
+  config?: Record<string, unknown>
+  outcome: SearchNode['state']
+  score?: number
+  cost?: ReportedCost
+  signals?: (Omit<SearchSignal, 'at' | 'text'> & { at?: number; text?: string })[]
+  origin?: SearchNode['origin']
+  diagnosis?: string
+  abandoned_reason?: string
+  /** When the run started and when it ended, from the log. Absent falls back to the tree's own clock. */
+  at?: number
+  settled_at?: number
+}
+
+/** A finished search being written down after the fact. */
+export interface ImportedSearch {
+  question: string
+  metric: string
+  direction: 'min' | 'max'
+  floor?: number
+  project_id?: string
+  candidates: ImportedCandidate[]
+  /** Where the rows came from — a directory, a sweep id — so a reader can go back to the logs. */
+  source?: string
+  closed_reason?: string
+  imported_by?: string
+}
+
 export class SearchEngine {
   constructor(readonly ctx: Context, private readonly core: Companai) {}
   private get store() { return this.core.store }
@@ -127,6 +160,63 @@ export class SearchEngine {
     this.store.searchTrees.put({ ...tree, updated_at: made.created_at })
     this.core.record('search/repaired', input.actor, { tree_id: tree.id, node_id: made.id, repairs: broken.id, attempt: repairDepth(this.nodes(tree.id), made), move: input.move, diagnosis: input.diagnosis }, { kind: 'search', id: tree.id })
     return made
+  }
+
+
+  /**
+   * Take a whole search that already happened and write it down as one.
+   *
+   * The company has GPU-months of detector runs on disk that predate any of this: configurations, per-epoch
+   * metrics, checkpoints, outcomes. They are exactly the corpus a `Replay` needs and none of them called a tool
+   * while they ran, so the only way in is afterwards, from the logs.
+   *
+   * Imported and live trees are the same rows, deliberately — a replay must not be able to tell them apart, or
+   * the first thing anybody would ask of a result is which half it came from. What the import cannot invent, it
+   * leaves absent: a run whose log never recorded the epoch it reached contributes no `progress` signal, and one
+   * whose GPU time nobody wrote down is a candidate with no `gpu_ms`, which a replay then charges in full and
+   * reports as an `unpriced_stop`. The alternative — estimating from wall clock, or apportioning a total across
+   * epochs — would manufacture exactly the savings this machinery exists to measure.
+   */
+  import_(input: ImportedSearch): { tree: SearchTree; nodes: SearchNode[] } {
+    const tree = this.open({
+      question: input.question,
+      metric: input.metric,
+      direction: input.direction,
+      ...(input.floor === undefined ? {} : { floor: input.floor }),
+      ...(input.project_id ? { project_id: input.project_id } : {}),
+    })
+    const byKey = new Map<string, SearchNode>()
+    const made: SearchNode[] = []
+    // Parents before children, so a candidate that varies another is written after the one it varies.
+    const ordered = [...input.candidates].sort((a, b) => (a.parent === undefined ? 0 : 1) - (b.parent === undefined ? 0 : 1) || (a.at ?? 0) - (b.at ?? 0))
+    for (const c of ordered) {
+      const parent = c.parent === undefined ? undefined : byKey.get(c.parent)
+      if (c.parent !== undefined && !parent) throw new Error(`candidate ${c.key} names a parent ${c.parent} that is not in this import`)
+      const at = c.at ?? tree.created_at
+      const node = this.store.searchNodes.put(SearchNode.parse({
+        id: newId('node'),
+        tree_id: tree.id,
+        ...(parent ? { parent_id: parent.id } : {}),
+        depth: parent ? parent.depth + 1 : 0,
+        move: c.move,
+        origin: c.origin ?? 'explore',
+        ...(c.diagnosis ? { diagnosis: c.diagnosis } : {}),
+        config: c.config ?? {},
+        state: c.outcome,
+        ...(c.score === undefined ? {} : { score: c.score }),
+        ...(c.abandoned_reason ? { abandoned_reason: c.abandoned_reason } : {}),
+        cost: c.cost ?? {},
+        signals: (c.signals ?? []).map(sig => ({ ...sig, at: sig.at ?? at, text: sig.text ?? '' })),
+        ...(tree.project_id ? { project_id: tree.project_id } : {}),
+        created_at: at,
+        ...(c.outcome === 'proposed' || c.outcome === 'running' ? {} : { settled_at: c.settled_at ?? at }),
+      }))
+      byKey.set(c.key, node)
+      made.push(node)
+    }
+    const closed = this.close(tree.id, input.closed_reason ?? 'imported from a search that had already finished')
+    this.core.record('search/imported', input.imported_by ?? 'system', { tree_id: tree.id, question: input.question, candidates: made.length, source: input.source ?? null, defects: replayDefects(made).map(d => d.kind) }, { kind: 'search', id: tree.id })
+    return { tree: closed, nodes: made }
   }
 
   start(nodeId: string): SearchNode {

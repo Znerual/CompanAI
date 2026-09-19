@@ -11,7 +11,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Project, type Proposal, type ProcessRun } from '@companai/domain'
+import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Project, type Proposal, type ProcessRun, replayDefects } from '@companai/domain'
+import type { ImportedSearch } from './search.ts'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
 import { TraceExport, pruneTraces } from './dataset.ts'
@@ -127,6 +128,65 @@ export class CompanaiApi {
     })
     o('traces.list', p => core.store.traces?.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.step_run_id) ? { step_run_id: opt(p.step_run_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), limit: num(p.limit) ?? 200 }) ?? [])
     // Whether capture is alive at all, and what it has lost. A read, because a console polls it.
+    // -- searches -------------------------------------------------------------------------------
+    // The entry point a training run uses. A detector sweep is not an agent and holds no tool set, so it records
+    // its candidates over the same API the console speaks: open once, propose the configurations it is choosing
+    // between, signal each epoch with what that epoch had cost, settle each one. `search.import` is the same
+    // thing for a sweep that already finished, read back out of its logs.
+    o('search.list', p => core.dream.harvest(num(p.since)).map(t => {
+      const nodes = core.store.searchNodes.list({ tree_id: t.id })
+      return { ...t, nodes: nodes.length, defects: replayDefects(nodes).map(d => d.kind) }
+    }))
+    o('search.get', p => {
+      const tree = core.store.searchTrees.get(s(p.id, 'id'))
+      if (!tree) throw new ProcessError(`search ${p.id} not found`, 'NOT_FOUND')
+      return { ...core.search.summary(tree.id), candidates: core.search.nodes(tree.id) }
+    })
+    o('search.open', p => core.search.open({
+      question: s(p.question, 'question'), metric: s(p.metric, 'metric'),
+      direction: s(p.direction, 'direction') === 'min' ? 'min' : 'max',
+      ...(num(p.floor) === undefined ? {} : { floor: num(p.floor)! }),
+      ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}),
+      ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}),
+    }))
+    o('search.propose', p => core.search.propose(
+      s(p.search_id, 'search_id'), opt(p.parent_id),
+      (Array.isArray(p.candidates) ? p.candidates : []).map(c => {
+        const row = c as { move?: string; config?: Record<string, unknown> }
+        if (!row.move) throw new ProcessError('every candidate needs a move', 'BAD_REQUEST')
+        return { move: row.move, ...(row.config ? { config: row.config } : {}) }
+      }),
+      { actor: actor() },
+    ))
+    o('search.signal', p => core.search.signal(s(p.candidate_id, 'candidate_id'), {
+      kind: s(p.kind, 'kind') as 'progress' | 'error' | 'diagnostic',
+      ...(opt(p.at_step) ? { at_step: opt(p.at_step)! } : {}),
+      ...(num(p.value) === undefined ? {} : { value: num(p.value)! }),
+      text: opt(p.text) ?? '',
+      ...(num(p.spent_gpu_ms) === undefined && num(p.spent_wall_ms) === undefined && num(p.spent_tokens) === undefined ? {} : {
+        cost_so_far: {
+          ...(num(p.spent_gpu_ms) === undefined ? {} : { gpu_ms: num(p.spent_gpu_ms)! }),
+          ...(num(p.spent_wall_ms) === undefined ? {} : { wall_ms: num(p.spent_wall_ms)! }),
+          ...(num(p.spent_tokens) === undefined ? {} : { tokens: num(p.spent_tokens)! }),
+        },
+      }),
+    }))
+    o('search.settle', p => core.search.settle(s(p.candidate_id, 'candidate_id'), s(p.outcome, 'outcome') as 'scored' | 'abandoned' | 'failed', {
+      ...(num(p.score) === undefined ? {} : { score: num(p.score)! }),
+      ...(opt(p.reason) ? { reason: opt(p.reason)! } : {}),
+      cost: {
+        ...(num(p.gpu_ms) === undefined ? {} : { gpu_ms: num(p.gpu_ms)! }),
+        ...(num(p.wall_ms) === undefined ? {} : { wall_ms: num(p.wall_ms)! }),
+        ...(num(p.evaluations) === undefined ? {} : { evaluations: num(p.evaluations)! }),
+      },
+      actor: actor(),
+    }))
+    o('search.import', p => {
+      const imported = core.search.import_({ ...(p as unknown as ImportedSearch), imported_by: actor() })
+      return { tree: imported.tree, candidates: imported.nodes.length, defects: replayDefects(imported.nodes) }
+    })
+    o('search.close', p => core.search.close(s(p.id, 'id'), opt(p.reason) ?? 'closed from the console'))
+
     o('traces.health', () => core.traces.health())
     o('traces.get', p => {
       const traces = core.store.traces
@@ -657,7 +717,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(search\.(list|get)|state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

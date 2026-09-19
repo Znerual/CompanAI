@@ -293,3 +293,79 @@ describe('SearchEngine repair', () => {
     })
   })
 })
+
+/**
+ * Importing a search that already ran. The rows are the same rows a live search writes — a replay must not be
+ * able to tell them apart — and what the logs did not record stays absent rather than being estimated.
+ */
+describe('SearchEngine import', () => {
+  it('writes a finished sweep down as a closed tree a replay can read', () => {
+    const c = core()
+    const { tree, nodes } = c.search.import_({
+      question: 'detector config at 120 m',
+      metric: 'map50_95', direction: 'max', project_id: 'drones', source: '/srv/runs/sweep-7',
+      candidates: [
+        { key: 'base', move: 'yolov8s @ 640', config: { imgsz: 640 }, outcome: 'scored', score: 0.51, cost: { wall_ms: 3_600_000, evaluations: 1 }, at: 1_000, settled_at: 2_000,
+          signals: [{ kind: 'progress', at_step: 'epoch 5', value: 0.30, cost_so_far: { wall_ms: 300_000 } }] },
+        { key: 'big', parent: 'base', move: 'imgsz 640 -> 1280', config: { imgsz: 1280 }, outcome: 'scored', score: 0.58, cost: { wall_ms: 9_000_000, evaluations: 1 }, at: 3_000,
+          signals: [{ kind: 'progress', at_step: 'epoch 5', value: 0.41, cost_so_far: { wall_ms: 900_000 } }] },
+        { key: 'simota', parent: 'base', move: 'assigner -> simota', outcome: 'scored', score: 0.22, cost: { wall_ms: 8_000_000, evaluations: 1 }, at: 4_000,
+          signals: [{ kind: 'progress', at_step: 'epoch 5', value: 0.11, cost_so_far: { wall_ms: 800_000 } }] },
+      ],
+    })
+
+    expect(tree.state).toBe('closed')
+    expect(tree.project_id).toBe('drones')
+    expect(nodes).toHaveLength(3)
+    // Parents before children, and the depth is the tree's rather than the import's opinion of it.
+    const byMove = new Map(nodes.map(n => [n.move, n]))
+    expect(byMove.get('imgsz 640 -> 1280')!.parent_id).toBe(byMove.get('yolov8s @ 640')!.id)
+    expect(byMove.get('imgsz 640 -> 1280')!.depth).toBe(1)
+    // The import is indistinguishable from a live record: the same summary, the same defects, the same costs.
+    const s = c.search.summary(tree.id)
+    expect(s.best).toBe(0.58)
+    expect(s.unsettled).toBe(0)
+    expect(s.defects).toEqual([])
+    expect(s.cost.wall_ms).toBe(20_600_000)
+  })
+
+  it('leaves a cost the logs never recorded absent rather than estimating it', () => {
+    const c = core()
+    const { nodes } = c.search.import_({
+      question: 'q', metric: 'map50_95', direction: 'max',
+      candidates: [
+        { key: 'a', move: 'a', outcome: 'scored', score: 0.4, cost: { wall_ms: 1_000 }, signals: [{ kind: 'progress', at_step: 'epoch 5', value: 0.2 }] },
+        { key: 'b', move: 'b', outcome: 'scored', score: 0.5, cost: { wall_ms: 1_000 } },
+      ],
+    })
+    // No GPU time anywhere: a replay that stops one of these charges it in full and says so.
+    expect(nodes.every(n => n.cost.gpu_ms === undefined)).toBe(true)
+    expect(nodes[0]!.signals[0]!.cost_so_far).toBeUndefined()
+  })
+
+  it('takes a run that broke, with what it died on', () => {
+    const c = core()
+    const { tree, nodes } = c.search.import_({
+      question: 'q', metric: 'map50_95', direction: 'max',
+      candidates: [
+        { key: 'a', move: 'a', outcome: 'scored', score: 0.4 },
+        { key: 'dead', move: 'batch 64', outcome: 'failed', signals: [{ kind: 'error', text: 'CUDA out of memory. Tried to allocate 2.20 GiB' }] },
+      ],
+    })
+    const broken = nodes.find(n => n.move === 'batch 64')!
+    expect(broken.state).toBe('failed')
+    expect(broken.score).toBeUndefined()
+    expect(broken.settled_at).toBeGreaterThan(0)
+    // An imported failure is diagnosable like any other: the repair budget applies to it unchanged.
+    expect(() => c.search.repair(broken.id, { move: 'batch 64 -> 16', diagnosis: 'oom', actor: 'engineering' })).toThrow(/is closed/)
+    expect(c.search.summary(tree.id).nodes).toBe(2)
+  })
+
+  it('refuses an import whose child names a parent that is not in it', () => {
+    const c = core()
+    expect(() => c.search.import_({
+      question: 'q', metric: 'm', direction: 'max',
+      candidates: [{ key: 'b', parent: 'gone', move: 'b', outcome: 'scored', score: 1 }],
+    })).toThrow(/names a parent gone/)
+  })
+})
