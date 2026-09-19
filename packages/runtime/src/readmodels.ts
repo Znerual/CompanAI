@@ -38,13 +38,33 @@ export interface RunFlags {
   /** It is housekeeping for another run (reflection, question triage, a process change) rather than work of its own. */
   housekeeping: boolean
   parent_run_id?: string
-  /** The run's one-line brief, already trimmed for a heading. */
+  /** The run's one-line brief, trimmed to `TOPIC_CHARS` — a heading, never the brief itself. */
   topic?: string
+}
+
+/**
+ * How much of a brief a heading gets. Longer than every place the console renders it (it slices to 60, 80 and
+ * 110), short enough that two hundred of them are a few pages rather than a megabyte.
+ */
+export const TOPIC_CHARS = 160
+
+/**
+ * The first line of a brief, capped.
+ *
+ * `topic` said it was "already trimmed for a heading" and was not: a reflection's brief is a whole markdown
+ * document — the decision, the steps, the artefacts, the jury — and `reflectOnGate` writes it straight into
+ * `run_context.topic`. Copied whole into every list row it was 97.6% of a 1.77 MB `runs.list` on the box, with
+ * one run contributing 43.7 KB. Nothing ever displayed more than 110 characters of it.
+ */
+function heading(topic: string): string {
+  const line = topic.split('\n', 1)[0]!.trim()
+  return line.length > TOPIC_CHARS ? `${line.slice(0, TOPIC_CHARS - 1).trimEnd()}…` : line
 }
 
 export function runFlags(run: ProcessRun): RunFlags {
   const parent = parentRunId(run)
-  const topic = runctx.read(run).topic
+  const raw = runctx.read(run).topic
+  const topic = typeof raw === 'string' ? heading(raw) : raw
   return {
     active: ACTIVE_STATES.includes(run.state),
     finished: run.state === 'completed' || run.state === 'aborted',

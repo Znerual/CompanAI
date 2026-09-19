@@ -43,6 +43,31 @@ describe('runs.list', () => {
     expect(JSON.stringify(rows).length).toBeLessThan(20_000)
   })
 
+  it('trims a brief to a heading, because a reflection writes a whole document into it', async () => {
+    const { call, core } = api()
+    const run = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stored = core.store.runs.get(run.id)!
+    // The shape `reflectOnGate` actually writes: a markdown brief, headed by the line worth showing.
+    core.store.runs.put({ ...stored, run_context: { ...stored.run_context, topic: `Reflection on the pilot gate\n\n## What was done\n${'- a step that published something\n'.repeat(400)}` } })
+
+    const row = (await call('runs.list') as Row[]).find(r => r.id === run.id)!
+    expect(row.topic).toBe('Reflection on the pilot gate')
+    expect(String(row.topic).length).toBeLessThanOrEqual(160)
+    // The document itself is still there for anyone who opens the run.
+    const detail = await call('runs.get', { id: run.id }) as { run: Row }
+    expect(String((detail.run.run_context as Row).topic).length).toBeGreaterThan(1000)
+  })
+
+  it('marks a heading it had to cut', async () => {
+    const { call, core } = api()
+    const run = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stored = core.store.runs.get(run.id)!
+    core.store.runs.put({ ...stored, run_context: { ...stored.run_context, topic: 'x'.repeat(400) } })
+    const row = (await call('runs.list') as Row[]).find(r => r.id === run.id)!
+    expect(String(row.topic)).toHaveLength(160)
+    expect(String(row.topic).endsWith('…')).toBe(true)
+  })
+
   it('honours a limit instead of accepting it and returning everything', async () => {
     const { call } = api()
     for (let i = 0; i < 5; i++) await call('runs.create', { process_id: 'research-to-product' })
