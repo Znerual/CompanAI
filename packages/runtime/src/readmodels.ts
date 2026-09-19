@@ -9,7 +9,7 @@
  * Everything here is pure over rows: no store, no HTTP, no React. `api.ts` hands the results across the seam and
  * the components render what arrives.
  */
-import { artefactTitleKey, type Artefact, type ProcessRun, type Proposal, type StageRun, type StepRun } from '@companai/domain'
+import { artefactTitleKey, deliverableKey, type Artefact, type ProcessRun, type Proposal, type StageRun, type StepRun } from '@companai/domain'
 import * as runctx from './runcontext.ts'
 import type { OpenQuestion } from './runcontext.ts'
 
@@ -145,10 +145,12 @@ export interface ArtefactVersions<A extends { id: string; title: string; created
  * append "(rework 3)" or "— updated", which {@link artefactTitleKey} strips), so grouping by that key is what
  * separates "three versions of the problem canvas" from "three different artefacts".
  */
-export function artefactVersions<A extends { id: string; title: string; created_at: number }>(artefacts: readonly A[]): ArtefactVersions<A>[] {
+export function artefactVersions<A extends { id: string; title: string; created_at: number; artefact_type?: string | undefined }>(artefacts: readonly A[]): ArtefactVersions<A>[] {
   const groups = new Map<string, A[]>()
   for (const a of [...artefacts].sort((x, y) => x.created_at - y.created_at)) {
-    const key = artefactTitleKey(a.title)
+    // The declared type first, the title only where there is none: a rework that renames its deliverable is the
+    // same deliverable, and the freeze, the fingerprint and the pack all key on `deliverableKey` already.
+    const key = deliverableKey(a)
     groups.set(key, [...(groups.get(key) ?? []), a])
   }
   return [...groups.entries()]
@@ -157,7 +159,7 @@ export function artefactVersions<A extends { id: string; title: string; created_
 }
 
 /** The latest version of each deliverable. */
-export function latestPerTitle<A extends { id: string; title: string; created_at: number }>(artefacts: readonly A[]): A[] {
+export function latestPerTitle<A extends { id: string; title: string; created_at: number; artefact_type?: string | undefined }>(artefacts: readonly A[]): A[] {
   return artefactVersions(artefacts).map(g => g.current)
 }
 

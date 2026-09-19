@@ -145,7 +145,7 @@ export class CompanaiApi {
     })
     o('search.open', p => core.search.open({
       question: s(p.question, 'question'), metric: s(p.metric, 'metric'),
-      direction: s(p.direction, 'direction') === 'min' ? 'min' : 'max',
+      direction: (() => { const d = s(p.direction, 'direction'); if (d !== 'min' && d !== 'max') throw new ProcessError(`direction must be 'min' or 'max', not '${d}'`, 'BAD_REQUEST'); return d })(),
       ...(num(p.floor) === undefined ? {} : { floor: num(p.floor)! }),
       ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}),
       ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}),

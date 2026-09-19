@@ -178,6 +178,12 @@ export class SearchEngine {
    * epochs — would manufacture exactly the savings this machinery exists to measure.
    */
   import_(input: ImportedSearch): { tree: SearchTree; nodes: SearchNode[] } {
+    // One transaction: a candidate that fails to parse half-way through used to leave an open tree with the
+    // nodes before it, which `harvest` then listed and a retry imported a second copy of.
+    return this.store.transaction(() => this.importRows(input))
+  }
+
+  private importRows(input: ImportedSearch): { tree: SearchTree; nodes: SearchNode[] } {
     const tree = this.open({
       question: input.question,
       metric: input.metric,
@@ -251,7 +257,9 @@ export class SearchEngine {
         tokens: input.cost?.tokens ?? node.cost.tokens,
         wall_ms: input.cost?.wall_ms ?? node.cost.wall_ms,
         ...(input.cost?.gpu_ms === undefined ? (node.cost.gpu_ms === undefined ? {} : { gpu_ms: node.cost.gpu_ms }) : { gpu_ms: input.cost.gpu_ms }),
-        evaluations: input.cost?.evaluations ?? node.cost.evaluations,
+        // A settled candidate was evaluated at least once. A caller that reports no count (the step tool leaves it
+        // optional) used to leave 0, and a tree of zeros compares as "same cost" against every policy replayed over it.
+        evaluations: input.cost?.evaluations ?? (node.cost.evaluations || 1),
         cost_usd: input.cost?.cost_usd ?? node.cost.cost_usd,
       },
       trace_ids: input.trace_ids ? [...node.trace_ids, ...input.trace_ids] : node.trace_ids,

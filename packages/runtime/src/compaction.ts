@@ -381,15 +381,32 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
     const text = stubText({ ref: elision.ref, tool: elision.tool, chars: elision.chars, ...(summary ? { summary } : {}) })
     const event = input.session.eventAt(elision.seq)
     if (event?.type !== 'tool/result') continue
-    const block = event.data.message.content[0] as { content: unknown }
+    // Every block stays where it was; what goes is the text inside the tool-result blocks, and the stub takes the
+    // first text's place. A result of several blocks — a page of text and a rendered image — used to be rebuilt
+    // from its first block alone, so the image vanished and the freed count claimed the whole body.
+    let stubbed = false
+    let removed = 0
+    const isText = (b: unknown): b is { type: 'text'; text: string } => (b as { type?: string })?.type === 'text' && typeof (b as { text?: unknown }).text === 'string'
+    const content = event.data.message.content.map(block => {
+      if (block.type !== 'tool-result') return block
+      const inner = (block as { content: unknown[] }).content
+      const kept: unknown[] = []
+      for (const b of inner) {
+        if (!isText(b)) { kept.push(b); continue }
+        removed += b.text.length
+        if (!stubbed) { kept.push({ type: 'text', text }); stubbed = true }
+      }
+      return { ...block, content: kept }
+    })
+    if (!stubbed) continue
     try {
-      // Everything but the result block's own content is carried over verbatim. The harness compares the rest of
+      // Everything but the result blocks' own text is carried over verbatim. The harness compares the rest of
       // the event field by field and refuses a replacement that changed any of it: `isError` on the block, and
       // `error` and `meta` beside the message, are all part of "the rest". Rebuilding the block from its parts
       // instead of spreading it is what made every pass throw before this was written down.
       input.session.append('tool/result', {
         ...event.data,
-        message: { ...event.data.message, content: [{ ...block, content: [{ type: 'text', text }] }] } as unknown as ToolResultMessage,
+        message: { ...event.data.message, content } as unknown as ToolResultMessage,
       }, { surfaceOp: { op: 'replace', start: elision.seq, end: elision.seq }, sourceEventSeqs: [elision.seq] })
     } catch (error) {
       // One result the session would not let go of must not lose the elisions already written: without this, a
@@ -401,7 +418,7 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
     elided++
     if (summary) summarized++
     refs.push(elision.ref)
-    freed += elision.chars - text.length
+    freed += removed - text.length
   }
   // A pass that reached what it needed is not exhausted, however little that turned out to be. What exhausted
   // means is "there is nothing left here to take", and that is the question the `Wrap-up` hangs off.
