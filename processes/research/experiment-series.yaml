@@ -49,6 +49,9 @@ stages:
   - id: pilot
     display_name: Pilot run
     owner: engineering
+    # A pilot is where the alternatives are still alive, so it is where the sibling set is worth recording: the
+    # configurations this stage decides against are what a later `Replay` reads (ADR 0036).
+    tool_sets: [search]
     metadata:
       description: Implement the pipeline and run it at small scale to shake out bugs and estimate the full-run cost.
       purpose: Spend one tenth of the budget to learn whether the other nine tenths are worth it.
@@ -80,6 +83,7 @@ stages:
   - id: full-run
     display_name: Full run
     owner: engineering
+    tool_sets: [search]
     metadata:
       description: Run the complete experiment as designed; record everything needed to reproduce it.
       purpose: Produce the data the hypothesis will be judged on.

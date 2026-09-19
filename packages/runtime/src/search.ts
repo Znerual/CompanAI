@@ -1,0 +1,273 @@
+/**
+ * Search engine — the company writing down what it tried, including what it decided not to try.
+ *
+ * A step that searches for something (a detector configuration, a solver, a schedule) opens a `Search tree`, and
+ * from then on every candidate it considers is a row before it is an answer. What that buys is `Replay`: an
+ * `Exploration policy` walked over the recorded tree afterwards, scored without calling a model or an evaluator
+ * again (ADR 0036). Nothing here replays anything yet — this is the recording half, and the recording has to exist
+ * first or there is nothing to replay over.
+ *
+ * The one opinion in this module is that candidates are proposed together. `companai_propose_candidates` takes a
+ * list, because a search that reports its options one at a time reports no options at all: the sibling set is the
+ * fact a replay needs, and a tool that accepted one candidate per call would be used once per winner and the
+ * losers would never be mentioned. `replayDefects` catches that afterwards; the plural signature is what makes it
+ * rare enough to be worth catching.
+ */
+import type { Context } from '@deepseek-ai/cordis'
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { SearchNode, SearchTree, bestScore, childrenOf, newId, replayDefects, treeCost, type ProcessRun, type SearchSignal } from '@companai/domain'
+import type { Companai } from './core.ts'
+
+/** What a settled candidate consumed, as a step reports it. Everything is optional: an unmeasured cost is zero, not a guess. */
+interface ReportedCost { tokens?: number; wall_ms?: number; gpu_ms?: number; evaluations?: number; cost_usd?: number }
+
+export class SearchEngine {
+  constructor(readonly ctx: Context, private readonly core: Companai) {}
+  private get store() { return this.core.store }
+
+  // -- records -------------------------------------------------------------------------------------
+
+  open(input: { question: string; metric: string; direction: 'min' | 'max'; floor?: number; project_id?: string; run_id?: string; policy_version?: string }): SearchTree {
+    const now = Date.now()
+    return this.store.searchTrees.put(SearchTree.parse({
+      id: newId('tree'),
+      question: input.question,
+      objective: { metric: input.metric, direction: input.direction, ...(input.floor === undefined ? {} : { floor: input.floor }) },
+      state: 'open',
+      ...(input.project_id ? { project_id: input.project_id } : {}),
+      ...(input.run_id ? { run_id: input.run_id } : {}),
+      ...(input.policy_version ? { policy_version: input.policy_version } : {}),
+      created_at: now,
+      updated_at: now,
+    }))
+  }
+
+  close(treeId: string, reason: string): SearchTree {
+    const tree = this.require(treeId)
+    return this.store.searchTrees.put({ ...tree, state: 'closed', closed_reason: reason, updated_at: Date.now() })
+  }
+
+  nodes(treeId: string): SearchNode[] {
+    return this.store.searchNodes.list({ tree_id: treeId })
+  }
+
+  /**
+   * Record a sibling set. The parent's depth decides theirs, so a caller cannot get the depth wrong and a replay
+   * that walks by depth is walking what the tree actually is.
+   */
+  propose(treeId: string, parentId: string | undefined, candidates: readonly { move: string; config?: Record<string, unknown> }[], by: { run?: ProcessRun; actor: string; policy_version?: string; step_run_id?: string }): SearchNode[] {
+    const tree = this.require(treeId)
+    if (tree.state === 'closed') throw new Error(`search ${treeId} is closed`)
+    const parent = parentId === undefined ? undefined : this.requireNode(parentId, treeId)
+    const now = Date.now()
+    const made = candidates.map((c, i) => this.store.searchNodes.put(SearchNode.parse({
+      id: newId('node'),
+      tree_id: treeId,
+      ...(parent ? { parent_id: parent.id } : {}),
+      depth: parent ? parent.depth + 1 : 0,
+      move: c.move,
+      config: c.config ?? {},
+      state: 'proposed',
+      cost: {},
+      ...(by.policy_version ? { chosen_by_policy: by.policy_version } : {}),
+      ...(tree.project_id ? { project_id: tree.project_id } : {}),
+      ...(by.run ? { run_id: by.run.id } : {}),
+      ...(by.step_run_id ? { step_run_id: by.step_run_id } : {}),
+      // Proposed in the order given, and the order is what `childrenOf` sorts by, so the ties a single millisecond
+      // would produce are broken here rather than left to whatever the database returns.
+      created_at: now + i,
+    })))
+    this.store.searchTrees.put({ ...tree, updated_at: now })
+    this.core.record('search/proposed', by.actor, { tree_id: treeId, parent_id: parentId ?? null, count: made.length, moves: made.map(n => n.move) }, { kind: 'search', id: treeId })
+    return made
+  }
+
+  start(nodeId: string): SearchNode {
+    const node = this.requireNode(nodeId)
+    return this.store.searchNodes.put({ ...node, state: 'running', started_at: Date.now() })
+  }
+
+  /** Append what the candidate said while it was still running. Signals are never replaced: an epoch is not a correction of the one before it. */
+  signal(nodeId: string, signal: Omit<SearchSignal, 'at'> & { at?: number }): SearchNode {
+    const node = this.requireNode(nodeId)
+    const at = signal.at ?? Date.now()
+    return this.store.searchNodes.put({ ...node, signals: [...node.signals, { ...signal, at, text: signal.text ?? '' }] })
+  }
+
+  /**
+   * Finish a candidate. `scored` needs a number, and the other two must not carry one: a score on an abandoned
+   * node would be read by `bestScore` as a result the search actually reached, when what it is is a partial run.
+   */
+  settle(nodeId: string, outcome: 'scored' | 'abandoned' | 'failed', input: { score?: number; reason?: string; cost?: ReportedCost; trace_ids?: readonly string[]; actor: string }): SearchNode {
+    const node = this.requireNode(nodeId)
+    if (outcome === 'scored' && input.score === undefined) throw new Error('a scored candidate needs a score')
+    if (outcome !== 'scored' && input.score !== undefined) throw new Error(`a ${outcome} candidate has no score; what it reached before it stopped is a progress signal`)
+    const settled = this.store.searchNodes.put({
+      ...node,
+      state: outcome,
+      ...(input.score === undefined ? {} : { score: input.score }),
+      ...(outcome === 'abandoned' && input.reason ? { abandoned_reason: input.reason } : {}),
+      cost: {
+        tokens: input.cost?.tokens ?? node.cost.tokens,
+        wall_ms: input.cost?.wall_ms ?? node.cost.wall_ms,
+        ...(input.cost?.gpu_ms === undefined ? (node.cost.gpu_ms === undefined ? {} : { gpu_ms: node.cost.gpu_ms }) : { gpu_ms: input.cost.gpu_ms }),
+        evaluations: input.cost?.evaluations ?? node.cost.evaluations,
+        cost_usd: input.cost?.cost_usd ?? node.cost.cost_usd,
+      },
+      trace_ids: input.trace_ids ? [...node.trace_ids, ...input.trace_ids] : node.trace_ids,
+      settled_at: Date.now(),
+    })
+    this.core.record('search/settled', input.actor, { tree_id: node.tree_id, node_id: node.id, move: node.move, outcome, score: settled.score ?? null, reason: input.reason ?? null, cost: settled.cost }, { kind: 'search', id: node.tree_id })
+    return settled
+  }
+
+  /** What a tree is worth reading as: the best score so far, what it all cost, and whether it can be replayed. */
+  summary(treeId: string): { tree: SearchTree; nodes: number; unsettled: number; best?: number; cost: ReturnType<typeof treeCost>; defects: ReturnType<typeof replayDefects> } {
+    const tree = this.require(treeId)
+    const nodes = this.nodes(treeId)
+    const best = bestScore(nodes, tree.objective)
+    return {
+      tree,
+      nodes: nodes.length,
+      unsettled: nodes.filter(n => n.state === 'proposed' || n.state === 'running').length,
+      ...(best === undefined ? {} : { best }),
+      cost: treeCost(nodes),
+      defects: replayDefects(nodes),
+    }
+  }
+
+  private require(treeId: string): SearchTree {
+    const tree = this.store.searchTrees.get(treeId)
+    if (!tree) throw new Error(`search ${treeId} not found`)
+    return tree
+  }
+
+  private requireNode(nodeId: string, treeId?: string): SearchNode {
+    const node = this.store.searchNodes.get(nodeId)
+    if (!node) throw new Error(`candidate ${nodeId} not found`)
+    if (treeId && node.tree_id !== treeId) throw new Error(`candidate ${nodeId} belongs to search ${node.tree_id}`)
+    return node
+  }
+
+  // -- step tools ----------------------------------------------------------------------------------
+
+  tools(run: ProcessRun, actor: string): ToolDefinition[] {
+    const self = this
+    const text = { schema: { type: 'string' as const }, render: (_a: unknown, v: string) => [{ type: 'text' as const, text: v }] }
+    return [
+      defineTool({
+        name: 'companai_open_search',
+        description: 'Open a search for a question an evaluator can answer with a number. Everything you try afterwards is recorded against it.',
+        parameters: {
+          question: { type: 'string', required: true, description: 'What is being searched for, in one line.' },
+          metric: { type: 'string', required: true, description: 'The measured quantity, in the evaluator\'s own name for it (map50_95, wall_ms).' },
+          direction: { type: 'string', required: true, description: 'min or max' },
+          floor: { type: 'number', description: 'The score below which a result is not a result. Write it before you search, never after.' },
+        },
+        output: text,
+        async execute(args) {
+          if (args.direction !== 'min' && args.direction !== 'max') return 'not accepted: direction must be min or max'
+          const tree = self.open({ question: args.question, metric: args.metric, direction: args.direction, ...(args.floor === undefined ? {} : { floor: args.floor }), ...(run.project_id ? { project_id: run.project_id } : {}), run_id: run.id })
+          return `search ${tree.id} open on ${args.metric} (${args.direction})`
+        },
+      }),
+      defineTool({
+        name: 'companai_propose_candidates',
+        description: 'Record every candidate you are choosing between, before you run any of them. Propose them together: the ones you do not pick are what makes this record worth keeping, and a candidate mentioned only after it won teaches nothing.',
+        parameters: {
+          search_id: { type: 'string', required: true },
+          parent_id: { type: 'string', description: 'The candidate these vary; omit for the first set.' },
+          candidates: {
+            type: 'array', required: true,
+            description: 'Each: move (one readable line, e.g. "resolution 640 -> 1280") and config (the candidate itself).',
+            items: { type: 'object', additionalProperties: false, properties: { move: { type: 'string', required: true }, config: { type: 'object', additionalProperties: true } } },
+          },
+        },
+        output: text,
+        async execute(args) {
+          const list = (args.candidates ?? []) as { move?: string; config?: Record<string, unknown> }[]
+          if (!list.length) return 'not accepted: propose at least one candidate'
+          const unnamed = list.findIndex(c => !c.move?.trim())
+          if (unnamed >= 0) return `not accepted: candidate ${unnamed + 1} has no move`
+          try {
+            const made = self.propose(args.search_id, args.parent_id, list.map(c => ({ move: c.move!, ...(c.config ? { config: c.config } : {}) })), { run, actor })
+            return made.map(n => `${n.id}  ${n.move}`).join('\n')
+          } catch (e) { return `not accepted: ${(e as Error).message}` }
+        },
+      }),
+      defineTool({
+        name: 'companai_record_signal',
+        description: 'Record what a candidate produced before it finished: the objective at an epoch, the error it died on, a ceiling it hit. This is gone once the run ends, and it is what a later pass repairs the candidate from.',
+        parameters: {
+          candidate_id: { type: 'string', required: true },
+          kind: { type: 'string', required: true, description: 'progress | error | diagnostic' },
+          at_step: { type: 'string', description: 'How far along: epoch 5, iteration 2000, 40%.' },
+          value: { type: 'number', description: 'The objective at this point, for a progress signal.' },
+          text: { type: 'string', description: 'The signal in the evaluator\'s own words. Do not reword it.' },
+        },
+        output: text,
+        async execute(args) {
+          if (!['progress', 'error', 'diagnostic'].includes(args.kind)) return 'not accepted: kind must be progress, error or diagnostic'
+          try {
+            const node = self.signal(args.candidate_id, { kind: args.kind as SearchSignal['kind'], ...(args.at_step ? { at_step: args.at_step } : {}), ...(args.value === undefined ? {} : { value: args.value }), text: args.text ?? '' })
+            if (node.state === 'proposed') self.start(node.id)
+            return `recorded (${node.signals.length} signal(s) on ${node.move})`
+          } catch (e) { return `not accepted: ${(e as Error).message}` }
+        },
+      }),
+      defineTool({
+        name: 'companai_settle_candidate',
+        description: 'Finish a candidate: scored with its number, abandoned because you chose to stop spending on it, or failed because it broke. Report the cost on all three — a branch you gave up early only counts as a saving if what it cost is on the record.',
+        parameters: {
+          candidate_id: { type: 'string', required: true },
+          outcome: { type: 'string', required: true, description: 'scored | abandoned | failed' },
+          score: { type: 'number', description: 'Required for scored, refused otherwise.' },
+          reason: { type: 'string', description: 'Why you stopped spending on it, for abandoned.' },
+          tokens: { type: 'number' }, wall_ms: { type: 'number' }, gpu_ms: { type: 'number' }, evaluations: { type: 'number' }, cost_usd: { type: 'number' },
+        },
+        output: text,
+        async execute(args) {
+          if (!['scored', 'abandoned', 'failed'].includes(args.outcome)) return 'not accepted: outcome must be scored, abandoned or failed'
+          try {
+            const node = self.settle(args.candidate_id, args.outcome as 'scored' | 'abandoned' | 'failed', {
+              ...(args.score === undefined ? {} : { score: args.score }),
+              ...(args.reason ? { reason: args.reason } : {}),
+              cost: { ...(args.tokens === undefined ? {} : { tokens: args.tokens }), ...(args.wall_ms === undefined ? {} : { wall_ms: args.wall_ms }), ...(args.gpu_ms === undefined ? {} : { gpu_ms: args.gpu_ms }), ...(args.evaluations === undefined ? {} : { evaluations: args.evaluations }), ...(args.cost_usd === undefined ? {} : { cost_usd: args.cost_usd }) },
+              actor,
+            })
+            return `${node.move}: ${node.state}${node.score === undefined ? '' : ` at ${node.score}`}`
+          } catch (e) { return `not accepted: ${(e as Error).message}` }
+        },
+      }),
+      defineTool({
+        name: 'companai_read_search',
+        description: 'The search so far: what each candidate scored and cost, what is still open, and whether the record is complete enough to learn from.',
+        parameters: { search_id: { type: 'string', required: true } },
+        output: text,
+        async execute(args) {
+          try {
+            const s = self.summary(args.search_id)
+            const nodes = self.nodes(args.search_id)
+            const lines = [`${s.tree.question} — ${s.tree.objective.metric} (${s.tree.objective.direction}), ${s.tree.state}`, `best ${s.best ?? 'none yet'}, ${s.nodes} candidate(s), ${s.unsettled} still open`]
+            const walk = (parentId: string | undefined, indent: string): void => {
+              for (const n of childrenOf(nodes, parentId)) {
+                lines.push(`${indent}${n.id}  ${n.move} — ${n.state}${n.score === undefined ? '' : ` ${n.score}`}${n.abandoned_reason ? ` (${n.abandoned_reason})` : ''}`)
+                walk(n.id, `${indent}  `)
+              }
+            }
+            walk(undefined, '')
+            // Defects are shown to the searcher rather than kept for a later reader: the missing siblings can still
+            // be written down while the search is open, and by the next stage nobody remembers what they were.
+            for (const d of s.defects) {
+              if (d.kind === 'only_child') lines.push(`incomplete: ${d.node_id} records one child, so nothing says what it was chosen over`)
+              else if (d.kind === 'orphan') lines.push(`incomplete: ${d.node_id} names a parent ${d.parent_id} that is not here`)
+              else if (d.kind === 'no_scores') lines.push('incomplete: nothing scored yet')
+              else lines.push('incomplete: nothing settled yet')
+            }
+            return lines.join('\n')
+          } catch (e) { return `not accepted: ${(e as Error).message}` }
+        },
+      }),
+    ]
+  }
+}
