@@ -142,7 +142,7 @@ export function run(request: PolicyRequest): boolean[] {
     const status = (err as { status?: number | null }).status
     // 2 is the runner's own code for a policy that kept working after it answered — it started something, and a
     // decision made by something still running is not a decision this company acts on.
-    if (status === 2) throw new PolicyRefused('the policy was still doing something after it answered')
+    if (status === 2) throw new PolicyRefused(`the policy was still doing something after it answered${stderr ? `: ${stderr.split('\n')[0]}` : ''}`)
     if (typeof status === 'number') throw new PolicyRefused(`the policy ended without answering (exit ${status})`)
     throw new PolicyRefused(`the sandbox would not start: ${stderr.split('\n').pop() || err.message}`)
   }

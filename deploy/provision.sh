@@ -138,6 +138,31 @@ for step in "cd $HARNESS && corepack pnpm install --frozen-lockfile && corepack 
   fi
 done
 
+say "the policy sandbox"
+# `bwrap` is what a code `Exploration policy` runs inside (ADR 0037). Ubuntu 24.04 restricts unprivileged user
+# namespaces, which is exactly what bwrap needs, and root is the only place that can lift it — which is why this
+# lives in provisioning rather than in the check itself. The sysctl is written to /etc/sysctl.d so it survives a
+# reboot; without it the box refuses code policies after the next one, silently, until somebody runs a cycle.
+#
+# This is a real loosening of a kernel hardening default, taken deliberately: the box's whole job is to run this
+# company, and the alternative is an AppArmor profile that has to be maintained per binary. It is not done on a
+# laptop, and ADR 0037 says so.
+if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != 0 ]; then
+  echo "kernel.apparmor_restrict_unprivileged_userns=0" > /etc/sysctl.d/60-companai-sandbox.conf
+  sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+  echo "unprivileged user namespaces enabled (persisted in /etc/sysctl.d/60-companai-sandbox.conf)"
+fi
+command -v bwrap >/dev/null || apt-get install -y -qq bubblewrap
+# Proved as the account that will actually run one, not as root: root can reach things companai cannot, so a check
+# that passes here and fails there is the only kind worth guarding against.
+sandbox_rc=0
+as_companai "COMPANAI_ROOT=$SRV bash $SRV/deploy/sandbox-check.sh" || sandbox_rc=$?
+case "$sandbox_rc" in
+  0) : ;;
+  2) echo "code policies will be refused on this box; the declarative policy is unaffected" ;;
+  *) echo "SANDBOX BREACH: a probe reached something it must not. Do not run code policies here." ;;
+esac
+
 say "services"
 install -m 0644 "$SRV/deploy/systemd/companai.service" /etc/systemd/system/companai.service
 systemctl daemon-reload

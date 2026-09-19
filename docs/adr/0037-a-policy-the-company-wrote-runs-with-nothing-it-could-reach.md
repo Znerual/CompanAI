@@ -35,9 +35,30 @@ Three things the first round of probes found, all fixed in the runner rather tha
 
 None of those three were the boundary. The boundary held in every probe; they were about what a policy can *see* and how its failures are *described*, and both matter for whether the next person can tell a bad policy from a broken machine.
 
+## Checked on the machine, at deploy time
+
+`deploy/sandbox-check.sh` starts the real runner through the real sandbox and asks it to read a file, write one,
+start a process, read `/var/lib/companai`, open a socket, loop forever and read the environment. `provision.sh`
+runs it as `companai` — not as root, because root can reach things that account cannot and a check that passes in
+the wrong skin proves nothing — and `make remote-deploy` runs it again after every deploy.
+
+It is a test rather than a setup step, and it exists because what it tests is a property of the machine rather
+than of the code: a kernel upgrade, an AppArmor policy or a missing binary breaks it with no commit doing so, and
+the next symptom would be a dream cycle quietly refusing a policy weeks later.
+
+Its exit codes say which kind of answer it is. 0, the wall held. 2, there is no sandbox here, so code policies are
+refused and the declarative policy keeps working. 1, a probe reached something it must not — and a probe that
+fails to compile reports as a broken probe rather than a pass, because a check that turns its own bug into a green
+light is worse than no check at all. Both mistakes were made while writing it and both are now cases it reports.
+
+Root does one thing for this. Ubuntu restricts unprivileged user namespaces, which is exactly what bwrap needs, so
+`provision.sh` writes `kernel.apparmor_restrict_unprivileged_userns=0` to `/etc/sysctl.d/60-companai-sandbox.conf`
+and applies it. That is a real loosening of a hardening default, taken deliberately on a machine whose whole job
+is to run this company, and persisted because a reboot would otherwise disable code policies silently.
+
 ## The box, and only the box
 
-Executable policies run on the always-on box and nowhere else, by decision. Ubuntu's `kernel.apparmor_restrict_unprivileged_userns` is `1` on the laptop, so unprivileged `bwrap` there fails at `setting up uid map: Permission denied` before anything else is reached. Loosening that sysctl on a personal machine, or writing it an AppArmor profile, buys the ability to run nightly work on a laptop that is usually shut. So the refusal is the laptop's permanent path rather than a temporary one, and the code carries it as a first-class outcome: a machine that cannot start the sandbox says what failed, refuses code policies, and keeps running the declarative one. The tests are written the same way — the refusal is asserted where the sandbox is absent rather than skipped.
+Executable policies run on the always-on box and nowhere else, by decision. The box has root available to it through provisioning and the sysctl above; a laptop does not get the same treatment, because loosening a kernel hardening default on a personal machine buys only the ability to run nightly work on something that is usually shut. There, `bwrap` fails at `loopback: Failed RTM_NEWADDR: Operation not permitted` and the check reports exit 2. So the refusal is the laptop's permanent path rather than a temporary one, and the code carries it as a first-class outcome: a machine that cannot start the sandbox says what failed, refuses code policies, and keeps running the declarative one. The tests are written the same way — the refusal is asserted where the sandbox is absent rather than skipped.
 
 ## Limits, and what happens at each
 

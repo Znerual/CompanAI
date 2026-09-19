@@ -39,8 +39,14 @@ function shutTheDoors() {
   // is the case of a policy that kept working after returning: it started something, the answer was already
   // sent, and the parent refuses the policy rather than trusting a decision made by something still running.
   const die = reason => {
-    if (answered) process.exit(2)
-    answer({ ok: false, error: `the policy failed: ${reason?.message ?? reason}` })
+    const text = reason?.message ?? String(reason)
+    if (answered) {
+      // stdout already carries the answer and must stay one JSON document, so the reason goes to stderr. It used
+      // to be dropped entirely, which left the parent reporting "still doing something" with no idea what.
+      process.stderr.write(`policy kept working after answering: ${text}\n`)
+      process.exit(2)
+    }
+    answer({ ok: false, error: `the policy failed: ${text}` })
     process.exit(0)
   }
   process.on('uncaughtException', die)

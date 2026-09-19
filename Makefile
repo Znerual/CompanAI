@@ -24,7 +24,7 @@ PIDFILE   := $(DSH_HOME)/dsh.pid
 export COMPANAI_HARNESS_DIR := $(HARNESS)
 export DSH_HOME
 
-.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-console remote-drain remote-undrain remote-ui backup backup-check backup-install backup-uninstall
+.PHONY: start start-bg stop restart status logs setup harness sandbox deps ui build test typecheck dump-config clean reset-data check-env install-plugin start-installed start-installed-bg score-traces parquet rework-pairs stack stack-init stack-cookie stack-stop stack-status stack-logs stack-trust remote-provision remote-tailscale remote-start remote-stop remote-status remote-logs remote-deploy remote-sandbox remote-test remote-console remote-drain remote-undrain remote-ui backup backup-check backup-install backup-uninstall
 
 ## start: run in the foreground (Ctrl-C stops); opens the console in the browser once it is up (OPEN=0 to skip)
 start: setup check-env
@@ -250,6 +250,18 @@ remote-deploy:
 	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui" && sudo systemctl restart companai' \
 	  || { echo ">> deploy failed after draining; taking work again so the company is not left parked"; $(if $(NO_DRAIN),,$(MAKE) --no-print-directory remote-undrain;) exit 1; }
 	@$(MAKE) --no-print-directory remote-status
+	@$(MAKE) --no-print-directory remote-sandbox || true
+
+## remote-sandbox: prove on the box that a code Exploration policy cannot reach anything (ADR 0037).
+##   Exit 2 means there is no sandbox there, so code policies are refused and the knobs keep working; exit 1 means
+##   a probe got through, which is the one result that should stop a deploy being trusted.
+remote-sandbox:
+	@ssh $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COMPANAI_ROOT=/srv/companai bash /srv/companai/deploy/sandbox-check.sh'
+
+## remote-test: run the suite on the box, where the sandbox tests are not skipped. Needs the dev dependencies,
+##   which the deploy install already puts there.
+remote-test:
+	@ssh $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm vitest run packages/runtime/tests/dream.spec.ts packages/runtime/tests/search.spec.ts"'
 
 ## remote-ui: rebuild only the console on the box. No restart: the API serves ui/dist from disk per request, so a
 ##   rebuilt index.html points at the new hashed assets immediately. Use this for UI-only changes.
