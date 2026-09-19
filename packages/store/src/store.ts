@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, Operator, Guideline, Rating, GuidelineDelta, SearchNode, SearchTree, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
+  Artefact, DecisionRecord, ExplorationPolicy, Operator, Guideline, Rating, GuidelineDelta, SearchNode, SearchTree, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
@@ -93,6 +93,7 @@ export class CompanaiStore {
   readonly writeRequests: JsonRepo<WriteRequest>
   readonly ratings: JsonRepo<Rating>
   readonly operators: JsonRepo<Operator>
+  readonly explorationPolicies: JsonRepo<ExplorationPolicy>
   readonly searchTrees: JsonRepo<SearchTree>
   readonly searchNodes: JsonRepo<SearchNode>
   readonly processRecords: JsonRepo<ProcessRecord>
@@ -136,6 +137,9 @@ export class CompanaiStore {
     this.ratings = new JsonRepo(this.db, { table: 'ratings', schema: Rating, indexes: { preferred_id: r => r.preferred_id, rejected_id: r => r.rejected_id ?? null, rated_by: r => r.rated_by, provenance: r => r.provenance, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
     // Operators are looked up by the name the proxy presents, which an admin may rebind; the id is never re-derived.
     this.operators = new JsonRepo(this.db, { table: 'operators', schema: Operator, indexes: { external_name: r => r.external_name, level: r => r.level, disabled: r => r.disabled ? 1 : 0 } })
+    // Versioned like a Guideline and for the same reason: what the company decided last quarter has to stay
+    // readable next to what it decided this one, and `current` is the one in force rather than the newest written.
+    this.explorationPolicies = new JsonRepo(this.db, { table: 'exploration_policies', schema: ExplorationPolicy, indexes: { policy_id: r => r.policy_id, version: r => r.version, current: r => r.current ? 1 : 0, created_at: r => r.created_at } })
     this.searchTrees = new JsonRepo(this.db, { table: 'search_trees', schema: SearchTree, indexes: { state: r => r.state, project_id: r => r.project_id ?? null, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
     // `parent_id` is indexed because every walk of a tree asks for one node's children, and `state` because a
     // replay reads the settled nodes and a live search reads the unsettled ones, never both at once.

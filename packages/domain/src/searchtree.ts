@@ -59,6 +59,22 @@ export const SearchCost = z.object({
 export type SearchCost = z.infer<typeof SearchCost>
 
 /**
+ * A cost that is only partly known — what a candidate had spent at some point during its run.
+ *
+ * Deliberately not `SearchCost.partial()`: that schema fills its absent fields with zero, and a zero here would
+ * say the candidate had used no tokens by epoch five rather than that nobody measured its tokens. A `Replay` has
+ * to be able to tell those apart, because one is a saving it may credit and the other is a number it must not.
+ */
+export const PartialCost = z.object({
+  tokens: z.number().optional(),
+  wall_ms: z.number().optional(),
+  gpu_ms: z.number().optional(),
+  evaluations: z.number().optional(),
+  cost_usd: z.number().optional(),
+})
+export type PartialCost = z.infer<typeof PartialCost>
+
+/**
  * Evidence produced while a candidate was still running, as opposed to the score it ended with.
  *
  * A terminal score says a candidate lost. It does not say that it was going to lose by epoch five, that it died on
@@ -80,6 +96,13 @@ export const SearchSignal = z.object({
   value: z.number().optional(),
   /** The signal in the evaluator's own words, never reworded. */
   text: z.string().default(''),
+  /**
+   * What the candidate had consumed by this point. Optional, and the one field that decides whether a `Replay`
+   * can price an early stop: a policy that would have abandoned at epoch five saved the difference between this
+   * and the node's final cost, and without it the saving cannot be told from a guess. A replay that has to do
+   * without it says so rather than estimating.
+   */
+  cost_so_far: PartialCost.optional(),
 })
 export type SearchSignal = z.infer<typeof SearchSignal>
 

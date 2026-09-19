@@ -116,7 +116,9 @@ describe('SearchEngine', () => {
       const ids = proposed.split('\n').map(l => l.split('  ')[0]!)
       expect(ids).toHaveLength(2)
 
-      await call('companai_record_signal', { candidate_id: ids[0]!, kind: 'progress', at_step: 'epoch 5', value: 0.31 })
+      await call('companai_record_signal', { candidate_id: ids[0]!, kind: 'progress', at_step: 'epoch 5', value: 0.31, spent_gpu_ms: 120_000 })
+      // What it had spent by then is what lets a replay price stopping there, so the tool takes it beside the value.
+      expect(c.store.searchNodes.get(ids[0]!)?.signals[0]?.cost_so_far).toEqual({ gpu_ms: 120_000 })
       // A signal on a candidate nobody started means the run began; the tool notices rather than asking for a call.
       expect(c.store.searchNodes.get(ids[0]!)?.state).toBe('running')
 

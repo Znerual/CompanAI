@@ -430,6 +430,10 @@ _Avoid_: Strategy, heuristic, controller, search config
 Scoring an `Exploration policy` by walking a recorded `Search tree` and making the choices that policy would have made, reading each node's stored score and cost instead of calling a model or an evaluator again. It is what makes comparing many policies affordable: the counterfactual was paid for when the tree was recorded. It is not a `Re-roll`, which asks a model the same question again and pays for every answer.
 _Avoid_: Simulation, backtest, dry run, re-roll
 
+**Caveat**:
+A reason one `Replay`'s numbers are not exact, carried with the result rather than footnoted next to it. Every caveat makes the replay conservative and never flattering: a stop the tree never priced is charged in full, a candidate that measured nothing where the rule judges is run to the end. A replay without caveats is one whose savings are real as stated.
+_Avoid_: Warning, note, uncertainty, error bar
+
 **Dream cycle**:
 The company's own pass over its `Search tree`s: harvest, `Replay`, a rewritten `Exploration policy`, a `Gate`. It runs offline and costs almost nothing, and it promotes a policy only on a replay improvement together with one live round at the old budget — a policy that only ever beat the record it was written from has learned the shape of that history and nothing about the problem.
 _Avoid_: Self-improvement loop, optimisation pass, meta-learning

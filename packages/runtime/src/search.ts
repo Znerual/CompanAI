@@ -251,12 +251,15 @@ export class SearchEngine {
           at_step: { type: 'string', description: 'How far along: epoch 5, iteration 2000, 40%.' },
           value: { type: 'number', description: 'The objective at this point, for a progress signal.' },
           text: { type: 'string', description: 'The signal in the evaluator\'s own words. Do not reword it.' },
+          spent_gpu_ms: { type: 'number', description: 'GPU time this candidate had used by now. Without it, a policy that would have stopped here cannot be credited with the saving.' },
+          spent_tokens: { type: 'number' }, spent_wall_ms: { type: 'number' },
         },
         output: text,
         async execute(args) {
           if (!['progress', 'error', 'diagnostic'].includes(args.kind)) return 'not accepted: kind must be progress, error or diagnostic'
           try {
-            const node = self.signal(args.candidate_id, { kind: args.kind as SearchSignal['kind'], ...(args.at_step ? { at_step: args.at_step } : {}), ...(args.value === undefined ? {} : { value: args.value }), text: args.text ?? '' })
+            const spent = { ...(args.spent_tokens === undefined ? {} : { tokens: args.spent_tokens }), ...(args.spent_wall_ms === undefined ? {} : { wall_ms: args.spent_wall_ms }), ...(args.spent_gpu_ms === undefined ? {} : { gpu_ms: args.spent_gpu_ms }) }
+            const node = self.signal(args.candidate_id, { kind: args.kind as SearchSignal['kind'], ...(args.at_step ? { at_step: args.at_step } : {}), ...(args.value === undefined ? {} : { value: args.value }), text: args.text ?? '', ...(Object.keys(spent).length ? { cost_so_far: spent } : {}) })
             if (node.state === 'proposed') self.start(node.id)
             return `recorded (${node.signals.length} signal(s) on ${node.move})`
           } catch (e) { return `not accepted: ${(e as Error).message}` }
