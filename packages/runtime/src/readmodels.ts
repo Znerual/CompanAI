@@ -59,6 +59,23 @@ export type RunRow = ProcessRun & RunFlags
 
 export function runRow(run: ProcessRun): RunRow { return { ...run, ...runFlags(run) } }
 
+/**
+ * One run as a *list* shows it: everything except the working state it accumulated.
+ *
+ * `run_context` is where a run keeps what it is doing — the brief, the steers, gate feedback, abstracts, whatever
+ * a stage put there — and it grows without bound. On the box it was 69% of a 6.7 MB `runs.list` response, whose
+ * largest single run was 349 KB, and the console's list views read none of it: what they want from the context
+ * is `topic`, which `RunFlags` already carries. The detail view asks `runs.get` and gets the whole thing.
+ *
+ * This is the same cut `runs.get` already makes for artefact bodies, applied one level up.
+ */
+export type RunListRow = Omit<RunRow, 'run_context'>
+
+export function runListRow(run: ProcessRun): RunListRow {
+  const { run_context: _working, ...rest } = runRow(run)
+  return rest
+}
+
 // -- questions ----------------------------------------------------------------------------------
 
 /**

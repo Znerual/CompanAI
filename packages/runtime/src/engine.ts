@@ -61,6 +61,9 @@ export type ToolSetCheck = (ctx: { run: ProcessRun; proc: Process; stage: Stage;
 /** How a run parked by a deploy says so, and what recovery matches on to bring it back. */
 export const DEPLOY_PARK_REASON = 'paused for deploy'
 
+/** How many runs a list returns when the caller names no number. Above this, a console wants a filter, not more rows. */
+export const LIST_RUNS_LIMIT = 200
+
 export class ProcessEngine {
   private readonly locks = new KeyedMutex()
   decisions!: DecisionChain
@@ -469,7 +472,31 @@ export class ProcessEngine {
   }
 
   run(id: string): ProcessRun { return this.store.runs.require(id) }
-  listRuns(filter: { process_id?: string; project_id?: string; state?: string } = {}): read.RunRow[] { return this.store.runs.list(filter, { orderBy: 'created_at DESC' }).map(read.runRow) }
+  /**
+   * Runs with everything on them, newest first. The inbox reads `run_context` off these — the interrupt reason,
+   * the open questions, the requirements — so this one keeps the working state.
+   */
+  listRuns(filter: { process_id?: string; project_id?: string; state?: string } = {}, limit?: number): read.RunRow[] {
+    // Unbounded unless a caller says otherwise, deliberately: the inbox reads every run to decide what is the
+    // human's turn, and a default limit here would quietly drop the oldest failed run off the list of things
+    // somebody has to deal with. The limit belongs on the view that shows rows, not on the one that reasons.
+    return this.store.runs.list(filter, { orderBy: 'created_at DESC', ...(limit === undefined ? {} : { limit }) }).map(read.runRow)
+  }
+
+  /**
+   * Runs for a list view: the same rows without the working state each one accumulated (`read.RunListRow`).
+   *
+   * `run_context` grows without bound — brief, steers, gate feedback, abstracts, whatever a stage put there. On
+   * the box it was 69% of a 6.7 MB `runs.list` response whose largest run was 349 KB, and no list view reads any
+   * of it: what they want is `topic`, which the flags already carry. A caller that needs one run's full record
+   * asks `runDetail`.
+   *
+   * The limit is real and defaulted rather than accepted and ignored, which is what the API was doing while
+   * returning all 277 runs the company had ever started.
+   */
+  listRunSummaries(filter: { process_id?: string; project_id?: string; state?: string } = {}, limit = LIST_RUNS_LIMIT): read.RunListRow[] {
+    return this.store.runs.list(filter, { orderBy: 'created_at DESC', limit }).map(read.runListRow)
+  }
   currentStage(run: ProcessRun): Stage | undefined { return run.current_stage_id ? getStage(this.process(run.process_id, run.process_version), run.current_stage_id) : undefined }
 
   private save(run: ProcessRun): ProcessRun { return this.store.runs.put({ ...run, updated_at: Date.now() }) }

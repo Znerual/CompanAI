@@ -60,7 +60,8 @@ export class CompanaiApi {
     })
     o('processes.reload', () => engine.loadProcessDir())
     o('processes.register', p => engine.registerProcess(s(p.yaml, 'yaml'), opt(p.source) ?? 'api', opt(p.actor) ?? actor()))
-    o('runs.list', p => engine.listRuns({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }))
+    // `limit` used to be accepted and dropped, so every call built every run the company had ever started.
+    o('runs.list', p => engine.listRunSummaries({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }, num(p.limit)))
     o('runs.create', p => { const proc = engine.listProcesses().find(x => x.id === s(p.process_id, 'process_id')); if (proc && proc.human_start === false && !opt(p.initiator)) throw new ProcessError(`${proc.id} is started by the company itself (${proc.kind} process, human_start: false), not from the console`, 'NOT_ALLOWED'); return engine.createRun({ process_id: s(p.process_id, 'process_id'), ...(opt(p.initiator) ? { initiator: opt(p.initiator)! } : { initiator: 'human' }), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), run_context: (p.run_context as Params | undefined) ?? (opt(p.brief) ? { topic: opt(p.brief) } : {}), ...(num(p.budget_cap_usd) !== undefined ? { budget_cap_usd: num(p.budget_cap_usd)! } : {}) }) })
     // Artefact bodies are not part of the run view: the console fetches one with `artefacts.get` when its row is opened.
     o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, artefacts: d.artefacts.map(({ content, ...a }) => ({ ...a, chars: content.length })), proposals: (d.proposals as Proposal[]).map(p => viewProposal(core, p)) } })
@@ -762,8 +763,15 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     // A blocked write claim has its own entry below, saying what it was about; the generic steer row would say the same thing worse.
     else if (r.process_id === 'write-claim' && r.state === 'interrupted') continue
     else if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'blocked_usage' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' || r.state === 'blocked_usage' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'blocked_usage' ? `Give ${r.process_id} more tokens or stop it` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.state === 'interrupted' ? `interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}` : r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
-    else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id)) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
-    const oq = runctx.questions(r).filter(read.waitsForHuman).map(q => q.actor === 'unknown' ? { ...q, actor: core.store.stepRuns.list({ run_id: r.id }).find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
+    // `count` rather than `list().some()`: the question is whether any artefact exists, and listing them parses
+    // every body out of the store to answer it. Once per run, over every run the company has, on every inbox
+    // load. The meeting exclusion moves into the where clause, which is where SQLite can do it for free.
+    else if (r.state === 'running' && r.current_stage_id && core.store.artefacts.count({ run_id: r.id, stage_id: r.current_stage_id, meeting_id: null }) > 0) items.push({ id: `propose:${r.id}`, kind: 'propose', title: `Propose the gate for ${r.current_stage_id}`, detail: `${r.process_id} · artefacts are ready`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    // The step lookup is for naming who asked, and only a question that lost its actor needs it — so it happens
+    // per run with such a question rather than per run, and once rather than once per question.
+    const waiting = runctx.questions(r).filter(read.waitsForHuman)
+    const steps = waiting.some(q => q.actor === 'unknown') ? core.store.stepRuns.list({ run_id: r.id }) : []
+    const oq = waiting.map(q => q.actor === 'unknown' ? { ...q, actor: steps.find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
     if (oq.length && r.state !== 'completed') items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
   }
   for (const m of meetings.list()) {
