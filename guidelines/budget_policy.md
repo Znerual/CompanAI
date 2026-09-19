@@ -1,8 +1,8 @@
 ---
 id: budget-policy
-version: 1.1.0
+version: 1.2.0
 title: Budget policy
-roles: []
+roles: [budget, management, chairman]
 processes: []
 stages: []
 ---

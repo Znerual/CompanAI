@@ -1,8 +1,8 @@
 ---
 id: version-control
-version: 1.0.0
+version: 1.1.0
 title: Version control
-roles: []
+roles: [engineering, software_engineer, management, librarian]
 processes: []
 stages: []
 ---

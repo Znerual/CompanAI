@@ -2,7 +2,15 @@ import { call } from './api.ts'
 import { go, useAsync, useAction, usePersisted } from './App.tsx'
 import { useMe } from './Operator.tsx'
 
-type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string }
+type Option = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
+type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string
+  summary?: string; where?: { project?: { id: string; name: string }; process?: { id: string; name: string }; stage?: { id: string; name: string }; parent?: { run_id: string; process: string } }
+  options?: Option[]; recommended?: string; deadline?: { at: number; then: string } }
+
+/** The word the option's reason field asks for: an answer for a question, a reason for a decision. */
+const reasonPrompt = (o: Option) => o.op === 'runs.answer_question' ? 'Your answer (it is binding for the run and is messaged to the persona that asked):' : `${o.label}: your reason, one line (recorded in the audit chain):`
+/** A `runs.answer_question` option needs the question id; the entry carries the run, the run page carries the questions. */
+const needsPage = (o: Option) => o.op === 'runs.answer_question'
 
 export function Inbox({ tick }: { tick: number }) {
   const me = useMe().data
@@ -53,7 +61,23 @@ export function Inbox({ tick }: { tick: number }) {
         {g.items.map(t => (
           <div key={t.id} className={`task ${t.parent_run_id ? 'housekeeping' : ''}`} onClick={() => openTask(t)}>
             <span className={`pri p${t.priority}`} title={`priority ${t.priority}`} />
-            <div><div className="t">{t.title}</div><div className="d">{t.detail}</div></div>
+            <div>
+              <div className="t">{t.title}</div>
+              <div className="d">{t.summary ?? t.detail}</div>
+              {t.deadline ? <div className="faint small">If nobody decides by {new Date(t.deadline.at).toLocaleString()}, {t.deadline.then}.</div> : null}
+              {t.options?.length ? <div className="row actions" onClick={e => e.stopPropagation()}>
+                {t.options.map(o => <button key={o.id} className={`small ${o.id === t.recommended ? 'primary' : o.id === 'reject' || o.id === 'remove' ? 'danger' : ''}`} disabled={act.busy} title={o.consequence}
+                  onClick={() => {
+                    if (needsPage(o)) { openTask(t); return }
+                    if (o.confirm && !confirm(o.confirm)) return
+                    let reason: string | undefined
+                    if (o.needs_reason) { const r = prompt(reasonPrompt(o)); if (r === null) return; if (!r.trim()) { alert('A decision needs a reason. It is what the audit chain keeps and what the personas read.'); return } reason = r.trim() }
+                    act.run(() => call(o.op, { ...o.args, ...(reason !== undefined ? { reason, decided_by: 'human:you' } : {}) }), () => q.reload())
+                  }}>{o.label}</button>)}
+                <a className="small faint" onClick={() => openTask(t)}>details</a>
+              </div> : null}
+              {act.error ? <div className="error small">{act.error}</div> : null}
+            </div>
             <div className="when">{t.due_at ? due(t.due_at) : ago(t.created_at)}</div>
           </div>
         ))}

@@ -1,5 +1,5 @@
 id: reflection
-version: 1.0.4
+version: 1.0.5
 display_name: Gate reflection
 kind: company
 company_role: reflection
@@ -29,6 +29,7 @@ stages:
       - id: look_back
         name: Look back
         for_each: participants
+        max_continuations: 0
         description: >
           You worked on the stage described in the brief and it has just been decided. Write a short reflection
           (what went well, what went wrong, what you would do differently) and publish it as a markdown artefact.

@@ -1,10 +1,11 @@
 ---
 id: chain-of-command
-version: 1.0.0
+version: 1.1.0
 title: Chain of command
 roles: []
 processes: []
 stages: []
+on_demand: true
 ---
 # Chain of Command
 

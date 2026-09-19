@@ -73,6 +73,11 @@ export class DecisionChain {
    * the votes land two to four seconds behind it — and a proposal may be discussed again long after the run moved
    * on. Undefined when the stage has no run at all: a proposal raised outside a stage has no Attempt to judge.
    */
+  /** Who did the work the gate is about: the actors of the judged attempt's steps. */
+  private stageAuthors(runId: string, stageId: string): string[] {
+    const judged = this.stageRunJudged(runId, stageId)
+    return judged ? [...new Set(this.store.stepRuns.list({ stage_run_id: judged }).map(s => s.actor))] : []
+  }
   private stageRunJudged(runId: string, stageId: string): string | undefined {
     const runs = this.store.stageRuns.list({ run_id: runId, stage_id: stageId })
     return runs.length ? runs.reduce((a, b) => (b.attempt > a.attempt ? b : a)).id : undefined
@@ -120,7 +125,7 @@ export class DecisionChain {
     })
     // The run moves outside that transaction: advancing a stage starts jobs and emits events, which no rollback undoes.
     try {
-      this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury?.votes.filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.rationale}${v.missing?.length ? ` — missing: ${v.missing.join('; ')}` : ''}`) ?? [],
+      this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury ? reworkFeedback(p.jury.votes) : [],
         // What every juror said they were done with. A block freezes those and sends back only the rest.
         p.jury ? acceptedDeliverables(p.jury.votes) : [])
     } catch (error) {
@@ -163,10 +168,15 @@ export class DecisionChain {
     if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
     // The secretary judges form; substance (and the abort decision) belongs to the other jurors.
     const formRoles = new Set(this.core.specialists.rolesWith('form_review'))
-    const substantive = votes.filter(v => !formRoles.has(v.role) && v.vote !== 'abstain')
-    if (votes.length && votes.every(v => v.vote === 'approve')) return this.decide(proposalId, 'approved', decider, `jury unanimous: ${summary}`)
-    if (substantive.length && substantive.filter(v => v.vote === 'reject').length > substantive.length / 2) return this.decide(proposalId, 'rejected', decider, `jury rejected — the process cannot continue: ${summary}`)
-    if (votes.some(v => v.vote === 'block' || v.vote === 'reject')) return this.decide(proposalId, 'blocked', decider, `jury blocked — rework required: ${summary}`)
+    const tally = tallyJury(votes, formRoles)
+    // A gate is decided by the majority of the jurors who judged its substance, not by whichever one of them found
+    // something. Under "any block blocks", three readers of a dense document agreed on approve almost never: the
+    // box's `design` stage was blocked 23 times in a row while every block began "the science passes". A form
+    // reviewer's block is feedback the rework reads, never a verdict on its own; a dissent that lost the vote is
+    // carried into the reason so the next stage, and the person reading the decision, know it was said.
+    if (tally.verdict === 'approved') return this.decide(proposalId, 'approved', decider, `${tally.unanimous ? 'jury unanimous' : `jury approved ${tally.approve}:${tally.block + tally.reject}`}: ${summary}`)
+    if (tally.verdict === 'rejected') return this.decide(proposalId, 'rejected', decider, `jury rejected — the process cannot continue: ${summary}`)
+    if (tally.verdict === 'blocked') return this.decide(proposalId, 'blocked', decider, `jury blocked — rework required (${tally.block + tally.reject}:${tally.approve}): ${summary}`)
     this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'jury not unanimous; waits for the human', votes: summary }, { kind: 'proposal', id: p.id })
     return undefined
   }
@@ -226,7 +236,20 @@ export class DecisionChain {
     const base = actors?.length ? actors : gate.reviewers.length ? gate.reviewers : gate.jury.length ? gate.jury : (this.core.gateTypes[gate.type]?.jury?.length ? this.core.gateTypes[gate.type]!.jury : this.core.config.defaultJury)
     // Form reviewers (capability `form_review`, the secretary) check every project-process gate for template and guideline consistency.
     const formRoles = this.core.specialists.rolesWith('form_review')
-    const roster = this.core.config.secretaryReviews && proc?.kind === 'project' ? [...base, ...formRoles.filter(fr => !base.some(r => r === fr || r.startsWith(`${fr}:`)))] : base
+    const withForm = this.core.config.secretaryReviews && proc?.kind === 'project' ? [...base, ...formRoles.filter(fr => !base.some(r => r === fr || r.startsWith(`${fr}:`)))] : base
+    // Whoever wrote the stage's deliverables does not judge them. The check used to be against the run's initiator,
+    // which is not who did the work: on the box the scientific persona wrote both `design` deliverables and then sat
+    // on the jury that blocked them 23 times. A roster that would be empty without its authors keeps them, audited —
+    // a gate with nobody left to judge it is a process definition problem, not a reason to stall the run.
+    const authors = new Set(this.stageAuthors(p.run_id, p.stage_id))
+    const isAuthor = (ref: string) => authors.has(this.core.specialists.resolveActor(ref, run.project_id).actor)
+    const strangers = withForm.filter(ref => !isAuthor(ref))
+    // A jury needs someone who judges substance. A stage reviewed only by its own owner (the common one-reviewer
+    // gate) is judged by management in the owner's place; where management wrote it too, the authors stay.
+    const substantiveLeft = strangers.some(ref => !formRoles.some(fr => ref === fr || ref.startsWith(`${fr}:`)))
+    const stand = !substantiveLeft && !isAuthor('management') && !strangers.includes('management') ? [...strangers, 'management'] : undefined
+    const roster = actors?.length ? withForm : substantiveLeft ? strangers : stand ?? withForm
+    if (!actors?.length && strangers.length !== withForm.length) this.core.record(roster === withForm ? 'jury/authors-kept' : stand ? 'jury/authors-replaced' : 'jury/authors-excluded', 'system', { proposal_id: p.id, excluded: withForm.filter(r => !strangers.includes(r)), roster }, { kind: 'proposal', id: p.id })
     // The Attempt these votes are about. A vote is not part of it — it decides it — so it travels as
     // `judges_stage_run_id` and never as `stage_run_id` (ADR 0021, and `Trace.judges_stage_run_id`). Without this a
     // jury vote was the one turn in the company that could not be joined to anything: 259 of the box's 302
@@ -364,9 +387,59 @@ function juryPrompt(p: Proposal): string {
     `# Gate proposal ${p.id} — stage \`${pay.stage_id}\` of process \`${pay.process_id}\` (gate ${p.gate_type}, proposer ${p.proposer}, confidence ${p.confidence})`,
     '', String(pay.management_card), '', '## Artefact pack (the current version of each deliverable; earlier attempts are superseded and not shown)', String(pay.artefact_pack).slice(0, 14000), '',
     ...((pay.superseded_artefact_ids as string[])?.length ? [`Superseded by rework: ${(pay.superseded_artefact_ids as string[]).join(', ')}.`] : []),
+    ...renderPreviousRound(pay.previous_round as PreviousRound | undefined),
+    ...renderSourceQuestions(pay.source_questions as { text: string; answer?: string; needs_human?: string }[] | undefined),
     '## Step summaries (with the tools each step actually called — evidence of searches, reads, writes)', ...((pay.step_summaries as { step_id: string; actor: string; summary?: string; state: string; tools_used?: Record<string, number> }[]) ?? []).map(s => `- ${s.step_id} (${s.actor}, ${s.state}): ${s.summary ?? '—'}${s.tools_used && Object.keys(s.tools_used).length ? `\n  tools: ${Object.entries(s.tools_used).map(([k, n]) => `${k}×${n}`).join(', ')}` : ''}`),
     '', `## Budget: stage $${Number(pay.stage_cost_usd ?? 0).toFixed(4)}, run $${Number(pay.run_cost_usd ?? 0).toFixed(4)} of cap $${Number(pay.budget_cap_usd ?? 0).toFixed(2)}`,
     ...((pay.advisory_missing as string[])?.length ? ['', `Advisory requirements not met: ${(pay.advisory_missing as string[]).join(', ')}`] : []),
     '', 'Answer the key questions of the management card from your role\'s perspective, then call companai_submit with your vote.',
   ].join('\n')
 }
+
+/** What the last gate round said, as the payload carries it (see `ProcessEngine.proposeGate`). */
+export type PreviousRound = {
+  attempt: number; by: string; at: number
+  votes: { role: string; vote: string; finding?: string; fix?: string; missing: string[] }[]
+  deliverables: { key: string; title: string; changed: boolean }[]
+}
+
+function renderPreviousRound(prev: PreviousRound | undefined): string[] {
+  if (!prev) return []
+  return ['', `## The previous round (attempt ${prev.attempt}, blocked by ${prev.by})`,
+    ...prev.votes.map(v => `- ${v.role} voted ${v.vote}${v.finding ? `: ${v.finding}` : ''}${v.fix ? `\n  fix asked for: ${v.fix}` : ''}${v.missing.length ? `\n  missing: ${v.missing.join('; ')}` : ''}`),
+    'What the rework changed since then:', ...prev.deliverables.map(d => `- ${d.title} (\`${d.key}\`): ${d.changed ? 'CHANGED' : 'unchanged — the same bytes the gate already saw'}`),
+    'Judge whether the fixes asked for last round were made. Do not block on a point nobody raised last round unless the change itself introduced it: a stage that is sent back for a new reason every round never converges, and a second block on a reason you could have raised the first time means you did not read carefully then.']
+}
+
+function renderSourceQuestions(qs: { text: string; answer?: string; needs_human?: string }[] | undefined): string[] {
+  if (!qs?.length) return []
+  return ['', '## The questions this stage was to settle, and what became of each',
+    ...qs.map(q => `- ${q.text}\n  → ${q.answer ? `answered: ${q.answer.slice(0, 400)}` : q.needs_human ? `marked for the human: ${q.needs_human}` : 'neither answered nor marked'}`)]
+}
+
+/** The vote tally that decides a jury gate: substantive jurors only, decided by majority. */
+export function tallyJury(votes: JuryVote[], formRoles: Set<string>): { verdict: 'approved' | 'blocked' | 'rejected' | 'undecided'; approve: number; block: number; reject: number; unanimous: boolean } {
+  const substantive = votes.filter(v => !formRoles.has(v.role) && (v.vote === 'approve' || v.vote === 'block' || v.vote === 'reject'))
+  const approve = substantive.filter(v => v.vote === 'approve').length
+  const block = substantive.filter(v => v.vote === 'block').length
+  const reject = substantive.filter(v => v.vote === 'reject').length
+  const unanimous = votes.length > 0 && votes.every(v => v.vote === 'approve')
+  if (!substantive.length) return { verdict: 'undecided', approve, block, reject, unanimous }
+  if (reject > substantive.length / 2) return { verdict: 'rejected', approve, block, reject, unanimous }
+  // A tie is not a majority for approval: two jurors who disagree send the stage back with both accounts.
+  if (approve > substantive.length / 2) return { verdict: 'approved', approve, block, reject, unanimous }
+  return { verdict: 'blocked', approve, block, reject, unanimous }
+}
+
+/**
+ * What the rework is told. Every vote, not only the blocking ones: an author who is not told what was found good
+ * rewrites it, and a rewrite is a new thing to block on. The juror's `fix` is the instruction; the rationale is why.
+ */
+export function reworkFeedback(votes: JuryVote[]): string[] {
+  return votes.filter(v => v.vote !== 'abstain').map(v => {
+    const head = `${v.role} voted ${v.vote}${v.finding ? ` — ${v.finding}` : ''}`
+    const parts = [v.rationale ? `  why: ${v.rationale}` : '', v.fix ? `  fix: ${v.fix}` : '', v.missing?.length ? `  missing: ${v.missing.join('; ')}` : '', v.evidence?.length ? `  evidence: ${v.evidence.join('; ')}` : '', v.accept?.length ? `  accepted as done: ${v.accept.join(', ')}` : ''].filter(Boolean)
+    return [head, ...parts].join('\n')
+  })
+}
+

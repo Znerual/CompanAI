@@ -124,7 +124,19 @@ _Avoid_: Approved, locked, signed off, final
 
 **Stalled rework**:
 Two blocks in a row on the deliverables still in question — same keys, same content hashes. `Frozen` ones are left out of the comparison: they are not what the rework was asked to change, and counting them would let an untouched rework of the open ones look like progress. It is the one case where blocking again cannot help, so the run fails to a person instead of reworking. A rework that changed anything is not stalled, however small the change and however many blocks came before it.
-_Avoid_: Retry limit, rework cap, loop breaker
+_Avoid_: Retry limit, loop breaker
+
+**Rework cap**:
+How often a Gate may send a stage back before the run stops and asks a person, with the jury's whole last verdict. It is the bound the `Stalled rework` check is not: that one sees a rework that changed nothing, this one sees a stage that changes a date every round and never converges. A stage the jury and its author cannot settle in three rounds is not going to be settled in a fourth on its own.
+_Avoid_: Retry limit, max attempts
+
+**Majority**:
+How a jury decides: the Gate is approved when more than half of the jurors who judged its substance approved, blocked when they did not, rejected when more than half rejected. A form reviewer's vote is feedback the rework reads, never part of the count. Under "any block blocks" a stage needs every reader to find nothing, and three readers of a dense document almost never do.
+_Avoid_: Unanimity, veto, consensus
+
+**Author exclusion**:
+Whoever did the work of a stage does not sit on the jury that judges it: the jury is drawn from the Gate's reviewers minus the actors of the judged attempt's steps. Where nobody would be left to judge substance, management judges in the owner's place.
+_Avoid_: Self-review, conflict of interest check
 
 **Continuation gap**:
 A run that reached the last stage of its process without that stage declaring `ends_line`. The work is approved and the run completes; what is missing is a statement that the line of work is finished, so it is reported rather than passing quietly. A stage that genuinely ends a line says so and leaves no gap.
@@ -483,7 +495,7 @@ _Avoid_: Membership, assignment, access, permission
 ## The console
 
 **Inbox**:
-An `Operator`'s list of what needs a person: gates to decide, requirements to supply, meetings ready or live, questions asked, writes and model requests to approve, runs that fell over. It is derived from live state and holds nothing of its own — an entry is there exactly as long as the thing behind it still needs a person. An entry that names a `Project` reaches the `Operator`s Watching it; an entry that names none is the company's own and reaches every Operator. A `Parked message` is not an Inbox entry: it belongs to a step and no human reads it.
+An `Operator`'s list of what needs a person: gates to decide, requirements to supply, meetings ready or live, questions asked, writes and model requests to approve, runs that fell over. It is derived from live state and holds nothing of its own — an entry is there exactly as long as the thing behind it still needs a person. A gate whose jury is still voting is not there. Every entry carries a summary a person can read without the rest of the console — what happened, where in plain names, why a person — and the options open to them with what each one does. An entry that names a `Project` reaches the `Operator`s Watching it; an entry that names none is the company's own and reaches every Operator. A `Parked message` is not an Inbox entry: it belongs to a step and no human reads it.
 _Avoid_: Notifications, alerts, task list, todo, feed
 
 **Tab**:

@@ -1,5 +1,5 @@
 id: human-question
-version: 1.0.3
+version: 1.1.0
 display_name: Ask the human?
 kind: company
 company_role: human_question
@@ -13,7 +13,9 @@ description: >
   Started automatically when a step ends with open questions. Management and the scientific lead try to answer from
   the artefacts, the project folder, memories and messages (companai_answer_question answers on the human's behalf and
   notifies the asker). Whatever remains is submitted with companai_needs_human; the jury of management and the
-  scientific lead approves the escalation; approved questions land in the human's inbox.
+  scientific lead do not judge each other's notes — a jury cannot verify from two short notes whether a question
+  was answered on the source run, and on the box it blocked this stage 175 times for it. Whatever was marked
+  with companai_needs_human lands in the human's inbox when the stage ends.
 stages:
   - id: triage
     ends_line: true
@@ -43,8 +45,5 @@ stages:
         expected_artefact_kinds: [markdown]
         parallel_group: triage
     gate:
-      type: management
-      reviewers: [management, scientific]
-      decided_by: jury
-      require_artefact: true
+      type: none
     on_approve: escalate_questions

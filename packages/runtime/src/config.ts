@@ -82,7 +82,7 @@ export interface Config {
     /** The wrap-up turn after a round's research budget is spent: tools closed, write the Pre-read from what you found. */
     prepWrapupTimeoutMs: number
   }
-  memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number }
+  memory: { reflect: boolean; reviewThreshold: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number; /** How many deferred housekeeping runs (reflections, dream cycles) may execute at once; one of them beside project work. */ housekeepingLanes: number }
   /** `auto`: a stage that recorded a search starts a dream cycle when its gate closes. */
   dream: { auto: boolean }
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
@@ -110,6 +110,8 @@ export interface Config {
   /** How often a blocked gate may send a stage back for rework before the run stops for the human. */
   /** The secretary joins every project-process jury to check templates and guidelines. */
   secretaryReviews: boolean
+  /** How often a stage may be sent back by its gate before the run stops and asks a person. 0 = unbounded. */
+  maxReworks: number
   agents: {
     /**
      * Wall clocks for agent turns, in ms. 0 — the default for every one of them — means the turn runs until it is
@@ -270,7 +272,7 @@ export const Config: z<Config> = z.object({
     /** The wrap-up turn's own wall clock. A local 27B writing a Pre-read from a full context needs more than the two and a half minutes this used to get. */
     prepWrapupTimeoutMs: z.number().default(300_000),
   }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
-  memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5) }).default({} as never),
+  memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5), housekeepingLanes: z.number().min(0).default(2) }).default({} as never),
   dream: z.object({ auto: z.boolean().default(true) }).default({} as never),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().min(0).default(0) }).default({} as never),
   autonomy: z.boolean().default(true),
@@ -286,6 +288,7 @@ export const Config: z<Config> = z.object({
     usageCeilingTokens: z.number().default(16_000_000),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
+  maxReworks: z.number().min(0).default(3),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), /** Fallback `Answer ceiling` for an Endpoint that reports no maximum of its own. Where one is reported, the model's own number wins. */
     maxTokens: z.number().default(16_384), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
     /**

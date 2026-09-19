@@ -1305,6 +1305,49 @@ export class ProcessEngine {
     return { artefact, run: this.run(runId) }
   }
 
+  /**
+   * What the last gate round said and what changed since, for the juror. A juror who cannot see its own previous
+   * verdict finds a new reason every round; the box's `design` stage got 23 of them.
+   */
+  private previousRound(run: ProcessRun, stageId: string, latest: Artefact[]): Record<string, unknown> | undefined {
+    const fb = ((run.run_context.gate_feedback as Record<string, GateFeedbackEntry[]> | undefined) ?? {})[stageId] ?? []
+    const last = fb[fb.length - 1]
+    if (!last) return undefined
+    const before = new Map((last.deliverables ?? []).map(d => [d.key, d.content_hash]))
+    return {
+      attempt: last.attempt, by: last.by, at: last.at,
+      votes: (last.votes ?? []).map(v => ({ role: v.role, vote: v.vote, finding: v.finding, fix: v.fix, missing: v.missing ?? [] })),
+      deliverables: latest.filter(a => !a.tags.includes('salvage')).map(a => ({ key: deliverableKey(a), title: a.title, changed: before.get(deliverableKey(a)) !== a.content_hash })),
+    }
+  }
+
+  /** For a run that triages another run's questions: those questions, with what this run did about each. */
+  private sourceQuestions(run: ProcessRun): { text: string; answer?: string; needs_human?: string }[] | undefined {
+    const sourceId = run.run_context.source_run_id
+    const ids = run.run_context.question_ids
+    if (typeof sourceId !== 'string' || !Array.isArray(ids)) return undefined
+    const source = this.store.runs.get(sourceId)
+    if (!source) return undefined
+    const marked = (run.run_context.needs_human as Record<string, string> | undefined) ?? {}
+    return runctx.questions(source).filter(q => (ids as string[]).includes(q.id)).map(q => ({ text: q.text, ...(q.answer ? { answer: q.answer } : {}), ...(marked[q.id] ? { needs_human: marked[q.id]! } : {}) }))
+  }
+
+  /** The stage's `on_approve` effect; when it fails the run is parked and `resume()` retries it before going on. */
+  private applyOnApprove(run: ProcessRun, stage: Stage, reason: string, proposalId: string | undefined, decidedBy = 'system'): void {
+    if (!stage.on_approve) return
+    const fx = this.effects.get(stage.on_approve)
+    try {
+      if (!fx) throw new ProcessError(`no effect handler registered for ${stage.on_approve}`, 'BAD_STATE')
+      fx(this.run(run.id), decidedBy)
+      this.core.record('process/effect-applied', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, proposal_id: proposalId ?? null, reason }, { kind: 'run', id: run.id })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const fresh = this.run(run.id)
+      this.save({ ...fresh, state: 'failed', last_error: `effect ${stage.on_approve} failed after ${stage.id}: ${message}`, run_context: { ...fresh.run_context, pending_effect: { effect: stage.on_approve, stage_id: stage.id, decided_by: decidedBy } } })
+      this.core.record('process/effect-failed', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, error: message }, { kind: 'run', id: run.id })
+    }
+  }
+
   /** Assemble the gate proposal for the current stage. Returns the proposal (pending or auto-approved). */
   async proposeGate(runId: string, input: { confidence?: number; proposer?: string; notes?: string } = {}) {
     return this.withRun(runId, async run => {
@@ -1322,6 +1365,9 @@ export class ProcessEngine {
       const superseded = allStageArtefacts.filter(a => !stageArtefacts.includes(a))
       if (stage.gate.type === 'none') {
         this.advance(run, proc, stage, 'no gate', stageArtefacts)
+        // A stage without a gate still has its effect: `human-question` escalates what its steps marked for the
+        // human without a jury judging two notes it cannot verify.
+        this.applyOnApprove(this.run(run.id), stage, 'no gate', undefined)
         return undefined
       }
       // "Did this stage do its work" is not answered by a document a person handed in, so the check counts what the company produced.
@@ -1342,6 +1388,8 @@ export class ProcessEngine {
         open_questions: runctx.questions(run).filter(q => !q.answer).map(q => `[${q.stage_id}/${q.step_id}] ${q.text}`), answered_questions: runctx.questions(run).filter(q => q.answer).map(q => ({ question: q.text, answer: q.answer })), previous_abstracts: run.run_context.abstracts ?? {},
         participants: this.participantSnapshots(run), stage_cost_usd: stageRuns.reduce((s, r) => s + r.cost_usd, 0), run_cost_usd: this.core.runSpend(run.id), budget_cap_usd: this.core.runCap(run.id),
         notes: input.notes ?? '', gate: stage.gate,
+        previous_round: this.previousRound(run, stage.id, stageArtefacts),
+        source_questions: this.sourceQuestions(run),
       }
       const proposal = this.decisions.propose({ run, proc, stage, payload, confidence: input.confidence ?? 0.9, risk: inferRisk(stage.gate.type, this.core.gateTypes), proposer })
       if (proposal.status === 'pending') {
@@ -1384,7 +1432,10 @@ export class ProcessEngine {
       // unchanged rework of the open ones look like progress, which is the thing the stall check exists to see.
       const open = latest.filter(a => !frozen[deliverableKey(a)])
       const fingerprint = stageFingerprint(open)
-      const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1, fingerprint, accepted: Object.keys(frozen) }
+      const votes = this.store.proposals.get(proposalId)?.jury?.votes ?? []
+      const entry: GateFeedbackEntry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1, fingerprint, accepted: Object.keys(frozen),
+        votes: votes.map(v => ({ role: v.role, vote: v.vote, finding: v.finding, fix: v.fix, missing: v.missing ?? [] })),
+        deliverables: latest.filter(a => !a.tags.includes('salvage')).map(a => ({ key: deliverableKey(a), artefact_id: a.id, title: a.title, content_hash: a.content_hash })) }
       const reworks = prior.length + 1
       // A block is not a reason to stop, but an unchanged answer is. The rework loop used to be bounded only by the
       // run's Usage cap, and once that default went to 0 nothing bounded it at all: a stage could be blocked, rerun
@@ -1395,9 +1446,16 @@ export class ProcessEngine {
       const last = prior.length ? prior[prior.length - 1] : undefined
       const stalled = !!last?.fingerprint && !!fingerprint && last.fingerprint === fingerprint
       const context = { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] }, accepted_deliverables: { ...(run.run_context.accepted_deliverables ?? {}), [stage.id]: frozen } }
-      if (stalled) {
-        run = this.save({ ...run, state: 'failed', last_error: `stage ${stage.id} was blocked ${reworks} times and the last rework changed nothing: ${reason.slice(0, 200)}`, run_context: { ...context, autonomy_stopped: true } })
-        this.core.record('process/rework-stalled', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks, fingerprint }, { kind: 'run', id: run.id })
+      // And a bound on how often a stage may be sent back at all. The stall check catches the loop that stopped
+      // changing; it does not catch the one that changes a date each round. `maxReworks` blocks are a stage the
+      // jury and the author cannot settle between them, and the person is told so with the whole reason — the
+      // 200-character cut that used to be stored here ended the inbox entry mid-sentence.
+      const cap = this.core.config.maxReworks
+      const capped = cap > 0 && reworks >= cap
+      if (stalled || capped) {
+        const why = stalled ? `stage ${stage.id} was blocked ${reworks} times and the last rework changed nothing` : `stage ${stage.id} was blocked ${reworks} times, the most a stage may be sent back on its own`
+        run = this.save({ ...run, state: 'failed', last_error: `${why}. Last verdict: ${reason}`, run_context: { ...context, autonomy_stopped: true } })
+        this.core.record(stalled ? 'process/rework-stalled' : 'process/rework-capped', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks, fingerprint, cap }, { kind: 'run', id: run.id })
         return run
       }
       // The marker the next execution reads: this one is a rework, so it re-runs the stage's steps whole.
@@ -1408,22 +1466,9 @@ export class ProcessEngine {
     }
     if (outcome === 'rejected' && hasCompanyRole(proc, 'guideline_change')) this.core.meetings?.settleDeltas(run.id, 'rejected', decidedBy)
     if (outcome === 'approved') {
-      let advanced = this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
-      if (stage.on_approve) {
-        const fx = this.effects.get(stage.on_approve)
-        try {
-          if (!fx) throw new ProcessError(`no effect handler registered for ${stage.on_approve}`, 'BAD_STATE')
-          fx(this.run(runId), decidedBy)
-          this.core.record('process/effect-applied', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, proposal_id: proposalId }, { kind: 'run', id: run.id })
-        } catch (error) {
-          // The stage is already advanced; remember the effect so `resume()` retries it before the run continues.
-          const message = error instanceof Error ? error.message : String(error)
-          const cur = this.run(runId)
-          advanced = this.save({ ...cur, state: 'failed', last_error: `effect ${stage.on_approve} failed: ${message}`, run_context: { ...cur.run_context, pending_effect: { effect: stage.on_approve, stage_id: stage.id, decided_by: decidedBy } } })
-          this.core.record('process/effect-failed', decidedBy, { run_id: run.id, stage_id: stage.id, effect: stage.on_approve, error: message }, { kind: 'run', id: run.id })
-          return advanced
-        }
-      }
+      this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
+      this.applyOnApprove(this.run(runId), stage, reason, proposalId, decidedBy)
+      const advanced = this.run(runId)
       if (this.autonomous(proc) && advanced.state === 'running' && advanced.current_stage_id) setTimeout(() => this.autoExecute(runId), 0)
       return advanced
     }
@@ -1659,6 +1704,28 @@ function groupSteps(steps: Step[]): Step[][] {
   return groups
 }
 
+/** One gate round a stage was sent back from, as `run_context.gate_feedback[stage]` keeps it. */
+export type GateFeedbackEntry = {
+  at: number; by: string; proposal_id: string; reason: string; feedback: string[]; attempt: number; fingerprint: string; accepted: string[]
+  votes?: { role: string; vote: string; finding?: string | undefined; fix?: string | undefined; missing: string[] }[]
+  deliverables?: { key: string; artefact_id: string; title: string; content_hash: string }[]
+}
+
+/**
+ * The artefacts a step is shown. Not every artefact the run ever published: the latest version of each deliverable
+ * of every earlier stage, the latest of each deliverable of this stage (so a rework sees what it is revising and
+ * the salvage note of the attempt before, not fifty superseded revisions), and nothing a meeting or a reflection
+ * wrote. On the box a step of the 35th attempt was listing 52 artefacts, 48 of them earlier versions of the two it
+ * was about to write.
+ */
+export function stepArtefacts(all: Artefact[], stageId: string): { shown: Artefact[]; hidden: number } {
+  const relevant = all.filter(a => !a.meeting_id && a.step_id !== 'reflection')
+  const deliverables = read.latestPerTitle(relevant.filter(a => !a.tags.includes('salvage')))
+  const salvage = relevant.filter(a => a.tags.includes('salvage') && a.stage_id === stageId).slice(-1)
+  const shown = [...deliverables, ...salvage].sort((a, b) => a.created_at - b.created_at)
+  return { shown, hidden: relevant.length - shown.length }
+}
+
 function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
   if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer (they declined, or nobody was scheduled): take your recommended answer and record the assumption in your artefact.`, '')
@@ -1672,7 +1739,11 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   const fb = ((run.run_context.gate_feedback as Record<string, { at: number; by: string; reason: string; feedback: string[]; attempt: number }[]> | undefined) ?? {})[stage.id] ?? []
   if (fb.length) {
     const last = fb[fb.length - 1]!
-    lines.push(`## Gate feedback to work in (rework ${fb.length}; this stage was BLOCKED at its gate — fix these points, then it is proposed again)`, `- Decision by ${last.by}: ${last.reason}`, ...last.feedback.map(f => `- ${f}`), fb.length > 1 ? `- Earlier rounds: ${fb.slice(0, -1).map(x => x.reason.slice(0, 160)).join(' | ')}` : '', 'Build on the existing artefacts of this stage (read them); publish corrected versions and say what changed.', '')
+    const earlier = (fb as GateFeedbackEntry[]).slice(0, -1)
+    lines.push(`## Gate feedback to work in (rework ${fb.length}; this stage was BLOCKED at its gate — fix these points, then it is proposed again)`, `- Decision by ${last.by}: ${last.reason}`, ...last.feedback.map(f => `- ${f}`),
+      ...((last as GateFeedbackEntry).deliverables?.length ? ['The versions the gate judged (revise these; do not start over):', ...(last as GateFeedbackEntry).deliverables!.map(d => `- ${d.title} — \`${d.artefact_id}\` (hash ${d.content_hash.slice(0, 12)})`)] : []),
+      ...(earlier.length ? ['Earlier rounds, what each asked for:', ...earlier.map(x => `- round ${x.attempt}: ${(x.votes ?? []).filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.fix ?? v.finding ?? v.missing.join('; ')}`).join(' | ') || x.reason.slice(0, 160)}`)] : []),
+      'Build on the existing artefacts of this stage (read them); publish corrected versions and say what changed. Address the fix each juror asked for; what a juror approved, leave as it is.', '')
     // What the jury has finished with, and what is therefore still open. Named by deliverable key rather than by
     // title, because a rework that invents a new name for the same deliverable is how a stage loses track of what
     // it owes: 52 artefacts under 52 titles, none of them recognisable as a revision of another.
@@ -1695,9 +1766,10 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   if (open.length) lines.push('## Earlier questions still unanswered (in triage or with the human; do not re-ask; proceed with stated assumptions)', ...open.map(q => `- (${q.stage_id}/${q.step_id}) ${q.text}`), '')
   const abstracts = (run.run_context.abstracts as Record<string, string> | undefined) ?? {}
   if (Object.keys(abstracts).length) lines.push('## Abstracts from completed stages', ...Object.entries(abstracts).map(([k, v]) => `### ${k}\n${v}`), '')
-  if (prior.length) {
-    lines.push('## Artefacts available so far in this run (read with companai_read_artefact)')
-    for (const a of prior) lines.push(`- \`${a.id}\` **${a.title}** [${a.kind}] stage ${a.stage_id} by ${a.created_by}${priorInStage.includes(a.id) ? ' (this stage)' : ''} — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`)
+  const { shown, hidden } = stepArtefacts(prior, stage.id)
+  if (shown.length) {
+    lines.push(`## Artefacts available in this run (latest version of each; read with companai_read_artefact${hidden ? `; ${hidden} earlier versions not listed` : ''})`)
+    for (const a of shown) lines.push(`- \`${a.id}\` **${a.title}** [${a.kind}] stage ${a.stage_id} by ${a.created_by}${priorInStage.includes(a.id) ? ' (this attempt)' : a.stage_id === stage.id ? ' (this stage, previous attempt)' : ''} — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`)
     lines.push('')
   }
   if (inbox) lines.push(inbox)

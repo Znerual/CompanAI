@@ -152,7 +152,7 @@ same-persona **workers** (`companai_spawn_worker` / `companai_await_worker`) for
 
 The company runs itself through ordinary process definitions with `kind: company` and `auto_execute: true`: stages
 execute without a click, gates are proposed automatically, `decided_by: jury` lets the reviewer personas settle a
-gate themselves (unanimous), and `on_approve` names an effect the engine runs (`apply_topology`, `promote_memories`,
+gate themselves (by majority of the jurors who did not write the work, ADR 0038), and `on_approve` names an effect the engine runs (`apply_topology`, `promote_memories`,
 `apply_process_version`; registered in `createCompanai`). `for_each: participants` fans a step out to the actors in
 `run_context.participants`.
 
@@ -170,8 +170,8 @@ See `COLLABORATION.md` and `MEMORY.md`.
 
 A gate has three outcomes. **Approve** advances. **Block** (`blocked`) sends the stage back: the jury's feedback
 (rationales and "missing" items) is stored in `run_context.gate_feedback[stage]`, injected into the rerun's prompts
-("Gate feedback to work in"), and the stage executes again on its own, as often as it takes: a block is never a reason to stop; the budget (run cap, Leitprojekt monthly cap, global cap) is the bound, and only an undecided jury or a reject brings the human in. **Reject** (`rejected`) means the flaw is fundamental: the run is `aborted`. Jurors vote
-`approve | block | reject | needs_discussion`; any reject → reject, else any block → block, else majority approve.
+("Gate feedback to work in"), and the stage executes again on its own, up to `maxReworks` (3) times — after that, or after a rework that changed nothing (ADR 0030), the run stops and asks a person with the whole last verdict; the budget (run cap, Leitprojekt monthly cap, global cap) bounds it too, and only an undecided jury or a reject brings the human in. **Reject** (`rejected`) means the flaw is fundamental: the run is `aborted`. Jurors vote
+`approve | block | reject | needs_discussion`; counted over the jurors who judge substance (the secretary's vote is feedback): majority reject → reject, majority approve → approve, else block. The juror is shown the previous round's votes and which deliverables changed; the rework is shown every vote's finding, fix and evidence.
 
 ## 12b. Autonomy
 

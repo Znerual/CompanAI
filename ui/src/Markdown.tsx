@@ -35,7 +35,15 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return <div className="markdown">{parts.map((p, i) => p.kind === 'mermaid' ? <Mermaid key={i} chart={p.body} /> : <ReactMarkdown key={i} remarkPlugins={[remarkGfm]}>{p.body}</ReactMarkdown>)}</div>
 })
 
-export function ArtefactBody({ kind, content }: { kind: string; content: string }) {
+/** `art_…` ids inside a body become links that read as the artefact's title, so a reference means something without a lookup. */
+export function linkifyArtefacts(text: string, refs: { id: string; title: string }[] | undefined): string {
+  if (!refs?.length) return text
+  const titles = new Map(refs.map(r => [r.id, r.title]))
+  // Not inside an existing link or a code span: those are the author's own and stay as written.
+  return text.replace(/(`[^`\n]*`)|(\]\([^)]*\))|\b(art_[0-9a-f]{6,})\b/g, (m, code, link, id) => code || link ? m : titles.has(id) ? `[${titles.get(id)!.replace(/[\[\]]/g, '')}](#/artefact/${id} "${id}")` : m)
+}
+
+export function ArtefactBody({ kind, content, refs }: { kind: string; content: string; refs?: { id: string; title: string }[] }) {
   if (kind === 'mermaid') {
     const inner = /```mermaid\s*\n([\s\S]*?)```/.exec(content)?.[1] ?? content
     return <Mermaid chart={inner} />
@@ -43,5 +51,5 @@ export function ArtefactBody({ kind, content }: { kind: string; content: string 
   if (kind === 'image') return <img src={content.startsWith('data:') ? content : `data:image/png;base64,${content}`} alt="artefact" style={{ maxWidth: '100%' }} />
   if (kind === 'json' || kind === 'text' || kind === 'diff') return <pre className="mono small wrap">{content}</pre>
   if (kind === 'html') return <iframe title="artefact" sandbox="" srcDoc={content} style={{ width: '100%', height: 480, border: '1px solid var(--line)', borderRadius: 8 }} />
-  return <Markdown text={content} />
+  return <Markdown text={linkifyArtefacts(content, refs)} />
 }

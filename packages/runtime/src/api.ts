@@ -19,7 +19,7 @@ import { TraceExport, pruneTraces } from './dataset.ts'
 import { LLM_NS } from './backends.ts'
 import { BOOT_ONLY_FIELDS, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
 import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
-import type { DecisionChain } from './decisions.ts'
+import { MAX_JURY_RETRIES, type DecisionChain } from './decisions.ts'
 import { ProcessError, type ProcessEngine, type RequirementEvaluation } from './engine.ts'
 import * as read from './readmodels.ts'
 import * as runctx from './runcontext.ts'
@@ -119,7 +119,7 @@ export class CompanaiApi {
     o('decisions.verify', () => core.store.decisions.verify())
     o('decisions.metrics', () => decisions.metrics())
     o('artefacts.list', p => core.store.artefacts.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.stage_id) ? { stage_id: opt(p.stage_id)! } : {}), ...(opt(p.meeting_id) ? { meeting_id: opt(p.meeting_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }).map(a => ({ ...a, content: p.full ? a.content : a.content.slice(0, 400) })))
-    o('artefacts.get', p => core.store.artefacts.require(s(p.id, 'id')))
+    o('artefacts.get', p => artefactWithHeader(core, engine, s(p.id, 'id')))
     // The console is the human's seat: a rating with no `rated_by` is the human's own (the rule `proposals.decide` follows).
     o('artefacts.rate', p => core.rate({ preferred_id: s(p.preferred_id, 'preferred_id'), ...(opt(p.rejected_id) ? { rejected_id: opt(p.rejected_id)! } : {}), ...(opt(p.reason) ? { reason: opt(p.reason)! } : {}), ...(opt(p.rated_by) ? { rated_by: opt(p.rated_by)! } : {}) }))
     o('artefacts.ratings', p => {
@@ -742,11 +742,69 @@ function openRequirements(engine: ProcessEngine, run: ProcessRun): RequirementEv
   } catch { return [] }
 }
 
+/** One thing a person can do about an inbox entry, in the words the button shows and the console op it calls. */
+export type InboxOption = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
+export type InboxItem = {
+  id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string
+  /** Two or three plain sentences: what happened, where, and why a person is needed. Reads without the rest of the console. */
+  summary?: string
+  where?: { project?: { id: string; name: string }; process?: { id: string; name: string }; stage?: { id: string; name: string }; parent?: { run_id: string; process: string } } | undefined
+  options?: InboxOption[]
+  recommended?: string
+  deadline?: { at: number; then: string }
+}
+
+/** Display names for the ids an entry would otherwise show: what a person calls the thing, not what the store does. */
+function whereOf(core: Companai, run: ProcessRun | undefined, stageId?: string): InboxItem['where'] {
+  if (!run) return undefined
+  const proc = core.store.processes.get(run.process_id, run.process_version)
+  const stage = stageId ? proc?.stages.find(st => st.id === stageId) : undefined
+  const parentId = read.parentRunId(run)
+  const parent = parentId ? core.store.runs.get(parentId) : undefined
+  const project = run.project_id ? core.store.projects.get(run.project_id) : undefined
+  return {
+    ...(run.project_id ? { project: { id: run.project_id, name: project?.display_name ?? run.project_id } } : {}),
+    process: { id: run.process_id, name: proc?.display_name ?? run.process_id },
+    ...(stage ? { stage: { id: stage.id, name: stage.display_name } } : stageId ? { stage: { id: stageId, name: stageId } } : {}),
+    ...(parent ? { parent: { run_id: parent.id, process: core.store.processes.get(parent.process_id, parent.process_version)?.display_name ?? parent.process_id } } : {}),
+  }
+}
+const inWords = (w: InboxItem['where']) => [w?.stage ? `the stage "${w.stage.name}"` : '', w?.process ? `of ${w.process.name}` : '', w?.project ? `in ${w.project.name}` : '', w?.parent ? `(a side task of ${w.parent.process})` : ''].filter(Boolean).join(' ')
+
+/**
+ * Does this pending gate need a person? Only when the gate is reserved for one, or when its jury has voted and not
+ * settled it, or when the jury kept crashing. A jury that has not voted yet is the company's own work in
+ * progress: it used to appear here as "Decide the management gate … Awaiting the jury", which put the jury's
+ * task in the person's list against what the Inbox is for.
+ */
+function gateNeedsPerson(p: Proposal): boolean {
+  const gate = p.payload.gate as { decided_by?: string } | undefined
+  if (gate?.decided_by === 'human') return true
+  if (Number(p.payload.jury_failures ?? 0) > MAX_JURY_RETRIES) return true
+  if (!p.jury) return gate?.decided_by !== 'jury' && gate?.decided_by !== 'jury_only'
+  return typeof p.payload.jury_inflight !== 'number'
+}
+
 export function inbox(core: Companai, engine: ProcessEngine, decisions: DecisionChain, meetings: MeetingEngine) {
-  const items: { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string }[] = []
+  const items: InboxItem[] = []
   for (const p of decisions.pending()) {
+    if (!gateNeedsPerson(p)) continue
     const run = core.store.runs.get(p.run_id)
-    items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id} · ${gateHeadline(p as never)}`, ...(run?.project_id ? { project_id: run.project_id } : {}), ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1 })
+    const where = whereOf(core, run, p.stage_id)
+    const votes = p.jury?.votes ?? []
+    const said = votes.filter(v => !voteCrashed(v)).map(v => `${v.role} ${v.vote === 'approve' ? 'approved' : v.vote === 'block' ? 'blocked' : v.vote === 'reject' ? 'rejected' : 'could not decide'}: ${voteFinding(v)}`).join(' ')
+    const why = (p.payload.gate as { decided_by?: string } | undefined)?.decided_by === 'human' ? 'This gate is reserved for a person.' : votes.length ? `The reviewing personas could not settle it. ${said}` : 'The reviewing personas kept failing to vote.'
+    const fix = votes.map(v => v.fix).filter(Boolean).join(' ')
+    items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id} · ${gateHeadline(p as never)}`, ...(run?.project_id ? { project_id: run.project_id } : {}), ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1,
+      summary: `${inWords(where) || 'A stage'} finished its work and waits at its gate. ${why} Approve to let the run go on, block to send the stage back with your feedback, reject to stop the whole run.`,
+      where,
+      options: [
+        { id: 'approve', label: 'Approve', consequence: 'The run goes on to the next stage.', op: 'proposals.decide', args: { id: p.id, outcome: 'approved' }, needs_reason: true },
+        { id: 'block', label: 'Send back', consequence: 'The stage is done again with your feedback and comes back to this gate.', op: 'proposals.decide', args: { id: p.id, outcome: 'blocked' }, needs_reason: true },
+        { id: 'reject', label: 'Stop the run', consequence: 'The whole run is aborted; nothing after this stage happens.', op: 'proposals.decide', args: { id: p.id, outcome: 'rejected' }, needs_reason: true, confirm: 'Stop the whole run? This cannot be undone.' },
+      ],
+      ...(fix ? { recommended: 'block' } : {}),
+      deadline: { at: p.deadline_at, then: p.escalation === 'auto_approve' ? 'the gate is approved by the clock' : p.escalation === 'auto_reject' ? 'the run is stopped by the clock' : 'the deadline doubles and the gate stays open' } })
   }
   for (const r of engine.listRuns()) {
     // A failed reflection or question triage is housekeeping of another run: audited, visible in that run, not a task for the human.
@@ -762,7 +820,20 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     }
     // A blocked write claim has its own entry below, saying what it was about; the generic steer row would say the same thing worse.
     else if (r.process_id === 'write-claim' && r.state === 'interrupted') continue
-    else if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'blocked_usage' || r.state === 'interrupted') items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' || r.state === 'blocked_usage' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'blocked_usage' ? `Give ${r.process_id} more tokens or stop it` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.state === 'interrupted' ? `interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}` : r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    else if (r.state === 'failed' || r.state === 'blocked_budget' || r.state === 'blocked_usage' || r.state === 'interrupted') {
+      const where = whereOf(core, r, r.current_stage_id)
+      const what = r.state === 'interrupted' ? `It was interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}.` : r.state === 'blocked_budget' ? 'It has spent the money it was allowed.' : r.state === 'blocked_usage' ? 'It has spent the tokens it was allowed.' : `It stopped: ${r.last_error ?? 'no reason recorded'}`
+      const cont = r.state === 'failed' ? 'Retry the stage' : 'Continue'
+      items.push({ id: `run:${r.id}`, kind: r.state === 'blocked_budget' || r.state === 'blocked_usage' ? 'budget' : 'steer', title: r.state === 'blocked_budget' ? `Raise the budget or stop ${r.process_id}` : r.state === 'blocked_usage' ? `Give ${r.process_id} more tokens or stop it` : r.state === 'interrupted' ? `Continue or stop ${r.process_id}` : `Retry the stage or stop ${r.process_id} (${r.current_stage_id})`, detail: r.state === 'interrupted' ? `interrupted: ${String(r.run_context.interrupt_reason ?? 'no reason given')}` : r.last_error ?? r.state, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, ...(r.project_id ? { project_id: r.project_id } : {}),
+        summary: `The run of ${where?.process?.name ?? r.process_id}${where?.project ? ` in ${where.project.name}` : ''} is stopped at ${where?.stage ? `the stage "${where.stage.name}"` : 'its current stage'}. ${what} Nothing happens until you say what to do with it.`,
+        where,
+        options: [
+          { id: 'resume', label: cont, consequence: r.state === 'failed' ? 'The current stage runs again; the gate feedback stays in the prompt.' : r.state === 'blocked_budget' ? 'Continues with the budget as set now.' : r.state === 'blocked_usage' ? 'Continues with the tokens as set now.' : 'Continues where it was interrupted.', op: 'runs.resume', args: { id: r.id } },
+          ...(r.state === 'blocked_budget' ? [{ id: 'double', label: 'Double the budget', consequence: 'The cap doubles and the run continues.', op: 'runs.set_budget', args: { id: r.id, cap_usd: core.runCap(r.id) * 2 } }] : []),
+          { id: 'remove', label: 'Remove the run', consequence: 'The run, its stages and its artefacts are deleted. What it cost and decided stays on record.', op: 'runs.remove', args: { id: r.id, confirm: r.id }, confirm: `Remove the run ${r.id} for good?` },
+        ],
+        recommended: 'resume' })
+    }
     // `count` rather than `list().some()`: the question is whether any artefact exists, and listing them parses
     // every body out of the store to answer it. Once per run, over every run the company has, on every inbox
     // load. The meeting exclusion moves into the where clause, which is where SQLite can do it for free.
@@ -772,7 +843,13 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     const waiting = runctx.questions(r).filter(read.waitsForHuman)
     const steps = waiting.some(q => q.actor === 'unknown') ? core.store.stepRuns.list({ run_id: r.id }) : []
     const oq = waiting.map(q => q.actor === 'unknown' ? { ...q, actor: steps.find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
-    if (oq.length && r.state !== 'completed') items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}) })
+    if (oq.length && r.state !== 'completed') {
+      const where = whereOf(core, r, r.current_stage_id)
+      items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}),
+        summary: `${oq.length === 1 ? 'A persona' : `${oq.length} personas`} working on ${where?.process?.name ?? r.process_id}${where?.project ? ` in ${where.project.name}` : ''} asked something the company could not answer itself. ${oq.map(q => `${q.actor.split(':')[0]} asks: ${q.text}`).join(' ')} The run goes on with its own assumptions until you answer.`,
+        where,
+        options: [{ id: 'answer', label: 'Answer', consequence: 'Your answer is binding for the run\'s later steps and is messaged to the persona that asked.', op: 'runs.answer_question', args: { id: r.id }, needs_reason: true }] })
+    }
   }
   for (const m of meetings.list()) {
     if (m.status === 'ready') items.push({ id: `start:${m.id}`, kind: 'meeting', title: `Start the meeting “${m.title}”`, detail: `${m.participants.map(p => p.display_name).join(', ')} — ${m.prep ? `prepared in ${m.prep.round} round${m.prep.round === 1 ? '' : 's'}${m.prep.stopped === 'spend' ? ', stopped on the spend ceiling' : m.prep.stopped === 'turns' ? ', stopped on the turn ceiling' : ''}` : 'prepared'}`, ref_kind: 'meeting', ref_id: m.id, created_at: m.updated_at, priority: 2, ...(m.project_id ? { project_id: m.project_id } : {}), ...(m.scheduled_at ? { due_at: m.scheduled_at } : {}) })
@@ -819,7 +896,8 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     if (!run) continue
     if (!it.project_id && run.project_id) it.project_id = run.project_id
     const parent = read.parentRunId(run)
-    if (parent && core.store.runs.has(parent)) { it.parent_run_id = parent; it.detail = `housekeeping of ${core.store.runs.get(parent)!.process_id} · ${it.detail}` }
+    if (parent && core.store.runs.has(parent)) { it.parent_run_id = parent; it.detail = `a side task of ${core.store.runs.get(parent)!.process_id} · ${it.detail}` }
+    if (!it.summary) it.summary = `${it.title}. ${it.detail}`
   }
   return items.sort((a, b) => a.priority - b.priority || (a.due_at ?? Infinity) - (b.due_at ?? Infinity) || b.created_at - a.created_at)
 }
@@ -1028,4 +1106,42 @@ function viewProposal(core: Companai, p: Proposal) {
     superseded: [...new Set([...((p.payload.superseded_artefact_ids as string[] | undefined) ?? []), ...groups.flatMap(g => g.superseded.map(a => a.id))])],
   }
   return { ...p, headline: gateHeadline(p), gate_artefacts: gateArtefacts, sequence: { index: index + 1, total: siblings.length, latest_id: latest?.id ?? p.id, is_latest: latest?.id === p.id }, ...(p.jury ? { jury: { ...p.jury, votes: p.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFinding(v) })) } } : {}) }
+}
+
+/**
+ * An artefact with what a reader needs to read it on its own: which stage it belongs to and why that stage exists,
+ * who wrote it in words, what the step asked for, which artefacts it refers to by title, and whether a later
+ * version replaced it. The ids stay; the header is what they mean.
+ */
+export function artefactWithHeader(core: Companai, engine: ProcessEngine, id: string) {
+  const a = core.store.artefacts.require(id)
+  const run = a.run_id ? core.store.runs.get(a.run_id) : undefined
+  const proc = run ? core.store.processes.get(run.process_id, run.process_version) : undefined
+  const stage = proc?.stages.find(st => st.id === a.stage_id)
+  const step = stage?.steps.find(st => st.id === a.step_id || (a.step_id ?? '').startsWith(`${st.id}@`))
+  const project = a.project_id ? core.store.projects.get(a.project_id) : undefined
+  const author = (() => {
+    if (!a.created_by.includes(':')) return { id: a.created_by, name: a.created_by === 'system' ? 'the company (automatic)' : a.created_by, role: a.created_by }
+    const actor = core.specialists.resolveActor(a.created_by, a.project_id)
+    return { id: a.created_by, name: actor.instance?.display_name ?? actor.role.display_name, role: actor.role.display_name }
+  })()
+  const ids = new Set<string>([...a.lineage, ...(a.content.match(/\bart_[0-9a-f]{6,}\b/g) ?? [])])
+  ids.delete(a.id)
+  const references = [...ids].map(ref => { const r = core.store.artefacts.get(ref); return r ? { id: ref, title: r.title, stage_id: r.stage_id, ...(r.run_id && r.run_id !== a.run_id ? { run_id: r.run_id } : {}) } : { id: ref, title: `${ref} (no longer exists)`, stage_id: '' } })
+  const later = a.run_id ? core.store.artefacts.list({ run_id: a.run_id, stage_id: a.stage_id }, { orderBy: 'created_at ASC' }).filter(b => b.created_at > a.created_at && artefactTitleKey(b.title) === artefactTitleKey(a.title) && !b.tags.includes('salvage')) : []
+  const supersededBy = later.length ? later[later.length - 1]! : undefined
+  void engine
+  return {
+    ...a,
+    header: {
+      project: project ? { id: project.id, name: project.display_name } : undefined,
+      process: proc ? { id: proc.id, name: proc.display_name, mission: proc.mission } : undefined,
+      stage: stage ? { id: stage.id, name: stage.display_name, purpose: stage.metadata.purpose ?? stage.metadata.description } : undefined,
+      step: step ? { id: step.id, name: step.name, task: step.description } : undefined,
+      author,
+      references,
+      superseded_by: supersededBy ? { id: supersededBy.id, title: supersededBy.title } : undefined,
+      salvage: a.tags.includes('salvage'),
+    },
+  }
 }

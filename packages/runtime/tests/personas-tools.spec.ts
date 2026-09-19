@@ -160,13 +160,15 @@ describe('personas use their own tools and skills', () => {
     expect(spawned).toHaveLength(2)
     for (const e of spawned) expect(e.payload.allow_tools?.length).toBeGreaterThan(0)
 
-    // the peer_review gate stays pending and both jurors vote with read-only tools, whatever their role grants
+    // the peer_review gate stays pending and the jurors vote with read-only tools, whatever their role grants.
+    // The scientific persona wrote a step of this stage, so it does not sit on the jury that judges it.
     const proposal = await engine.proposeGate(run.id, { confidence: 0.9 })
     expect(proposal?.status).toBe('pending')
     const jury = await decisions.runJury(proposal!.id)
-    expect(new Set(jury.votes.map(v => v.role))).toEqual(new Set(['scientific', 'engineering']))
+    expect(new Set(jury.votes.map(v => v.role))).toEqual(new Set(['engineering']))
+    expect(core.store.audit.list({ type: 'jury/authors-excluded' })).toHaveLength(1)
     const jurySpecs = calls.map(c => c.spec).filter(s => s.label.startsWith('jury/'))
-    expect(jurySpecs).toHaveLength(2)
+    expect(jurySpecs).toHaveLength(1)
     for (const j of jurySpecs) expect([...j.allowTools ?? []].sort()).toEqual(['glob', 'grep', 'read', 'read_image'])
   })
 

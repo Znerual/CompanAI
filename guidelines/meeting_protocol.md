@@ -1,10 +1,11 @@
 ---
 id: meeting-protocol
-version: 1.0.0
+version: 1.1.0
 title: Meeting protocol
 roles: []
 processes: []
 stages: []
+on_demand: true
 ---
 # Meeting Protocol
 

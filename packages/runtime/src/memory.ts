@@ -19,6 +19,7 @@ import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
 import * as runctx from './runcontext.ts'
+import * as read from './readmodels.ts'
 
 
 export class MemoryEngine {
@@ -188,13 +189,24 @@ export class MemoryEngine {
     return this.store.runs.list({ process_id: this.engine.companyProcessId('memory_review'), project_id: projectId }).some(r => !['completed', 'aborted', 'failed'].includes(r.state))
   }
 
-  /** Called on the timer: start at most one review, only while the company is idle. */
+  /**
+   * Called on the timer: start deferred housekeeping while the company has room for it, then at most one review.
+   * "Idle" used to mean no stage-execution job anywhere — and every reflection is itself one, so with two project
+   * runs looping day and night the box grew 89 reflections that never started. Project work is what makes the
+   * company busy; housekeeping runs beside it, a few at a time.
+   */
   async scheduleIfIdle(): Promise<ProcessRun | undefined> {
-    const busy = this.store.jobs.list({ status: 'running', kind: 'stage-execution' }).length > 0 || this.store.meetings.list({ status: 'live' }).length > 0
-    if (busy) return undefined
-    // Deferred reflections first, oldest first, one per idle tick.
-    const deferred = this.engine.deferredRuns().sort((a, b) => a.created_at - b.created_at)[0]
-    if (deferred) { this.engine.startDeferred(deferred.id, 'company idle'); return deferred }
+    const running = this.store.jobs.list({ status: 'running', kind: 'stage-execution' })
+    const isHousekeeping = (j: { ref: Record<string, unknown> }) => { const id = j.ref.run_id; const r = typeof id === 'string' ? this.store.runs.get(id) : undefined; return !!r && read.parentRunId(r) !== undefined }
+    const project = running.filter(j => !isHousekeeping(j)).length
+    const housekeeping = running.length - project
+    const live = this.store.meetings.list({ status: 'live' }).length > 0
+    const lanes = this.core.config.memory.housekeepingLanes
+    const room = live ? 0 : Math.max(0, (project ? Math.min(lanes, 1) : lanes) - housekeeping)
+    const deferred = this.engine.deferredRuns().sort((a, b) => a.created_at - b.created_at).slice(0, room)
+    for (const d of deferred) this.engine.startDeferred(d.id, project ? 'housekeeping lane beside project work' : 'company idle')
+    if (deferred.length) return deferred[0]
+    if (project || live || housekeeping) return undefined
     for (const d of this.due()) {
       if (this.reviewActive(d.project_id)) continue
       return this.startReview(d.project_id, 'scheduler', d.reasons)

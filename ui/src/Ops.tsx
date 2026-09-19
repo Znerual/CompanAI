@@ -895,6 +895,21 @@ function GuidelinesView({ hash, tick }: { hash?: string; tick: number }) {
 }
 
 
+/**
+ * What a reader needs before the body: which stage this belongs to and why that stage exists, who wrote it in
+ * words, what the step asked for, what it refers to (by title, not id), and whether a later version replaced it.
+ */
+function ArtefactHeader({ h }: { h: Any }) {
+  return <div className="artefact-header">
+    {h.superseded_by ? <div className="superseded">A later version replaces this one: <a href={`#/artefact/${h.superseded_by.id}`}>{h.superseded_by.title}</a></div> : null}
+    {h.salvage ? <div className="muted">This is a salvage note: what an attempt of the stage learned before it stopped, written by the company. It is not the stage's deliverable.</div> : null}
+    {h.stage ? <div><span className="lbl">Stage</span>{h.stage.name}{h.process ? <span className="faint"> of {h.process.name}{h.project ? ` in ${h.project.name}` : ''}</span> : null}{h.stage.purpose ? <div className="muted">{h.stage.purpose}</div> : null}</div> : null}
+    {h.step?.task ? <div><span className="lbl">Task</span><span className="muted">{h.step.task}</span></div> : null}
+    <div><span className="lbl">Written by</span>{h.author.name}{h.author.role && h.author.role !== h.author.name ? <span className="faint"> · {h.author.role}</span> : null}</div>
+    {h.references?.length ? <div><span className="lbl">Refers to</span>{h.references.map((r: Any, i: number) => <span key={r.id}>{i ? ', ' : ''}<a href={`#/artefact/${r.id}`} title={r.id}>{r.title}</a></span>)}</div> : null}
+  </div>
+}
+
 function ArtefactView({ id, tick }: { id: string; tick: number }) {
   const q = useAsync(() => call<Any>('artefacts.get', { id }), [id, tick])
   if (q.error) return <div className="error">{q.error}</div>
@@ -903,7 +918,8 @@ function ArtefactView({ id, tick }: { id: string; tick: number }) {
   return <div>
     <div className="crumbs">{a.project_id ? <span><a href={`#/project/${a.project_id}`}>{a.project_id}</a></span> : <span><a href="#/projects">Projects</a></span>}{a.run_id ? <span><a href={`#/run/${a.run_id}?stage=${a.stage_id}${a.step_id ? `&step=${a.step_id}` : ''}`}>{a.process_id} / {a.stage_id}{a.step_id ? ` / ${a.step_id}` : ''}</a></span> : a.meeting_id ? <span><a href={`#/meeting/${a.meeting_id}`}>meeting</a></span> : null}<span>{a.title}</span></div>
     <div className="header" style={{ marginBottom: 8 }}><div><div className="title">{a.title}</div><div className="meta">{a.kind} · by <a href={a.created_by.includes(':') ? `#/persona/${a.created_by}` : `#/role/${a.created_by}`}>{a.created_by}</a> · {fmtDate(a.created_at)}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer">agent session</a></> : null}{a.cost_usd !== undefined ? ` · ${fmtUsd(a.cost_usd)}` : ''}</div></div><span className="mono faint">{a.content_hash}</span></div>
-    <ArtefactBody kind={a.kind} content={a.content} />
+    {a.header ? <ArtefactHeader h={a.header} /> : null}
+    <ArtefactBody kind={a.kind} content={a.content} refs={a.header?.references} />
     <Rate artefactId={a.id} title={a.title} />
     <details className="disclosure" style={{ marginTop: 12 }}><summary>Provenance</summary><div className="facts"><dl>
       <dt>Id</dt><dd className="mono">{a.id}</dd>

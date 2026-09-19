@@ -913,7 +913,7 @@ describe('autonomy and human questions', () => {
     const hk = items.find(i => i.id === 'job:job_hk')
     expect(hk?.parent_run_id).toBe(run.id)
     expect(hk?.project_id).toBe('auto-p')
-    expect(hk?.detail).toMatch(/housekeeping of research-to-product/)
+    expect(hk?.detail).toMatch(/a side task of research-to-product/)
   })
 })
 

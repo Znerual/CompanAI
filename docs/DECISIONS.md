@@ -242,3 +242,4 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 | 2026-09-04 00:30 | Claude | D-017 autonomy by default, human-question triage process, intervene-only controls |
 | 2026-09-04 01:00 | Claude | D-018 gate verdicts approve/block/reject with automatic rework |
 | 2026-09-04 02:00 | Claude | D-019 templates, secretary role, company-wide personas, judgment guidelines |
+| 2026-09-19 23:50 | Claude | D-020 gate loop review (ADR 0038): jury by majority of non-author jurors, `maxReworks` 3 then a person, juror sees the previous round, rework sees every vote's fix, `human-question` has no jury, housekeeping lanes, scoped guidelines, self-contained inbox entries and artefact headers |

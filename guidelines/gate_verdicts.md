@@ -1,6 +1,6 @@
 ---
 id: gate-verdicts
-version: 1.1.0
+version: 1.2.0
 title: How to vote at a gate
 roles: []
 processes: []
@@ -8,6 +8,11 @@ stages: []
 on_demand: true
 ---
 # How to vote at a gate
+
+A gate is decided by the majority of the jurors who judge its substance; you are one voice, not a veto. You are
+shown what the previous round said and which deliverables changed since: judge whether the fixes asked for were
+made. Blocking on a point nobody raised last round, unless the change introduced it, is how a stage is sent back
+twenty times.
 
 - **approve**: the stage delivers what the management card asks, the evidence is in the artefacts, the next stage can
   start. Minor form issues are not a reason to block — name them in your rationale.
