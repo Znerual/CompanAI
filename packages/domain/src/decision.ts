@@ -23,6 +23,15 @@ export const JuryVote = z.object({
   evidence: z.array(z.string()).default([]),
   /** What would flip the vote; prefilled as the block reason. */
   fix: z.string().optional(),
+  /**
+   * The deliverables this juror is done with, by `deliverableKey` — accepted even when the vote is `block`.
+   *
+   * A gate used to be one verdict over everything a stage produced, so a block sent every deliverable back,
+   * including the ones the same juror had just called correct. A stage was reworked 23 times that way, its
+   * design document rewritten again and again after two jurors had approved it. What a juror accepts here is
+   * frozen: the next rework is told not to touch it, and the publish tool refuses if it tries.
+   */
+  accept: z.array(z.string()).default([]),
   role: z.string(),
   instance_id: z.string().optional(),
   confidence: z.number().min(0).max(1).optional(),
@@ -45,6 +54,7 @@ export const JURY_VOTE_JSON_SCHEMA = {
     fix: { type: 'string', description: 'For block/needs_discussion: the steps that would flip your vote as numbered sentences ("1. … 2. …"), each one instruction to the author, at most 20 words.' },
     confidence: { type: 'number', description: '0..1 confidence in your verdict.' },
     missing: { type: 'array', items: { type: 'string' }, description: 'Concrete artefacts/evidence that would change your vote.' },
+    accept: { type: 'array', items: { type: 'string' }, description: 'The deliverables you are DONE with, by their type (or exact title when they have no type) — list them even when you block. Anything listed here by every juror is frozen: the rework will not touch it and cannot republish it. Do not list a deliverable you have not read.' },
   },
 } as const
 
@@ -164,6 +174,21 @@ export function violatesAuthorReviewer(proposer: string, decidedBy: string): boo
 // ---------------------------------------------------------------------------
 // Jury synthesis (deterministic; the management specialist reads it).
 // ---------------------------------------------------------------------------
+
+/**
+ * The deliverables the jury is unanimously done with: accepted by every juror who cast a substantive vote.
+ *
+ * Unanimity rather than a majority, because freezing is one-way — a frozen deliverable is not looked at again,
+ * so one juror who has not finished with it is reason enough to keep it open. An abstaining or crashed juror
+ * does not block a freeze: it expressed nothing either way, and treating silence as objection would mean a
+ * timed-out juror could hold the whole stage open forever.
+ */
+export function acceptedDeliverables(votes: JuryVote[]): string[] {
+  const substantive = votes.filter(v => v.vote !== 'abstain')
+  if (!substantive.length) return []
+  const [first, ...rest] = substantive
+  return first!.accept.filter(key => rest.every(v => v.accept.includes(key)))
+}
 
 export function synthesizeVotes(votes: JuryVote[], notes = '', opts: { form_roles?: string[] } = {}): JurySynthesis {
   const tallies = { approve: 0, block: 0, reject: 0, needs_discussion: 0, abstain: 0 }

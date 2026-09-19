@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, sha256 } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -914,7 +914,7 @@ export class ProcessEngine {
           template_id: { type: 'string', description: 'The template it follows (see Templates), or "none" with a reason in the content.' },
           deviation: { type: 'string', description: 'Deviated from the template? What and why, one line.' },
         },
-        output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, hash: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published artefact ${v.artefact_id} (hash ${v.hash}).` }] },
+        output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, hash: { type: 'string' }, refused: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: v.refused ? `Not published: ${v.refused}` : `Published artefact ${v.artefact_id} (hash ${v.hash}).` }] },
         async execute(args, exec) {
           const tpl = args.template_id && args.template_id !== 'none' ? core.templates.current(args.template_id, run.project_id) : undefined
           const tags = [...(tpl ? [`template:${tpl.template_id}@${tpl.version}${tpl.scope === 'project' ? `@${tpl.project_id}` : ''}`] : args.template_id === 'none' ? ['template:none'] : []), ...(args.deviation ? [`deviation:${String(args.deviation).slice(0, 200)}`] : [])]
@@ -923,6 +923,11 @@ export class ProcessEngine {
           // publishes its working tables must not have three artefacts claiming to be the memo.
           const claimed = step.expected_artefact_types.length === 1 && !published.some(id => core.store.artefacts.get(id)?.artefact_type === step.expected_artefact_types[0])
           const artefactType = args.artefact_type ?? (claimed ? step.expected_artefact_types[0] : undefined)
+          // A frozen deliverable is frozen. Refusing here rather than warning is the point: the jury will not be
+          // shown it again, so a rework that rewrote it would put unreviewed work behind an approval.
+          const frozen = (run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}
+          const key = deliverableKey({ ...(artefactType ? { artefact_type: artefactType } : {}), title: args.title })
+          if (frozen[key]) return { refused: `\`${key}\` was accepted by the jury (${frozen[key]!.artefact_id}) and is frozen. Publish only what the gate sent back; if it genuinely has to change, say so in your result and the gate decides.` }
           const art = core.publishArtefact({ tags, process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(artefactType ? { artefact_type: artefactType } : {}), ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           published.push(art.id)
           return { artefact_id: art.id, hash: art.content_hash }
@@ -1024,6 +1029,40 @@ export class ProcessEngine {
         // Waiting for an answer belongs with the messaging that asks for one.
         core.scheduler.awaitReplyTool(),
       ] : []),
+      defineTool({
+        name: 'companai_digest',
+        description: 'The canonical digest of an artefact, a workspace file, or an exact fragment of one. Cite what this returns — never a hash you worked out yourself. A reviewer checking your citation calls the same tool on the same thing and gets the same answer, which is the only way the two of you can agree about bytes.',
+        parameters: {
+          artefact_id: { type: 'string', description: 'Digest this artefact\'s content. Use this or `path`.' },
+          path: { type: 'string', description: 'Digest this file, relative to the project workspace.' },
+          fragment: { type: 'string', description: 'Digest only this exact substring of the content, and report how many times it occurs. Use it when you are citing a passage rather than a whole file.' },
+        },
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+        async execute(args) {
+          let content: string
+          let what: string
+          if (args.artefact_id) {
+            const a = core.store.artefacts.get(args.artefact_id)
+            if (!a) return `artefact ${args.artefact_id} not found`
+            content = a.content; what = `${args.artefact_id} (${a.title})`
+          } else if (args.path) {
+            const root = run.project_id ? core.workspace.rootFor(run.project_id) : undefined
+            if (!root) return 'this run has no project workspace, so there is no path to read'
+            const full = resolve(root, args.path)
+            if (!full.startsWith(resolve(root))) return 'that path leaves the project workspace'
+            if (!existsSync(full)) return `${args.path} does not exist`
+            content = readFileSync(full, 'utf8'); what = args.path
+          } else return 'name an artefact_id or a path'
+
+          if (!args.fragment) return `${what}: sha256 ${sha256(content)} (${content.length} chars)`
+          // The failure this exists for: a table cited a digest of a passage, a reviewer looked for the passage
+          // and found it 0 times, and neither could tell whether the digest or the quotation was wrong. Now the
+          // count comes back with the digest, so "it is not in there" is visible before anything is published.
+          const occurrences = args.fragment ? content.split(args.fragment).length - 1 : 0
+          if (occurrences === 0) return `${what}: that fragment occurs 0 times — do not cite it. Check the exact text (whitespace included) against the content first.`
+          return `${what}: the fragment occurs ${occurrences}x, sha256 ${sha256(args.fragment)}; the whole content is sha256 ${sha256(content)}`
+        },
+      }),
       defineTool({
         name: 'companai_read_artefact',
         description: 'Read a prior artefact of this run (or any artefact by id) in full.',
@@ -1316,7 +1355,7 @@ export class ProcessEngine {
   }
 
   /** Called by the DecisionChain once a proposal is settled. Must run inside the run lock held by the caller or acquire it. */
-  resolveGate(runId: string, proposalId: string, verdict: 'approved' | 'blocked' | 'rejected' | boolean, reason: string, amended: boolean, decidedBy: string, feedback: string[] = []): ProcessRun {
+  resolveGate(runId: string, proposalId: string, verdict: 'approved' | 'blocked' | 'rejected' | boolean, reason: string, amended: boolean, decidedBy: string, feedback: string[] = [], accepted: string[] = []): ProcessRun {
     const outcome = verdict === true ? 'approved' : verdict === false ? 'rejected' : verdict
     let run = this.run(runId)
     const proc = this.process(run.process_id, run.process_version)
@@ -1331,8 +1370,21 @@ export class ProcessEngine {
       // every deliverable, the salvage note excluded because it names its own attempt and would differ every time.
       // The latest per title, which is what the gate itself judges — a rework republishes rather than overwrites, so
       // counting every revision would make an unchanged rework look like a changed one.
-      const fingerprint = stageFingerprint(read.latestPerTitle(artefacts))
-      const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1, fingerprint }
+      // What the jury is done with, kept across reworks: a deliverable frozen once stays frozen, because the
+      // gate that accepted it will not be shown it again. The entry records which artefact and which bytes were
+      // accepted, so a later reader can see what the freeze was a freeze *of*.
+      const latest = read.latestPerTitle(artefacts)
+      const frozenBefore = (run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}
+      const frozen = { ...frozenBefore }
+      for (const key of accepted) {
+        const art = latest.find(a => deliverableKey(a) === key)
+        if (art) frozen[key] = { artefact_id: art.id, content_hash: art.content_hash, title: art.title, by: decidedBy, at: Date.now() }
+      }
+      // The fingerprint is about the work still in question. Including frozen deliverables would let an
+      // unchanged rework of the open ones look like progress, which is the thing the stall check exists to see.
+      const open = latest.filter(a => !frozen[deliverableKey(a)])
+      const fingerprint = stageFingerprint(open)
+      const entry = { at: Date.now(), by: decidedBy, proposal_id: proposalId, reason, feedback, attempt: run.stage_attempt[stage.id] ?? 1, fingerprint, accepted: Object.keys(frozen) }
       const reworks = prior.length + 1
       // A block is not a reason to stop, but an unchanged answer is. The rework loop used to be bounded only by the
       // run's Usage cap, and once that default went to 0 nothing bounded it at all: a stage could be blocked, rerun
@@ -1342,7 +1394,7 @@ export class ProcessEngine {
       // anything — is the ordinary case and continues.
       const last = prior.length ? prior[prior.length - 1] : undefined
       const stalled = !!last?.fingerprint && !!fingerprint && last.fingerprint === fingerprint
-      const context = { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] } }
+      const context = { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] }, accepted_deliverables: { ...(run.run_context.accepted_deliverables ?? {}), [stage.id]: frozen } }
       if (stalled) {
         run = this.save({ ...run, state: 'failed', last_error: `stage ${stage.id} was blocked ${reworks} times and the last rework changed nothing: ${reason.slice(0, 200)}`, run_context: { ...context, autonomy_stopped: true } })
         this.core.record('process/rework-stalled', decidedBy, { run_id: run.id, stage_id: stage.id, proposal_id: proposalId, reason, feedback, rework: reworks, fingerprint }, { kind: 'run', id: run.id })
@@ -1621,6 +1673,20 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   if (fb.length) {
     const last = fb[fb.length - 1]!
     lines.push(`## Gate feedback to work in (rework ${fb.length}; this stage was BLOCKED at its gate — fix these points, then it is proposed again)`, `- Decision by ${last.by}: ${last.reason}`, ...last.feedback.map(f => `- ${f}`), fb.length > 1 ? `- Earlier rounds: ${fb.slice(0, -1).map(x => x.reason.slice(0, 160)).join(' | ')}` : '', 'Build on the existing artefacts of this stage (read them); publish corrected versions and say what changed.', '')
+    // What the jury has finished with, and what is therefore still open. Named by deliverable key rather than by
+    // title, because a rework that invents a new name for the same deliverable is how a stage loses track of what
+    // it owes: 52 artefacts under 52 titles, none of them recognisable as a revision of another.
+    const frozen = (run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}
+    const frozenKeys = Object.keys(frozen)
+    if (frozenKeys.length) {
+      lines.push('## Accepted already — do NOT touch these',
+        ...frozenKeys.map(k => `- \`${k}\` — ${frozen[k]!.title} (${frozen[k]!.artefact_id}, hash ${frozen[k]!.content_hash.slice(0, 12)}), accepted by ${frozen[k]!.by}`),
+        'The gate will not look at them again and publishing under these types is refused. Rework only what is listed below.', '')
+    }
+    const owed = stage.metadata.expected_artefacts.length ? stage.metadata.expected_artefacts : []
+    lines.push('## What this rework owes',
+      ...(owed.length ? owed.map(o => `- ${o}`) : ['- the deliverables named under Deliverables below']),
+      'Republish each corrected deliverable under the SAME `artefact_type` as the version it replaces — a new title for the same thing makes it a new deliverable, which cannot be frozen and cannot be compared with what the gate refused.', '')
   }
   const qs = runctx.questions(run)
   const answered = qs.filter(q => q.answer).slice(-10)

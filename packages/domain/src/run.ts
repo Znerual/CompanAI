@@ -48,7 +48,16 @@ export interface Steer { text: string; by: string; at: number; stage_id?: string
  * the stage's deliverables at that moment (see `stageFingerprint`): two blocks in a row on the same fingerprint mean
  * the rework changed nothing, which is the one case where blocking again would not help.
  */
-export interface GateFeedback { at: number; by: string; proposal_id?: string; reason: string; feedback: string[]; attempt: number; fingerprint?: string }
+export interface GateFeedback { at: number; by: string; proposal_id?: string; reason: string; feedback: string[]; attempt: number; fingerprint?: string; accepted?: string[] }
+
+/**
+ * A deliverable the jury finished with, and the exact bytes it finished with.
+ *
+ * Frozen is one-way within a stage: the next rework is told not to touch it, the publish tool refuses to
+ * republish it, and the gate is not asked about it again. Recording the artefact and its hash is what lets a
+ * later reader see what was accepted rather than only that something was.
+ */
+export interface AcceptedDeliverable { artefact_id: string; content_hash: string; title: string; by: string; at: number }
 
 /** An effect an approved gate asked for that did not run: the run failed and this says what is still owed. */
 export interface PendingEffect { effect: string; stage_id: string; decided_by: string }
@@ -106,6 +115,8 @@ export interface RunContext {
   needs_human?: Record<string, string>
   /** stage id → the reworks that stage has been through. */
   gate_feedback?: Record<string, GateFeedback[]>
+  /** stage id → deliverable key → what the jury accepted and will not be shown again. */
+  accepted_deliverables?: Record<string, Record<string, AcceptedDeliverable>>
   /** stage id → the summary carried forward to the next stage. */
   abstracts?: Record<string, string>
   steers?: Steer[]

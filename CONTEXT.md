@@ -114,8 +114,16 @@ _Avoid_: Rate limit, quota, throttle backlog
 What a stage learned before it stopped, published as an artefact under that stage: which steps finished and what they published, which did not and why, and — for a fan-out — who answered. A `Gate` and the stage's next attempt read it with the rest of the work. It is never the work itself: a stage that publishes only a Salvage note produced nothing.
 _Avoid_: Error report, partial result, failure summary
 
+**Deliverable**:
+What a stage owes, across every version of it: its `Artefact type` where it has one, its title otherwise. A rework republishes the same Deliverable rather than producing a new one, which is what lets a gate say "this one is done and that one is not". A rework that invents a new title for the same thing has produced something nobody can freeze and nobody can compare with what was refused.
+_Avoid_: Output, document, file, artefact
+
+**Frozen**:
+A `Deliverable` every juror accepted, whatever their vote was. It is not shown to that gate again, the next rework is told not to touch it, and publishing under its key is refused. Freezing is one-way inside a stage, which is why it takes every juror rather than most of them — and why silence from an abstaining juror does not hold a Deliverable open.
+_Avoid_: Approved, locked, signed off, final
+
 **Stalled rework**:
-Two blocks in a row on deliverables that did not change — same titles, same content hashes. It is the one case where blocking again cannot help, so the run fails to a person instead of reworking. A rework that changed anything is not stalled, however small the change and however many blocks came before it.
+Two blocks in a row on the deliverables still in question — same keys, same content hashes. `Frozen` ones are left out of the comparison: they are not what the rework was asked to change, and counting them would let an untouched rework of the open ones look like progress. It is the one case where blocking again cannot help, so the run fails to a person instead of reworking. A rework that changed anything is not stalled, however small the change and however many blocks came before it.
 _Avoid_: Retry limit, rework cap, loop breaker
 
 **Continuation gap**:

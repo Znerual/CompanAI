@@ -63,10 +63,10 @@ export function artefactContentHash(content: string): string {
  *
  * Used to tell a rework that changed something from one that handed the gate back exactly what it refused.
  */
-export function stageFingerprint(artefacts: Pick<Artefact, 'title' | 'content_hash' | 'step_id' | 'tags'>[]): string {
+export function stageFingerprint(artefacts: Pick<Artefact, 'title' | 'artefact_type' | 'content_hash' | 'step_id' | 'tags'>[]): string {
   const parts = artefacts
     .filter(a => a.step_id !== 'salvage' && !a.tags.includes('salvage'))
-    .map(a => `${artefactTitleKey(a.title)}:${a.content_hash}`)
+    .map(a => `${deliverableKey(a)}:${a.content_hash}`)
     .sort()
   return parts.length ? shortHash(parts.join('|'), 16) : ''
 }
@@ -105,6 +105,22 @@ export function tableMarkdown(headers: string[], rows: (string | number)[][]): s
  * Deliverables republished by a rework keep their title but agents like to append "(rework 3)", "(v2)", "— updated":
  * one key per deliverable, case-insensitive, without such suffixes.
  */
+/**
+ * What a deliverable *is*, across every revision of it: its `Artefact type` where it has one, its title
+ * otherwise.
+ *
+ * The title is a poor identity and a real run proved it. A stage was blocked 23 times, and each rework published
+ * under a fresh name — "Re-issued closing table (rework 1)", "(rework 2)", "Design (rework 1, closing): claim
+ * surface corrected" — so 52 artefacts carried 52 identities. Nothing could be frozen because nothing could be
+ * recognised as the same thing twice, and `artefactTitleKey` could not help: it strips a trailing "— rework 2",
+ * not a parenthetical in the middle of a sentence.
+ *
+ * A type is declared by the step that owes it, so it does not drift with prose.
+ */
+export function deliverableKey(a: { artefact_type?: string | undefined; title: string }): string {
+  return a.artefact_type?.trim() || artefactTitleKey(a.title)
+}
+
 export function artefactTitleKey(title: string): string {
   return title.trim().toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]\s*$/, '').replace(/\s*[—–-]\s*(updated|revised|final|v\d+|rework\s*\d*)\s*$/i, '').replace(/\s+/g, ' ').trim()
 }

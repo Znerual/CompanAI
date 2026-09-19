@@ -5,7 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
-  DEFAULT_POLICY, JURY_VOTE_JSON_SCHEMA, JuryVote, deltaDiff, evaluatePolicy, isAuthorizedDecider, newId, proposalPromptHash, synthesizeVotes, violatesAuthorReviewer,
+  DEFAULT_POLICY, JURY_VOTE_JSON_SCHEMA, JuryVote, acceptedDeliverables, deltaDiff, evaluatePolicy, isAuthorizedDecider, newId, proposalPromptHash, synthesizeVotes, violatesAuthorReviewer,
   type DecisionOutcome, type DecisionRecord, type Process, type ProcessRun, type Proposal, type RiskLevel, type Stage, getStage } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
@@ -120,7 +120,9 @@ export class DecisionChain {
     })
     // The run moves outside that transaction: advancing a stage starts jobs and emits events, which no rollback undoes.
     try {
-      this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury?.votes.filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.rationale}${v.missing?.length ? ` — missing: ${v.missing.join('; ')}` : ''}`) ?? [])
+      this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury?.votes.filter(v => v.vote === 'block' || v.vote === 'reject').map(v => `${v.role}: ${v.rationale}${v.missing?.length ? ` — missing: ${v.missing.join('; ')}` : ''}`) ?? [],
+        // What every juror said they were done with. A block freezes those and sends back only the rest.
+        p.jury ? acceptedDeliverables(p.jury.votes) : [])
     } catch (error) {
       // The proposal is decided but the run did not move: mark it so the inbox shows it instead of a silent stall.
       const message = error instanceof Error ? error.message : String(error)
@@ -248,7 +250,7 @@ export class DecisionChain {
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'
       const parsed = JuryVote.safeParse({ ...(raw as object), role: actor.role.role, instance_id: actor.actor, agent_session_id: result.sessionId, cost_usd: cost })
-      const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], evidence: [], agent_session_id: result.sessionId, cost_usd: cost }
+      const vote = parsed.success ? parsed.data : { vote: 'abstain' as const, rationale: result.error ? `agent failed: ${result.error}` : `no structured vote (raw: ${result.text.slice(0, 300)})`, role: actor.role.role, instance_id: actor.actor, missing: [], evidence: [], accept: [], agent_session_id: result.sessionId, cost_usd: cost }
       this.core.record('jury/vote', actor.actor, { proposal_id: p.id, vote: vote.vote, rationale: vote.rationale, missing: vote.missing, cost_usd: cost, ms: Date.now() - started }, { kind: 'proposal', id: p.id }, result.sessionId)
       return vote
     })
