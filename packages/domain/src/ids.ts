@@ -1,7 +1,7 @@
 /** Ids, canonical JSON, hashing — shared by every CompanAI layer. */
 import { createHash, randomUUID } from 'node:crypto'
 
-export type IdPrefix = 'cat' | 'run' | 'stg' | 'stp' | 'prop' | 'dec' | 'art' | 'know' | 'mtg' | 'turn' | 'delta' | 'job' | 'evt' | 'ses' | 'led' | 'top' | 'msg' | 'tcr' | 'cmt' | 'trc' | 'rate'
+export type IdPrefix = 'cat' | 'run' | 'stg' | 'stp' | 'prop' | 'dec' | 'art' | 'know' | 'mtg' | 'turn' | 'delta' | 'job' | 'evt' | 'ses' | 'led' | 'top' | 'msg' | 'tcr' | 'cmt' | 'trc' | 'rate' | 'tree' | 'node'
 
 export function newId(prefix: IdPrefix): string {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 12)}`

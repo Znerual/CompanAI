@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, Operator, Guideline, Rating, GuidelineDelta, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
+  Artefact, DecisionRecord, Operator, Guideline, Rating, GuidelineDelta, SearchNode, SearchTree, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
@@ -93,6 +93,8 @@ export class CompanaiStore {
   readonly writeRequests: JsonRepo<WriteRequest>
   readonly ratings: JsonRepo<Rating>
   readonly operators: JsonRepo<Operator>
+  readonly searchTrees: JsonRepo<SearchTree>
+  readonly searchNodes: JsonRepo<SearchNode>
   readonly processRecords: JsonRepo<ProcessRecord>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
   /** Undefined when no `tracesDir` was configured: a company that keeps no Traces is a company that cannot learn, not a broken one. */
@@ -134,6 +136,10 @@ export class CompanaiStore {
     this.ratings = new JsonRepo(this.db, { table: 'ratings', schema: Rating, indexes: { preferred_id: r => r.preferred_id, rejected_id: r => r.rejected_id ?? null, rated_by: r => r.rated_by, provenance: r => r.provenance, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
     // Operators are looked up by the name the proxy presents, which an admin may rebind; the id is never re-derived.
     this.operators = new JsonRepo(this.db, { table: 'operators', schema: Operator, indexes: { external_name: r => r.external_name, level: r => r.level, disabled: r => r.disabled ? 1 : 0 } })
+    this.searchTrees = new JsonRepo(this.db, { table: 'search_trees', schema: SearchTree, indexes: { state: r => r.state, project_id: r => r.project_id ?? null, run_id: r => r.run_id ?? null, created_at: r => r.created_at } })
+    // `parent_id` is indexed because every walk of a tree asks for one node's children, and `state` because a
+    // replay reads the settled nodes and a live search reads the unsettled ones, never both at once.
+    this.searchNodes = new JsonRepo(this.db, { table: 'search_nodes', schema: SearchNode, indexes: { tree_id: r => r.tree_id, parent_id: r => r.parent_id ?? null, state: r => r.state, depth: r => r.depth, project_id: r => r.project_id ?? null, run_id: r => r.run_id ?? null, stage_run_id: r => r.stage_run_id ?? null, created_at: r => r.created_at } })
     // The hand-written tables, the columns later versions added and the backfills that placed old rows all live in
     // one ordered history now (`steps.ts`), so what shape this database is in is a question with an answer.
     this.traces = options.tracesDir ? new TraceStore(this.db, options.tracesDir) : undefined

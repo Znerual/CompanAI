@@ -12,7 +12,7 @@ function rerun(s: CompanaiStore, id: string): void {
   runMigrations(s.db, migrationSteps(s.traces).filter(m => m.id === id), fn => s.transaction(fn))
 }
 import { JsonRepo } from '../src/repo.ts'
-import { lexicalEmbedding, parseProcessYaml, newId, MeetingTurn } from '@companai/domain'
+import { bestScore, childrenOf, lexicalEmbedding, parseProcessYaml, newId, replayDefects, treeCost, MeetingTurn } from '@companai/domain'
 
 const root = resolve(import.meta.dirname, '../../..')
 
@@ -246,6 +246,28 @@ describe('trace project booking', () => {
     expect(project(byActor.id)).toBe('drones')
     // Nothing places this one, and the default-booking rule is about spend metered from now on, not about old rows.
     expect(project(orphan.id)).toBeNull()
+    s.close()
+  })
+
+  it('keeps a search tree with the candidates it threw away', () => {
+    const s = CompanaiStore.memory()
+    const now = Date.now()
+    const tree = s.searchTrees.put({ id: newId('tree'), question: 'best detector config for 120 m altitude', objective: { metric: 'map50_95', direction: 'max' }, state: 'open', project_id: 'drones', created_at: now, updated_at: now })
+    const root = s.searchNodes.put({ id: newId('node'), tree_id: tree.id, depth: 0, move: 'baseline yolov8s @ 640', config: { resolution: 640 }, state: 'scored', score: 0.512, cost: { tokens: 0, wall_ms: 0, gpu_ms: 2_400_000, evaluations: 1, cost_usd: 0 }, signals: [], trace_ids: [], project_id: 'drones', created_at: now })
+    const kept = s.searchNodes.put({ id: newId('node'), tree_id: tree.id, parent_id: root.id, depth: 1, move: 'resolution 640 -> 1280', config: { resolution: 1280 }, state: 'scored', score: 0.587, cost: { tokens: 0, wall_ms: 0, gpu_ms: 9_100_000, evaluations: 1, cost_usd: 0 }, signals: [{ at: now, kind: 'progress', at_step: 'epoch 5', value: 0.41, text: '' }], trace_ids: [], project_id: 'drones', created_at: now + 1 })
+    // The loser is the row the whole table exists for: a replay that cannot see it cannot ask whether the
+    // resolution change was worth nine GPU-hours, which is the only question worth asking about this stage.
+    const dropped = s.searchNodes.put({ id: newId('node'), tree_id: tree.id, parent_id: root.id, depth: 1, move: 'swap assigner to simota', config: { assigner: 'simota' }, state: 'abandoned', abandoned_reason: 'below sibling median at epoch 5', cost: { tokens: 0, wall_ms: 0, gpu_ms: 1_500_000, evaluations: 1, cost_usd: 0 }, signals: [{ at: now, kind: 'progress', at_step: 'epoch 5', value: 0.22, text: '' }], trace_ids: [], project_id: 'drones', created_at: now + 2 })
+
+    const nodes = s.searchNodes.list({ tree_id: tree.id })
+    expect(nodes.length).toBe(3)
+    expect(childrenOf(nodes, root.id).map(n => n.id)).toEqual([kept.id, dropped.id])
+    expect(s.searchNodes.list({ parent_id: root.id, state: 'abandoned' }).map(n => n.id)).toEqual([dropped.id])
+    expect(bestScore(nodes, tree.objective)).toBe(0.587)
+    expect(treeCost(nodes).gpu_ms).toBe(13_000_000)
+    expect(replayDefects(nodes)).toEqual([])
+    // A root has no parent, and the null index column is what lets a caller ask for the roots at all.
+    expect(s.searchNodes.list({ tree_id: tree.id, parent_id: null }).map(n => n.id)).toEqual([root.id])
     s.close()
   })
 })
