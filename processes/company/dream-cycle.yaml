@@ -1,5 +1,5 @@
 id: dream-cycle
-version: 1.0.0
+version: 1.0.1
 display_name: Rewrite how the company spends a search budget
 kind: company
 company_role: dream_cycle
@@ -101,6 +101,7 @@ stages:
         expected_artefact_kinds: [markdown]
 
   - id: shadow
+    ends_line: true
     display_name: One live round at the old budget
     owner: engineering
     # The one stage here that runs a real search, so it is the one stage that needs the tools to record one.

@@ -28,7 +28,8 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
-import { hasCompanyRole, type CompanyRole, type ProcessRun, type Project, type Proposal, type Stage } from '@companai/domain'
+import * as read from './readmodels.ts'
+import { hasCompanyRole, isAuthorizedDecider, type CompanyRole, type ProcessRun, type Project, type Proposal, type Stage } from '@companai/domain'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { juryInflightWindowMs, type DecisionChain } from './decisions.ts'
@@ -89,8 +90,19 @@ export class Autonomy {
   }
 
   /** Nothing is executing and no meeting is live: the company has hands free. */
+  /**
+   * Nothing of the company's project work is running. Housekeeping (a reflection, a memory review, a process
+   * change) does not count: since it runs in lanes beside project work there is nearly always one going, and a
+   * company that waits for its own bookkeeping to finish before starting the next run never starts one — the
+   * box sat for five hours with a finished project and two reflections in flight.
+   */
   idle(): boolean {
-    return this.store.jobs.list({ status: 'running', kind: 'stage-execution' }).length === 0
+    const projectWork = this.store.jobs.list({ status: 'running', kind: 'stage-execution' }).some(j => {
+      const id = j.ref.run_id
+      const run = typeof id === 'string' ? this.store.runs.get(id) : undefined
+      return !run || read.parentRunId(run) === undefined
+    })
+    return !projectWork
       && this.store.jobs.list({ status: 'running', kind: 'autonomy-next-step' }).length === 0
       && this.store.meetings.list({ status: 'live' }).length === 0
   }
@@ -171,6 +183,9 @@ export class Autonomy {
       // Two kinds of gate the company may not decide for itself: one a person must take, and one the named jury alone
       // may open. Both are closed on the safe side when the grace passes; neither reaches the chairman.
       if (gate?.decided_by === 'human' || gate?.decided_by === 'jury_only') { try { out.push(await this.blockUndecidable(p, gate.decided_by)) } catch (error) { this.ctx.logger.warn('companai autonomy could not close gate %s: %o', p.id, error) } continue }
+      // A gate the company already failed to close once is left to the person it is in front of: retrying it every
+      // tick cost an agent turn each time and wrote 390 identical audit rows on the box in one afternoon.
+      if (p.payload.autonomy_undecidable !== undefined) continue
       try { out.push(await this.chairmanDecides(p)) } catch (error) { this.ctx.logger.warn('companai autonomy could not decide gate %s: %o', p.id, error) }
     }
     return out
@@ -204,15 +219,18 @@ export class Autonomy {
   private async chairmanDecides(p: Proposal): Promise<AutonomyAction> {
     const run = this.store.runs.require(p.run_id)
     const gate = p.payload.gate as Stage['gate']
+    const authority = { types: this.core.gateTypes, final_authority: this.core.specialists.rolesWith('final_authority') }
     const candidates = [...new Set([...this.core.specialists.rolesWith('final_authority'), this.core.config.roles.humanDecidesAs, 'management'])]
       .map(role => this.core.specialists.resolveActor(role, run.project_id))
-      .filter(a => a.actor !== p.proposer)
+      // Only someone the gate's own rules would let decide it: asking management to close a chairman gate was
+      // refused after the turn was spent, every tick.
+      .filter(a => a.actor !== p.proposer && isAuthorizedDecider(a.actor, gate, authority))
     // Someone who did not sit on the jury is the better decider. But a juror deciding is still better than a gate that
     // never closes: it now has the whole picture — every vote, the card, the artefacts — which it did not have when it voted.
     const decider = candidates.find(a => !p.jury?.votes.some(v => v.instance_id === a.actor)) ?? candidates[0]
     if (!decider) {
-      this.core.record('autonomy/gate-undecidable', 'policy:autonomy', { proposal_id: p.id, run_id: p.run_id, reason: 'every authority already voted or proposed this gate' }, { kind: 'proposal', id: p.id })
-      return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: 'no authority left that did not propose or vote on it' }
+      this.markUndecidable(p, 'every authority that may decide this gate proposed it or already voted')
+      return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: 'no authority left that may decide it and did not propose or vote on it; it waits for a person' }
     }
     const voted = Boolean(p.jury?.votes.some(v => v.instance_id === decider.actor))
     const votes = (p.jury?.votes ?? []).map(v => `- ${v.role}: ${v.vote} — ${v.rationale.slice(0, 300)}${v.missing?.length ? ` (missing: ${v.missing.join('; ')})` : ''}`).join('\n')
@@ -240,10 +258,17 @@ export class Autonomy {
       // The gate's own rules may refuse this decider (author ≠ reviewer, a gate type it may not decide). That is one
       // gate the company cannot close, not a reason to abandon the tick: it is recorded and the human sees it.
       const why = error instanceof Error ? error.message : String(error)
-      this.core.record('autonomy/gate-undecidable', 'policy:autonomy', { proposal_id: p.id, run_id: p.run_id, decider: decider.actor, error: why }, { kind: 'proposal', id: p.id })
+      this.markUndecidable(p, `${decider.actor}: ${why}`)
       return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: `${decider.actor} may not decide it: ${why.slice(0, 160)}` }
     }
     return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-decided', detail: `${outcome} by ${decider.actor}: ${reason.slice(0, 160)}` }
+  }
+
+  /** Written once on the proposal: the company tried, could not, and leaves the gate to a person. */
+  private markUndecidable(p: Proposal, why: string): void {
+    this.core.record('autonomy/gate-undecidable', 'policy:autonomy', { proposal_id: p.id, run_id: p.run_id, reason: why }, { kind: 'proposal', id: p.id })
+    const fresh = this.store.proposals.get(p.id)
+    if (fresh && fresh.status === 'pending') this.store.proposals.put({ ...fresh, payload: { ...fresh.payload, autonomy_undecidable: { at: Date.now(), why: why.slice(0, 300) } }, updated_at: Date.now() })
   }
 
   // -- stuck runs ----------------------------------------------------------------------------

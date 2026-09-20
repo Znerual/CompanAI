@@ -2,7 +2,7 @@
 # Discovery (research-to-product ideation+validation) produces artefacts that this process consumes.
 
 id: qwen-eval-followup
-version: 1.1.0
+version: 1.1.1
 display_name: "Qwen Follow-up — Prototype Validation (linked)"
 mission: "Validate Qwen 3.5 35B follow-up hypotheses using artefacts from the discovery run."
 owners: ["scientific", "engineering"]
@@ -80,6 +80,7 @@ stages:
         agent_role: scientific
 
   - id: focused-prototype
+    ends_line: true
     display_name: "Focused Prototype"
     owner: engineering
     metadata:

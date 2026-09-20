@@ -1,5 +1,5 @@
 id: experiment-series
-version: 1.2.0
+version: 1.2.1
 display_name: Run an experiment series
 mission: Answer one research question with pre-registered success criteria, a pilot before the full run, and an honest write-up.
 owners: [scientific]
@@ -116,6 +116,7 @@ stages:
         expected_artefact_types: [reproduction-note]
 
   - id: analysis
+    ends_line: true
     display_name: Analysis and write-up
     owner: scientific
     metadata:

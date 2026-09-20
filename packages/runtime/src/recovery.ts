@@ -166,5 +166,12 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
   for (const runId of toExecute) { try { engine.executeStage(runId, 'system') } catch (error) { core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) } }
 
   core.record('system/recovered', 'system', { ...report })
+  // A run in `running` with no current stage and its stages all done ran off the end of its process (an old
+  // auto-advance fault); it is finished and is recorded as such, or it counts as live for the rest of its life.
+  for (const r of core.store.runs.list({ state: 'running' })) {
+    if (r.current_stage_id || !r.completed_stages.length || r.waiting_proposal_id) continue
+    core.store.runs.put({ ...r, state: 'completed', updated_at: now })
+    core.record('process/completed', 'system', { run_id: r.id, reason: 'restart recovery: every stage was done and no stage was current' }, { kind: 'run', id: r.id })
+  }
   return report
 }

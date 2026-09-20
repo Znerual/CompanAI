@@ -1,6 +1,6 @@
 # Research → Product — canonical example process (every stage carries management metadata, D-003).
 id: research-to-product
-version: 1.1.0
+version: 1.1.1
 display_name: Research → Product Pipeline
 mission: Turn a novel research idea into a validated, market-ready prototype under budget.
 owners:
@@ -314,6 +314,7 @@ stages:
     uses: tool:synthesis
     agent_role: management
   - id: envelope
+    ends_line: true
     name: Draft resource envelope
     uses: tool:decision_review
     agent_role: management
