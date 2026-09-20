@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, sha256 } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, artefactTitleKey, sha256 } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -576,7 +576,11 @@ export class ProcessEngine {
       // their artefacts are published, so running them again spends a persona's turn to produce the same thing twice.
       // A rework after a blocked gate is the other case and re-runs everything: there the feedback is binding on the
       // stage as a whole, and a step that passed under the old reading of the work may not pass under the new one.
-      const settled = reworking ? new Set<string>() : this.stepsSettled(run.id, stage.id, stageRun.id)
+      // A rework skips the steps whose deliverables the jury has already accepted: their publish would be
+      // refused anyway (the type is frozen), so the turn would buy nothing.
+      const frozenKeys = new Set(Object.keys((run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}))
+      const owes = (st: Step): string[] => st.expected_artefact_types.length ? st.expected_artefact_types : st.expected_artefact_kinds.length === 1 ? [st.id] : []
+      const settled = reworking ? new Set(steps.filter(st => owes(st).length > 0 && owes(st).every(k => frozenKeys.has(k))).map(st => st.id)) : this.stepsSettled(run.id, stage.id, stageRun.id)
       const pending = steps.filter(st => !settled.has(st.id))
       if (settled.size) this.core.record('process/steps-kept', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, kept: [...settled], rerunning: pending.map(st => st.id) }, { kind: 'run', id: run.id })
       const groups = groupSteps(pending)
@@ -1303,6 +1307,26 @@ export class ProcessEngine {
       }
     }
     return { artefact, run: this.run(runId) }
+  }
+
+  /**
+   * What a juror's `accept` entries name, as deliverable keys. Jurors were asked for the type and answered with
+   * the type, the title, or the artefact id; on the box one juror accepted by the full title and another by the
+   * type, and the intersection froze nothing. Anything that names the same deliverable is the same key.
+   */
+  deliverableKeysFor(runId: string, stageId: string, names: readonly string[]): string[] {
+    const arts = this.store.artefacts.list({ run_id: runId, stage_id: stageId }).filter(a => !a.meeting_id && !a.tags.includes('salvage'))
+    const out = new Set<string>()
+    for (const raw of names) {
+      const name = raw.trim()
+      if (!name) continue
+      const byId = arts.find(a => a.id === name)
+      const byType = arts.find(a => a.artefact_type === name)
+      const byTitle = arts.find(a => a.title.trim() === name || artefactTitleKey(a.title) === artefactTitleKey(name))
+      const hit = byId ?? byType ?? byTitle
+      out.add(hit ? deliverableKey(hit) : name)
+    }
+    return [...out]
   }
 
   /**

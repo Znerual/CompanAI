@@ -75,8 +75,11 @@ export class DecisionChain {
    */
   /** Who did the work the gate is about: the actors of the judged attempt's steps. */
   private stageAuthors(runId: string, stageId: string): string[] {
-    const judged = this.stageRunJudged(runId, stageId)
-    return judged ? [...new Set(this.store.stepRuns.list({ stage_run_id: judged }).map(s => s.actor))] : []
+    // Every attempt, not the last one: a restart's attempt can have no steps at all (the box's attempt 36), and
+    // whoever wrote the deliverables in attempt 22 is still their author when attempt 36 is judged.
+    const actors = this.store.stageRuns.list({ run_id: runId, stage_id: stageId }).flatMap(sr => this.store.stepRuns.list({ stage_run_id: sr.id }).map(s => s.actor))
+    const publishers = this.store.artefacts.list({ run_id: runId, stage_id: stageId }).map(a => a.created_by).filter(by => by !== 'system' && by.includes(':'))
+    return [...new Set([...actors, ...publishers])]
   }
   private stageRunJudged(runId: string, stageId: string): string | undefined {
     const runs = this.store.stageRuns.list({ run_id: runId, stage_id: stageId })
@@ -127,7 +130,7 @@ export class DecisionChain {
     try {
       this.engine.resolveGate(p.run_id, p.id, approved ? 'approved' : blocked ? 'blocked' : 'rejected', reason, outcome === 'amended', decidedBy, p.jury ? reworkFeedback(p.jury.votes) : [],
         // What every juror said they were done with. A block freezes those and sends back only the rest.
-        p.jury ? acceptedDeliverables(p.jury.votes) : [])
+        p.jury ? acceptedDeliverables(p.jury.votes.map(v => ({ ...v, accept: this.engine.deliverableKeysFor(p.run_id, p.stage_id, v.accept) }))) : [])
     } catch (error) {
       // The proposal is decided but the run did not move: mark it so the inbox shows it instead of a silent stall.
       const message = error instanceof Error ? error.message : String(error)
@@ -268,7 +271,14 @@ export class DecisionChain {
       ], undefined, { process_id: p.process_id, stage_id: p.stage_id, explicit: ['gate-verdicts', ...(isForm ? ['template-deviation'] : [])] })
       const prompt = juryPrompt(p)
       const started = Date.now()
-      const result = await this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema, priority: this.core.priorityOf(run) }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor, ...(judged ? { judges_stage_run_id: judged } : {}) }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      const ask = () => this.core.runAgent({ label: `jury/${p.id}/${actor.actor}`, persona, route: this.core.specialists.routeFor(actor, this.core.route()), ...(this.core.specialists.tierNameFor(actor) ? { tier: this.core.specialists.tierNameFor(actor)! } : {}), allowTools: ['read', 'glob', 'grep', 'read_image'], ...(run.project_id ? { cwd: this.core.workspace.rootFor(run.project_id) } : {}), scopedTools: [this.core.guidelines.readTool(), ...this.core.templates.readTools(run.project_id), ...this.artefactReadTool(), ...this.core.documents.tools()], outputSchema: JURY_VOTE_JSON_SCHEMA as unknown as ObjectJsonSchema, priority: this.core.priorityOf(run) }, prompt, { run_id: p.run_id, proposal_id: p.id, stage_id: p.stage_id, actor: actor.actor, ...(judged ? { judges_stage_run_id: judged } : {}) }, { timeoutMs: this.core.config.agents.juryTimeoutMs })
+      let result = await ask()
+      // A juror that answered but not with a vote (an empty answer, prose instead of the schema) is asked once
+      // more before its silence is recorded: on the box one such answer left a two-juror gate to the other juror.
+      if (!result.error && !(result.structured as { vote?: string } | undefined)?.vote) {
+        this.core.record('jury/vote-retried', actor.actor, { proposal_id: p.id, raw: result.text.slice(0, 200) }, { kind: 'proposal', id: p.id }, result.sessionId)
+        result = await ask()
+      }
       const cost = this.store.ledger.sum({ agent_session_id: result.sessionId }).cost_usd
       const raw = (result.structured as { vote?: string } | undefined) ?? {}
       if (isForm && raw.vote === 'reject') raw.vote = 'block'
