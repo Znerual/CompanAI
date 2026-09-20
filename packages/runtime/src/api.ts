@@ -740,8 +740,12 @@ export class CompanaiApi {
     try { this.core.operators.identify(req.headers) } catch { res.writeHead(401); res.end(); return }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' })
     res.write(`retry: 2000\n\n`)
-    const since = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('since') ?? '')
-    if (Number.isFinite(since)) for (const ev of this.core.store.audit.list({ since_seq: since, limit: 500 })) res.write(`event: companai\ndata: ${JSON.stringify({ ...ev, replay: true })}\n\n`)
+    // A reconnect says where it left off and gets what it missed. A fresh connection says nothing, and gets nothing:
+    // `Number('')` is 0, and every console tab used to be sent the 500 oldest events of the chain on open — 300 KB
+    // of seq 1 onwards, each one bumping the page's refetch, so every page loaded itself twice (measured on the box).
+    const raw = new URL(req.url ?? '/', 'http://x').searchParams.get('since')
+    const since = raw === null || raw === '' ? NaN : Number(raw)
+    if (Number.isFinite(since) && since > 0) for (const ev of this.core.store.audit.list({ since_seq: since, limit: 500 })) res.write(`event: companai\ndata: ${JSON.stringify({ ...ev, replay: true })}\n\n`)
     // Slow consumers: once the socket buffer holds more than ~1 MB, drop ephemeral deltas (durable events still queue).
     const write = (chunk: string, ephemeral = false) => { if (res.writableEnded || res.destroyed) return; if (ephemeral && res.writableLength > 1_000_000) return; res.write(chunk) }
     const off = this.core.hub.subscribe(ev => write(`event: companai\ndata: ${JSON.stringify(ev)}\n\n`, ev.ephemeral === true))
