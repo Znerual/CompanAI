@@ -416,6 +416,14 @@ export class CompanaiStore {
       return { ...row, usage_tokens: row.input_tokens + row.output_tokens + row.cache_read_tokens + row.cache_write_tokens }
     },
     /**
+     * `Usage` per stage run of one run, in one read. A run page asked `sum` once per stage run — 42 scans of the
+     * ledger with a `json_extract` per row each, twice, on the box: 840 ms of a 940 ms page.
+     */
+    usageByStageRun: (runId: string): Record<string, number> => {
+      const rows = this.db.prepare("SELECT stage_run_id, COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) + COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) + COALESCE(SUM(json_extract(data, '$.cache_read_tokens')), 0) + COALESCE(SUM(json_extract(data, '$.cache_write_tokens')), 0) AS t FROM ledger WHERE kind = 'actual' AND run_id = ? AND stage_run_id IS NOT NULL GROUP BY stage_run_id").all(runId) as { stage_run_id: string; t: number }[]
+      return Object.fromEntries(rows.map(r => [r.stage_run_id, r.t]))
+    },
+    /**
      * Input plus output tokens booked to one Endpoint at or after `since`. This is what an `Allowance`'s Window
      * total is measured against, so it is deliberately read from the ledger rather than counted in memory: the
      * number then survives a restart, as the tokens it counts do.

@@ -1766,12 +1766,18 @@ export class ProcessEngine {
     return updated
   }
 
-  /** What each stage has spent, and the `Stage split` bounding it where the run set one. */
-  stageUsageViews(run: ProcessRun, proc: Process): Record<string, { used_tokens: number; cap_tokens?: number }> {
+  /**
+   * What each stage has spent, and the `Stage split` bounding it where the run set one. One ledger read for the
+   * whole run, summed per stage over its attempts; `stageRuns` may be passed by a caller that already holds them.
+   */
+  stageUsageViews(run: ProcessRun, proc: Process, stageRuns?: StageRun[]): Record<string, { used_tokens: number; cap_tokens?: number }> {
     const splits = run.run_context.stage_usage_caps ?? {}
+    const byStageRun = this.core.store.ledger.usageByStageRun(run.id)
+    const attempts = stageRuns ?? this.store.stageRuns.list({ run_id: run.id })
     return Object.fromEntries(proc.stages.map(st => {
       const split = splits[st.id]
-      return [st.id, { used_tokens: this.stageUsage(run.id, st.id), ...(split !== undefined ? { cap_tokens: split } : {}) }]
+      const used = attempts.filter(sr => sr.stage_id === st.id).reduce((n, sr) => n + (byStageRun[sr.id] ?? 0), 0)
+      return [st.id, { used_tokens: used, ...(split !== undefined ? { cap_tokens: split } : {}) }]
     }))
   }
 
@@ -1803,6 +1809,8 @@ export class ProcessEngine {
     const proposals = timed('proposals', () => this.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC' }))
     const decisions = timed('decisions', () => this.store.decisions.list({ run_id: runId }))
     const spend = timed('ledger', () => this.core.store.ledger.sum({ run_id: runId }))
+    // Once, for both `by_stage` and `usage`: built twice it was 840 ms of the page on the box.
+    const perStage = timed('stage_usage', () => this.stageUsageViews(run, proc, stageRuns))
     // Questions: normalise old string entries and backfill the asker from the step records.
     const questions = runctx.questions(run).map(q => q.actor === 'unknown' ? { ...q, actor: stepRuns.find(sr => sr.step_id === q.step_id && this.store.stageRuns.get(sr.stage_run_id)?.stage_id === q.stage_id)?.actor ?? 'unknown', asked_at: q.asked_at || (stepRuns.find(sr => sr.step_id === q.step_id)?.ended_at ?? 0) } : q)
     return {
@@ -1819,10 +1827,10 @@ export class ProcessEngine {
         .list({ process_id: run.process_id, ...(run.project_id ? { project_id: run.project_id } : {}) }, { orderBy: 'created_at DESC', limit: SIBLING_RUNS_LIMIT })
         .filter(r => r.id !== runId)
         .map(r => ({ id: r.id, state: r.state, created_at: r.created_at })),
-      by_stage: timed('by_stage', () => read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, stageUsage: this.stageUsageViews(run, proc) })),
+      by_stage: timed('by_stage', () => read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, stageUsage: perStage })),
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
       // The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money.
-      usage: timed('usage', () => ({ cap_tokens: this.core.runUsageCap(runId), used_tokens: spend.usage_tokens, ...(run.run_context.usage_block ? { block: run.run_context.usage_block } : {}), per_stage: this.stageUsageViews(run, proc) })),
+      usage: timed('usage', () => ({ cap_tokens: this.core.runUsageCap(runId), used_tokens: spend.usage_tokens, ...(run.run_context.usage_block ? { block: run.run_context.usage_block } : {}), per_stage: perStage })),
       jobs: timed('jobs', () => this.store.jobs.list({ kind: 'stage-execution', run_id: runId }, { orderBy: 'created_at DESC' })),
       ...(opts.timing ? { timing } : {}),
     }

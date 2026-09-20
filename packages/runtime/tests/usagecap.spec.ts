@@ -165,3 +165,27 @@ describe('the Answer ceiling', () => {
     expect(core.maxTokensFor({ provider: 'test', model: 'fake-model' })).toBe(core.config.agents.maxTokens)
   })
 })
+
+describe('what each stage spent, as the run page reads it', () => {
+  it('sums the attempts of a stage from one ledger read, and matches the per-stage-run sums', () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    const proc = engine.process(run.process_id, run.process_version)
+    const stage = run.current_stage_id!
+    // Two attempts at the first stage, bookings on each, one booking with no stage run at all.
+    const a = core.store.stageRuns.put({ id: 'stg_att1', run_id: run.id, stage_id: stage, state: 'done', started_at: 1, ended_at: 2, cost_usd: 0, attempt: 1 } as never)
+    const b = core.store.stageRuns.put({ id: 'stg_att2', run_id: run.id, stage_id: stage, state: 'running', started_at: 3, cost_usd: 0, attempt: 2 } as never)
+    const book = (stage_run_id: string | undefined, input: number, cache: number) => core.store.ledger.add({ kind: 'actual', run_id: run.id, ...(stage_run_id ? { stage_run_id } : {}), provider: 'test', model: 'fake-model', input_tokens: input, output_tokens: 10, cache_read_tokens: cache, cache_write_tokens: 0, cost_usd: 0 })
+    book(a.id, 1_000, 500); book(a.id, 200, 0); book(b.id, 3_000, 0); book(undefined, 99_999, 0)
+    core.store.ledger.add({ kind: 'reserve', run_id: run.id, stage_run_id: b.id, provider: 'test', model: 'fake-model', input_tokens: 50_000, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    expect(core.store.ledger.usageByStageRun(run.id)).toEqual({ [a.id]: 1_000 + 10 + 500 + 200 + 10, [b.id]: 3_000 + 10 })
+    const views = engine.stageUsageViews(engine.run(run.id), proc)
+    expect(views[stage]!.used_tokens).toBe(4_730)
+    expect(views[stage]!.used_tokens).toBe(engine.stageUsage(run.id, stage))
+    // The detail carries the same numbers in both places it shows them.
+    const d = engine.runDetail(run.id)
+    expect(d.usage.per_stage[stage]!.used_tokens).toBe(4_730)
+    expect(d.by_stage[stage]!.tokens.usage_tokens).toBe(4_730)
+  })
+})
