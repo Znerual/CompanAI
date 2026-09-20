@@ -658,7 +658,7 @@ export class Companai extends Service {
       },
       onPass: (pass: CompactionPass) => {
         this.record('agent/compacted', attribution.actor ?? 'agent', {
-          route, elided: pass.elided, chars_freed: pass.chars_freed, summarized: pass.summarized,
+          route, elided: pass.elided, chars_freed: pass.chars_freed, summarized: pass.summarized, reasoning_elided: pass.reasoning_elided,
           refs: pass.refs, exhausted: pass.exhausted, ...strip(attribution),
         }, ref)
       },

@@ -545,6 +545,8 @@ export class ProcessEngine {
       return { run, proc, stage, stageRun, reworking }
     })
 
+    // A rework starts from a digest of what the stage has produced so far, not from fifty listed versions.
+    if (reworking) { try { await this.digestStageArtefacts(run.id, stage.id) } catch (error) { this.ctx.logger.warn('companai: stage digest failed for %s/%s: %o', run.id, stage.id, error) } }
     const abort = new AbortController()
     this.aborts.set(runId, abort)
     // Declared out here so the catch below can keep them: a stage stopped by a Usage cap published its work before
@@ -1069,10 +1071,20 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_read_artefact',
-        description: 'Read a prior artefact of this run (or any artefact by id) in full.',
-        parameters: { artefact_id: { type: 'string', required: true } },
+        description: 'Read a prior artefact of this run (or any artefact by id). A superseded version returns its opening and points at the current version and the stage digest; `full: true` returns it whole.',
+        parameters: { artefact_id: { type: 'string', required: true }, full: { type: 'boolean', description: 'Return a superseded version in full instead of its opening.' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) { const a = core.store.artefacts.get(args.artefact_id); if (!a) return `artefact ${args.artefact_id} not found`; return `# ${a.title} [${a.kind}] by ${a.created_by} (hash ${a.content_hash})\n\n${a.content}` },
+        async execute(args) {
+          const a = core.store.artefacts.get(args.artefact_id)
+          if (!a) return `artefact ${args.artefact_id} not found`
+          const head = `# ${a.title} [${a.kind}] by ${a.created_by} (hash ${a.content_hash})`
+          if (!a.tags.includes('superseded') || args.full === true) return `${head}\n\n${a.content}`
+          // An older version: say so, point at the current one and the digest, and hand over only the opening.
+          const siblings = a.run_id ? core.store.artefacts.list({ run_id: a.run_id, stage_id: a.stage_id }, { orderBy: 'created_at ASC' }) : []
+          const current = read.latestPerTitle(siblings.filter(x => !x.tags.includes('salvage') && !x.meeting_id)).find(x => deliverableKey(x) === deliverableKey(a))
+          const digest = siblings.find(x => x.artefact_type === 'stage-digest')
+          return [`${head}`, `**This is a superseded version.** ${current && current.id !== a.id ? `The current version is \`${current.id}\` (${current.title.slice(0, 120)}).` : ''} ${digest ? `The stage digest \`${digest.id}\` summarizes every version.` : ''} Read those instead; pass \`full: true\` if you need this exact text.`, '', a.content.slice(0, 2000), a.content.length > 2000 ? `\n… (${a.content.length - 2000} more characters; full: true for all of it)` : ''].join('\n')
+        },
       }),
       defineTool({
         name: 'companai_search_knowledge',
@@ -1332,6 +1344,54 @@ export class ProcessEngine {
   }
 
   /**
+   * A stage that was sent back many times leaves many versions of the same few deliverables — on the box, 53
+   * artefacts for two. Past `artefactDigest.afterVersions` versions of one deliverable, the older versions are
+   * tagged `superseded` and one digest artefact says what the deliverable is, how it moved from version to
+   * version and what stays open, in at most `maxChars`. Step prompts and the gate pack show the latest version and
+   * the digest; a reader who opens a superseded version is told where the current one is. The digest is redone
+   * only when the set of versions changed; the summary is a `Direct call` on the utility tier.
+   */
+  async digestStageArtefacts(runId: string, stageId: string): Promise<Artefact | undefined> {
+    const run = this.store.runs.get(runId)
+    if (!run) return undefined
+    const proc = this.process(run.process_id, run.process_version)
+    const stage = getStage(proc, stageId)
+    const cfg = this.core.config.artefactDigest
+    const all = this.typeUntyped(stage, this.store.artefacts.list({ run_id: runId, stage_id: stageId }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection' && a.artefact_type !== 'stage-digest'))
+    const deliverables = read.artefactVersions(all.filter(a => !a.tags.includes('salvage')))
+    const salvage = all.filter(a => a.tags.includes('salvage'))
+    // Older versions and older salvage notes step out of every default listing.
+    const stale = [...deliverables.flatMap(g => g.superseded), ...salvage.slice(0, -1)].filter(a => !a.tags.includes('superseded'))
+    for (const a of stale) this.store.artefacts.update(a.id, cur => ({ ...cur, tags: [...cur.tags, 'superseded'] }))
+    if (stale.length) this.core.record('artefact/superseded', 'system', { run_id: runId, stage_id: stageId, artefact_ids: stale.map(a => a.id) }, { kind: 'run', id: runId })
+    const crowded = deliverables.filter(g => g.superseded.length + 1 >= cfg.afterVersions)
+    if (!crowded.length && salvage.length < cfg.afterVersions) return undefined
+    const versionsHash = sha256(all.map(a => a.id).join(',')).slice(0, 16)
+    const held = ((run.run_context.artefact_digests as Record<string, { artefact_id: string; versions_hash: string }> | undefined) ?? {})[stageId]
+    if (held?.versions_hash === versionsHash && this.store.artefacts.get(held.artefact_id)) return this.store.artefacts.get(held.artefact_id)
+    const rounds = (((run.run_context.gate_feedback as Record<string, GateFeedbackEntry[]> | undefined) ?? {})[stageId] ?? []).slice(-12)
+    const clip = (t: string, n: number) => t.length > n ? `${t.slice(0, n).trimEnd()} …` : t
+    const material = [
+      `# Stage: ${stage.display_name} (${stage.id}) of ${proc.display_name}`, stage.metadata.purpose ?? stage.metadata.description, '',
+      ...deliverables.flatMap(g => [`## Deliverable \`${g.title_key}\` — ${g.superseded.length + 1} versions, current: ${g.current.id}`,
+        ...[...g.superseded].reverse().slice(-8).map(v => `### earlier version ${v.id} (${new Date(v.created_at).toISOString().slice(0, 16)}): ${clip(v.title, 200)}\n${clip(v.content, 700)}`),
+        `### current version ${g.current.id}: ${clip(g.current.title, 200)}\n${clip(g.current.content, 2500)}`, '']),
+      ...(rounds.length ? ['## What the gate said, round by round', ...rounds.map(r => `- round ${r.attempt}: ${(r.votes ?? []).map(v => `${v.role} ${v.vote}${v.finding ? ` — ${clip(v.finding, 160)}` : ''}`).join('; ') || clip(r.reason, 200)}`)] : []),
+      ...(salvage.length ? ['', `## ${salvage.length} attempts stopped before finishing; the last one said:`, clip(salvage[salvage.length - 1]!.content, 1200)] : []),
+    ].join('\n')
+    const answer = await this.core.llm.text('utility',
+      `You write the digest of a stage's artefacts for the colleague who continues the work. At most ${cfg.maxChars} characters of plain markdown. For each deliverable: one paragraph on what it is and what it now says (numbers, decisions, thresholds), one on how it changed across versions and why the gate sent it back, one line on what is still open. Drop everything repeated between versions. Do not invent; where the material is silent, say so. No preamble.`,
+      material.slice(0, 60_000), { attribution: { run_id: runId, stage_id: stageId, actor: 'system' }, maxTokens: 1200, temperature: 0, reasoning: 'off', timeoutMs: 120_000 })
+    const text = answer.text.trim()
+    if (!text) return undefined
+    const title = `Digest of ${stage.display_name}: ${deliverables.length} deliverable${deliverables.length === 1 ? '' : 's'} in ${all.length} artefacts`
+    const digest = this.core.publishArtefact({ process_id: proc.id, process_version: proc.version, stage_id: stageId, step_id: 'digest', run_id: runId, kind: 'markdown', artefact_type: 'stage-digest', title, content: `${text}\n\n---\nCurrent versions: ${deliverables.map(g => `${g.title_key} → ${g.current.id}`).join('; ')}. Superseded: ${deliverables.reduce((n, g) => n + g.superseded.length, 0)} artefacts.`, created_by: 'system', tags: ['digest'], lineage: deliverables.map(g => g.current.id), ...(run.project_id ? { project_id: run.project_id } : {}), ...(held?.artefact_id ? { revise: held.artefact_id } : {}) })
+    runctx.patch(this.store, runId, c => ({ artefact_digests: { ...((c.artefact_digests as Record<string, unknown> | undefined) ?? {}), [stageId]: { artefact_id: digest.id, versions_hash: versionsHash, at: Date.now() } } }))
+    this.core.record('artefact/digested', 'system', { run_id: runId, stage_id: stageId, artefact_id: digest.id, versions: all.length, deliverables: deliverables.length, chars: text.length }, { kind: 'run', id: runId })
+    return digest
+  }
+
+  /**
    * Give an untyped artefact the type its step owes. A step that declares one `expected_artefact_type` owes that;
    * a step that declares none and publishes one kind owes one deliverable, and the step's own id names it. This
    * is what lets 48 "Design re-issued (rework N): …" artefacts read as 48 versions of one thing rather than 48
@@ -1525,6 +1585,7 @@ export class ProcessEngine {
     if (outcome === 'approved') {
       this.advance(run, proc, stage, reason, artefacts, amended, decidedBy)
       this.applyOnApprove(this.run(runId), stage, reason, proposalId, decidedBy)
+      void this.digestStageArtefacts(runId, stage.id).catch(error => this.ctx.logger.warn('companai: stage digest after approval failed for %s/%s: %o', runId, stage.id, error))
       const advanced = this.run(runId)
       if (this.autonomous(proc) && advanced.state === 'running' && advanced.current_stage_id) setTimeout(() => this.autoExecute(runId), 0)
       return advanced
@@ -1792,7 +1853,7 @@ export type GateFeedbackEntry = {
  * was about to write.
  */
 export function stepArtefacts(all: Artefact[], stageId: string): { shown: Artefact[]; hidden: number } {
-  const relevant = all.filter(a => !a.meeting_id && a.step_id !== 'reflection')
+  const relevant = all.filter(a => !a.meeting_id && a.step_id !== 'reflection' && !a.tags.includes('superseded'))
   const deliverables = read.latestPerTitle(relevant.filter(a => !a.tags.includes('salvage')))
   const salvage = relevant.filter(a => a.tags.includes('salvage') && a.stage_id === stageId).slice(-1)
   const shown = [...deliverables, ...salvage].sort((a, b) => a.created_at - b.created_at)

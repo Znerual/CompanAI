@@ -112,6 +112,8 @@ export interface Config {
   secretaryReviews: boolean
   /** How often a stage may be sent back by its gate before the run stops and asks a person. 0 = unbounded. */
   maxReworks: number
+  /** Stage artefact digests: after how many versions of one deliverable a stage gets a digest, and how long it may be. */
+  artefactDigest: { afterVersions: number; maxChars: number }
   agents: {
     /**
      * Wall clocks for agent turns, in ms. 0 — the default for every one of them — means the turn runs until it is
@@ -289,6 +291,7 @@ export const Config: z<Config> = z.object({
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
   maxReworks: z.number().min(0).default(3),
+  artefactDigest: z.object({ afterVersions: z.number().min(2).default(4), maxChars: z.number().default(2_000) }).default({} as never),
   agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), /** Fallback `Answer ceiling` for an Endpoint that reports no maximum of its own. Where one is reported, the model's own number wins. */
     maxTokens: z.number().default(16_384), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
     /**
@@ -324,6 +327,7 @@ export const Config: z<Config> = z.object({
       /** The most recent results are never elided — they are what the persona is working with. */
       protectRecent: z.number().min(0).default(3),
       protectRecentMaxChars: z.number().default(12_000),
+      protectRecentReasoning: z.number().min(0).default(2),
       /** Bodies at least this long are worth a summarizing `Direct call` on the utility tier. */
       summarizeMinChars: z.number().default(4_000),
       /** How many elided results one turn may read back, and how much of one it gets. */

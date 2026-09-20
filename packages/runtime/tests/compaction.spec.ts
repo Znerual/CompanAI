@@ -167,6 +167,14 @@ class FakeSession {
     return seq
   }
 
+  /** An answer with reasoning, as the harness logs it. */
+  assistant(reasoning: string, text = 'ok'): number {
+    const seq = this.log.length
+    this.log.push({ type: 'assistant/message', seq, data: { turn: 1, step: 1, message: { id: `m${seq}`, role: 'assistant', content: [{ type: 'reasoning', text: reasoning }, { type: 'text', text }], source: { kind: 'model' } } } })
+    this.nodes.push(seq)
+    return seq
+  }
+
   get surface(): { readonly nodes: readonly number[] } { return { nodes: this.nodes } }
   eventAt(seq: number): FakeEvent | undefined { return this.log[seq] }
   snapshotEvents(): readonly FakeEvent[] { return this.log }
@@ -180,8 +188,9 @@ class FakeSession {
     const index = this.nodes.indexOf(opts.surfaceOp.start)
     if (index === -1) throw new Error(`surface replace: start seq ${opts.surfaceOp.start} not found in surface`)
     this.nodes.splice(index, 1, seq)
-    const message = data['message'] as { content: { content: { text: string }[] }[] }
-    this.appended.push({ start: opts.surfaceOp.start, end: opts.surfaceOp.end, text: message.content[0]!.content[0]!.text })
+    const message = data['message'] as { content: ({ content?: { text: string }[]; type?: string; text?: string })[] }
+    const first = message.content[0]!
+    this.appended.push({ start: opts.surfaceOp.start, end: opts.surfaceOp.end, text: first.content ? first.content[0]!.text : (first.text ?? '') })
   }
 }
 
@@ -239,6 +248,20 @@ describe('a pass over a session', () => {
     const pass = await compact({ session: asSession(fake), ...big })
     expect(pass?.chars_freed).toBeGreaterThan(100_000)
     expect(pass?.exhausted).toBe(false)
+  })
+
+  it('blanks the reasoning of older answers once the tool results are gone, and keeps the last two', async () => {
+    const fake = new FakeSession()
+    for (let i = 0; i < 5; i++) fake.assistant(body(20_000, String(i)), `answer ${i}`)
+    // Nothing to elide among tool results (there are none), 100 000 characters of reasoning: over, and the only
+    // thing a pass can take is the thinking behind answers that are not the two most recent.
+    const pass = await compact({ session: asSession(fake), ...big })
+    expect(pass?.reasoning_elided).toBe(3)
+    expect(pass?.exhausted).toBe(false)
+    const messages = fake.deriveMessages() as { content: { type: string; text: string }[] }[]
+    expect(messages.slice(0, 3).every(m => m.content[0]!.text === '')).toBe(true)
+    expect(messages.slice(3).every(m => m.content[0]!.text.length === 20_000)).toBe(true)
+    expect(messages.every(m => m.content.length === 2)).toBe(true)
   })
 
   it('prices a request from the provider\'s last count when it has one', () => {
@@ -475,7 +498,15 @@ describe('what the real session accepts', () => {
       })
     }
 
-    get surface(): { readonly nodes: readonly number[] } { return { nodes: this.nodes } }
+    /** An answer with reasoning, as the harness logs it. */
+  assistant(reasoning: string, text = 'ok'): number {
+    const seq = this.log.length
+    this.log.push({ type: 'assistant/message', seq, data: { turn: 1, step: 1, message: { id: `m${seq}`, role: 'assistant', content: [{ type: 'reasoning', text: reasoning }, { type: 'text', text }], source: { kind: 'model' } } } })
+    this.nodes.push(seq)
+    return seq
+  }
+
+  get surface(): { readonly nodes: readonly number[] } { return { nodes: this.nodes } }
     eventAt(seq: number): SessionEvent | undefined { return this.log[seq] }
     snapshotEvents(): readonly SessionEvent[] { return this.log }
     deriveMessages(): unknown[] { return this.nodes.map(seq => deriveEventMessage(this.log[seq] as SessionEvent)).filter(Boolean) }

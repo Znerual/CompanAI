@@ -155,6 +155,12 @@ export interface CompactionSettings {
   protectRecentMaxChars: number
   /** Bodies at least this long are worth a summarizing `Direct call`; shorter ones get the plain stub. */
   summarizeMinChars: number
+  /**
+   * How many of the most recent answers keep their reasoning. A model's own thinking is replayed with every
+   * request (70 000 characters of it on one box step), and thinking about a result that was since elided is worth
+   * nothing to the next answer; the last few answers' reasoning is what the persona is still working from.
+   */
+  protectRecentReasoning: number
   /** How many times one turn may read an elided body back. */
   maxRecallCalls: number
   /** The most one `Rehydration` may return. A whole body handed back undoes the pass that removed it. */
@@ -172,6 +178,7 @@ export const COMPACTION_DEFAULTS: CompactionSettings = {
   protectRecent: 3,
   protectRecentMaxChars: 12_000,
   summarizeMinChars: 4_000,
+  protectRecentReasoning: 2,
   maxRecallCalls: 2,
   recallSliceChars: 4_000,
   maxSummaries: 3,
@@ -285,7 +292,25 @@ export interface SessionLike {
   eventAt(seq: number): SessionEvent | undefined
   snapshotEvents(): readonly SessionEvent[]
   deriveMessages(): Message[]
-  append(type: 'tool/result', data: ToolResultEventData, opts: { surfaceOp: { op: 'replace'; start: number; end: number }; sourceEventSeqs: number[] }): unknown
+  append(type: 'tool/result' | 'assistant/message', data: ToolResultEventData | AssistantEventData, opts: { surfaceOp: { op: 'replace'; start: number; end: number }; sourceEventSeqs: number[] }): unknown
+}
+
+type AssistantEventData = { turn: number; step: number; message: { content: unknown[] } & Record<string, unknown>; usage?: unknown; interrupted?: true }
+
+/**
+ * Assistant answers on the surface whose reasoning is still there, oldest first. Only real reasoning counts: a
+ * block already blanked by an earlier pass is not there to take.
+ */
+export function surfaceReasoning(session: SessionLike): { seq: number; chars: number }[] {
+  const out: { seq: number; chars: number }[] = []
+  for (const seq of session.surface.nodes) {
+    const event = session.eventAt(seq)
+    if (event?.type !== 'assistant/message') continue
+    const content = ((event.data as unknown as AssistantEventData).message?.content ?? []) as { type?: string; text?: string }[]
+    const chars = content.filter(b => b.type === 'reasoning' && typeof b.text === 'string').reduce((n, b) => n + b.text!.length, 0)
+    if (chars > 0) out.push({ seq, chars })
+  }
+  return out
 }
 
 type ToolResultEventData = { turn: number; step: number; message: ToolResultMessage; meta?: unknown }
@@ -337,6 +362,8 @@ export interface CompactionPass {
   chars_freed: number
   summarized: number
   refs: string[]
+  /** Answers whose reasoning this pass blanked. */
+  reasoning_elided: number
   /** The pass could not free what it needed: everything left is protected, recent or already a stub. */
   exhausted: boolean
 }
@@ -434,9 +461,32 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
     refs.push(elision.ref)
     freed += removed - text.length
   }
+  // Then the model's own reasoning, oldest answers first, the last few kept. The block stays, its text goes: the
+  // provider replays a `thinking` block with no text as nothing, and the message keeps its shape.
+  let reasoningElided = 0
+  const answers = surfaceReasoning(input.session)
+  const keep = new Set(answers.slice(Math.max(0, answers.length - input.settings.protectRecentReasoning)).map(a => a.seq))
+  for (const a of answers) {
+    if (freed >= state.need) break
+    if (keep.has(a.seq)) continue
+    const event = input.session.eventAt(a.seq)
+    if (event?.type !== 'assistant/message') continue
+    const data = event.data as unknown as AssistantEventData
+    try {
+      input.session.append('assistant/message', {
+        ...data,
+        message: { ...data.message, content: data.message.content.map(b => (b as { type?: string }).type === 'reasoning' ? { ...(b as object), text: '' } : b) },
+      }, { surfaceOp: { op: 'replace', start: a.seq, end: a.seq }, sourceEventSeqs: [a.seq] })
+    } catch (error) {
+      input.onRefused?.({ seq: a.seq, callId: '', tool: 'reasoning', ref: String(a.seq), chars: a.chars, body: '' }, error)
+      continue
+    }
+    reasoningElided++
+    freed += a.chars
+  }
   // A pass that reached what it needed is not exhausted, however little that turned out to be. What exhausted
   // means is "there is nothing left here to take", and that is the question the `Wrap-up` hangs off.
-  return { elided, chars_freed: freed, summarized, refs, exhausted: freed < Math.min(state.need, input.settings.minFreedChars) }
+  return { elided, chars_freed: freed, summarized, refs, reasoning_elided: reasoningElided, exhausted: freed < Math.min(state.need, input.settings.minFreedChars) }
 }
 
 // -- one turn's compaction ----------------------------------------------------------------------------
