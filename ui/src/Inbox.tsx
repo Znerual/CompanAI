@@ -26,9 +26,10 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   const itick = useScopedTick(onEvent, e => all || !e.project_id || follows.includes(e.project_id))
   const q = useAsync(() => call<Task[]>('inbox.list', all ? { all: true } : {}), [itick, all])
   const projects = useAsync(() => call<Any[]>('projects.list'), [tick])
-  const runs = useAsync(() => call<Any[]>('runs.list', { limit: 400 }), [tick])
+  // Work only: nine of ten runs are housekeeping, and the ledger says what they were from the project counts.
+  const runs = useAsync(() => call<Any[]>('runs.list', { limit: 200, housekeeping: false }), [tick])
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
-  const pending = useAsync(() => call<Any[]>('proposals.pending'), [tick])
+  const pending = useAsync(() => call<Any[]>('proposals.pending', { brief: true }), [tick])
   const autonomy = useAsync(() => call<Any>('autonomy.state'), [tick])
   const act = useAction()
   const items = q.data ?? []
@@ -40,10 +41,14 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   const working = rows.filter(r => !r.housekeeping && !r.finished && r.state !== 'failed').sort((a, b) => b.updated_at - a.updated_at)
   const finished = rows.filter(r => !r.housekeeping && r.finished).sort((a, b) => b.updated_at - a.updated_at)
   const failed = rows.filter(r => !r.housekeeping && r.state === 'failed')
-  const housekeeping = rows.filter(r => r.housekeeping)
-  const hkActive = housekeeping.filter(r => !r.finished && r.state !== 'failed')
+  // Housekeeping is counted on the project rows; its runs are never listed here.
+  const hkProjects = (projects.data ?? []).filter(visible)
+  const hkTotal = hkProjects.reduce((n, p) => n + ((p.runs?.total ?? 0) - (p.runs?.work ?? 0)), 0)
+  const hkActive = hkProjects.reduce((n, p) => n + (p.runs?.housekeeping_active ?? 0), 0)
+  const hkByProcess: Record<string, number> = {}
+  for (const p of hkProjects) for (const [k, v] of Object.entries((p.runs?.housekeeping_by_process ?? {}) as Record<string, number>)) hkByProcess[k] = (hkByProcess[k] ?? 0) + v
   const day = Date.now() - 86400_000
-  const gates = (pending.data ?? []).filter(p => visible({ project_id: (p.payload as Any)?.project_id }))
+  const gates = (pending.data ?? []).filter(p => visible(p))
   const forYou = items.filter(t => t.kind === 'decide').length
   const spent = (projects.data ?? []).filter(visible).reduce((n, p) => n + (p.spent_usd ?? 0), 0)
   const recent: Any[] = (autonomy.data?.recent ?? []).filter((e: Any) => visible(e))
@@ -69,7 +74,7 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
           <div><span className="k">Working</span><span className="v">{plural(working.length, 'run')}</span><span className="s">{plural(new Set(working.map(r => r.project_id)).size, 'project')}{failed.length ? ` · ${plural(failed.length, 'failed run')}` : ''}</span></div>
           <div><span className="k">Waiting at a gate</span><span className="v">{gates.length}</span><span className="s">{forYou ? `${forYou} for you` : 'none for you'}{gates.length - forYou > 0 ? ` · ${gates.length - forYou} for the jury` : ''}</span></div>
           <div><span className="k">Spent</span><span className="v">{money(spent)}</span><span className="s">all projects, all time</span></div>
-          <div><span className="k">Housekeeping</span><span className="v">{plural(hkActive.length, 'run')}</span><span className="s">running now · {housekeeping.filter(r => r.updated_at > day).length} today</span></div>
+          <div><span className="k">Housekeeping</span><span className="v">{plural(hkActive, 'run')}</span><span className="s">running now · {hkTotal} all time</span></div>
         </div>
       </div>
 
@@ -87,10 +92,9 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
         <Fold label="What the company did on its own" count={recent.length} hint={recent[0] ? <>last: <Clip text={recent[0].detail} /></> : none}>
           {recent.length ? <table><tbody>{recent.slice(0, 40).map((e: Any, i: number) => <tr key={i}><td className="muted" style={{ whiteSpace: 'nowrap' }}>{rel(e.ts)}</td><td><State v={e.action} /></td><td>{e.run_id ? <a href={`#/run/${e.run_id}`}>{e.detail}</a> : e.project_id ? <a href={`#/project/${e.project_id}`}>{e.detail}</a> : e.detail}</td></tr>)}</tbody></table> : <div className="muted small">Nothing yet. A project with a goal is worked on whenever the company has free hands.</div>}
         </Fold>
-        <Fold label="Housekeeping" count={housekeeping.length} hint={housekeeping.length ? housekeepingWords(housekeeping) : none}>
-          <p className="small muted">Reflections after every gate, and the questions agents asked that were answered inside the company. They hang off the run they were spawned by; only what escalates reaches you.</p>
-          {hkActive.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} project={name(r.project_id)} />)}
-          {housekeeping.filter(r => r.finished || r.state === 'failed').slice(0, 20).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} project={name(r.project_id)} />)}
+        <Fold label="Housekeeping" count={hkTotal} hint={hkTotal ? housekeepingWords(hkByProcess) : none}>
+          <p className="small muted">Reflections after every gate, and the questions agents asked that were answered inside the company. They hang off the run they were spawned by and are listed on its page and on the project's; only what escalates reaches you.</p>
+          <div className="rows">{hkProjects.filter(p => (p.runs?.total ?? 0) > (p.runs?.work ?? 0)).map(p => <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}</div><div className="d">{housekeepingWords(p.runs.housekeeping_by_process ?? {})}{p.runs.housekeeping_active ? ` · ${p.runs.housekeeping_active} running now` : ''}</div></div></div>)}</div>
         </Fold>
       </div>
     </section>

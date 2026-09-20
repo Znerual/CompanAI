@@ -152,8 +152,9 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
   const active = work.filter(r => !r.finished && r.state !== 'failed').sort((a, b) => b.updated_at - a.updated_at)
   const failed = work.filter(r => r.state === 'failed')
   const past = work.filter(r => r.finished).sort((a, b) => b.updated_at - a.updated_at)
-  const housekeeping = runs.filter(r => r.housekeeping)
-  const hkActive = housekeeping.filter(r => !r.finished && r.state !== 'failed')
+  // The overview lists work and the housekeeping still running; the finished housekeeping is counts (`d.housekeeping`).
+  const hkActive = runs.filter(r => r.housekeeping)
+  const hk: { total: number; active: number; failed: number; by_process: Record<string, number> } = d.housekeeping ?? { total: hkActive.length, active: hkActive.length, failed: 0, by_process: {} }
   const isLeit = d.project.kind === 'leit'
   const needsRun = new Set(attention.items.map(t => t.ref_kind === 'run' ? t.ref_id : t.ref_kind === 'proposal' ? d.pending.find((p: Any) => p.id === t.ref_id)?.run_id : undefined).filter(Boolean))
   const juryGates: Any[] = d.pending.filter((p: Any) => !attention.items.some(t => t.ref_id === p.id))
@@ -165,12 +166,12 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
       crumbs={<div className="crumbs"><span><a href="#/projects">Projects</a></span><span>{d.project.display_name}</span></div>}
       title={<><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}</>}
       pill={<>{pill}{isLeit ? <span className="state">Leitprojekt</span> : null}</>}
-      meta={<>{plural(active.length, 'run')} working · {plural(work.length, 'run')} of work, {housekeeping.length} housekeeping · {plural(d.personas.length, 'persona')} · spent {money(d.spent_usd)}{isLeit && d.month_spent_usd !== undefined ? ` · this month ${money(d.month_spent_usd)}${d.project.monthly_cap_usd ? ` of ${money(d.project.monthly_cap_usd)}` : ''}` : ''}{d.project.description ? ` · ${d.project.description}` : ''}</>}
+      meta={<>{plural(active.length, 'run')} working · {plural(work.length, 'run')} of work, {hk.total} housekeeping · {plural(d.personas.length, 'persona')} · spent {money(d.spent_usd)}{isLeit && d.month_spent_usd !== undefined ? ` · this month ${money(d.month_spent_usd)}${d.project.monthly_cap_usd ? ` of ${money(d.project.monthly_cap_usd)}` : ''}` : ''}{d.project.description ? ` · ${d.project.description}` : ''}</>}
       actions={<>{isLeit ? <button onClick={() => setShowStart(s => !s)}>{showStart ? 'Cancel' : 'Start a process'}</button> : null}<button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></>} />
     {isLeit && showStart && processes.data ? <StartRun processes={processes.data} projects={[d.project]} defaultProject={id} defaultProcess="knowledge-index" onDone={rid => { setShowStart(false); go(`run/${rid}`) }} /> : null}
 
     <NeedsYou items={attention.items} onDone={reload} where={t => t.where?.process ? <>{t.where.process.name}{t.where.parent ? ` · side task of ${t.where.parent.process}` : ''}</> : null} />
-    {juryGates.length ? <p className="small muted" style={{ margin: '-8px 0 16px 17px' }}>Also waiting, not on you: {juryGates.map((p: Any, i: number) => <span key={p.id}>{i ? ', ' : ''}<a href={`#/proposal/${p.id}`}>{p.payload.stage_display} {String(p.gate_type).replace('_', ' ')} gate</a> ({p.jury ? `jury: ${String(p.jury.synthesis?.recommendation ?? '').replace('_', ' ') || 'voted'}` : 'jury not run'}, due {until(p.deadline_at)})</span>)}.</p> : null}
+    {juryGates.length ? <p className="small muted" style={{ margin: '-8px 0 16px 17px' }}>Also waiting, not on you: {juryGates.map((p: Any, i: number) => <span key={p.id}>{i ? ', ' : ''}<a href={`#/proposal/${p.id}`}>{p.stage_display} {String(p.gate_type).replace('_', ' ')} gate</a> ({p.votes ? `jury: ${String(p.recommendation ?? 'voted').replace('_', ' ')}` : 'jury not run'}, due {until(p.deadline_at)})</span>)}.</p> : null}
     {!attention.items.length && !isOrphans ? <AllClear>{active.length ? <>{plural(active.length, 'run')} working, the newest moved {rel(active[0]!.updated_at)}.</> : goal ? 'Nothing is running; the company starts the next process from the goal when it has free hands.' : 'Nothing is running, and the project has no goal to work towards.'}</AllClear> : null}
 
     {isOrphans ? null : <div className="sect">
@@ -189,19 +190,20 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
 
     <div className="ledger">
       <Fold label="Finished" count={past.length} hint={past.length ? <>{finishedWords(past, proc)} · last {rel(past[0]!.updated_at)}</> : none}>{past.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}</Fold>
-      <Fold label="Housekeeping" count={housekeeping.length} hint={housekeeping.length ? <>{housekeepingWords(housekeeping)}{hkActive.length ? ` · ${hkActive.length} running now` : ''}</> : none}>
-        {hkActive.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}
-        {housekeeping.filter(r => r.finished || r.state === 'failed').slice(0, 40).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}
+      <Fold label="Housekeeping" count={hk.total} hint={hk.total ? <>{housekeepingWords(hk.by_process)}{hk.active ? ` · ${hk.active} running now` : ''}{hk.failed ? ` · ${hk.failed} failed` : ''}</> : none}>
+        {hkActive.length ? hkActive.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />) : <div className="muted small">None running now. Finished housekeeping is on each run's page, under "This run over time".</div>}
       </Fold>
       <LazyFold label="What happened here" hint="who did what, newest first" tick={tick} load={() => call<{ rows: Any[] }>('projects.activity', { id })}>{x => <ActivityRows rows={x.rows} />}</LazyFold>
       <Fold label="This project over time" hint="runs, gates and meetings on one axis" lazy><Calendar tick={tick} scope={{ project_id: id }} heading={null} /></Fold>
       {d.meetings.length ? <Fold label="Meetings" count={d.meetings.length} hint={<>last: <Clip text={d.meetings[d.meetings.length - 1].title} /></>}><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></Fold> : null}
       {d.personas.length ? <Fold label="Team" count={d.personas.length} hint={d.personas.map((p: Any) => p.role.replace(/_/g, ' ')).join(', ')}><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></Fold> : null}
       {d.artefacts.length ? <Fold label="Artefacts" count={d.artefacts.length >= 50 ? '50 newest' : d.artefacts.length} hint={<>latest: <Clip text={d.artefacts[0].title} />, {rel(d.artefacts[0].created_at)}</>}><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t"><Clip text={a.title} /></div><div className="d">{a.kind} · {a.stage_id} · {String(a.created_by).split(':')[0]} · {rel(a.created_at)}</div></div></div>)}</div></Fold> : null}
-      {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} {...(focusWrite ? { focusWrite } : {})} /> : null}
-      {!isOrphans ? <TemplateList tick={tick} projectId={id} /> : null}
-      {!isOrphans && !isLeit ? <Collaboration projectId={id} tick={tick} /> : null}
-      {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
+      {/* These panels fetch when they mount, and what they fetch is heavy (on the box: 560 KB of messages, 1.4 MB of
+          memories): they mount when opened, unless the link that brought us here points inside one. */}
+      {!isOrphans ? <Fold label="Workspace and writes" hint="the project folder, held writes, protected folders" lazy defaultOpen={Boolean(focusWrite)}><WorkspacePanel projectId={id} tick={tick} {...(focusWrite ? { focusWrite } : {})} /></Fold> : null}
+      {!isOrphans ? <Fold label="Templates" hint="the company's, adapted for this project" lazy><TemplateList tick={tick} projectId={id} /></Fold> : null}
+      {!isOrphans && !isLeit ? <Fold label="Collaboration" hint="who may talk to whom, and what was said" lazy><Collaboration projectId={id} tick={tick} /></Fold> : null}
+      {!isOrphans ? <Fold label="Memories" hint="what the personas here remember" lazy><Memories projectId={id} tick={tick} /></Fold> : null}
     </div>
     {!isOrphans ? <p className="small muted" style={{ marginTop: 28 }}><a onClick={() => { const c = window.prompt(`Remove project ${id} with all its runs, meetings, artefacts, personas and memories? Audit, decisions and costs stay. Type the project id to confirm.`); if (c === id) act.run(() => call('projects.remove', { id, confirm: c, reason: 'removed from the console' }), () => go('projects')) }}>Remove this project…</a>{act.error ? <span className="error"> {act.error}</span> : null}</p> : null}
   </div>
@@ -727,8 +729,9 @@ function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; run
   const [showUser, setShowUser] = usePersisted('audit.show.user', true)
   const llm = useAsync(() => showLlm || runId ? call<Any[]>('llm.sessions', { limit: 300, ...(runId ? { run_id: runId } : {}) }) : Promise.resolve([] as Any[]), [tick, runId, showLlm])
   const budget = useAsync(() => call<Any>('budget.summary'), [tick])
-  const runs = useAsync(() => call<Any[]>('runs.list', { limit: 500 }), [tick])
-  const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
+  // Names for the groups, read once: a run's process and project never change, and a new run's group says the id until the next open.
+  const runs = useAsync(() => call<Any[]>('runs.list', { limit: 500, brief: true }), [])
+  const processes = useAsync(() => call<Any[]>('processes.list'), [])
   const [verify, setVerify] = useState<{ audit?: Any; decisions?: Any }>({})
   // Audit events are not filtered on the server, so a run arriving in the URL seeds the free-text box as well — and
   // leaving that run has to clear it again, since the route changes without this page being mounted anew.

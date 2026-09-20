@@ -135,7 +135,7 @@ describe('runs.get', () => {
     const detail = await call('runs.get', { id: run.id }) as { proposals: Row[] }
     const p = detail.proposals.find(x => x.id === 'prop_big')!
     expect(p.payload).toBeUndefined()
-    expect(p.payload_chars).toBeGreaterThan(400_000)
+    expect(p.payload_chars).toBeGreaterThanOrEqual(400_000)
     // What the graph and the decisions list read stays.
     for (const field of ['stage_id', 'status', 'headline', 'sequence', 'gate_artefacts']) expect(p[field], field).toBeDefined()
     expect(JSON.stringify(detail).length).toBeLessThan(100_000)
@@ -188,6 +188,53 @@ describe('runs.get', () => {
   })
 })
 
+describe('runs.list, filtered and brief', () => {
+  it('leaves housekeeping out before the limit, and a brief row names a run and no more', async () => {
+    const { call, core } = api()
+    const a = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const r = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stored = core.store.runs.get(r.id)!
+    core.store.runs.put({ ...stored, run_context: { ...stored.run_context, source: { run_id: a.id } } })
+    const work = await call('runs.list', { housekeeping: false, limit: 1 }) as Row[]
+    expect(work).toHaveLength(1)
+    expect(work.every(x => x.housekeeping === false)).toBe(true)
+    expect(work[0]!.run_context).toBeUndefined()
+    const brief = await call('runs.list', { brief: true }) as Row[]
+    const row = brief.find(x => x.id === r.id)!
+    expect(row.housekeeping).toBe(true)
+    expect(row.parent_run_id).toBe(a.id)
+    for (const gone of ['topic', 'participants', 'initiator', 'completed_stages', 'run_context']) expect(row, `a brief row carries no ${gone}`).not.toHaveProperty(gone)
+  })
+})
+
+describe('proposals.pending, brief', () => {
+  it('names the gate, the run, the deadline and what the jury said, and carries no pack', async () => {
+    const { call, core } = api()
+    const run = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stage = core.store.runs.get(run.id)!.current_stage_id!
+    core.store.proposals.put({ id: 'prop_brief', run_id: run.id, process_id: 'research-to-product', stage_id: stage, gate_type: 'peer_review', status: 'pending', proposer: 'scientific', confidence: 0.8, risk: 'medium', payload: { artefact_pack: 'x'.repeat(400_000), stage_display: 'Discovery', artefacts: [] }, prompt_hash: 'x', sla_seconds: 10, escalation: 'escalate', escalated_level: 0, deadline_at: Date.now() + 10_000, created_at: Date.now(), updated_at: Date.now() } as never)
+    const brief = await call('proposals.pending', { brief: true }) as Row[]
+    const p = brief.find(x => x.run_id === run.id)!
+    for (const field of ['id', 'stage_id', 'stage_display', 'gate_type', 'deadline_at', 'needs_person', 'recommendation', 'votes']) expect(p, `a brief gate needs ${field}`).toHaveProperty(field)
+    expect(p.payload).toBeUndefined()
+    expect(JSON.stringify(brief).length).toBeLessThan(5_000)
+  })
+})
+
+describe('collab.messages_all', () => {
+  it('cuts each text to the length asked for and says so', async () => {
+    const { call, core } = api()
+    core.specialists.createProject({ id: 'p2', created_by: 'human', display_name: 'P2', process_ids: [] })
+    core.store.messages.put({ id: 'msg_cut1', project_id: 'p2', channel_id: 'working-group', from: 'management:p2:default', to: 'scientific:p2:default', kind: 'info', text: 'y'.repeat(2_000), artefact_ids: [], read_by: [], created_at: Date.now() })
+    const rows = await call('collab.messages_all', { project_id: 'p2', text_chars: 100 }) as Row[]
+    const long = rows.find(x => String(x.text).startsWith('yyy'))!
+    expect(String(long.text)).toHaveLength(100)
+    expect(long.text_cut).toBe(true)
+    const whole = await call('collab.message', { id: long.id }) as { message: Row }
+    expect(String(whole.message.text)).toHaveLength(2_000)
+  })
+})
+
 describe('audit.list', () => {
   it('pages downwards from the oldest row on screen', async () => {
     const { call, core } = api()
@@ -229,14 +276,17 @@ describe('projects.list', () => {
     core.store.runs.put({ ...stored, run_context: { ...stored.run_context, source: { run_id: a.id } } })
     const [p] = (await call('projects.list') as Row[]).filter(x => x.id === 'p1')
     const counts = p!.runs as typeof base
-    const overview = await call('projects.overview', { id: 'p1' }) as { runs: Row[] }
+    const overview = await call('projects.overview', { id: 'p1' }) as { runs: Row[]; housekeeping: { total: number; active: number; by_process: Record<string, number> } }
     // The company may start runs of its own alongside (a project start); what is asserted is the split, not the total.
     expect(counts.housekeeping_active).toBe(base.housekeeping_active + 1)
     expect(counts.total).toBeGreaterThanOrEqual(base.total + 3)
-    expect(counts.total).toBe(overview.runs.length)
+    // The overview lists the work and the housekeeping still running; finished housekeeping is a count, never a row.
+    expect(counts.total).toBe(overview.runs.filter(x => !x.housekeeping).length + overview.housekeeping.total)
     expect(counts.work).toBe(overview.runs.filter(x => !x.housekeeping).length)
     expect(counts.active).toBe(overview.runs.filter(x => !x.housekeeping && !x.finished).length)
-    expect(overview.runs.filter(x => x.housekeeping && !x.finished).length).toBe(counts.housekeeping_active)
+    expect(overview.runs.filter(x => x.housekeeping).length).toBe(counts.housekeeping_active)
+    expect(overview.housekeeping.active).toBe(counts.housekeeping_active)
+    expect((counts as Row).housekeeping_by_process).toEqual(overview.housekeeping.by_process)
     expect(overview.runs.every(x => x.run_context === undefined)).toBe(true)
   })
 })

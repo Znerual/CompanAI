@@ -96,12 +96,13 @@ export function App() {
   useEffect(() => { const f = () => setRoute(parseHash()); window.addEventListener('hashchange', f); return () => window.removeEventListener('hashchange', f) }, [])
   const back = () => go(parentRoute(route))
   // Durable events coalesce into one refetch per 400 ms window: a burst of agent messages must not become a burst of
-  // requests from every mounted view. Reconnecting also refetches once, since the replay may have carried changes.
+  // requests from every mounted view. Connecting does not refetch by itself: a reconnect replays what was missed,
+  // and every replayed durable event bumps the tick like a live one — the extra bump on connect made every page
+  // fetch everything twice on open (measured on the box: 767 KB of Home, twice).
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined
     const bump = () => { if (!timer) timer = setTimeout(() => { timer = undefined; setTick(t => t + 1) }, 400) }
-    let was = false
-    const off = subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral) bump() }, v => { setConnected(v); if (v && !was) bump(); was = v })
+    const off = subscribe(e => { for (const h of handlers.current) h(e); if (!e.ephemeral) bump() }, v => setConnected(v))
     return () => { off(); if (timer) clearTimeout(timer) }
   }, [])
   const onEvent: EventSink = useCallback(h => { handlers.current.add(h); return () => { handlers.current.delete(h) } }, [])

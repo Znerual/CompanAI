@@ -201,9 +201,10 @@ export function runStateWords(run: Any, opts: { needsYou?: boolean; gate?: strin
 export function Pill({ text, cls }: { text: string; cls: string }) { return <span className={`state ${cls}`}>{text}</span> }
 
 /** Group housekeeping runs into the counts a ledger row shows: "158 reflections · 156 questions answered in company". */
-export function housekeepingWords(runs: Any[]): string {
+export function housekeepingWords(runs: Any[] | Record<string, number>): string {
   const by = new Map<string, number>()
-  for (const r of runs) by.set(r.process_id, (by.get(r.process_id) ?? 0) + 1)
+  if (Array.isArray(runs)) for (const r of runs) by.set(r.process_id, (by.get(r.process_id) ?? 0) + 1)
+  else for (const [k, v] of Object.entries(runs)) by.set(k, v)
   const label = (id: string, n: number) => id === 'reflection' ? plural(n, 'reflection') : id === 'human-question' ? `${n} question${n === 1 ? '' : 's'} triaged in company` : `${n} ${id.replace(/-/g, ' ')}`
   return [...by.entries()].sort((a, b) => b[1] - a[1]).map(([id, n]) => label(id, n)).join(' · ')
 }

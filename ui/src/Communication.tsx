@@ -33,9 +33,9 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
   const projects = useAsync(() => call<Any[]>('projects.list'), [tick])
   const personas = useAsync(() => call<Any[]>('personas.list'), [tick])
   const topologies = useAsync(() => call<Any[]>('collab.topologies_all'), [tick])
-  const runs = useAsync(() => project ? call<Any[]>('runs.list', { project_id: project, limit: 200 }) : Promise.resolve([] as Any[]), [project, tick])
+  const runs = useAsync(() => project ? call<Any[]>('runs.list', { project_id: project, limit: 200, housekeeping: false, brief: true }) : Promise.resolve([] as Any[]), [project, tick])
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
-  const msgs = useAsync(() => call<Any[]>('collab.messages_all', { ...(project ? { project_id: project } : {}), ...(runId ? { run_id: runId } : {}), ...(stage ? { stage_id: stage } : {}), limit: 1000 }), [project, runId, stage, tick])
+  const msgs = useAsync(() => call<Any[]>('collab.messages_all', { ...(project ? { project_id: project } : {}), ...(runId ? { run_id: runId } : {}), ...(stage ? { stage_id: stage } : {}), limit: 1000, text_chars: 200 }), [project, runId, stage, tick])
   const name = (a: string) => a === 'human' ? 'You' : personas.data?.find(p => p.id === a)?.display_name ?? a.split(':')[0]
   const projectOf = (a: string) => a === 'human' ? null : (a.split(':')[1] ?? null)
   const since = WINDOWS.find(w => w.id === win)?.ms
@@ -133,9 +133,12 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
 
 /** One message in the list: kind, time, where; the text on click, with the thread it sits in. */
 function MessageRow({ m, name, open, onOpen, thread, onPick }: { m: Any; name: (a: string) => string; open: boolean; onOpen: () => void; thread: Any[]; onPick: (id: string) => void }) {
+  // The list carries the first 200 characters; the whole text comes when the row is opened.
+  const full = useAsync(() => open && m.text_cut ? call<Any>('collab.message', { id: m.id }).then(x => String(x.message.text)) : Promise.resolve(undefined), [open, m.id])
+  const text = full.data ?? m.text
   return <div className={`msgrow ${open ? 'open' : ''}`} onClick={onOpen}>
     <div className="m"><span><span style={{ color: KIND_COLOR[m.kind] }}>{m.kind}</span> · {name(m.from)} → {m.to ? name(m.to) : 'channel'} · {rel(m.created_at)}</span>{m.run_id ? <a href={`#/run/${m.run_id}`} onClick={e => e.stopPropagation()}>{m.stage_id ?? 'run'}</a> : null}</div>
-    {open ? <div className="txt">{m.text}</div> : <div className="t"><Clip text={m.text} /></div>}
+    {open ? <div className="txt">{text}{m.text_cut && full.data === undefined ? <span className="faint"> … loading the rest</span> : null}</div> : <div className="t"><Clip text={m.text} /></div>}
     {open ? <div className="small faint" style={{ marginTop: 6 }}>{fmtTime(m.created_at)}{m.artefact_ids?.length ? <> · artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>{a}</a></span>)}</> : null} · seen by {(m.read_by ?? []).filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'} · <a href={`#/message/${m.id}?project=${encodeURIComponent(m.project_id)}`} onClick={e => e.stopPropagation()}>open</a></div> : null}
     {open && thread.length ? <div style={{ marginTop: 8 }}><div className="small muted">Thread</div>{thread.map(x => <div key={x.id} className="small" style={{ padding: '4px 0', borderTop: '1px solid var(--rule-2)', cursor: 'pointer' }} onClick={e => { e.stopPropagation(); onPick(x.id) }}><span style={{ color: KIND_COLOR[x.kind] }}>{x.kind}</span> {name(x.from)}: {plain(x.text).slice(0, 160)}</div>)}</div> : null}
   </div>
