@@ -1306,6 +1306,27 @@ export class ProcessEngine {
   }
 
   /**
+   * Give an untyped artefact the type its step owes. A step that declares one `expected_artefact_type` owes that;
+   * a step that declares none and publishes one kind owes one deliverable, and the step's own id names it. This
+   * is what lets 48 "Design re-issued (rework N): …" artefacts read as 48 versions of one thing rather than 48
+   * things: `deliverableKey` falls back to the title only where no type can be known, and the type is written
+   * back so every later reader agrees. Salvage notes and meeting artefacts are not deliverables and are left alone.
+   */
+  private typeUntyped(stage: Stage, artefacts: Artefact[]): Artefact[] {
+    return artefacts.map(a => {
+      if (a.artefact_type || a.meeting_id || a.tags.includes('salvage') || a.step_id === 'reflection' || !a.step_id) return a
+      const stepId = a.step_id.split('@')[0]!
+      const step = stage.steps.find(st => st.id === stepId)
+      if (!step) return a
+      const type = step.expected_artefact_types.length === 1 ? step.expected_artefact_types[0]! : !step.expected_artefact_types.length && step.expected_artefact_kinds.length === 1 ? step.id : undefined
+      if (!type) return a
+      const typed = this.store.artefacts.update(a.id, cur => ({ ...cur, artefact_type: type }))
+      this.core.record('artefact/typed', 'system', { artefact_id: a.id, artefact_type: type, step_id: a.step_id, stage_id: stage.id, reason: 'the type its step owes, given after the fact' }, { kind: 'artefact', id: a.id })
+      return typed
+    })
+  }
+
+  /**
    * What the last gate round said and what changed since, for the juror. A juror who cannot see its own previous
    * verdict finds a new reason every round; the box's `design` stage got 23 of them.
    */
@@ -1313,10 +1334,15 @@ export class ProcessEngine {
     const fb = ((run.run_context.gate_feedback as Record<string, GateFeedbackEntry[]> | undefined) ?? {})[stageId] ?? []
     const last = fb[fb.length - 1]
     if (!last) return undefined
-    const before = new Map((last.deliverables ?? []).map(d => [d.key, d.content_hash]))
+    // Entries written before votes and deliverables were kept on them: the proposal still has the votes, and its
+    // payload names the artefacts it judged, whose keys and hashes the store still has.
+    const proposal = this.store.proposals.get(last.proposal_id)
+    const votes = last.votes ?? proposal?.jury?.votes.map(v => ({ role: v.role, vote: v.vote, finding: v.finding, fix: v.fix, missing: v.missing ?? [] })) ?? []
+    const judged = last.deliverables ?? ((proposal?.payload.artefacts as { id: string }[] | undefined) ?? []).flatMap(x => { const a = this.store.artefacts.get(x.id); return a ? [{ key: deliverableKey(a), content_hash: a.content_hash }] : [] })
+    const before = new Map(judged.map(d => [d.key, d.content_hash]))
     return {
       attempt: last.attempt, by: last.by, at: last.at,
-      votes: (last.votes ?? []).map(v => ({ role: v.role, vote: v.vote, finding: v.finding, fix: v.fix, missing: v.missing ?? [] })),
+      votes: votes.map(v => ({ role: v.role, vote: v.vote, finding: v.finding, fix: v.fix, missing: v.missing ?? [] })),
       deliverables: latest.filter(a => !a.tags.includes('salvage')).map(a => ({ key: deliverableKey(a), title: a.title, changed: before.get(deliverableKey(a)) !== a.content_hash })),
     }
   }
@@ -1360,7 +1386,7 @@ export class ProcessEngine {
       const named = (Array.isArray(run.run_context.gate_jury) ? run.run_context.gate_jury as unknown[] : []).filter((x): x is string => typeof x === 'string' && x.length > 0)
       const stage = named.length ? { ...defined, gate: { ...defined.gate, reviewers: named, jury: named } } : defined
       // A reworked stage republishes its deliverables: the gate judges the latest artefact per title; older versions are listed as superseded.
-      const allStageArtefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
+      const allStageArtefacts = this.typeUntyped(stage, this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }, { orderBy: 'created_at ASC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection'))
       const stageArtefacts = read.latestPerTitle(allStageArtefacts)
       const superseded = allStageArtefacts.filter(a => !stageArtefacts.includes(a))
       if (stage.gate.type === 'none') {
@@ -1410,7 +1436,7 @@ export class ProcessEngine {
     const stage = getStage(proc, run.current_stage_id!)
     if (run.waiting_proposal_id && run.waiting_proposal_id !== proposalId) throw new ProcessError(`Run ${runId} waits on ${run.waiting_proposal_id}, not ${proposalId}`, 'PROPOSAL_MISMATCH')
     run = this.save({ ...run, waiting_proposal_id: undefined as never })
-    const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
+    const artefacts = this.typeUntyped(stage, this.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).filter(a => !a.meeting_id && a.step_id !== 'reflection'))
     if (outcome === 'blocked') {
       // Rework: the stage stays current, the feedback becomes binding for the rerun, and the stage executes again on its own.
       const prior = (run.run_context.gate_feedback ?? {})[stage.id] ?? []
@@ -1451,7 +1477,10 @@ export class ProcessEngine {
       // jury and the author cannot settle between them, and the person is told so with the whole reason — the
       // 200-character cut that used to be stored here ended the inbox entry mid-sentence.
       const cap = this.core.config.maxReworks
-      const capped = cap > 0 && reworks >= cap
+      // Counted from the last time a person put the run back to work: what they resumed is a fresh try, not the
+      // 24th of a loop they already stopped.
+      const countedFrom = Number(((run.run_context.rework_counted_from as Record<string, number> | undefined) ?? {})[stage.id] ?? 0)
+      const capped = cap > 0 && reworks - countedFrom >= cap
       if (stalled || capped) {
         const why = stalled ? `stage ${stage.id} was blocked ${reworks} times and the last rework changed nothing` : `stage ${stage.id} was blocked ${reworks} times, the most a stage may be sent back on its own`
         run = this.save({ ...run, state: 'failed', last_error: `${why}. Last verdict: ${reason}`, run_context: { ...context, autonomy_stopped: true } })
@@ -1530,7 +1559,12 @@ export class ProcessEngine {
     this.core.record('process/interrupted', actor, { run_id: runId, reason, agents_cancelled: this.aborts.has(runId) }, { kind: 'run', id: runId })
     return updated
   }
-  resume(runId: string, actor = 'human'): ProcessRun {
+  /**
+   * Put a stopped run back to work. `rejudge`: do not run the stage again first — propose its gate on the
+   * deliverables it already has, so a jury under new rules judges the work that is there before anybody spends a
+   * turn rewriting it. What that jury accepts is frozen, and only what it sends back is reworked.
+   */
+  resume(runId: string, actor = 'human', opts: { rejudge?: boolean } = {}): ProcessRun {
     const run = this.run(runId)
     if (!['interrupted', 'failed', 'blocked_budget', 'blocked_usage', 'waiting_requirements'].includes(run.state)) throw new ProcessError(`Run ${runId} is ${run.state}; nothing to resume`, 'NOT_INTERRUPTED')
     const pending = run.run_context.pending_effect as { effect: string; stage_id: string; decided_by: string } | undefined
@@ -1546,11 +1580,20 @@ export class ProcessEngine {
     // naming a cap that no longer applies, and the company raising the wrong one.
     // `restart_recoveries` goes too: a person putting the run back to work is not one of the restarts the cap is
     // counting, and leaving the tally behind means the next deploy inherits a run that is already two strikes down.
-    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, restart_recoveries: _recovered, ...ctx } = run.run_context
-    const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: ctx })
-    this.core.record('process/resumed', actor, { run_id: runId, from: run.state }, { kind: 'run', id: runId })
-    // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.
+    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, restart_recoveries: _recovered, ...ctx0 } = run.run_context
+    // The rework cap counts from here: the blocks before this resume are the loop the person just stopped.
+    const stageId = run.current_stage_id
+    const priorBlocks = stageId ? (((ctx0.gate_feedback as Record<string, unknown[]> | undefined) ?? {})[stageId] ?? []).length : 0
+    const ctx1 = stageId ? { ...ctx0, rework_counted_from: { ...((ctx0.rework_counted_from as Record<string, number> | undefined) ?? {}), [stageId]: priorBlocks } } : ctx0
     const proc = this.store.processes.get(run.process_id, run.process_version)
+    const stage = proc && stageId ? getStage(proc, stageId) : undefined
+    const rejudge = opts.rejudge === true && !!stage && stage.gate.type !== 'none' && this.store.artefacts.count({ run_id: run.id, stage_id: stageId!, meeting_id: null }) > 0
+    if (opts.rejudge && !rejudge) throw new ProcessError(`Run ${runId} has nothing at ${stageId ?? 'its stage'} to judge again; resume without rejudge to run the stage`, 'BAD_REQUEST')
+    const { rework_stage: _rework, ...ctx } = ctx1
+    const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: rejudge ? ctx : ctx1 })
+    this.core.record('process/resumed', actor, { run_id: runId, from: run.state, rejudge, rework_counted_from: priorBlocks }, { kind: 'run', id: runId })
+    if (rejudge) { setTimeout(() => { void this.proposeGate(runId, { proposer: run.initiator ?? 'system' }).catch(error => this.ctx.logger.warn('companai: gate proposal on rejudge failed: %o', error)) }, 0); return updated }
+    // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.
     if (proc && this.autonomous(proc) && updated.current_stage_id && !updated.waiting_proposal_id) setTimeout(() => this.autoExecute(runId), 0)
     return updated
   }

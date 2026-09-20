@@ -1,5 +1,5 @@
 id: experiment-series
-version: 1.1.0
+version: 1.2.0
 display_name: Run an experiment series
 mission: Answer one research question with pre-registered success criteria, a pilot before the full run, and an honest write-up.
 owners: [scientific]
@@ -41,10 +41,12 @@ stages:
         name: Experiment design
         agent_role: scientific
         expected_artefact_kinds: [markdown]
+        expected_artefact_types: [experiment-design]
       - id: metrics-table
         name: Metrics, baselines and thresholds
         agent_role: scientific
         expected_artefact_kinds: [table]
+        expected_artefact_types: [metrics-table]
 
   - id: pilot
     display_name: Pilot run
@@ -75,10 +77,12 @@ stages:
         name: Implement the pipeline
         agent_role: software_engineer
         expected_artefact_kinds: [markdown]
+        expected_artefact_types: [implementation-note]
       - id: pilot-run
         name: Pilot run and cost estimate
         agent_role: engineering
         expected_artefact_kinds: [table]
+        expected_artefact_types: [pilot-results]
 
   - id: full-run
     display_name: Full run
@@ -104,10 +108,12 @@ stages:
         name: Execute the full run
         agent_role: engineering
         expected_artefact_kinds: [table]
+        expected_artefact_types: [full-run-results]
       - id: repro
         name: Reproduction notes
         agent_role: engineering
         expected_artefact_kinds: [markdown]
+        expected_artefact_types: [reproduction-note]
 
   - id: analysis
     display_name: Analysis and write-up
@@ -135,3 +141,4 @@ stages:
         name: Analysis against thresholds
         agent_role: scientific
         expected_artefact_kinds: [markdown, mermaid]
+        expected_artefact_types: [analysis]

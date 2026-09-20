@@ -7,6 +7,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { extname, join, normalize } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
@@ -64,7 +65,10 @@ export class CompanaiApi {
     o('runs.list', p => engine.listRunSummaries({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }, num(p.limit)))
     o('runs.create', p => { const proc = engine.listProcesses().find(x => x.id === s(p.process_id, 'process_id')); if (proc && proc.human_start === false && !opt(p.initiator)) throw new ProcessError(`${proc.id} is started by the company itself (${proc.kind} process, human_start: false), not from the console`, 'NOT_ALLOWED'); return engine.createRun({ process_id: s(p.process_id, 'process_id'), ...(opt(p.initiator) ? { initiator: opt(p.initiator)! } : { initiator: 'human' }), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), run_context: (p.run_context as Params | undefined) ?? (opt(p.brief) ? { topic: opt(p.brief) } : {}), ...(num(p.budget_cap_usd) !== undefined ? { budget_cap_usd: num(p.budget_cap_usd)! } : {}) }) })
     // Artefact bodies are not part of the run view: the console fetches one with `artefacts.get` when its row is opened.
-    o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, artefacts: d.artefacts.map(({ content, ...a }) => ({ ...a, chars: content.length })), proposals: (d.proposals as Proposal[]).map(p => viewProposal(core, p)) } })
+    // Neither are proposal payloads. A payload is the whole gate pack — artefacts, step summaries, answered questions —
+    // and a run with a couple of dozen gates behind it carried 7 MB of them, refetched on every event, to show a
+    // graph that needs each proposal's stage and status. The one gate on screen is fetched with `proposals.get`.
+    o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, artefacts: d.artefacts.map(({ content, ...a }) => ({ ...a, chars: content.length })), proposals: (d.proposals as Proposal[]).map(p => { const { payload, ...v } = viewProposal(core, p); return { ...v, payload_chars: JSON.stringify(payload).length } }) } })
     o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? actor()); return { job } })
     o('runs.propose', async p => ({ proposal: await engine.proposeGate(s(p.id, 'id'), { ...(num(p.confidence) !== undefined ? { confidence: num(p.confidence)! } : {}), ...(opt(p.notes) ? { notes: opt(p.notes)! } : {}) }), run: engine.run(s(p.id, 'id')) }))
     o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? actor()))
@@ -73,7 +77,7 @@ export class CompanaiApi {
     // Parking is not interrupting: the next boot puts a parked run back to work, and leaves an interrupted one alone.
     o('runs.park_for_deploy', p => engine.parkForDeploy(s(p.id, 'id'), opt(p.note) ?? ''))
     o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? actor()))
-    o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? actor()))
+    o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? actor(), { ...(p.rejudge === true ? { rejudge: true } : {}) }))
     o('runs.supply_artefact', p => engine.supplyArtefact(s(p.id, 'id'), { artefact_type: s(p.artefact_type, 'artefact_type'), title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! as never } : {}), ...(opt(p.actor) ? { actor: opt(p.actor)! } : {}) }))
     // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
     // back as `confirm`, as with a project: the rows go for good, and only the audit, the decisions and the ledger stay.
@@ -605,11 +609,11 @@ export class CompanaiApi {
       if (calls.length > 50) return json(res, 400, { ok: false, error: { code: 'BAD_REQUEST', message: 'at most 50 calls per batch' } })
       // Each entry keeps its own status so the client can map 404/409 per call; the envelope is always 200.
       const results = await Promise.all(calls.map(c => this.invoke(typeof c.op === 'string' ? c.op : '', (c.params as Params | undefined) ?? {})))
-      return json(res, 200, { ok: true, value: results.map(r => ({ status: r.status, ...r.body })) })
+      return json(res, 200, { ok: true, value: results.map(r => ({ status: r.status, ...r.body })) }, req)
     }
     const params: Params = req.method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams.entries())
     const r = await this.invoke(op, params)
-    return json(res, r.status, r.body)
+    return json(res, r.status, r.body, req)
   }
 
   private async invoke(op: string, params: Params): Promise<{ status: number; body: Json }> {
@@ -1017,9 +1021,19 @@ function lineDiff(a: string[], b: string[]): [string, string][] {
   return out
 }
 
-function json(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-  res.end(JSON.stringify(body))
+// Answers above a few KB go out gzipped when the caller takes gzip. JSON of prose compresses five- to tenfold, and
+// the console reads the same views again on every event; over the box's link the uncompressed run view was the
+// slowest thing on the page. Small answers are sent as they are: the header costs more than it saves.
+function json(res: ServerResponse, status: number, body: unknown, req?: IncomingMessage): void {
+  const text = JSON.stringify(body)
+  const headers: Record<string, string> = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
+  if (text.length >= 4096 && /\bgzip\b/.test(String(req?.headers['accept-encoding'] ?? ''))) {
+    res.writeHead(status, { ...headers, 'content-encoding': 'gzip', vary: 'accept-encoding' })
+    res.end(gzipSync(text))
+    return
+  }
+  res.writeHead(status, headers)
+  res.end(text)
 }
 
 function readJson(req: IncomingMessage): Promise<Params> {
