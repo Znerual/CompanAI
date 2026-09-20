@@ -323,6 +323,7 @@ export const Config: z<Config> = z.object({
       minBodyChars: z.number().default(1_000),
       /** The most recent results are never elided — they are what the persona is working with. */
       protectRecent: z.number().min(0).default(3),
+      protectRecentMaxChars: z.number().default(12_000),
       /** Bodies at least this long are worth a summarizing `Direct call` on the utility tier. */
       summarizeMinChars: z.number().default(4_000),
       /** How many elided results one turn may read back, and how much of one it gets. */

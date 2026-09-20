@@ -108,9 +108,12 @@ export class CharsPerToken {
     // cached prefix it did not re-read). Taking it would make every later estimate wildly pessimistic and compact
     // a turn that had all the room it needed.
     if (ratio < 1) return
+    // And below two is a delta that carried more than text — a tool schema that appeared, a cached prefix — not
+    // what a tokenizer does to prose or code. Kept, it would double every later estimate.
+    const floored = Math.max(2, ratio)
     const held = this.routes.get(key)
-    if (held !== undefined && held.ratio <= ratio) return
-    this.routes.set(key, { ratio, overhead: held?.overhead ?? 0 })
+    if (held !== undefined && held.ratio <= floored) return
+    this.routes.set(key, { ratio: floored, overhead: held?.overhead ?? 0 })
     this.persist()
   }
 
@@ -148,6 +151,8 @@ export interface CompactionSettings {
   minBodyChars: number
   /** How many of the most recent tool results are never elided: what the persona is working with right now. */
   protectRecent: number
+  /** A recent result longer than this is not protected: two 49 000-character `grep` dumps in the protected three left a pass with nothing it could take. */
+  protectRecentMaxChars: number
   /** Bodies at least this long are worth a summarizing `Direct call`; shorter ones get the plain stub. */
   summarizeMinChars: number
   /** How many times one turn may read an elided body back. */
@@ -165,6 +170,7 @@ export const COMPACTION_DEFAULTS: CompactionSettings = {
   minFreedChars: 2_000,
   minBodyChars: 1_000,
   protectRecent: 3,
+  protectRecentMaxChars: 12_000,
   summarizeMinChars: 4_000,
   maxRecallCalls: 2,
   recallSliceChars: 4_000,
@@ -204,7 +210,7 @@ export interface Elision {
  * its middle reads as a history with a hole rather than one with a summary.
  */
 export function planElisions(results: readonly SurfaceResult[], need: number, settings: CompactionSettings, pinned: ReadonlySet<string> = new Set()): Elision[] {
-  const recent = new Set(results.slice(Math.max(0, results.length - settings.protectRecent)).map(r => r.seq))
+  const recent = new Set(results.slice(Math.max(0, results.length - settings.protectRecent)).filter(r => r.body.length <= settings.protectRecentMaxChars).map(r => r.seq))
   const plan: Elision[] = []
   let freed = 0
   for (const result of results) {
@@ -234,11 +240,16 @@ export function planElisions(results: readonly SurfaceResult[], need: number, se
  * the gap between the two fractions — so the tools would be closed before a pass ever ran, on exactly the
  * Endpoints this was built for.
  */
-export function pressure(input: { chars: number; contextWindow: number | undefined; answerCeiling: number; charsPerToken: number; overheadTokens?: number; settings: CompactionSettings }): { room: number; estimateTokens: number; over: boolean; need: number } {
+export function pressure(input: { chars: number; contextWindow: number | undefined; answerCeiling: number; charsPerToken: number; overheadTokens?: number; settings: CompactionSettings; anchor?: { chars: number; tokens: number } | undefined }): { room: number; estimateTokens: number; over: boolean; need: number } {
   const room = (input.contextWindow ?? 0) - input.answerCeiling
   const ratio = Math.max(1, input.charsPerToken)
   const overhead = Math.max(0, input.overheadTokens ?? 0)
-  const estimateTokens = input.chars / ratio + overhead
+  // The provider's own count for the last request, where there is one, is the estimate; the ratio prices only
+  // what the history grew by since. Priced from scratch, a request was worth 2.5 times its real count on the
+  // box — the lowest ratio ever seen times the largest overhead ever seen — and a turn at 60k of 262k tokens was
+  // compacted to exhaustion and wrapped up.
+  const anchored = input.anchor && input.anchor.tokens > 0
+  const estimateTokens = anchored ? Math.max(0, input.anchor!.tokens + (input.chars - input.anchor!.chars) / ratio) : input.chars / ratio + overhead
   if (room <= 0) return { room: 0, estimateTokens, over: false, need: 0 }
   // Held apart here rather than trusted from the settings: a target at or above the trigger asks a pass to free
   // nothing, and a pass that frees nothing reports itself exhausted, which would close the research tools of
@@ -248,7 +259,8 @@ export function pressure(input: { chars: number; contextWindow: number | undefin
   // The overhead is not history, so it cannot be freed: what a pass has to give back is measured against what is
   // left of the target once the fixed part has taken its share.
   const targetChars = Math.max(0, room * target - overhead) * ratio
-  return { room, estimateTokens, over, need: Math.max(0, Math.ceil(input.chars - targetChars)) }
+  const need = anchored ? Math.ceil((estimateTokens - room * target) * ratio) : Math.ceil(input.chars - targetChars)
+  return { room, estimateTokens, over, need: Math.max(0, need) }
 }
 
 /** Where a `Rehydration` starts reading, and how much of the body it gets. */
@@ -342,6 +354,8 @@ export interface CompactionInput {
   summarize?: (body: string, tool: string) => Promise<string | undefined>
   /** What the history is worth in characters, when the caller has already measured it. */
   chars?: number
+  /** The last request as the provider counted it: its history in characters and the prompt tokens it reported. */
+  anchor?: { chars: number; tokens: number } | undefined
   /** A result the session refused to let go of. Rare, and worth saying out loud rather than counting silently. */
   onRefused?: (elision: Elision, error: unknown) => void
 }
@@ -360,7 +374,7 @@ export function historyChars(session: SessionLike): number {
 export async function compact(input: CompactionInput): Promise<CompactionPass | undefined> {
   if (!input.settings.enabled) return undefined
   const chars = input.chars ?? historyChars(input.session)
-  const state = pressure({ chars, contextWindow: input.contextWindow, answerCeiling: input.answerCeiling, charsPerToken: input.charsPerToken, ...(input.overheadTokens !== undefined ? { overheadTokens: input.overheadTokens } : {}), settings: input.settings })
+  const state = pressure({ chars, contextWindow: input.contextWindow, answerCeiling: input.answerCeiling, charsPerToken: input.charsPerToken, ...(input.overheadTokens !== undefined ? { overheadTokens: input.overheadTokens } : {}), settings: input.settings, ...(input.anchor ? { anchor: input.anchor } : {}) })
   if (!state.over) return undefined
   const plan = planElisions(surfaceResults(input.session), state.need, input.settings, input.pinned)
   // The summaries are asked for together and bounded, because each one is a `Direct call` the persona's own
@@ -540,9 +554,13 @@ export class TurnCompaction {
         overheadTokens: spec.overheadTokens(),
         settings: spec.settings,
         pinned: this.pinned,
+        ...(this.lastSample ? { anchor: this.lastSample } : {}),
         ...(spec.summarize ? { summarize: spec.summarize } : {}),
         onRefused: (elision, error) => this.deps.onError(new Error(`the session refused to elide ${elision.tool} result ${elision.ref}: ${String(error)}`)),
       })
+      // What the request about to be built really carries: the history after this pass, not before it. The next
+      // usage is folded in against this number, so the anchor and the ratio both measure the same request.
+      this.lastRequestChars = historyChars(session)
       if (!pass) return
       spec.onPass?.(pass)
       if (pass.elided > 0) {

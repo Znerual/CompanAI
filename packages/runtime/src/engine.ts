@@ -1536,7 +1536,9 @@ export class ProcessEngine {
   }
 
   private advance(run: ProcessRun, proc: Process, stage: Stage, reason: string, artefacts: Artefact[], amended = false, decidedBy = 'system'): ProcessRun {
-    const abstract = renderAbstract(proc, stage, reason, artefacts.map(a => a.title), amended)
+    // The deliverables, once each: every version of every artefact used to be listed, and the design stage's
+    // abstract ran to 17 000 characters of superseded titles in every later step's prompt.
+    const abstract = renderAbstract(proc, stage, reason, read.latestPerTitle(artefacts.filter(a => !a.tags.includes('salvage'))).map(a => a.title), amended)
     const next = nextStageId(proc, stage.id)
     // A run that arrives at a stage with nothing after it has either finished or fallen off the end of its process,
     // and the engine cannot tell those apart on its own: both look like "no next stage". The stage says which by
@@ -1832,11 +1834,13 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   }
   const qs = runctx.questions(run)
   const answered = qs.filter(q => q.answer).slice(-10)
-  if (answered.length) lines.push('## Answers to earlier questions (binding)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${q.text}\n  A (${q.answered_by ?? 'human'}): ${q.answer}`), '')
+  // Capped: ten triage answers ran to 27 000 characters in one prompt. The whole answer is on the message the asker got.
+  const clip = (t: string, n: number) => t.length > n ? `${t.slice(0, n).trimEnd()} …` : t
+  if (answered.length) lines.push('## Answers to earlier questions (binding; each cut to its first lines — the full answer is in the message you received)', ...answered.map(q => `- Q (${q.stage_id}/${q.step_id}, ${q.actor.split(':')[0]}): ${clip(q.text, 300)}\n  A (${q.answered_by ?? 'human'}): ${clip(q.answer!, 600)}`), '')
   const open = qs.filter(q => !q.answer).slice(-10)
-  if (open.length) lines.push('## Earlier questions still unanswered (in triage or with the human; do not re-ask; proceed with stated assumptions)', ...open.map(q => `- (${q.stage_id}/${q.step_id}) ${q.text}`), '')
+  if (open.length) lines.push('## Earlier questions still unanswered (in triage or with the human; do not re-ask; proceed with stated assumptions)', ...open.map(q => `- (${q.stage_id}/${q.step_id}) ${clip(q.text, 300)}`), '')
   const abstracts = (run.run_context.abstracts as Record<string, string> | undefined) ?? {}
-  if (Object.keys(abstracts).length) lines.push('## Abstracts from completed stages', ...Object.entries(abstracts).map(([k, v]) => `### ${k}\n${v}`), '')
+  if (Object.keys(abstracts).length) lines.push('## Abstracts from completed stages', ...Object.entries(abstracts).map(([k, v]) => `### ${k}\n${clip(v, 3000)}`), '')
   const { shown, hidden } = stepArtefacts(prior, stage.id)
   if (shown.length) {
     lines.push(`## Artefacts available in this run (latest version of each; read with companai_read_artefact${hidden ? `; ${hidden} earlier versions not listed` : ''})`)

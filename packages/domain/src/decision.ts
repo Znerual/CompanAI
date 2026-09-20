@@ -235,7 +235,7 @@ export function renderAbstract(proc: Process, stage: Stage, reason: string, arte
     `**Abstract for the next hierarchy level** — stage \`${stage.display_name}\` (${stage.id}) in \`${proc.display_name}\` approved.`,
     `- Outcome: ${reason || '—'}`,
     `- Purpose served: ${stage.metadata.purpose ?? stage.metadata.description}`,
-    `- Artefacts: ${artefactTitles.length ? artefactTitles.join('; ') : 'none'}`,
+    `- Artefacts: ${artefactTitles.length ? [...artefactTitles.slice(0, 12).map(t => t.length > 120 ? `${t.slice(0, 120).trimEnd()} …` : t), ...(artefactTitles.length > 12 ? [`and ${artefactTitles.length - 12} more`] : [])].join('; ') : 'none'}`,
     `- Risks flagged: ${stage.metadata.risks.length ? stage.metadata.risks.join('; ') : 'none'}`,
     `- Amended by reviewer: ${amended ? 'yes — see decision delta' : 'no'}`,
     `- Next: ${next ?? 'process complete'}`,

@@ -227,9 +227,26 @@ describe('a pass over a session', () => {
 
   it('says it is exhausted when everything left is protected', async () => {
     const fake = session([{ tool: 'read', text: body(500) }, { tool: 'read', text: body(120_000, 'y') }])
-    const pass = await compact({ session: asSession(fake), ...big })
+    const pass = await compact({ session: asSession(fake), ...big, settings: { ...big.settings, protectRecentMaxChars: 1_000_000 } })
     expect(pass?.chars_freed).toBeLessThan(settings.minFreedChars)
     expect(pass?.exhausted).toBe(true)
+  })
+
+  it('does not protect a recent result that is itself most of the window', async () => {
+    // Two 49 000-character grep dumps sat in the protected three on the box; every pass found nothing to take
+    // and the turn was wrapped up at a quarter of its window.
+    const fake = session([{ tool: 'read', text: body(500) }, { tool: 'read', text: body(120_000, 'y') }])
+    const pass = await compact({ session: asSession(fake), ...big })
+    expect(pass?.chars_freed).toBeGreaterThan(100_000)
+    expect(pass?.exhausted).toBe(false)
+  })
+
+  it('prices a request from the provider\'s last count when it has one', () => {
+    const base = { contextWindow: 10_000, answerCeiling: 2_000, charsPerToken: 4, settings }
+    // 30 000 characters at the ratio would be 7 500 tokens and over; the provider said the last request of 29 000
+    // characters was 3 000 tokens, so this one is about 3 250 and under.
+    expect(pressure({ ...base, chars: 30_000 }).over).toBe(true)
+    expect(pressure({ ...base, chars: 30_000, anchor: { chars: 29_000, tokens: 3_000 } }).over).toBe(false)
   })
 
   it('asks for a summary only for a body worth one, and survives a summarizer that fails', async () => {
@@ -297,7 +314,7 @@ describe('the tools a compacted turn gains', () => {
     const prompts: [number, number][] = []
     const compaction = new TurnCompaction({
       spec: () => ({
-        settings: settingsForTurn, charsPerToken: () => 4, overheadTokens: () => overrides.overheadTokens ?? 0,
+        settings: { ...settingsForTurn, ...(overrides.protectRecentMaxChars !== undefined ? { protectRecentMaxChars: overrides.protectRecentMaxChars } : {}) }, charsPerToken: () => 4, overheadTokens: () => overrides.overheadTokens ?? 0,
         onPass: pass => passes.push(pass),
         onApplied: totals => applied.push(totals),
         observe: (chars, tokens) => observed.push([chars, tokens]),
@@ -366,7 +383,7 @@ describe('the tools a compacted turn gains', () => {
 
   it('asks for the wrap-up when a pass has nothing left to take', async () => {
     const fake = session([{ tool: 'read', text: body(500) }, { tool: 'read', text: body(120_000, 'y') }])
-    const state = turn(fake)
+    const state = turn(fake, { protectRecentMaxChars: 1_000_000 })
     await state.compaction.run()
     expect(state.wrapped).toEqual(['exhausted'])
   })

@@ -233,9 +233,9 @@ export class Collaboration {
     if (t) {
       const contacts = this.contacts(projectId, actor)
       lines.push(`## Colleagues you can message (topology v${t.version}; use companai_send_message)`, contacts.length ? contacts.map(c => `- \`${c.actor}\` ${c.display_name} — via "${c.via}"`).join('\n') : '- nobody: request a topology change if you need a link', '')
-      const unread = this.visible(projectId, actor, { unreadOnly: true, limit: 20 })
+      const unread = this.visible(projectId, actor, { unreadOnly: true, limit: 12 })
       if (unread.length) {
-        lines.push('## Messages for you (unread)', ...unread.map(m => `- [${m.kind}] from ${shortName(m.from)}${m.to ? ` to ${shortName(m.to)}` : ''} (${m.id}): ${m.text.slice(0, 600)}${m.artefact_ids.length ? ` [artefacts: ${m.artefact_ids.join(', ')}]` : ''}`), '')
+        lines.push('## Messages for you (unread)', ...unread.map(m => `- [${m.kind}] from ${shortName(m.from)}${m.to ? ` to ${shortName(m.to)}` : ''} (${m.id}): ${m.text.slice(0, 400)}${m.text.length > 400 ? ' …' : ''}${m.artefact_ids.length ? ` [artefacts: ${m.artefact_ids.join(', ')}]` : ''}`), '')
         this.markRead(actor, unread, 'prompt', context)
       }
     }
