@@ -96,11 +96,18 @@ export class Autonomy {
    * company that waits for its own bookkeeping to finish before starting the next run never starts one — the
    * box sat for five hours with a finished project and two reflections in flight.
    */
+  /** Housekeeping: a company process, a process the supervisor never counts, or a run spawned by another run. */
+  private isHousekeeping(run: ProcessRun): boolean {
+    if (read.parentRunId(run) !== undefined) return true
+    const proc = this.store.processes.get(run.process_id, run.process_version)
+    return !!proc && (proc.kind === 'company' || HOUSEKEEPING.some(role => hasCompanyRole(proc, role)))
+  }
+
   idle(): boolean {
     const projectWork = this.store.jobs.list({ status: 'running', kind: 'stage-execution' }).some(j => {
       const id = j.ref.run_id
       const run = typeof id === 'string' ? this.store.runs.get(id) : undefined
-      return !run || read.parentRunId(run) === undefined
+      return !run || !this.isHousekeeping(run)
     })
     return !projectWork
       && this.store.jobs.list({ status: 'running', kind: 'autonomy-next-step' }).length === 0
@@ -116,8 +123,11 @@ export class Autonomy {
     return this.store.runs.list({ project_id: projectId }).filter(r => {
       if (!['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)) return false
       if (r.run_context.deferred) return false
-      const proc = this.store.processes.get(r.process_id, r.process_version)
-      return !proc || !HOUSEKEEPING.some(role => hasCompanyRole(proc, role))
+      if (this.isHousekeeping(r)) return false
+      // A gate the company could not close waits for a person; the project is not busy with it. On the box three
+      // chairman gates on process changes held the project "live" for a day while nothing ran.
+      if (r.state === 'waiting_gate' && r.waiting_proposal_id && this.store.proposals.get(r.waiting_proposal_id)?.payload.autonomy_undecidable !== undefined) return false
+      return true
     })
   }
 

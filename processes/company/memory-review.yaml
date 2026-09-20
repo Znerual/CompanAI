@@ -1,5 +1,5 @@
 id: memory-review
-version: 1.0.3
+version: 1.0.4
 display_name: Memory review with the psychiatrist
 kind: company
 company_role: memory_review
@@ -27,10 +27,13 @@ stages:
       - id: review
         name: Review memories
         description: >
-          Call companai_list_memories to see the cohort's memories (personal, role, project) with their age and use.
-          Decide per memory with companai_memory_action. Nominate at most three global candidates with
-          companai_nominate_global_memory. Publish a review report (markdown) listing every decision with its reason.
+          Call companai_list_memories: it shows one batch of the memories this review has not decided yet (personal,
+          role, project) with age and use. Decide each with companai_memory_action, then publish a short report for
+          the batch — one line per memory: id, decision, reason in ten words — and submit. You are continued with the
+          next batch until none is left. Nominate at most three global candidates in the whole review with
+          companai_nominate_global_memory. Never list or describe memories you did not decide this turn.
         expected_artefact_kinds: [markdown]
+        max_continuations: 12
         timeout_seconds: 900
     gate:
       type: none

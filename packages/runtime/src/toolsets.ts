@@ -11,7 +11,7 @@ export function registerCompanyToolSets(engine: ProcessEngine, core: Companai): 
   engine.registerToolSet('topology', 'Propose and apply the project message topology (channels, who talks to whom).', ({ run, actor }) => core.collaboration.topologyTools(run, actor))
   engine.registerToolSet('project_templates', 'Review the company templates for a new project: adopt, adapt or set aside each one.', ({ run, actor }) => core.templates.projectStartTools(run, actor))
   engine.registerToolSet('reflection', 'Store memories and propose process changes after a decided gate.', ({ run, actor }) => core.memory.reflectionTools(run, actor))
-  engine.registerToolSet('memory_review', 'List, keep, merge, re-scope or retire a cohort\'s memories; nominate global candidates.', ({ run, actor }) => core.memory.reviewTools(run, actor))
+  engine.registerToolSet('memory_review', 'List, keep, merge, re-scope or retire a cohort\'s memories; nominate global candidates.', ({ run, actor }) => core.memory.reviewTools(run, actor), ({ run }) => core.memory.reviewCheck(run))
   engine.registerToolSet('process_change', 'Read a process definition and submit a new version of it.', ({ run, actor }) => core.memory.processChangeTools(run, actor))
   engine.registerToolSet('guidelines', 'Read the current guidelines and propose a new version or a retirement.', ({ run, actor }) => core.guidelines.tools(run, actor))
   engine.registerToolSet('triage', 'Answer, forward or escalate the questions a run has for the human.', ({ run, actor }) => engine.triageTools(run, actor))

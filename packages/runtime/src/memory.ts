@@ -21,6 +21,9 @@ import { ProcessError } from './engine.ts'
 import * as runctx from './runcontext.ts'
 import * as read from './readmodels.ts'
 
+/** How many memories one curate turn is shown and asked to decide. */
+const REVIEW_BATCH = 25
+
 
 export class MemoryEngine {
   engine!: ProcessEngine
@@ -208,7 +211,7 @@ export class MemoryEngine {
     if (deferred.length) return deferred[0]
     if (project || live || housekeeping) return undefined
     for (const d of this.due()) {
-      if (this.reviewActive(d.project_id)) continue
+      if (this.reviewActive(d.project_id) || this.reviewFailedRecently(d.project_id)) continue
       return this.startReview(d.project_id, 'scheduler', d.reasons)
     }
     return undefined
@@ -223,6 +226,24 @@ export class MemoryEngine {
     return run
   }
 
+  /** The cohort's memories this review has not decided yet: nothing marked reviewed since the run began. */
+  undecidedIn(run: ProcessRun, cohort = this.cohortMemories(run.project_id!)): KnowledgeItem[] {
+    return cohort.filter(m => (m.last_reviewed_at ?? 0) < run.created_at)
+  }
+
+  /** The curate step's continuation check: what is left to decide, or nothing when the review is through. */
+  reviewCheck(run: ProcessRun): string | undefined {
+    if (!run.project_id) return undefined
+    const left = this.undecidedIn(run).length
+    return left > 0 ? `${left} memories of the cohort not yet decided in this review` : undefined
+  }
+
+  /** A review that failed recently is not started again at once: the same cohort would fail the same way. */
+  private reviewFailedRecently(projectId: string, withinMs = 24 * 3600_000): boolean {
+    const since = Date.now() - withinMs
+    return this.store.runs.list({ process_id: this.engine.companyProcessId('memory_review'), project_id: projectId }).some(r => r.state === 'failed' && r.updated_at > since)
+  }
+
   /** Tools for the psychiatrist's curate stage. */
   reviewTools(run: ProcessRun, actor: string): ToolDefinition[] {
     const self = this
@@ -232,12 +253,17 @@ export class MemoryEngine {
       defineTool({
         name: 'companai_list_memories',
         description: 'List the cohort\'s active memories (personal memories of every persona on the project, role pools, project scope) with age, significance and review count.',
-        parameters: { owner: { type: 'string', description: 'Optional persona id or role to narrow down.' } },
+        parameters: { owner: { type: 'string', description: 'Optional persona id or role to narrow down.' }, all: { type: 'boolean', description: 'Also list memories already decided in this review (default: only the undecided ones, one batch at a time).' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
-          const items = self.cohortMemories(projectId).filter(m => !args.owner || m.owner === args.owner || m.created_by === args.owner)
+          // One batch of undecided memories, not the whole cohort: 200 at once had the psychiatrist writing a
+          // 35 000-token report that hit the answer ceiling on every attempt.
+          const cohort = self.cohortMemories(projectId).filter(m => !args.owner || m.owner === args.owner || m.created_by === args.owner)
+          const undecided = self.undecidedIn(run, cohort)
+          const items = args.all ? cohort : undecided.slice(0, REVIEW_BATCH)
           const globals = self.store.knowledge.list({ scopes: [{ scope: 'global' }] }, 50)
-          return [`${items.length} memories:`, ...items.map(fmt), '', `${globals.length} global memories already in force:`, ...globals.map(fmt)].join('\n')
+          const head = args.all ? `${cohort.length} memories (${undecided.length} not yet decided in this review):` : `${undecided.length} memories not yet decided in this review; this batch is the first ${items.length}. Decide each with companai_memory_action, then publish this batch's report and submit — you are continued with the next batch.`
+          return [head, ...items.map(fmt), '', `${globals.length} global memories already in force:`, ...globals.map(m => fmt(m).slice(0, 220))].join('\n')
         },
       }),
       defineTool({
