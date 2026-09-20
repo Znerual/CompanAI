@@ -1317,12 +1317,14 @@ export class ProcessEngine {
   deliverableKeysFor(runId: string, stageId: string, names: readonly string[]): string[] {
     const arts = this.store.artefacts.list({ run_id: runId, stage_id: stageId }).filter(a => !a.meeting_id && !a.tags.includes('salvage'))
     const out = new Set<string>()
+    // "Experiment design", "experiment-design" and "experiment_design" name one type.
+    const slug = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
     for (const raw of names) {
       const name = raw.trim()
       if (!name) continue
       const byId = arts.find(a => a.id === name)
-      const byType = arts.find(a => a.artefact_type === name)
-      const byTitle = arts.find(a => a.title.trim() === name || artefactTitleKey(a.title) === artefactTitleKey(name))
+      const byType = arts.find(a => a.artefact_type && slug(a.artefact_type) === slug(name))
+      const byTitle = arts.find(a => a.title.trim() === name || artefactTitleKey(a.title) === artefactTitleKey(name) || slug(artefactTitleKey(a.title)) === slug(name))
       const hit = byId ?? byType ?? byTitle
       out.add(hit ? deliverableKey(hit) : name)
     }
@@ -1494,7 +1496,10 @@ export class ProcessEngine {
       // goes to the human with both accounts rather than spending another turn. A rework that changed something —
       // anything — is the ordinary case and continues.
       const last = prior.length ? prior[prior.length - 1] : undefined
-      const stalled = !!last?.fingerprint && !!fingerprint && last.fingerprint === fingerprint
+      const countedFrom = Number(((run.run_context.rework_counted_from as Record<string, number> | undefined) ?? {})[stage.id] ?? 0)
+      // A block right after a person's rejudge is not a stall: nothing was reworked between the two verdicts, so
+      // the bytes are the same by construction. The stall check compares reworks, and this was not one.
+      const stalled = prior.length > countedFrom && !!last?.fingerprint && !!fingerprint && last.fingerprint === fingerprint
       const context = { ...run.run_context, gate_feedback: { ...(run.run_context.gate_feedback ?? {}), [stage.id]: [...prior, entry] }, accepted_deliverables: { ...(run.run_context.accepted_deliverables ?? {}), [stage.id]: frozen } }
       // And a bound on how often a stage may be sent back at all. The stall check catches the loop that stopped
       // changing; it does not catch the one that changes a date each round. `maxReworks` blocks are a stage the
@@ -1503,7 +1508,6 @@ export class ProcessEngine {
       const cap = this.core.config.maxReworks
       // Counted from the last time a person put the run back to work: what they resumed is a fresh try, not the
       // 24th of a loop they already stopped.
-      const countedFrom = Number(((run.run_context.rework_counted_from as Record<string, number> | undefined) ?? {})[stage.id] ?? 0)
       const capped = cap > 0 && reworks - countedFrom >= cap
       if (stalled || capped) {
         const why = stalled ? `stage ${stage.id} was blocked ${reworks} times and the last rework changed nothing` : `stage ${stage.id} was blocked ${reworks} times, the most a stage may be sent back on its own`

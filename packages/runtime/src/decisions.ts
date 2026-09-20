@@ -251,8 +251,10 @@ export class DecisionChain {
     // gate) is judged by management in the owner's place; where management wrote it too, the authors stay.
     const substantiveLeft = strangers.some(ref => !formRoles.some(fr => ref === fr || ref.startsWith(`${fr}:`)))
     const stand = !substantiveLeft && !isAuthor('management') && !strangers.includes('management') ? [...strangers, 'management'] : undefined
-    const roster = actors?.length ? withForm : substantiveLeft ? strangers : stand ?? withForm
-    if (!actors?.length && strangers.length !== withForm.length) this.core.record(roster === withForm ? 'jury/authors-kept' : stand ? 'jury/authors-replaced' : 'jury/authors-excluded', 'system', { proposal_id: p.id, excluded: withForm.filter(r => !strangers.includes(r)), roster }, { kind: 'proposal', id: p.id })
+    // Whether the gate named its jury or a person did, the authors step out: `juryDecide` hands the gate's own
+    // reviewers in as `actors`, which is how the box's scientific persona kept judging its own design.
+    const roster = substantiveLeft ? strangers : stand ?? withForm
+    if (strangers.length !== withForm.length) this.core.record(roster === withForm ? 'jury/authors-kept' : stand ? 'jury/authors-replaced' : 'jury/authors-excluded', 'system', { proposal_id: p.id, excluded: withForm.filter(r => !strangers.includes(r)), roster }, { kind: 'proposal', id: p.id })
     // The Attempt these votes are about. A vote is not part of it — it decides it — so it travels as
     // `judges_stage_run_id` and never as `stage_run_id` (ADR 0021, and `Trace.judges_stage_run_id`). Without this a
     // jury vote was the one turn in the company that could not be joined to anything: 259 of the box's 302
