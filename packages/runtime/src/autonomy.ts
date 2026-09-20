@@ -467,10 +467,22 @@ export class Autonomy {
     const monthLeft = project.monthly_cap_usd === undefined ? Infinity : project.monthly_cap_usd - this.core.projectSpend(project.id, monthStart())
     if (monthLeft <= 0) return { project_id: project.id, action: 'stopped', detail: 'the project has spent its month; nothing new is started' }
     const manager = this.core.specialists.resolveActor(this.core.config.roles.defaultAddressee, project.id)
-    const done = this.store.runs.list({ project_id: project.id }).filter(r => ['completed', 'failed', 'aborted'].includes(r.state))
-    const history = done.slice(-12).map(r => `- ${r.process_id} (${r.state}${r.last_error ? `: ${r.last_error.slice(0, 120)}` : ''})`).join('\n') || '- nothing yet'
-    const artefacts = this.store.artefacts.list({ project_id: project.id }, { orderBy: 'created_at DESC', limit: 20 })
-      .map(a => `- \`${a.id}\` **${a.title}** [${a.kind}] — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`).join('\n') || '- nothing published yet'
+    // What the project itself has done: its own runs and their stage abstracts, not the reflections, triages and
+    // reviews around them. Shown the last twelve runs of everything, the box's manager saw twelve pieces of
+    // housekeeping, concluded "only housekeeping has run so far", and started the experiment series the project had
+    // completed that afternoon.
+    const clip = (t: string, n: number) => t.length > n ? `${t.slice(0, n).trimEnd()} …` : t
+    const done = this.store.runs.list({ project_id: project.id }).filter(r => ['completed', 'failed', 'aborted'].includes(r.state) && !this.isHousekeeping(r)).sort((a, b) => a.updated_at - b.updated_at)
+    const history = done.slice(-8).map(r => {
+      const abstracts = (r.run_context.abstracts as Record<string, string> | undefined) ?? {}
+      const brief = typeof r.run_context.topic === 'string' ? `\n  brief: ${clip(r.run_context.topic.replace(/\s+/g, ' '), 240)}` : ''
+      const outcome = Object.entries(abstracts).map(([stage, a]) => `\n  ${stage}: ${clip(a.replace(/\s+/g, ' '), 400)}`).join('')
+      return `- ${r.process_id} \`${r.id}\` (${r.state}${r.last_error ? `: ${clip(r.last_error, 160)}` : ''}, ${new Date(r.updated_at).toISOString().slice(0, 10)})${brief}${outcome}`
+    }).join('\n') || '- nothing yet'
+    const projectRuns = new Set(done.map(r => r.id))
+    const artefacts = read.latestPerTitle(this.store.artefacts.list({ project_id: project.id }, { orderBy: 'created_at DESC', limit: 400 })
+      .filter(a => a.run_id && projectRuns.has(a.run_id) && !a.tags.includes('superseded') && !a.tags.includes('salvage') && !a.meeting_id))
+      .slice(0, 20).map(a => `- \`${a.id}\` **${clip(a.title, 140)}** [${a.artefact_type ?? a.kind}, ${a.stage_id}] — ${a.content.slice(0, 160).replace(/\s+/g, ' ')}`).join('\n') || '- nothing published yet'
     const processes = this.engine.listProcesses().filter(p => p.kind !== 'company')
       .map(p => `- ${p.id}: ${p.display_name} — ${p.mission ?? p.description ?? ''}`.slice(0, 300)).join('\n')
     const persona = this.core.specialists.prompt(manager, [
