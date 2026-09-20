@@ -41,7 +41,7 @@ export function Ops({ route, tick, onEvent }: P) {
   if (top === 'write' && id && sub === 'chat') return <WriteChatPage id={id} tick={tick} />
   if (top === 'write' && id) return <WriteRequestPage id={id} tick={tick} />
   if (top === 'message' && id) return <MessagePage id={id} tick={tick} />
-  if (top === 'run' && id) return <><Crumbs runId={id} tick={tick} /><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.proposal ? { proposalId: route.query.proposal } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
+  if (top === 'run' && id) return <><RunDetail id={id} tick={tick} onEvent={onEvent} {...(sub === 'gate' && subId ? { gateStage: subId } : {})} {...(route.query.proposal ? { proposalId: route.query.proposal } : {})} {...(route.query.stage ? { focusStage: route.query.stage } : {})} {...(route.query.step ? { focusStep: route.query.step } : {})} {...(route.query.questions ? { focusQuestions: true } : {})} /></>
   if (top === 'proposal' && id) return <Proposal id={id} tick={tick} />
   if (top === 'persona' && id) return <Persona id={id} tick={tick} />
   if (top === 'role' && id) return <RoleView role={id} tick={tick} />
@@ -75,12 +75,6 @@ function AuditTab({ page, tick, onEvent, runId }: { page: string; tick: number; 
   return <Audit tick={tick} onEvent={onEvent} {...(runId ? { runId } : {})} />
 }
 
-function Crumbs({ runId, extra }: { runId?: string; tick?: number; extra?: { label: string }[] }) {
-  // A run's project and process never change, so the crumbs read the run once — not on every event like the page under them.
-  const run = useAsync(() => runId ? call<Any>('runs.get', { id: runId }) : Promise.resolve(undefined), [runId])
-  const r = run.data?.run
-  return <div className="crumbs"><span><a href="#/projects">Projects</a></span>{r?.project_id ? <span><a href={`#/project/${r.project_id}`}>{r.project_id}</a></span> : null}{r ? <span><a href={`#/run/${r.id}`}>{run.data?.process.display_name}</a></span> : null}{extra?.map((e, i) => <span key={i}>{e.label}</span>)}</div>
-}
 
 // ---- home: projects -------------------------------------------------------------------
 function Projects({ tick }: { tick: number }) {
@@ -235,7 +229,7 @@ function Proposal({ id, tick }: { id: string; tick: number }) {
   if (q.error) return <div className="error">{q.error}</div>
   if (!q.data) return <div className="muted">Loading…</div>
   const p = q.data
-  return <div><Crumbs runId={p.run_id} tick={tick} extra={[{ label: `gate after ${p.stage_id}` }]} /><div className="header" style={{ marginBottom: 8 }}><div><div className="title">Gate after {p.payload.stage_display}</div><div className="meta">{p.process_id} · <a href={`#/run/${p.run_id}/gate/${p.stage_id}`}>open in the run</a></div></div><State v={p.status} /></div><GateDetail proposal={p} reload={q.reload} onDecided={rid => go(`run/${rid}`)} /></div>
+  return <div><div className="crumbs"><span><a href="#/projects">Projects</a></span><span><a href={`#/run/${p.run_id}`}>{p.process_id}</a></span><span>gate after {p.stage_id}</span></div><div className="header" style={{ marginBottom: 8 }}><div><div className="title">Gate after {p.payload.stage_display}</div><div className="meta">{p.process_id} · <a href={`#/run/${p.run_id}/gate/${p.stage_id}`}>open in the run</a></div></div><State v={p.status} /></div><GateDetail proposal={p} reload={q.reload} onDecided={rid => go(`run/${rid}`)} /></div>
 }
 
 // ---- people --------------------------------------------------------------------------

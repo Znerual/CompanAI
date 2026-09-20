@@ -79,7 +79,8 @@ export class CompanaiApi {
     // with `runs.decisions`; answered questions with `runs.questions`. What stays is what the graph, the header
     // and every pane's heading need — the count where the heading shows a count.
     o('runs.get', p => {
-      const d = engine.runDetail(s(p.id, 'id'))
+      const t0 = performance.now()
+      const d = engine.runDetail(s(p.id, 'id'), { timing: p.timing === true })
       const { open_questions, gate_feedback, abstracts, ...ctx } = d.run.run_context as Record<string, unknown> & { open_questions?: unknown; gate_feedback?: Record<string, unknown[]>; abstracts?: Record<string, string> }
       const run = { ...d.run, run_context: { ...ctx, gate_feedback_rounds: Object.fromEntries(Object.entries(gate_feedback ?? {}).map(([k, v]) => [k, v.length])), abstract_stages: Object.keys(abstracts ?? {}) } }
       return {
@@ -91,6 +92,7 @@ export class CompanaiApi {
         questions: { ...d.questions, done: [], done_count: d.questions.done.length },
         // What the Inbox says about this run, so the page opens on the same words the row was clicked for.
         attention: inbox(core, engine, decisions, meetings).filter(it => it.ref_id === d.run.id || (it.ref_kind === 'proposal' && d.proposals.some(pp => pp.id === it.ref_id)) || (it.ref_kind === 'run' && it.parent_run_id === d.run.id)),
+        ...(p.timing === true ? { timing: { ...(d as { timing?: Record<string, number> }).timing, total: Math.round(performance.now() - t0) } } : {}),
       }
     })
     // The rest of one stage, read when its panes are opened: step summaries, the gate feedback its reworks were

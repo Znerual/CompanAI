@@ -79,6 +79,7 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
   return (
     <div>
       <PageHeader
+        crumbs={<div className="crumbs"><span><a href="#/projects">Projects</a></span>{run.project_id ? <span><a href={`#/project/${run.project_id}`}>{run.project_id}</a></span> : null}<span>{process.display_name}</span></div>}
         title={process.display_name}
         pill={<><Pill text={state.text} cls={state.cls} />{newer.length ? <span className="state pending" title="A newer run of this process exists in this project">older run</span> : null}</>}
         meta={run.topic ? <><span title={plain(run.topic)}>{firstSentence(run.topic)}</span> {plain(run.topic).length > firstSentence(run.topic).length + 10 ? <a onClick={() => setBrief(b => !b)} className="small">{brief ? 'less' : 'full brief'}</a> : null}</> : undefined}

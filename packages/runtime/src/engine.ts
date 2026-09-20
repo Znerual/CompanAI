@@ -1787,16 +1787,22 @@ export class ProcessEngine {
   }
 
   /** Everything the UI needs for one run. */
-  runDetail(runId: string) {
+  /**
+   * Everything a run page paints. `timing` returns how long each read took, in ms, for measuring on a box whose
+   * database nobody can open: the page was 3 s on one and nothing in the code said where.
+   */
+  runDetail(runId: string, opts: { timing?: boolean } = {}) {
+    const timing: Record<string, number> = {}
+    const timed = <T>(name: string, fn: () => T): T => { const t0 = performance.now(); const v = fn(); timing[name] = Math.round((performance.now() - t0) * 10) / 10; return v }
     const run = this.run(runId)
     const proc = this.process(run.process_id, run.process_version)
     const stage = this.currentStage(run)
-    const stageRuns = this.store.stageRuns.list({ run_id: runId })
-    const stepRuns = this.store.stepRuns.list({ run_id: runId })
-    const artefacts = this.store.artefacts.list({ run_id: runId }, { orderBy: 'created_at ASC' }).map(a => ({ ...a, content: a.content.length > 20000 ? a.content.slice(0, 20000) + '\n\n*… truncated*' : a.content }))
-    const proposals = this.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC' })
-    const decisions = this.store.decisions.list({ run_id: runId })
-    const spend = this.core.store.ledger.sum({ run_id: runId })
+    const stageRuns = timed('stage_runs', () => this.store.stageRuns.list({ run_id: runId }))
+    const stepRuns = timed('step_runs', () => this.store.stepRuns.list({ run_id: runId }))
+    const artefacts = timed('artefacts', () => this.store.artefacts.list({ run_id: runId }, { orderBy: 'created_at ASC' }).map(a => ({ ...a, content: a.content.length > 20000 ? a.content.slice(0, 20000) + '\n\n*… truncated*' : a.content })))
+    const proposals = timed('proposals', () => this.store.proposals.list({ run_id: runId }, { orderBy: 'created_at ASC' }))
+    const decisions = timed('decisions', () => this.store.decisions.list({ run_id: runId }))
+    const spend = timed('ledger', () => this.core.store.ledger.sum({ run_id: runId }))
     // Questions: normalise old string entries and backfill the asker from the step records.
     const questions = runctx.questions(run).map(q => q.actor === 'unknown' ? { ...q, actor: stepRuns.find(sr => sr.step_id === q.step_id && this.store.stageRuns.get(sr.stage_run_id)?.stage_id === q.stage_id)?.actor ?? 'unknown', asked_at: q.asked_at || (stepRuns.find(sr => sr.step_id === q.step_id)?.ended_at ?? 0) } : q)
     return {
@@ -1813,11 +1819,12 @@ export class ProcessEngine {
         .list({ process_id: run.process_id, ...(run.project_id ? { project_id: run.project_id } : {}) }, { orderBy: 'created_at DESC', limit: SIBLING_RUNS_LIMIT })
         .filter(r => r.id !== runId)
         .map(r => ({ id: r.id, state: r.state, created_at: r.created_at })),
-      by_stage: read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, stageUsage: this.stageUsageViews(run, proc) }),
+      by_stage: timed('by_stage', () => read.stageViews({ run, stageIds: proc.stages.map(st => st.id), artefacts, stageRuns, stepRuns, proposals, stageUsage: this.stageUsageViews(run, proc) })),
       budget: { cap_usd: this.core.runCap(runId), spent_usd: spend.cost_usd, input_tokens: spend.input_tokens, output_tokens: spend.output_tokens, per_stage: Object.fromEntries(proc.stages.map(s => [s.id, stageRuns.filter(r => r.stage_id === s.id).reduce((a, r) => a + r.cost_usd, 0)])) },
       // The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money.
-      usage: { cap_tokens: this.core.runUsageCap(runId), used_tokens: spend.usage_tokens, ...(run.run_context.usage_block ? { block: run.run_context.usage_block } : {}), per_stage: this.stageUsageViews(run, proc) },
-      jobs: this.store.jobs.list({ kind: 'stage-execution', run_id: runId }, { orderBy: 'created_at DESC' }),
+      usage: timed('usage', () => ({ cap_tokens: this.core.runUsageCap(runId), used_tokens: spend.usage_tokens, ...(run.run_context.usage_block ? { block: run.run_context.usage_block } : {}), per_stage: this.stageUsageViews(run, proc) })),
+      jobs: timed('jobs', () => this.store.jobs.list({ kind: 'stage-execution', run_id: runId }, { orderBy: 'created_at DESC' })),
+      ...(opts.timing ? { timing } : {}),
     }
   }
 }
