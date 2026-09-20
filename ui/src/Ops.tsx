@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type React from 'react'
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { call, elapsed, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
 import { State, SubNav, go, projectColor, useAction, useAsync, usePersisted, type EventSink, type Route } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
@@ -9,7 +10,8 @@ import { Rate } from './Rating.tsx'
 import { Collaboration, Memories, MessagePage } from './Collaboration.tsx'
 import { ClaimChatPage, GuidelineList, GuidelineView, TemplateList, TemplateView, WorkspacePanel, WriteChatPage, WriteRequestPage } from './Guidelines.tsx'
 import { Communication } from './Communication.tsx'
-import { ago } from './Inbox.tsx'
+import { RunLine, ago } from './Inbox.tsx'
+import { AllClear, Clip, Fold, LazyFold, NeedsYou, PageHeader, Pill, firstSentence, housekeepingWords, money, none, plain, plural, rel, until, useAttention } from './ui.tsx'
 import { useMe } from './Operator.tsx'
 import { Index, LeitPanel, NewLeitprojekt } from './Index.tsx'
 import { Settings } from './Settings.tsx'
@@ -67,39 +69,10 @@ function LibraryTab({ page, hash, tick }: { page: string; hash?: string; tick: n
   </div>
 }
 
-const AUDIT_PAGES = [{ id: 'log', label: 'Log' }, { id: 'scheduling', label: 'Scheduling' }]
 /** What the company did, and what it is doing: the hash-chained log, and the turns being waited on right now. */
 function AuditTab({ page, tick, onEvent, runId }: { page: string; tick: number; onEvent: EventSink; runId?: string }) {
-  return <div>
-    <h2>Audit</h2>
-    <SubNav tab="audit" pages={AUDIT_PAGES} active={page} />
-    {page === 'scheduling' ? <Scheduling tick={tick} /> : <Audit tick={tick} onEvent={onEvent} {...(runId ? { runId } : {})} />}
-  </div>
-}
-
-/** What happened in this project, newest first: who did what, each row a click into the work itself. */
-function ProjectActivity({ id, tick }: { id: string; tick: number }) {
-  const q = useAsync(() => call<{ rows: Any[] }>('projects.activity', { id }), [id, tick])
-  const [all, setAll] = useState(false)
-  const rows = q.data?.rows ?? []
-  const shown = all ? rows : rows.slice(0, 25)
-  const href = (r: Any) => r.meeting_id ? `#/meeting/${r.meeting_id}` : r.proposal_id ? `#/proposal/${r.proposal_id}` : r.artefact_id ? `#/artefact/${r.artefact_id}` : r.run_id ? `#/run/${r.run_id}${r.stage_id ? `?stage=${r.stage_id}` : ''}` : ''
-  return <>
-    <h3>What happened here <span className="faint">newest first; click a line to open the work behind it</span></h3>
-    {rows.length === 0
-      ? <div className="muted small">Nothing has happened in this project yet. Give it a goal (or hold a meeting about it) and the company starts working.</div>
-      : <><div className="rows">{shown.map((r, i) => {
-        const to = href(r)
-        return <div key={i} className={`rowitem${to ? '' : ' static'}`} onClick={to ? () => { location.hash = to.slice(1) } : undefined}>
-          <div>
-            <div className="t">{r.text}</div>
-            <div className="d">{fmtDate(r.at)} · <a href={`#/persona/${r.actor}`} onClick={e => e.stopPropagation()}>{r.actor}</a>{r.stage_id ? ` · ${r.stage_id}` : ''}</div>
-          </div>
-          <State v={r.kind} />
-        </div>
-      })}</div>
-      {rows.length > shown.length ? <button className="quiet" onClick={() => setAll(true)}>Show the other {rows.length - shown.length}</button> : null}</>}
-  </>
+  if (page === 'scheduling') return <div><h2 style={{ marginBottom: 10 }}>Scheduling</h2><Scheduling tick={tick} /></div>
+  return <Audit tick={tick} onEvent={onEvent} {...(runId ? { runId } : {})} />
 }
 
 function Crumbs({ runId, extra }: { runId?: string; tick?: number; extra?: { label: string }[] }) {
@@ -167,41 +140,89 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
   const act = useAction()
   const q = useAsync(() => isOrphans ? call<Any[]>('runs.list').then(rs => ({ project: { id: '-', display_name: 'Runs without a project' }, runs: rs.filter((r: Any) => !r.project_id), personas: [], meetings: [], pending: [], artefacts: [], spent_usd: 0 })) : call<Any>('projects.overview', { id }), [id, tick])
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
+  const attention = useAttention(t => t.project_id === id, [id, tick])
   const [showStart, setShowStart] = useState(false)
-  // A closed disclosure still renders its children, and a mounted calendar polls: mount it with the disclosure.
-  const [timeline, setTimeline] = useState(true)
   const d = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!d) return <div className="muted">Loading…</div>
+  const proc = (pid: string) => processes.data?.find(p => p.id === pid)
   // The same split as the project list: work in progress, and the reflections and triages that run beside it.
-  const active = d.runs.filter((r: Any) => !r.finished && !r.housekeeping)
-  const housekeeping = d.runs.filter((r: Any) => !r.finished && r.housekeeping)
-  const past = d.runs.filter((r: Any) => r.finished)
+  const runs: Any[] = d.runs
+  const work = runs.filter(r => !r.housekeeping)
+  const active = work.filter(r => !r.finished && r.state !== 'failed').sort((a, b) => b.updated_at - a.updated_at)
+  const failed = work.filter(r => r.state === 'failed')
+  const past = work.filter(r => r.finished).sort((a, b) => b.updated_at - a.updated_at)
+  const housekeeping = runs.filter(r => r.housekeeping)
+  const hkActive = housekeeping.filter(r => !r.finished && r.state !== 'failed')
   const isLeit = d.project.kind === 'leit'
+  const needsRun = new Set(attention.items.map(t => t.ref_kind === 'run' ? t.ref_id : t.ref_kind === 'proposal' ? d.pending.find((p: Any) => p.id === t.ref_id)?.run_id : undefined).filter(Boolean))
+  const juryGates: Any[] = d.pending.filter((p: Any) => !attention.items.some(t => t.ref_id === p.id))
+  const pill = attention.items.length ? <Pill text={`${attention.items.length} ${attention.items.length === 1 ? 'decision waits' : 'decisions wait'} on you`} cls="rejected" /> : active.length ? <Pill text={`${plural(active.length, 'run')} working`} cls="running" /> : failed.length ? <Pill text={`${plural(failed.length, 'run')} failed`} cls="failed" /> : <Pill text="idle" cls="" />
+  const goal: string = d.project.goal ?? ''
+  const reload = () => { q.reload(); attention.reload() }
   return <div>
-    <div className="crumbs"><span><a href="#/projects">Projects</a></span><span>{d.project.display_name}</span></div>
-    <div className="header" style={{ marginBottom: 8 }}><div><div className="title"><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}{isLeit ? <span className="state" style={{ marginLeft: 8 }}>Leitprojekt</span> : null}</div><div className="meta">{d.project.description ? `${d.project.description} · ` : ''}{d.runs.length} run{d.runs.length === 1 ? '' : 's'} · {d.personas.length} personas · spent {fmtUsd(d.spent_usd)}</div></div><div className="toolbar">{isLeit ? <button onClick={() => setShowStart(s => !s)}>{showStart ? 'Cancel' : 'Start a process'}</button> : null}<button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></div></div>
-    {isOrphans ? null : <GoalPanel project={d.project} reload={q.reload} />}
-    {isLeit ? <LeitPanel project={d.project} overview={d} reload={q.reload} /> : null}
+    <PageHeader
+      crumbs={<div className="crumbs"><span><a href="#/projects">Projects</a></span><span>{d.project.display_name}</span></div>}
+      title={<><span className="swatch" style={{ background: projectColor(isOrphans ? null : id) }} />{d.project.display_name}</>}
+      pill={<>{pill}{isLeit ? <span className="state">Leitprojekt</span> : null}</>}
+      meta={<>{plural(active.length, 'run')} working · {plural(work.length, 'run')} of work, {housekeeping.length} housekeeping · {plural(d.personas.length, 'persona')} · spent {money(d.spent_usd)}{isLeit && d.month_spent_usd !== undefined ? ` · this month ${money(d.month_spent_usd)}${d.project.monthly_cap_usd ? ` of ${money(d.project.monthly_cap_usd)}` : ''}` : ''}{d.project.description ? ` · ${d.project.description}` : ''}</>}
+      actions={<>{isLeit ? <button onClick={() => setShowStart(s => !s)}>{showStart ? 'Cancel' : 'Start a process'}</button> : null}<button onClick={() => go('meeting/new', { project: id })}>Schedule a meeting</button><button className="primary" onClick={() => go('meeting/new', { project: id, now: '1' })}>Meet now</button></>} />
     {isLeit && showStart && processes.data ? <StartRun processes={processes.data} projects={[d.project]} defaultProject={id} defaultProcess="knowledge-index" onDone={rid => { setShowStart(false); go(`run/${rid}`) }} /> : null}
-    {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}
-    <h3>Processes in progress <span className="faint">{active.length} · each runs on its own; open one to steer, interrupt or decide</span></h3>
-    <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.topic ? ` · ${String(r.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
-    {housekeeping.length ? <details className="disclosure"><summary>Housekeeping running ({housekeeping.length}) <span className="faint">reflections and question triages the runs above spawned</span></summary><div className="rows">{housekeeping.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · for <a href={`#/run/${r.parent_run_id}`} onClick={e => e.stopPropagation()}>{r.parent_run_id}</a>{r.topic ? ` · ${String(r.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}</div></details> : null}
-    {/* The project's own axis. The calendar used to stand beside every page and dim what was not this project; a project
-        that draws its own time is the same view without the coupling. */}
-    <details className="disclosure" open onToggle={e => setTimeline(e.currentTarget.open)}><summary>This project over time <span className="faint">runs, gates and meetings on one axis</span></summary>{timeline ? <Calendar tick={tick} scope={{ project_id: id }} heading={null} /> : null}</details>
-    <ProjectActivity id={id} tick={tick} />
-    {past.length ? <details className="disclosure"><summary>Completed processes ({past.length})</summary><div className="rows">{past.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{fmtDate(r.created_at)}</div></div><State v={r.state} /></div>)}</div></details> : null}
-    {d.meetings.length ? <details className="disclosure"><summary>Meetings ({d.meetings.length})</summary><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></details> : null}
-    {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} {...(focusWrite ? { focusWrite } : {})} /> : null}
-    {!isOrphans ? <TemplateList tick={tick} projectId={id} /> : null}
-    {!isOrphans && !isLeit ? <Collaboration projectId={id} tick={tick} /> : null}
-    {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
-    {d.personas.length ? <details className="disclosure"><summary>People on this project ({d.personas.length})</summary><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></details> : null}
-    {d.artefacts.length ? <details className="disclosure"><summary>Artefact archive ({d.artefacts.length})</summary><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t">{a.title}</div><div className="d">{a.kind} · {a.stage_id} · {a.created_by} · {fmtDate(a.created_at)}</div></div></div>)}</div></details> : null}
+
+    <NeedsYou items={attention.items} onDone={reload} where={t => t.where?.process ? <>{t.where.process.name}{t.where.parent ? ` · side task of ${t.where.parent.process}` : ''}</> : null} />
+    {juryGates.length ? <p className="small muted" style={{ margin: '-8px 0 16px 17px' }}>Also waiting, not on you: {juryGates.map((p: Any, i: number) => <span key={p.id}>{i ? ', ' : ''}<a href={`#/proposal/${p.id}`}>{p.payload.stage_display} {String(p.gate_type).replace('_', ' ')} gate</a> ({p.jury ? `jury: ${String(p.jury.synthesis?.recommendation ?? '').replace('_', ' ') || 'voted'}` : 'jury not run'}, due {until(p.deadline_at)})</span>)}.</p> : null}
+    {!attention.items.length && !isOrphans ? <AllClear>{active.length ? <>{plural(active.length, 'run')} working, the newest moved {rel(active[0]!.updated_at)}.</> : goal ? 'Nothing is running; the company starts the next process from the goal when it has free hands.' : 'Nothing is running, and the project has no goal to work towards.'}</AllClear> : null}
+
+    {isOrphans ? null : <div className="sect">
+      <div className="sect-h"><h2>Goal</h2></div>
+      {goal ? <p style={{ margin: 0, maxWidth: '90ch' }}>{firstSentence(goal)}{firstSentence(goal).length < plain(goal).length ? <span className="muted"> {plain(goal).slice(firstSentence(goal).length).trim().split(/(?<=[.!?])\s/)[0]}</span> : null}</p> : <p className="muted small" style={{ margin: 0 }}>No goal: the company does not start work here on its own.</p>}
+      <Fold label={goal ? 'Full goal, and how the company drives it' : 'Give this project a goal'} hint={goal ? <>{plain(goal).length} characters · edit</> : none}><GoalPanel project={d.project} reload={q.reload} /></Fold>
+    </div>}
+    {isLeit ? <LeitPanel project={d.project} overview={d} reload={q.reload} /> : null}
+
+    <div className="sect">
+      <div className="sect-h"><h2>Work <span className="muted">{active.length ? plural(active.length, 'run') : ''}</span></h2>{!isLeit ? <a className="small" href="#/projects">Start a process</a> : null}</div>
+      {active.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} needsYou={needsRun.has(r.id)} />)}
+      {failed.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} needsYou={needsRun.has(r.id)} />)}
+      {!active.length && !failed.length ? <div className="muted small">No process is running here.</div> : null}
+    </div>
+
+    <div className="ledger">
+      <Fold label="Finished" count={past.length} hint={past.length ? <>{finishedWords(past, proc)} · last {rel(past[0]!.updated_at)}</> : none}>{past.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}</Fold>
+      <Fold label="Housekeeping" count={housekeeping.length} hint={housekeeping.length ? <>{housekeepingWords(housekeeping)}{hkActive.length ? ` · ${hkActive.length} running now` : ''}</> : none}>
+        {hkActive.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}
+        {housekeeping.filter(r => r.finished || r.state === 'failed').slice(0, 40).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}
+      </Fold>
+      <LazyFold label="What happened here" hint="who did what, newest first" tick={tick} load={() => call<{ rows: Any[] }>('projects.activity', { id })}>{x => <ActivityRows rows={x.rows} />}</LazyFold>
+      <Fold label="This project over time" hint="runs, gates and meetings on one axis" lazy><Calendar tick={tick} scope={{ project_id: id }} heading={null} /></Fold>
+      {d.meetings.length ? <Fold label="Meetings" count={d.meetings.length} hint={<>last: <Clip text={d.meetings[d.meetings.length - 1].title} /></>}><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></Fold> : null}
+      {d.personas.length ? <Fold label="Team" count={d.personas.length} hint={d.personas.map((p: Any) => p.role.replace(/_/g, ' ')).join(', ')}><div className="rows">{d.personas.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`persona/${p.id}`)}><div><div className="t">{p.display_name}</div><div className="d">{p.role} · seniority {p.seniority} · {p.memory_count} memories</div></div></div>)}</div></Fold> : null}
+      {d.artefacts.length ? <Fold label="Artefacts" count={d.artefacts.length >= 50 ? '50 newest' : d.artefacts.length} hint={<>latest: <Clip text={d.artefacts[0].title} />, {rel(d.artefacts[0].created_at)}</>}><div className="rows">{d.artefacts.map((a: Any) => <div key={a.id} className="rowitem" onClick={() => go(`artefact/${a.id}`)}><div><div className="t"><Clip text={a.title} /></div><div className="d">{a.kind} · {a.stage_id} · {String(a.created_by).split(':')[0]} · {rel(a.created_at)}</div></div></div>)}</div></Fold> : null}
+      {!isOrphans ? <WorkspacePanel projectId={id} tick={tick} {...(focusWrite ? { focusWrite } : {})} /> : null}
+      {!isOrphans ? <TemplateList tick={tick} projectId={id} /> : null}
+      {!isOrphans && !isLeit ? <Collaboration projectId={id} tick={tick} /> : null}
+      {!isOrphans ? <Memories projectId={id} tick={tick} /> : null}
+    </div>
     {!isOrphans ? <p className="small muted" style={{ marginTop: 28 }}><a onClick={() => { const c = window.prompt(`Remove project ${id} with all its runs, meetings, artefacts, personas and memories? Audit, decisions and costs stay. Type the project id to confirm.`); if (c === id) act.run(() => call('projects.remove', { id, confirm: c, reason: 'removed from the console' }), () => go('projects')) }}>Remove this project…</a>{act.error ? <span className="error"> {act.error}</span> : null}</p> : null}
   </div>
+}
+/** "7 experiment series · 1 deliverable · 10 process changes": what a project's finished work was. */
+function finishedWords(runs: Any[], proc: (id: string) => Any | undefined): string {
+  const by = new Map<string, number>()
+  for (const r of runs) by.set(r.process_id, (by.get(r.process_id) ?? 0) + 1)
+  return [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([id, n]) => `${n} ${(proc(id)?.display_name ?? id).toLowerCase()}`).join(' · ')
+}
+/** The rows of "What happened here", each a click into the work behind it. */
+function ActivityRows({ rows }: { rows: Any[] }) {
+  const [all, setAll] = useState(false)
+  const shown = all ? rows : rows.slice(0, 25)
+  const href = (r: Any) => r.meeting_id ? `#/meeting/${r.meeting_id}` : r.proposal_id ? `#/proposal/${r.proposal_id}` : r.artefact_id ? `#/artefact/${r.artefact_id}` : r.run_id ? `#/run/${r.run_id}${r.stage_id ? `?stage=${r.stage_id}` : ''}` : ''
+  if (!rows.length) return <div className="muted small">Nothing has happened in this project yet. Give it a goal (or hold a meeting about it) and the company starts working.</div>
+  return <><div className="rows">{shown.map((r, i) => { const to = href(r); return <div key={i} className={`rowitem${to ? '' : ' static'}`} onClick={to ? () => { location.hash = to.slice(1) } : undefined}>
+    <div><div className="t"><Clip text={r.text} /></div><div className="d">{rel(r.at)} · <a href={`#/persona/${r.actor}`} onClick={e => e.stopPropagation()}>{String(r.actor).split(':')[0]}</a>{r.stage_id ? ` · ${r.stage_id}` : ''}</div></div>
+    <State v={r.kind} />
+  </div> })}</div>
+  {rows.length > shown.length ? <button className="quiet" onClick={() => setAll(true)}>Show the other {rows.length - shown.length}</button> : null}</>
 }
 
 // ---- proposal ------------------------------------------------------------------------
@@ -677,60 +698,159 @@ function useAuditLog(onEvent: EventSink): { rows: Any[]; error: string; older: (
   return { rows, error, more, loading, older: () => { if (Number.isFinite(bottom)) void fetch({ before_seq: bottom }, 'older') } }
 }
 
+type AuditRow = { key: string; at: number; kind: 'event' | 'user' | 'llm'; run_id?: string; actor: string; type: string; summary: string; event?: Any; session?: Any }
+const AUDIT_WINDOWS: { id: string; label: string; ms: number | null }[] = [{ id: 'today', label: 'Today', ms: 86400_000 }, { id: '7d', label: '7 d', ms: 7 * 86400_000 }, { id: 'all', label: 'All loaded', ms: null }]
+/** "process / step-done" → "process · step done". */
+const typeWords = (t: string) => t.replace(/\//g, ' / ').replace(/[-_]/g, ' ')
+/** The one line an event is summarised to: the field a person would read first, never key=value. */
+function eventSummary(e: Any): string {
+  const p = e.payload ?? {}
+  for (const k of ['summary', 'detail', 'text', 'reason', 'headline', 'title', 'answer', 'question', 'error', 'message', 'instruction', 'action', 'status', 'outcome', 'vote']) {
+    const v = p[k]
+    if (typeof v === 'string' && v.trim()) return v.replace(/\s+/g, ' ').trim()
+  }
+  return summarize(p)
+}
+/** Payload keys whose value is a document, shown as a fold with its size rather than inline. */
+const BIG_KEYS = new Set(['management_card', 'artefact_pack', 'abstract', 'process_overview', 'content', 'yaml', 'prompt', 'system'])
+
+/**
+ * The audit log in three depths, all by click. Depth 0: groups — one line per run (or actor, or hour) with a count, a
+ * time span and what happened in words. Depth 1: one line per event. Depth 2: every field, the hash chain, the LLM
+ * call behind it, what it relates to, the raw JSON. LLM calls and the human's own actions are toggles in the bar.
+ */
 function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; runId?: string }) {
   const audit = useAuditLog(onEvent)
-  // `llm.sessions` filters by run on the server. A link from a failed run arrives with one, and then the page is that
-  // run's traffic rather than the whole company's with a hint to type the id into the box.
-  const llm = useAsync(() => call<Any[]>('llm.sessions', { limit: 200, ...(runId ? { run_id: runId } : {}) }), [tick, runId])
+  const [showAudit, setShowAudit] = usePersisted('audit.show.events', true)
+  // LLM calls are the harness's own session log: 4,000 rows against 300 events on the box, so they come only when asked.
+  const [showLlm, setShowLlm] = usePersisted('audit.show.llm', false)
+  const [showUser, setShowUser] = usePersisted('audit.show.user', true)
+  const llm = useAsync(() => showLlm || runId ? call<Any[]>('llm.sessions', { limit: 300, ...(runId ? { run_id: runId } : {}) }) : Promise.resolve([] as Any[]), [tick, runId, showLlm])
   const budget = useAsync(() => call<Any>('budget.summary'), [tick])
+  const runs = useAsync(() => call<Any[]>('runs.list', { limit: 500 }), [tick])
+  const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
   const [verify, setVerify] = useState<{ audit?: Any; decisions?: Any }>({})
   // Audit events are not filtered on the server, so a run arriving in the URL seeds the free-text box as well — and
   // leaving that run has to clear it again, since the route changes without this page being mounted anew.
   const [filter, setFilter] = useState(runId ?? '')
   useEffect(() => setFilter(runId ?? ''), [runId])
-  const [showAudit, setShowAudit] = usePersisted('audit.show.events', true)
-  const [showLlm, setShowLlm] = usePersisted('audit.show.llm', true)
-  const [kinds, setKinds] = usePersisted<LlmKind[]>('audit.kinds', [...LLM_KINDS])
+  const [win, setWin] = usePersisted('audit.window', 'today')
+  const [groupBy, setGroupBy] = usePersisted<'run' | 'actor' | 'hour' | 'none'>('audit.group', 'run')
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({})
   const [open, setOpen] = useState('')
   const [liveN, setLiveN] = useState(0)
   useEffect(() => onEvent(e => { if (e.ephemeral) setLiveN(n => n + 1) }), [onEvent])
+  const runOf = (id: string | undefined) => id ? runs.data?.find(r => r.id === id) : undefined
+  const procName = (pid: string | undefined) => processes.data?.find(p => p.id === pid)?.display_name ?? pid ?? ''
   const q = filter.toLowerCase()
-  const events = showAudit ? audit.rows.filter(e => !q || [e.type, e.actor, e.ref_id, e.session_id].some(v => String(v ?? '').toLowerCase().includes(q))) : []
-  const sessions = showLlm ? (llm.data ?? []).filter(x => !q || [x.label, x.actor, x.model, x.provider, x.session_id, x.run_id, x.kind].some((v: unknown) => String(v ?? '').toLowerCase().includes(q))) : []
-  const rows = [
-    ...events.map(e => ({ at: e.ts as number, key: `a${e.seq}`, event: e as Any, session: undefined })),
-    ...sessions.map(x => ({ at: x.last_at as number, key: `s${x.session_id}`, event: undefined, session: x as Any })),
-  ].sort((a, b) => b.at - a.at)
-  const toggleKind = (k: LlmKind) => setKinds(kinds.includes(k) ? kinds.filter(x => x !== k) : [...LLM_KINDS].filter(x => x === k || kinds.includes(x)))
+  const lo = (() => { const w = AUDIT_WINDOWS.find(x => x.id === win); if (!w?.ms) return 0; if (w.id === 'today') { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime() } return Date.now() - w.ms })()
+  const eventRun = (e: Any): string | undefined => e.ref_kind === 'run' ? e.ref_id : typeof e.payload?.run_id === 'string' ? e.payload.run_id : undefined
+  const rows: AuditRow[] = [
+    ...(showAudit || showUser ? audit.rows.map((e: Any): AuditRow => ({ key: `a${e.seq}`, at: e.ts, kind: String(e.type).startsWith('user/') || String(e.actor).startsWith('human') ? 'user' : 'event', run_id: eventRun(e), actor: e.actor, type: e.type, summary: eventSummary(e), event: e })) : []),
+    ...(showLlm ? (llm.data ?? []).map((x: Any): AuditRow => ({ key: `s${x.session_id}`, at: x.last_at, kind: 'llm', run_id: x.run_id, actor: x.actor ?? '', type: `llm/${x.kind}`, summary: `${x.label ?? ''} · ${x.provider ?? '?'}/${x.model ?? '?'} · ${x.requests} request${x.requests === 1 ? '' : 's'} · ${x.input_tokens} in / ${x.output_tokens} out${x.failed ? ' · turn failed' : ''}`, session: x })) : []),
+  ].filter(r => (r.kind !== 'event' || showAudit) && (r.kind !== 'user' || showUser))
+    .filter(r => r.at >= lo)
+    .filter(r => !q || [r.type, r.actor, r.run_id, r.summary, r.event?.ref_id, r.event?.session_id, r.session?.session_id].some(v => String(v ?? '').toLowerCase().includes(q)))
+    .sort((a, b) => b.at - a.at)
+  // Groups. By run, housekeeping runs fold into one group and events with no run are the company's.
+  type Group = { id: string; name: React.ReactNode; sub: string; rows: AuditRow[] }
+  const groups: Group[] = []
+  const groupOf = (r: AuditRow): { id: string; name: React.ReactNode; sub: string } => {
+    if (groupBy === 'none') return { id: 'all', name: 'Everything', sub: '' }
+    if (groupBy === 'actor') return { id: r.actor || '-', name: r.actor ? <a href={r.actor.includes(':') ? `#/persona/${r.actor}` : undefined}>{r.actor.split(':')[0]}</a> : 'nobody', sub: r.actor.split(':').slice(1).join(':') }
+    if (groupBy === 'hour') { const h = Math.floor(r.at / 3600_000) * 3600_000; return { id: String(h), name: new Date(h).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }), sub: '' } }
+    const run = runOf(r.run_id)
+    if (!r.run_id) return { id: 'company', name: 'Company', sub: 'no run · scheduler, autonomy, you' }
+    if (run?.housekeeping) return { id: 'housekeeping', name: 'Housekeeping', sub: 'reflections, question triage, process changes' }
+    return { id: r.run_id, name: <a href={`#/run/${r.run_id}`}>{run ? procName(run.process_id) : 'Run'}</a>, sub: `${r.run_id.slice(0, 10)}${run?.project_id ? ` · ${run.project_id}` : ''}` }
+  }
+  for (const r of rows) { const g = groupOf(r); const hit = groups.find(x => x.id === g.id); if (hit) hit.rows.push(r); else groups.push({ ...g, rows: [r] }) }
+  const span = (rs: AuditRow[]) => { const a = rs[rs.length - 1]!.at, b = rs[0]!.at; const t = (x: number) => new Date(x).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); return a === b || rs.length === 1 ? t(b) : `${t(a)} to ${t(b)}` }
+  const words = (rs: AuditRow[]) => { const by = new Map<string, number>(); for (const r of rs) by.set(r.type, (by.get(r.type) ?? 0) + 1); return [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t, n]) => `${n > 1 ? `${n} × ` : ''}${typeWords(t).replace(/^\w+ \/ /, '')}`).join(', ') }
+  const actorsOf = (rs: AuditRow[]) => [...new Set(rs.map(r => r.actor.split(':')[0]).filter(Boolean))].slice(0, 4).join(', ')
+  const isOpen = (g: Group) => openGroups[g.id] ?? (groupBy === 'none' || Boolean(runId) || Boolean(q))
+  const chain = verify.audit ? (verify.audit.ok && verify.decisions?.ok ? { text: `hash chain intact · ${verify.audit.count} events`, cls: 'approved' } : { text: verify.audit.error ?? verify.decisions?.error ?? 'chain broken', cls: 'failed' }) : null
   return <div>
-    <div className="row between"><span className="small muted">{runId ? <>LLM traffic of <a href={`#/run/${runId}`}>{runId}</a> · <a href="#/audit">the whole company</a></> : null}</span><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></div>
-    {verify.audit ? <p className={`small ${verify.audit.ok && verify.decisions?.ok ? 'muted' : 'error'}`}>Audit chain: {verify.audit.ok ? `${verify.audit.count} events intact` : verify.audit.error} · head {short(verify.audit.head, 16)}. Decision chain: {verify.decisions?.ok ? `${verify.decisions.count} records intact` : verify.decisions?.error}.</p> : null}
-    {budget.data ? <p className="small muted">Spent {fmtUsd(budget.data.total_usd)} in total · default run cap {fmtUsd(budget.data.default_run_cap_usd)} · providers {Object.entries(budget.data.providers as Record<string, Any>).map(([k, v]) => `${k} ${v.healthy ? 'healthy' : 'unhealthy'}`).join(', ')} · {liveN} live events this session</p> : null}
-    <div className="chips" style={{ margin: '8px 0 4px' }}>
-      <button className={showAudit ? 'on' : ''} onClick={() => setShowAudit(!showAudit)}>audit events {events.length ? `(${events.length})` : ''}</button>
-      <button className={showLlm ? 'on' : ''} onClick={() => setShowLlm(!showLlm)}>LLM calls {sessions.length ? `(${sessions.length})` : ''}</button>
-      <span className="faint" style={{ alignSelf: 'center', padding: '0 4px' }}>messages in a call:</span>
-      {LLM_KINDS.map(k => <button key={k} className={kinds.includes(k) ? 'on' : ''} onClick={() => toggleKind(k)}>{KIND_LABEL[k]}</button>)}
-      <button onClick={() => setKinds(kinds.length === LLM_KINDS.length ? [] : [...LLM_KINDS])}>{kinds.length === LLM_KINDS.length ? 'none' : 'all'}</button>
+    <PageHeader title="Audit" pill={chain ? <Pill text={chain.text} cls={chain.cls} /> : null}
+      meta={budget.data ? <>{audit.rows.length} events loaded{audit.more ? ', more below' : ''} · {liveN} live this session · spent {money(budget.data.total_usd)} in total · {Object.entries(budget.data.providers as Record<string, Any>).filter(([, v]) => v.healthy).length} of {Object.keys(budget.data.providers as Record<string, Any>).length} endpoints healthy{runId ? <> · showing <a href={`#/run/${runId}`}>{runId}</a> · <a href="#/audit">the whole company</a></> : null}</> : undefined}
+      actions={<><button onClick={async () => setVerify({ audit: await call('audit.verify'), decisions: await call('decisions.verify') })}>Verify hash chains</button></>} />
+    <div className="auditbar">
+      <input placeholder="Filter: event type, actor, run, model, text…" value={filter} onChange={e => setFilter(e.target.value)} />
+      <span className="seg">{AUDIT_WINDOWS.map(w => <button key={w.id} className={win === w.id ? 'on' : ''} onClick={() => setWin(w.id)}>{w.label}</button>)}</span>
+      <span className="sep" />
+      <span className="muted">Group by</span>
+      <span className="seg">{(['run', 'actor', 'hour', 'none'] as const).map(g => <button key={g} className={groupBy === g ? 'on' : ''} onClick={() => { setGroupBy(g); setOpenGroups({}) }}>{g}</button>)}</span>
+      <span className="sep" />
+      <label className="ck"><input type="checkbox" checked={showAudit} onChange={e => setShowAudit(e.target.checked)} /> audit events <b>{audit.rows.filter(e => !(String(e.type).startsWith('user/') || String(e.actor).startsWith('human'))).length}</b></label>
+      <label className="ck"><input type="checkbox" checked={showLlm} onChange={e => setShowLlm(e.target.checked)} /> LLM calls <b>{llm.data?.length ?? (showLlm ? '…' : '')}</b></label>
+      <label className="ck"><input type="checkbox" checked={showUser} onChange={e => setShowUser(e.target.checked)} /> your actions <b>{audit.rows.filter(e => String(e.type).startsWith('user/') || String(e.actor).startsWith('human')).length}</b></label>
+      <a className="small" style={{ marginLeft: 'auto' }} onClick={() => { const allOpen = groups.every(isOpen); setOpenGroups(Object.fromEntries(groups.map(g => [g.id, !allOpen]))) }}>{groups.every(isOpen) ? 'Collapse all' : 'Expand all'}</a>
     </div>
-    <p className="small muted">The LLM rows are the harness's own session log — the system prompt, the tool schemas, every message sent and received. Open one to read it.</p>
-    <div className="filter"><input placeholder="Filter by event type, actor, model, run or session id" value={filter} onChange={e => setFilter(e.target.value)} /></div>
     {llm.error ? <p className="small error">LLM traffic unavailable: {llm.error}</p> : null}
-    <div className={`log${open ? ' open' : ''}`}>{rows.map(r => r.event
-      ? <div key={r.key}><span className="muted">#{r.event.seq} {fmtDate(r.event.ts)}</span> <b>{r.event.type}</b> <span className="muted">{r.event.actor}</span> {r.event.ref_id ? <a href={r.event.ref_kind === 'run' ? `#/run/${r.event.ref_id}` : r.event.ref_kind === 'proposal' ? `#/proposal/${r.event.ref_id}` : r.event.ref_kind === 'meeting' ? `#/meeting/${r.event.ref_id}` : undefined}>{r.event.ref_id}</a> : null}<div className="faint" style={{ paddingLeft: 12 }}>{summarize(r.event.payload)}</div></div>
-      : <div key={r.key} className={`llmrow${open === r.session.session_id ? ' open' : ''}`}>
-        <div className="llmhead" onClick={() => setOpen(open === r.session.session_id ? '' : r.session.session_id)} title={open === r.session.session_id ? 'Close the messages' : 'Read what was sent to the model'}>
-          <span className="muted">{fmtDate(r.session.last_at)}</span> <button className="disclose">{open === r.session.session_id ? '▾ close' : '▸ open'}</button> <b>llm/{r.session.kind}</b> <span className="llmlabel">{r.session.label}</span> <span className="muted">{r.session.actor ?? ''}</span>{r.session.failed ? <span className="state failed" style={{ marginLeft: 6 }}>turn failed</span> : null}
-          <div className="faint">{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} request{r.session.requests === 1 ? '' : 's'} · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)} · session {short(r.session.session_id, 8)}</div>
-        </div>
-        {r.session.run_id ? <div className="faint" style={{ paddingLeft: 12 }}><a href={`#/run/${r.session.run_id}`}>{r.session.run_id}</a></div> : null}
-        {open === r.session.session_id ? <LlmCall sessionId={r.session.session_id} kinds={kinds} /> : null}
-      </div>)}
-    </div>
-    {rows.length === 0 && !audit.loading ? <div className="empty">{!showAudit && !showLlm ? 'Both row kinds are switched off: switch on “audit events” or “LLM calls” above.' : 'Nothing matches this filter.'}</div> : null}
     {audit.error ? <p className="small error">Audit log unavailable: {audit.error}</p> : null}
-    {showAudit && audit.more ? <div className="row" style={{ marginTop: 8 }}><button className="quiet" disabled={audit.loading} onClick={audit.older}>{audit.loading ? 'Loading…' : `Older events (${AUDIT_PAGE} more)`}</button><span className="small faint">{audit.rows.length} loaded</span></div> : null}
+    <div style={{ borderTop: '1px solid var(--rule)' }}>
+      {groups.map(g => <details key={g.id} className="agroup" open={isOpen(g)} onToggle={e => { const o = (e.currentTarget as HTMLDetailsElement).open; if (o !== isOpen(g)) setOpenGroups(x => ({ ...x, [g.id]: o })) }}>
+        <summary><span className="chev">{isOpen(g) ? '▾' : '▸'}</span><span className="gname">{g.name}<span className="gsub">{g.sub}{groupBy === 'run' && g.id !== 'company' ? ` · ${actorsOf(g.rows)}` : ''}</span></span><span className="ghint">{plural(g.rows.length, 'event')} · {span(g.rows)} · {words(g.rows)}</span></summary>
+        {isOpen(g) ? g.rows.map(r => <AuditEventRow key={r.key} r={r} open={open === r.key} onToggle={() => setOpen(open === r.key ? '' : r.key)} showRun={groupBy !== 'run'} runName={id => { const run = runOf(id); return run ? procName(run.process_id) : id }} />) : null}
+      </details>)}
+    </div>
+    {rows.length === 0 && !audit.loading ? <div className="empty">{!showAudit && !showLlm && !showUser ? 'Every row kind is switched off: switch one on in the bar above.' : win !== 'all' && audit.rows.length ? <>Nothing in this window. <a onClick={() => setWin('all')}>Show everything loaded</a>.</> : 'Nothing matches this filter.'}</div> : null}
+    {audit.more ? <div className="row" style={{ marginTop: 8 }}><button className="quiet" disabled={audit.loading} onClick={audit.older}>{audit.loading ? 'Loading…' : `Older events (${AUDIT_PAGE} more)`}</button><span className="small faint">{audit.rows.length} loaded · oldest {rel(Math.min(...audit.rows.map(e => e.ts as number)))}</span></div> : null}
   </div>
+}
+
+/** Depth one: one line. Depth two, on click: every field, the chain, the LLM call, what it relates to, the raw JSON. */
+function AuditEventRow({ r, open, onToggle, showRun, runName }: { r: AuditRow; open: boolean; onToggle: () => void; showRun: boolean; runName: (id: string) => string }) {
+  const e = r.event
+  const when = new Date(r.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  return <>
+    <div className={`aev ${r.kind} ${open ? 'open' : ''}`} onClick={onToggle} title={r.summary}>
+      <span />
+      <span className="at">{when}</span>
+      <span className="ty">{typeWords(r.type)}</span>
+      <span className="who">{r.actor.split(':')[0]}{r.event?.payload?.stage_id ? ` · ${r.event.payload.stage_id}` : ''}{showRun && r.run_id ? ` · ${runName(r.run_id)}` : ''}</span>
+      <span className="asum">{plain(r.summary)}</span>
+      <span className="chev">{open ? '▾' : '▸'}</span>
+    </div>
+    {open ? <div className="adetail">
+      {e ? <>
+        <div className="kv">
+          <span>event</span><span className="mono">#{e.seq} · {fmtDate(e.ts)} · hash {short(e.hash, 12)} · prev {short(e.prev_hash, 12)}</span>
+          <span>type</span><span>{e.type}{e.ref_kind ? ` · about ${e.ref_kind} ` : ''}{e.ref_id ? <a href={e.ref_kind === 'run' ? `#/run/${e.ref_id}` : e.ref_kind === 'proposal' ? `#/proposal/${e.ref_id}` : e.ref_kind === 'meeting' ? `#/meeting/${e.ref_id}` : e.ref_kind === 'artefact' ? `#/artefact/${e.ref_id}` : undefined}>{e.ref_id}</a> : null}</span>
+          <span>actor</span><span>{String(e.actor).includes(':') ? <a href={`#/persona/${e.actor}`}>{e.actor}</a> : e.actor}</span>
+          {Object.entries(e.payload ?? {}).filter(([k]) => !BIG_KEYS.has(k)).map(([k, v]) => <Fragment key={k}><span>{k.replace(/_/g, ' ')}</span><span>{renderValue(k, v)}</span></Fragment>)}
+        </div>
+        {Object.entries(e.payload ?? {}).filter(([k, v]) => BIG_KEYS.has(k) && typeof v === 'string').map(([k, v]) => <Fold key={k} label={k.replace(/_/g, ' ')} hint={`${String(v).length.toLocaleString()} chars`}><Markdown text={String(v)} /></Fold>)}
+        {e.session_id ? <Fold label="The LLM call behind this event" hint={<span className="mono">{short(e.session_id, 12)}</span>} lazy><LlmCall sessionId={e.session_id} kinds={[...LLM_KINDS]} /></Fold> : null}
+        <Fold label="Raw JSON" hint={`${JSON.stringify(e).length.toLocaleString()} chars`} lazy><pre>{JSON.stringify(e, null, 2)}</pre></Fold>
+        <div className="related">Related:{r.run_id ? <> <a href={`#/run/${r.run_id}`}>the run</a> ·</> : null}{Array.isArray(e.payload?.artefact_ids) && e.payload.artefact_ids.length ? <> {e.payload.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`}>{a}</a></span>)} ·</> : null}{e.payload?.proposal_id ? <> <a href={`#/proposal/${e.payload.proposal_id}`}>the gate</a> ·</> : null}{e.payload?.meeting_id ? <> <a href={`#/meeting/${e.payload.meeting_id}`}>the meeting</a> ·</> : null} <a href={`#/audit?run=${r.run_id ?? ''}`} onClick={ev => { if (!r.run_id) ev.preventDefault() }}>every event of this run</a></div>
+      </> : r.session ? <>
+        <div className="kv">
+          <span>session</span><span className="mono">{r.session.session_id}</span>
+          <span>model</span><span>{r.session.provider ?? '?'}/{r.session.model ?? '?'} · {r.session.requests} requests · {r.session.input_tokens} in / {r.session.output_tokens} out · {fmtUsd(r.session.cost_usd)}</span>
+          <span>when</span><span>{fmtDate(r.session.first_at)} to {fmtDate(r.session.last_at)}</span>
+          {r.session.run_id ? <><span>run</span><span><a href={`#/run/${r.session.run_id}`}>{r.session.run_id}</a>{r.session.stage_id ? ` / ${r.session.stage_id}` : ''}</span></> : null}
+        </div>
+        <LlmCall sessionId={r.session.session_id} kinds={[...LLM_KINDS]} />
+      </> : null}
+    </div> : null}
+  </>
+}
+/** A payload value as a person reads it: links for ids, short numbers, nested objects as compact JSON. */
+function renderValue(k: string, v: unknown): React.ReactNode {
+  if (v === null || v === undefined) return <span className="faint">—</span>
+  if (typeof v === 'string') {
+    if (/^run_[0-9a-f]+$/.test(v)) return <a href={`#/run/${v}`}>{v}</a>
+    if (/^art_[0-9a-f]+$/.test(v)) return <a href={`#/artefact/${v}`}>{v}</a>
+    if (/^prop_[0-9a-f]+$/.test(v)) return <a href={`#/proposal/${v}`}>{v}</a>
+    if (/_at$/.test(k) && /^\d{12,}$/.test(v)) return fmtDate(Number(v))
+    return v.length > 600 ? <span>{v.slice(0, 600)}… <span className="faint">({v.length.toLocaleString()} chars, in the raw JSON)</span></span> : v
+  }
+  if (typeof v === 'number') return /_at$|^ts$/.test(k) && v > 1e12 ? `${fmtDate(v)} (${v})` : v.toLocaleString()
+  if (typeof v === 'boolean') return v ? 'yes' : 'no'
+  if (Array.isArray(v) && v.every(x => typeof x === 'string' && /^art_[0-9a-f]+$/.test(x))) return v.map((x, i) => <span key={x}>{i ? ', ' : ''}<a href={`#/artefact/${x}`}>{x}</a></span>)
+  const json = JSON.stringify(v)
+  return <span className="mono">{json.length > 400 ? `${json.slice(0, 400)}…` : json}</span>
 }
 
 /**
@@ -772,8 +892,10 @@ function LlmCall({ sessionId, kinds }: { sessionId: string; kinds: LlmKind[] }) 
     })}
   </div>
 }
+/** A payload with no sentence in it, as words: "attempt 3 · stage full-run · mode full". Ids and hashes wait for the detail. */
 function summarize(p: Any): string {
-  return Object.entries(p).filter(([k]) => !['management_card', 'artefact_pack', 'abstract', 'process_overview'].includes(k)).map(([k, v]) => `${k}=${typeof v === 'string' ? v.slice(0, 90) : JSON.stringify(v)?.slice(0, 90)}`).join('  ')
+  return Object.entries(p).filter(([k, v]) => !BIG_KEYS.has(k) && !/(_id|_ids|id|hash|_at)$/.test(k) && k !== 'ts' && v !== null && v !== undefined && typeof v !== 'object')
+    .map(([k, v]) => `${k.replace(/_/g, ' ')} ${typeof v === 'string' ? v.slice(0, 80) : String(v)}`).join(' · ') || Object.keys(p).filter(k => !BIG_KEYS.has(k)).map(k => k.replace(/_/g, ' ')).join(', ')
 }
 
 

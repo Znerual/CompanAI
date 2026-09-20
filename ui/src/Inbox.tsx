@@ -1,5 +1,8 @@
 import { call } from './api.ts'
-import { go, useAsync, useAction, usePersisted, useScopedTick, type EventSink } from './App.tsx'
+import { State, go, projectColor, useAsync, useAction, usePersisted, useScopedTick, type EventSink } from './App.tsx'
+import { Clip, Fold, NeedsYou, Pill, housekeepingWords, money, none, plain, plural, rel, runStateWords, stageOf } from './ui.tsx'
+
+type Any = Record<string, any>
 import { useMe } from './Operator.tsx'
 
 export type Option = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
@@ -22,18 +25,33 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   const follows = watching.data ?? []
   const itick = useScopedTick(onEvent, e => all || !e.project_id || follows.includes(e.project_id))
   const q = useAsync(() => call<Task[]>('inbox.list', all ? { all: true } : {}), [itick, all])
-  const projects = useAsync(() => call<{ id: string; display_name: string }[]>('projects.list'), [tick])
+  const projects = useAsync(() => call<Any[]>('projects.list'), [tick])
+  const runs = useAsync(() => call<Any[]>('runs.list', { limit: 400 }), [tick])
+  const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
+  const pending = useAsync(() => call<Any[]>('proposals.pending'), [tick])
+  const autonomy = useAsync(() => call<Any>('autonomy.state'), [tick])
   const act = useAction()
   const items = q.data ?? []
   const identified = Boolean(me?.identity_enabled && me.operator)
   const name = (id: string | undefined) => id ? projects.data?.find(p => p.id === id)?.display_name ?? id : 'Company'
-  // Grouped by project, groups ordered by their most urgent item; inside a group the order stays priority, due, recency.
-  const groups: { project_id: string | undefined; items: Task[] }[] = []
-  for (const t of items) { const g = groups.find(x => x.project_id === t.project_id); if (g) g.items.push(t); else groups.push({ project_id: t.project_id, items: [t] }) }
+  const proc = (id: string) => processes.data?.find(p => p.id === id)
+  const visible = (r: Any) => all || !identified || !r.project_id || follows.includes(r.project_id)
+  const rows = (runs.data ?? []).filter(visible)
+  const working = rows.filter(r => !r.housekeeping && !r.finished && r.state !== 'failed').sort((a, b) => b.updated_at - a.updated_at)
+  const finished = rows.filter(r => !r.housekeeping && r.finished).sort((a, b) => b.updated_at - a.updated_at)
+  const failed = rows.filter(r => !r.housekeeping && r.state === 'failed')
+  const housekeeping = rows.filter(r => r.housekeeping)
+  const hkActive = housekeeping.filter(r => !r.finished && r.state !== 'failed')
+  const day = Date.now() - 86400_000
+  const gates = (pending.data ?? []).filter(p => visible({ project_id: (p.payload as Any)?.project_id }))
+  const forYou = items.filter(t => t.kind === 'decide').length
+  const spent = (projects.data ?? []).filter(visible).reduce((n, p) => n + (p.spent_usd ?? 0), 0)
+  const recent: Any[] = (autonomy.data?.recent ?? []).filter((e: Any) => visible(e))
+  const needsRun = new Set(items.map(t => t.ref_kind === 'run' ? t.ref_id : t.ref_kind === 'proposal' ? (pending.data ?? []).find(p => p.id === t.ref_id)?.run_id : undefined).filter(Boolean))
   return (
     <section className="inbox">
       <div className="pane-head">
-        <h2 style={{ margin: 0 }}>Inbox <span className="count">{items.length ? `${items.length} item${items.length === 1 ? '' : 's'} need you` : 'nothing needs you right now'}</span></h2>
+        <h2 style={{ margin: 0 }}>Needs you <span className="count">{items.length ? <span className="bad" style={{ color: 'var(--bad)', fontWeight: 600 }}>{items.length}</span> : 'nothing right now'}</span></h2>
         {identified ? <button className="quiet small" onClick={() => setAll(!all)} title={all ? 'Show only the projects you watch' : 'Show every project, watched or not'}>{all ? 'Watched only' : 'Show all'}</button> : null}
       </div>
       {identified && !all && watching.data !== undefined && !follows.length ? <div className="watchempty">
@@ -43,24 +61,52 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
           <button className="quiet small" disabled={act.busy} onClick={() => act.run(() => call('operators.watch', { project_id: p.id }), () => watching.reload())}>Watch</button>
         </div>)}
       </div> : null}
-      {groups.map(g => <div key={g.project_id ?? '-'} className="taskgroup">
-        {groups.length > 1 || g.project_id ? <div className="taskgroup-head"><a onClick={() => g.project_id && go(`project/${g.project_id}`)}>{name(g.project_id)}</a><span className="faint"> · {g.items.length}</span></div> : null}
-        {g.items.map(t => (
-          <div key={t.id} className={`task ${t.parent_run_id ? 'housekeeping' : ''}`} onClick={() => openTask(t)}>
-            <span className={`pri p${t.priority}`} title={`priority ${t.priority}`} />
-            <div>
-              <div className="t">{t.title}</div>
-              <div className="d">{t.summary ?? t.detail}</div>
-              {t.deadline ? <div className="faint small">If nobody decides by {new Date(t.deadline.at).toLocaleString()}, {t.deadline.then}.</div> : null}
-              <TaskActions task={t} open={openTask} onDone={() => q.reload()} act={act} />
-              {act.error ? <div className="error small">{act.error}</div> : null}
-            </div>
-            <div className="when">{t.due_at ? due(t.due_at) : ago(t.created_at)}</div>
-          </div>
-        ))}
-      </div>)}
+      <NeedsYou items={items} onDone={() => q.reload()} title={null} where={t => <>{name(t.project_id)}{t.where?.process ? ` · ${t.where.process.name}` : ''}</>} />
+
+      <div className="sect">
+        <div className="sect-h"><h2>Company now</h2></div>
+        <div className="strip4">
+          <div><span className="k">Working</span><span className="v">{plural(working.length, 'run')}</span><span className="s">{plural(new Set(working.map(r => r.project_id)).size, 'project')}{failed.length ? ` · ${plural(failed.length, 'failed run')}` : ''}</span></div>
+          <div><span className="k">Waiting at a gate</span><span className="v">{gates.length}</span><span className="s">{forYou ? `${forYou} for you` : 'none for you'}{gates.length - forYou > 0 ? ` · ${gates.length - forYou} for the jury` : ''}</span></div>
+          <div><span className="k">Spent</span><span className="v">{money(spent)}</span><span className="s">all projects, all time</span></div>
+          <div><span className="k">Housekeeping</span><span className="v">{plural(hkActive.length, 'run')}</span><span className="s">running now · {housekeeping.filter(r => r.updated_at > day).length} today</span></div>
+        </div>
+      </div>
+
+      <div className="sect">
+        <div className="sect-h"><h2>In flight <span className="muted">{working.length ? plural(working.length, 'run') : ''}</span></h2><a href="#/projects" className="small">All projects</a></div>
+        {working.length === 0 ? <div className="muted small">Nothing is running{failed.length ? `; ${plural(failed.length, 'run')} failed and waits for you above` : ''}.</div> : null}
+        {working.slice(0, 8).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} needsYou={needsRun.has(r.id)} project={name(r.project_id)} />)}
+        {working.length > 8 ? <Fold label="More in flight" count={working.length - 8} hint={working.slice(8).map(r => proc(r.process_id)?.display_name ?? r.process_id).slice(0, 3).join(', ')}>{working.slice(8).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} needsYou={needsRun.has(r.id)} project={name(r.project_id)} />)}</Fold> : null}
+      </div>
+
+      <div className="ledger">
+        <Fold label="Recently finished" count={finished.filter(r => r.updated_at > day).length ? `${finished.filter(r => r.updated_at > day).length} today` : finished.length} hint={finished[0] ? <>last: {proc(finished[0].process_id)?.display_name ?? finished[0].process_id}, {finished[0].state === 'aborted' ? 'stopped' : 'completed'} {rel(finished[0].updated_at)}</> : none}>
+          {finished.slice(0, 30).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} project={name(r.project_id)} />)}
+        </Fold>
+        <Fold label="What the company did on its own" count={recent.length} hint={recent[0] ? <>last: <Clip text={recent[0].detail} /></> : none}>
+          {recent.length ? <table><tbody>{recent.slice(0, 40).map((e: Any, i: number) => <tr key={i}><td className="muted" style={{ whiteSpace: 'nowrap' }}>{rel(e.ts)}</td><td><State v={e.action} /></td><td>{e.run_id ? <a href={`#/run/${e.run_id}`}>{e.detail}</a> : e.project_id ? <a href={`#/project/${e.project_id}`}>{e.detail}</a> : e.detail}</td></tr>)}</tbody></table> : <div className="muted small">Nothing yet. A project with a goal is worked on whenever the company has free hands.</div>}
+        </Fold>
+        <Fold label="Housekeeping" count={housekeeping.length} hint={housekeeping.length ? housekeepingWords(housekeeping) : none}>
+          <p className="small muted">Reflections after every gate, and the questions agents asked that were answered inside the company. They hang off the run they were spawned by; only what escalates reaches you.</p>
+          {hkActive.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} project={name(r.project_id)} />)}
+          {housekeeping.filter(r => r.finished || r.state === 'failed').slice(0, 20).map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} project={name(r.project_id)} />)}
+        </Fold>
+      </div>
     </section>
   )
+}
+
+/** One run on a list: the process, where it stands in words, its state beside it. */
+export function RunLine({ r, process, needsYou, project }: { r: Any; process: Any | undefined; needsYou?: boolean; project?: string }) {
+  const st = runStateWords(r, { needsYou: Boolean(needsYou), gate: process?.stages?.find((s: Any) => s.id === r.current_stage_id)?.gate?.type })
+  const where = stageOf(r, process)
+  return <div className="runrow" onClick={() => go(`run/${r.id}`)}>
+    <span className="sw" style={{ background: projectColor(r.project_id) }} title={project} />
+    <span className="runrow-t" title={project}>{process?.display_name ?? r.process_id}</span>
+    <span className="runrow-d" title={plain(r.topic)}>{[where, r.finished || r.state === 'failed' ? rel(r.updated_at) : `since ${rel(r.updated_at).replace(' ago', '')}`, r.topic ? plain(r.topic) : ''].filter(Boolean).join(' · ')}</span>
+    <Pill text={st.text} cls={st.cls} />
+  </div>
 }
 
 export function ago(ts: number): string {

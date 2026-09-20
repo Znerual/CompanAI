@@ -2,13 +2,14 @@ import type React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { call, fmtDate, fmtUsd, fmtWait, short } from './api.ts'
 import { State, go, useAction, useAsync, useScopedTick, type EventSink } from './App.tsx'
+import { AllClear, Clip, Fold, LazyFold, NeedsYou, PageHeader, Pill, firstSentence, money, none, plain, plural, rel, runStateWords, tokens } from './ui.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { Diff } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Calendar } from './Calendar.tsx'
 import { isMe, useMe } from './Operator.tsx'
-import { TaskActions, openTask, type Task } from './Inbox.tsx'
+import { type Task } from './Inbox.tsx'
 
 type Any = Record<string, any>
 
@@ -27,6 +28,8 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
   const [sel, setSel] = useState<Selection | null>(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null)
   const [steer, setSteer] = useState('')
   const [timeline, setTimeline] = useState(false)
+  const [brief, setBrief] = useState(false)
+  const [liveOpen, setLiveOpen] = useState(false)
   const act = useAction()
   useEffect(() => { setLive([]); setSel(gateStage ? { kind: 'gate', id: gateStage } : focusStage ? { kind: 'stage', id: focusStage } : null) }, [id, gateStage, focusStage])
   useEffect(() => {
@@ -62,56 +65,120 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
   const stageArtefacts = view.artefact_ids.map((id: string) => byId.get(id)).filter(Boolean) as Any[]
   const stageStepRuns = step_runs.filter((s: Any) => view.step_run_ids.includes(s.id))
   const summary = view.summary
+  const others = siblings.filter((r: Any) => r.id !== run.id)
+  const nth = others.filter((r: Any) => r.created_at < run.created_at).length + 1
+  const newer = others.filter((r: Any) => r.created_at > run.created_at).sort((a: Any, b: Any) => b.created_at - a.created_at)
+  const attention: Task[] = d.data.attention ?? []
+  const decisionsAll: Any[] = [...(d.data.decisions as Any[])].sort((a, b) => b.created_at - a.created_at)
+  const lastLive = live[live.length - 1]
+  const state = activeJob ? { text: 'agents working', cls: 'running' } : runStateWords(run, { gate: selStage?.gate?.type })
+  const canStop = ['running', 'executing'].includes(run.state)
+  const canContinue = ['interrupted', 'failed', 'blocked_budget', 'blocked_usage'].includes(run.state)
+  const stageIdx = process.stages.findIndex((s: Any) => s.id === selection.id)
+  const owner = selStage?.owner ?? ''
   return (
     <div>
-      <div className="header" style={{ marginBottom: 6 }}>
-        <div><div className="title">{process.display_name}</div><div className="meta">{run.topic ? `“${String(run.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings} /></div></div>
-        <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div><UsageCap runId={id} usage={usage} state={run.state} reload={refresh} /></div>
-      </div>
-      <Situation items={d.data.attention ?? []} summary={by_stage[run.current_stage_id]?.summary ?? ''} reload={refresh} />
-      <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
-      {/* A run parked on a requirement explains itself in the block below; its `last_error` is the machinery talking. */}
-      {run.last_error && run.state !== 'waiting_requirements' ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
+      <PageHeader
+        title={process.display_name}
+        pill={<><Pill text={state.text} cls={state.cls} />{newer.length ? <span className="state pending" title="A newer run of this process exists in this project">older run</span> : null}</>}
+        meta={run.topic ? <><span title={plain(run.topic)}>{firstSentence(run.topic)}</span> {plain(run.topic).length > firstSentence(run.topic).length + 10 ? <a onClick={() => setBrief(b => !b)} className="small">{brief ? 'less' : 'full brief'}</a> : null}</> : undefined}
+        meta2={<><a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span title="This run keeps the definition it started with"> (now {d.data.latest_version})</span> : null} · started {rel(run.created_at)} by {who(run.initiator)} · {others.length ? `${ordinal(nth)} of ${others.length + 1} runs of this process here` : 'the only run of this process here'} · {money(budget.spent_usd)} of {money(budget.cap_usd)} · {tokens(usage?.used_tokens ?? 0)} tokens{run.project_id ? <> · <a href={`#/project/${run.project_id}`}>{run.project_id}</a></> : null}</>}
+        actions={<>
+          {canStop ? <button disabled={act.busy} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button> : null}
+          {canContinue ? <button className="primary" disabled={act.busy} title={run.state === 'failed' ? 'Runs the current stage again; the gate feedback stays in the prompt' : run.state === 'blocked_budget' ? 'Continues with the budget as set now' : run.state === 'blocked_usage' ? 'Continues with the tokens as set now' : 'Continues where it was interrupted'} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>{run.state === 'failed' ? 'Retry the stage' : 'Continue'}</button> : null}
+          {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
+          <button onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
+          <MoreMenu items={[
+            { label: run.run_context?.priority ? 'Drop the priority override' : 'Run in the foreground', title: run.run_context?.priority ? 'Back to the Priority this process implies' : 'Run this ahead of the project work it would otherwise yield to', onClick: () => act.run(() => call('runs.set_priority', { id, ...(run.run_context?.priority ? {} : { priority: 'foreground' }) }), refresh) },
+            { label: 'LLM traffic of this run', title: 'Every model call this run made, as the harness logged it', onClick: () => go('audit', { run: id }) },
+            ...(['completed', 'aborted', 'failed', 'interrupted', 'blocked_budget', 'blocked_usage'].includes(run.state) ? [{ label: 'Remove run…', danger: true, title: 'Deletes the run, its stages, its proposals and its artefacts; it leaves the inbox and the calendar. The audit, the decisions and the cost stay.', onClick: () => { if (confirm(`Remove the run ${id} (${run.process_id}) for good? Its stages, proposals and artefacts go with it. What it cost stays counted.`)) act.run(() => call('runs.remove', { id, confirm: id }), () => { location.hash = run.project_id ? `#/project/${run.project_id}` : '#/projects' }) } }] : []),
+          ]} />
+        </>} />
+      {brief ? <div className="markdown small" style={{ margin: '-6px 0 14px', maxWidth: '90ch' }}><Markdown text={String(run.topic)} /></div> : null}
+      {act.error ? <div className="error" style={{ marginBottom: 8 }}>{act.error}</div> : null}
+
+      <NeedsYou items={attention} onDone={refresh} where={t => t.parent_run_id && t.ref_id !== id ? 'a side task of this run' : null} />
+      {!attention.length ? <AllClear>{by_stage[run.current_stage_id]?.summary ?? ''}{activeJob ? <> {who(activeJob.requested_by ?? owner)} has been on it since {rel(activeJob.created_at).replace(' ago', '')}{lastLive ? `; last activity ${liveWhen(live)}` : ''}.</> : null}{run.state === 'waiting_gate' && selProposal && selection.kind !== 'gate' ? <> The gate is with the jury, not with you.</> : null}{run.last_error && run.state !== 'waiting_requirements' && !['running', 'executing', 'completed'].includes(run.state) ? <span className="error" style={{ display: 'block', marginTop: 6 }}>{run.last_error}</span> : null}</AllClear> : null}
       {requirements.length ? <WaitingOnEvidence reqs={requirements} runId={id} onSupplied={refresh} /> : null}
-      <div className="toolbar" style={{ margin: '4px 0 10px' }}>
-        {activeJob ? <span className="state running">agents working</span> : run.state === 'running' ? <span className="state running">runs on its own</span> : <State v={run.state} />}
-        <button disabled={act.busy || !['running', 'executing'].includes(run.state)} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button>
-        {['interrupted', 'failed', 'blocked_budget', 'blocked_usage'].includes(run.state) ? <button disabled={act.busy} title={run.state === 'failed' ? 'Runs the current stage again; the gate feedback stays in the prompt' : run.state === 'blocked_budget' ? 'Continues with the budget as set now' : run.state === 'blocked_usage' ? 'Continues with the tokens as set now' : 'Continues where it was interrupted'} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>{run.state === 'failed' ? 'Retry the stage' : 'Continue'}</button> : null}
-        {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
-        <button className="quiet" title={run.run_context?.priority ? 'Back to the Priority this process implies' : 'Run this ahead of the project work it would otherwise yield to'} onClick={() => act.run(() => call('runs.set_priority', { id, ...(run.run_context?.priority ? {} : { priority: 'foreground' }) }), refresh)}>{run.run_context?.priority ? 'Drop the priority override' : 'Run in the foreground'}</button>
-        <button className="quiet" onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
-        <button className="quiet" title="Every model call this run made, as the harness logged it" onClick={() => go('audit', { run: id })}>LLM traffic</button>
-        {['completed', 'aborted', 'failed', 'interrupted', 'blocked_budget', 'blocked_usage'].includes(run.state) ? <button className="quiet" title="Deletes the run, its stages, its proposals and its artefacts; it leaves the inbox and the calendar. The audit, the decisions and the cost stay." onClick={() => { if (confirm(`Remove the run ${id} (${run.process_id}) for good? Its stages, proposals and artefacts go with it. What it cost stays counted.`)) act.run(() => call('runs.remove', { id, confirm: id }), () => { location.hash = '#/runs' }) }}>Remove run</button> : null}
-        <input style={{ flex: 1, minWidth: 200 }} placeholder="Steer the agents (Enter to send)" value={steer} onChange={e => setSteer(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && steer) act.run(() => call('runs.steer', { id, instruction: steer }), () => { setSteer(''); refresh() }) }} />
-      </div>
-      {/* This run's own axis: its stages, gates, meetings and housekeeping over time, without the rest of the company on it.
-          It is mounted only once opened — a closed disclosure still renders its children, and this one would poll. */}
-      <details className="disclosure" onToggle={e => setTimeline(e.currentTarget.open)}><summary>This run over time <span className="faint">gates, meetings and housekeeping runs on one axis</span></summary>{timeline ? <Calendar tick={rtick} scope={{ run_id: id }} heading={null} /> : null}</details>
-      <details className="disclosure intervene"><summary>Intervene manually <span className="faint">(the exception: the process runs on its own)</span></summary><div className="row">
-        <button disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>Execute the stage now</button>
-        <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose the gate now</button>
-      </div></details>
-      {act.error ? <div className="error">{act.error}</div> : null}
-      {activeJob || live.length ? <details className="disclosure" open={Boolean(activeJob)}>
-        <summary>{activeJob ? 'Agents working — live activity' : 'Activity log'} <span className="faint">{live.length ? `${live.length} line${live.length === 1 ? '' : 's'}` : 'nothing yet'}</span></summary>
-        <div className="log">{live.length ? live.slice(-200).map((l, i) => <div key={i}>{l}</div>) : <div className="muted">Waiting for the first tool call or sentence. A persona that is reading and thinking writes nothing until it acts.</div>}</div>
-      </details> : null}
+
+      <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
 
       {selection.kind === 'gate' ? (selProposal ? <><div className="row between" style={{ margin: '14px 0 4px' }}><h2 style={{ margin: 0 }}>Gate after {selStage.display_name}</h2><State v={selProposal.status} /></div><GatePane id={selProposal.id} tick={rtick} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
-        <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>
-        <p className="muted">{selStage.metadata.description} <span className="faint">— {summary}</span></p>
-        <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
-        <TokenBudget tokens={view.tokens} />
-        <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
-        <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts versions={view.versions} byId={byId} /></div></details>
-        <StageMore runId={id} stageId={selection.id} tick={rtick} stepCount={stageStepRuns.length} reworks={(run.run_context.gate_feedback_rounds as Record<string, number> | undefined)?.[selection.id] ?? 0} hasAbstract={((run.run_context.abstract_stages as string[] | undefined) ?? []).includes(selection.id)} artefacts={stageArtefacts} {...(focusStep ? { focusStep } : {})} />
-        {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} /></div></details> : null}
-        {(questions.open.length || questions.forwarded.length || questions.triage.length || questions.done.length) ? <Questions run={run} buckets={questions} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
-        {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
-        <LazyDetails summary={<>Decisions on this run ({d.data.decisions.length})</>} tick={rtick} load={() => call<Any>('runs.decisions', { id })}>{(x: Any) => <div className="small"><Decisions decisions={x.decisions} proposals={x.proposals} /></div>}</LazyDetails>
+        <div className="twocol">
+          <div>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}><h2 style={{ margin: 0 }}>{selStage.display_name}</h2><span className="small muted">stage {stageIdx + 1} of {process.stages.length} · owner {owner} · gate {selStage.gate.type.replace('_', ' ')}{selStage.gate.reviewers.length ? ` by ${selStage.gate.reviewers.join(', ')}` : ''}</span></div>
+            <p className="muted" style={{ margin: '4px 0 0' }}>{selStage.metadata.description}</p>
+            <div className="kvline">
+              <span>Stands</span><span>{summary}</span>
+              {isCurrent && activeJob ? <><span>Right now</span><span title={lastLive}>{lastLive ? <span className="mono">{lastLive.slice(0, 160)}</span> : 'reading and thinking; nothing written yet'} · <a onClick={() => setLiveOpen(true)}>live activity</a></span></> : null}
+              <span>Published</span><span>{stageArtefacts.length ? <>{plural(view.versions.length, 'deliverable')}{stageArtefacts.length > view.versions.length ? `, ${stageArtefacts.length} versions` : ''} · latest <Clip text={stageArtefacts[stageArtefacts.length - 1]!.title} /></> : 'nothing in this stage yet'}</span>
+              <span>Cost</span><span>{money(budget.per_stage[selection.id])} · {tokens(view.tokens?.usage_tokens ?? 0)} tokens</span>
+              {['running', 'executing', 'waiting_gate'].includes(run.state) ? <><span>Steer</span><span><input placeholder="One line to the agents on this run (Enter to send)" value={steer} onChange={e => setSteer(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && steer) act.run(() => call('runs.steer', { id, instruction: steer }), () => { setSteer(''); refresh() }) }} /></span></> : null}
+            </div>
+          </div>
+          <aside>
+            <div className="lbl">WHY IT IS HERE</div>
+            {decisionsAll.length ? decisionsAll.slice(0, 3).map(x => <WhyRow key={x.id} x={x} process={process} runId={id} />) : <div className="small muted">No gate has been decided on this run yet{run.completed_stages.length ? '' : '; it is in its first stage'}.</div>}
+            {(run.run_context.steers as Any[] | undefined)?.length ? <div className="whyrow"><span className="state">steered</span>{plural((run.run_context.steers as Any[]).length, 'instruction')} from you · <span className="r">{(run.run_context.steers as Any[]).at(-1)!.text}</span></div> : null}
+            {decisionsAll.length > 3 ? <div className="small" style={{ paddingTop: 4 }}><a onClick={() => document.getElementById('decisions-fold')?.querySelector('summary')?.click()}>all {decisionsAll.length} decisions</a></div> : null}
+          </aside>
+        </div>
+
+        <div className="ledger">
+          {activeJob || live.length ? <Fold label="Live activity" count={live.length} hint={activeJob ? <>{liveWhen(live)}{lastLive ? <> · last: <span className="mono">{lastLive.slice(0, 80)}</span></> : ' · waiting for the first tool call'}</> : 'the run is not executing'} open={liveOpen} onToggle={setLiveOpen}>
+            <div className="log">{live.length ? live.slice(-200).map((l, i) => <div key={i}>{l}</div>) : <div className="muted">Waiting for the first tool call or sentence. A persona that is reading and thinking writes nothing until it acts.</div>}</div>
+          </Fold> : null}
+          <Fold label="Artefacts of this stage" count={stageArtefacts.length} hint={stageArtefacts.length ? <>latest: <Clip text={stageArtefacts[stageArtefacts.length - 1]!.title} /> · {String(stageArtefacts[stageArtefacts.length - 1]!.created_by).split(':')[0]}, {rel(stageArtefacts[stageArtefacts.length - 1]!.created_at)}</> : none} defaultOpen={stageArtefacts.length > 0 && !isCurrent}><Artefacts versions={view.versions} byId={byId} /></Fold>
+          <StageMore runId={id} stageId={selection.id} tick={rtick} stepCount={stageStepRuns.length} steps={stageStepRuns} reworks={(run.run_context.gate_feedback_rounds as Record<string, number> | undefined)?.[selection.id] ?? 0} hasAbstract={((run.run_context.abstract_stages as string[] | undefined) ?? []).includes(selection.id)} artefacts={stageArtefacts} {...(focusStep ? { focusStep } : {})} />
+          {isCurrent && requirements.length ? <Fold label="Gate requirements" count={`${requirements.filter((r: Any) => r.satisfied).length} of ${requirements.length} met`} hint={requirements.filter((r: Any) => !r.satisfied).map((r: Any) => r.description).join(' · ') || 'all met'} defaultOpen={requirements.some((r: Any) => r.blocking && !r.satisfied)}><Requirements reqs={requirements} /></Fold> : null}
+          {(questions.open.length || questions.forwarded.length || questions.triage.length || questions.done.length || (questions as Any).done_count) ? <Questions run={run} buckets={questions} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
+          <LazyFold id="decisions-fold" label="Decisions on this run" count={decisionsAll.length} hint={decisionsAll[0] ? <>last: {decisionsAll[0].stage_id} {String(decisionsAll[0].outcome).replace('_', ' ')} by {String(decisionsAll[0].decided_by).split(':')[0]}, {rel(decisionsAll[0].created_at)}</> : none} tick={rtick} load={() => call<Any>('runs.decisions', { id })}>{(x: Any) => <div className="small"><Decisions decisions={x.decisions} proposals={x.proposals} /></div>}</LazyFold>
+          <Fold label="This run over time" hint="gates, meetings and housekeeping runs on one axis" lazy open={timeline} onToggle={setTimeline}><Calendar tick={rtick} scope={{ run_id: id }} heading={null} /></Fold>
+          {others.length ? <Fold label="Other runs of this process here" count={others.length} hint={<>{newer.length ? `${plural(newer.length, 'newer run')}, ` : ''}{others.filter((r: Any) => r.state === 'completed').length} completed · newest {rel(Math.max(...others.map((r: Any) => r.created_at)))}</>}>
+            <div className="rows">{[...others].sort((a: Any, b: Any) => b.created_at - a.created_at).map((o: Any) => <div key={o.id} className="rowitem" onClick={() => go(`run/${o.id}`)}><div><div className="t">{o.created_at > run.created_at ? 'newer' : 'older'} · {rel(o.created_at)}</div><div className="d">{o.topic ? plain(o.topic) : o.id}</div></div><State v={o.state} /></div>)}</div>
+          </Fold> : null}
+          <Fold label="Management card" hint="the brief the agents were given for this stage"><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></Fold>
+          <Fold label="Bookkeeping" hint={<>{fmtUsd(budget.spent_usd)} of {fmtUsd(budget.cap_usd)}{view.tokens?.max_tokens ? ` · answer ceiling ${tokens(view.tokens.max_tokens)}` : ''} · <span className="mono">{run.id}</span></>}>
+            <div className="facts"><dl>
+              <dt>Run</dt><dd className="mono">{run.id} · {run.state} · created {fmtDate(run.created_at)} · updated {fmtDate(run.updated_at)}</dd>
+              <dt>Process</dt><dd>{process.id} v{run.process_version}{d.data.latest_version && d.data.latest_version !== run.process_version ? ` (latest ${d.data.latest_version})` : ''} · started by {run.initiator ?? 'unknown'}</dd>
+              <dt>Money</dt><dd>{fmtUsd(budget.spent_usd)} spent of a {fmtUsd(budget.cap_usd)} cap · this stage {fmtUsd(budget.per_stage[selection.id])}<div className="bar" style={{ width: 120, marginTop: 4 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div></dd>
+              <dt>Tokens</dt><dd><UsageCap runId={id} usage={usage} state={run.state} reload={refresh} /></dd>
+            </dl></div>
+            <TokenBudget tokens={view.tokens} />
+          </Fold>
+          <Fold label="Intervene manually" hint="execute the stage now · propose the gate now · the process runs on its own">
+            <div className="row">
+              <button disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>Execute the stage now</button>
+              <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose the gate now</button>
+            </div>
+          </Fold>
+        </div>
       </>}
     </div>
   )
+}
+
+/** Who started or decided something, in a word: the company for its own policies, else the role. */
+export function who(actor: string | undefined | null): string { const a = String(actor ?? 'unknown'); return a.startsWith('policy:') ? 'the company' : a === 'human' || a.startsWith('human:') ? 'you' : a.split(':')[0]! }
+function ordinal(n: number): string { return `${n}${n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th'}` }
+/** "3 s ago" for the newest live line; the lines carry no time, so it is when the last one arrived. */
+function liveWhen(live: string[]): string { return live.length ? 'moving' : 'quiet' }
+
+/** One earlier gate decision, one line: verdict, gate, when, by whom; the reason under it. */
+function WhyRow({ x, process, runId }: { x: Any; process: Any; runId: string }) {
+  const stage = process.stages.find((s: Any) => s.id === x.stage_id)
+  return <div className="whyrow">
+    <State v={x.outcome} /><a href={`#/run/${runId}/gate/${x.stage_id}?proposal=${x.proposal_id}`}>{stage?.display_name ?? x.stage_id} gate</a> · {rel(x.created_at)} · {String(x.decided_by).split(':')[0]}{x.jury_votes ? ` · ${plural(x.jury_votes, 'vote')}` : ''}
+    <span className="r" title={x.reason}>{plain(x.reason)}</span>
+  </div>
+}
+
+/** The actions that are not the page's first three, behind one button. */
+export function MoreMenu({ items }: { items: { label: string; title?: string; danger?: boolean; onClick: () => void }[] }) {
+  const [open, setOpen] = useState(false)
+  if (!items.length) return null
+  return <span className="menubtn"><button onClick={() => setOpen(o => !o)} aria-expanded={open}>More ▾</button>{open ? <span className="drop" onMouseLeave={() => setOpen(false)}>{items.map(it => <button key={it.label} className={it.danger ? 'danger' : ''} title={it.title} onClick={() => { setOpen(false); it.onClick() }}>{it.label}</button>)}</span> : null}</span>
 }
 
 function cardFallback(stage: Any): string {
@@ -209,14 +276,13 @@ export function Artefacts({ versions: groups, byId }: { versions: { title_key: s
   const [diff, setDiff] = useState<{ a: string; b: string } | null>(null)
   if (!groups.length) return <div className="muted small">None yet — executing the stage makes the agents publish here.</div>
   const entries = groups.map(g => [...[...g.superseded].reverse(), g.current].map(id => byId.get(id)).filter(Boolean) as Any[]).filter(v => v.length)
-  return <div>{entries.map(versions => { const a = versions[versions.length - 1]; const older = versions.slice(0, -1).reverse(); return <details key={a.id} className="disclosure" open={open === a.id} onToggle={e => { if ((e.target as HTMLDetailsElement).open) setOpen(a.id) }}>
-    <summary><span>{a.title} <span className="faint">{a.kind} · {a.created_by.split(':')[0]}{older.length ? ` · ${versions.length} versions` : ''}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>session</a></> : null}</span></span></summary>
+  return <div>{entries.map(versions => { const a = versions[versions.length - 1]; const older = versions.slice(0, -1).reverse(); return <Fold key={a.id} label={<Clip text={a.title} />} hint={<>{a.kind} · {a.created_by.split(':')[0]}{older.length ? ` · ${versions.length} versions` : ''} · {rel(a.created_at)}{a.agent_session_id ? <> · <a href={`/?session=${a.agent_session_id}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>session</a></> : null}</>} open={open === a.id} onToggle={o => setOpen(o ? a.id : '')}>
     <div>
       <LazyArtefactBody id={a.id} open={open === a.id} />
       <div className="faint mono" style={{ marginTop: 6 }}><a href={`#/artefact/${a.id}`}>{a.id}</a> · hash {a.content_hash} · {fmtDate(a.created_at)}</div>
-      {older.length ? <details className="disclosure" style={{ marginTop: 6 }}><summary>Earlier versions ({older.length})</summary><div>{older.map((o, i) => { const newer = i === 0 ? a : older[i - 1]; return <div key={o.id} className="small" style={{ padding: '4px 0' }}><span className="faint">{fmtDate(o.created_at)}</span> · {o.title} · <a href={`#/artefact/${o.id}`}>{o.id}</a> · <a onClick={() => setDiff(diff?.a === o.id && diff?.b === newer.id ? null : { a: o.id, b: newer.id })}>{diff?.a === o.id ? 'hide' : 'show'} what changed in the next version</a>{diff && diff.a === o.id ? <Diff a={diff.a} b={diff.b} /> : null}</div> })}</div></details> : null}
+      {older.length ? <Fold label="Earlier versions" count={older.length} hint={<>first {rel(older[older.length - 1]!.created_at)}</>}>{older.map((o, i) => { const newer = i === 0 ? a : older[i - 1]; return <div key={o.id} className="small" style={{ padding: '4px 0' }}><span className="faint">{fmtDate(o.created_at)}</span> · <Clip text={o.title} /> · <a href={`#/artefact/${o.id}`}>{o.id}</a> · <a onClick={() => setDiff(diff?.a === o.id && diff?.b === newer.id ? null : { a: o.id, b: newer.id })}>{diff?.a === o.id ? 'hide' : 'show'} what changed in the next version</a>{diff && diff.a === o.id ? <Diff a={diff.a} b={diff.b} /> : null}</div> })}</Fold> : null}
     </div>
-  </details> })}</div>
+  </Fold> })}</div>
 }
 /** The body of an artefact, fetched when its row is opened: a run with many artefacts costs nothing until you look at one. */
 function LazyArtefactBody({ id, open }: { id: string; open: boolean }) {
@@ -283,9 +349,9 @@ function Questions({ run, buckets, reload, focus }: { run: Any; buckets: Buckets
   const act = useAction()
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [fwd, setFwd] = useState<Record<string, { to: string; note: string }>>({})
-  const ref = useRef<HTMLDetailsElement>(null)
+  const [qOpen, setQOpen] = useState(false)
   const people = useAsync(async () => run.project_id ? [...await call<Any[]>('personas.list', { project_id: run.project_id }), ...await call<Any[]>('personas.list', { project_id: 'company' })] : [], [run.project_id])
-  useEffect(() => { if (focus && ref.current) { ref.current.open = true; ref.current.scrollIntoView({ behavior: 'smooth', block: 'start' }) } }, [focus, run.id])
+  useEffect(() => { if (focus) { setQOpen(true); setTimeout(() => document.getElementById('questions-fold')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50) } }, [focus, run.id])
   const { open, forwarded, triage } = buckets
   const doneCount: number = (buckets as Any).done_count ?? buckets.done.length
   const who = (a: string) => a === 'unknown' ? 'an agent' : a.includes(':') ? <a href={`#/persona/${a}`}>{a.split(':')[0]}</a> : a
@@ -310,27 +376,17 @@ function Questions({ run, buckets, reload, focus }: { run: Any; buckets: Buckets
         </>}
     </div>
   }
-  return <details ref={ref} className="disclosure" open={open.length > 0 || focus}>
-    <summary>Questions from the agents <span className="faint">{open.length} for you{forwarded.length ? ` · ${forwarded.length} forwarded` : ''}{triage.length ? ` · ${triage.length} in triage` : ''}{doneCount ? ` · ${doneCount} answered` : ''}</span></summary>
+  const total = open.length + forwarded.length + triage.length + doneCount
+  return <Fold id="questions-fold" label="Questions raised by the agents" count={total} hint={<>{open.length ? <span style={{ color: 'var(--bad)' }}>{open.length} for you</span> : `${doneCount} answered in company`}{forwarded.length ? ` · ${forwarded.length} forwarded` : ''}{triage.length ? ` · ${triage.length} in triage` : ''}{open.length && doneCount ? ` · ${doneCount} answered` : ''}</>} open={qOpen || open.length > 0} onToggle={setQOpen}>
     <div>
       <p className="small muted">Agents ask colleagues first; what nobody in the company can answer goes through a triage by management and the scientific lead and only then reaches you. Answer here (binding for later steps, messaged to the asker), forward it to a persona who answers on your behalf, or take a bigger topic to a meeting.</p>
       {open.length ? open.map(row) : <div className="small faint">Nothing waits for you on this run.</div>}
-      {forwarded.length ? <details className="disclosure inline" open><summary>forwarded ({forwarded.length})</summary><div>{forwarded.map(row)}</div></details> : null}
-      {triage.length ? <details className="disclosure inline"><summary>in triage ({triage.length})</summary><div>{triage.map(row)}</div></details> : null}
-      {doneCount ? <LazyDetails inline summary={<>answered ({doneCount})</>} tick={0} load={() => call<OpenQ[]>('runs.questions', { id: run.id })}>{(qs: OpenQ[]) => <div>{qs.map(row)}</div>}</LazyDetails> : null}
+      {forwarded.length ? <Fold label="Forwarded" count={forwarded.length} defaultOpen>{forwarded.map(row)}</Fold> : null}
+      {triage.length ? <Fold label="In triage" count={triage.length} hint="management and the scientific lead answer these first">{triage.map(row)}</Fold> : null}
+      {doneCount ? <LazyFold label="Answered" count={doneCount} hint="in company, or by you" load={() => call<OpenQ[]>('runs.questions', { id: run.id })}>{(qs: OpenQ[]) => <div>{qs.map(row)}</div>}</LazyFold> : null}
       {act.error ? <div className="error">{act.error}</div> : null}
     </div>
-  </details>
-}
-
-/** One line about other runs of the same process in this project, so nobody mistakes an old run for the current one. */
-function SiblingRuns({ run, siblings }: { run: Any; siblings: Any[] }) {
-  const others = siblings.filter(r => r.id !== run.id)
-  if (!others.length) return null
-  const newer = others.filter(r => r.created_at > run.created_at).sort((a, b) => b.created_at - a.created_at)
-  const older = others.filter(r => r.created_at < run.created_at)
-  if (newer.length) { const n = newer[0]; return <div className="small" style={{ marginTop: 2 }}><span className="state pending">older run</span> a newer run of this process exists: <a href={`#/run/${n.id}`}>{fmtDate(n.created_at)} · {n.state.replace(/_/g, ' ')}</a>{newer.length > 1 ? ` (+${newer.length - 1} more)` : ''}</div> }
-  return <div className="small muted" style={{ marginTop: 2 }}>newest run of this process here · {older.length} older run{older.length === 1 ? '' : 's'}: {older.map((o, i) => <span key={o.id}>{i ? ', ' : ''}<a href={`#/run/${o.id}`}>{fmtDate(o.created_at)} · {o.state.replace(/_/g, ' ')}</a></span>)}</div>
+  </Fold>
 }
 
 /**
@@ -346,54 +402,20 @@ function GatePane({ id, tick, reload }: { id: string; tick: number; reload: () =
 }
 
 /**
- * What needs a person on this run, first — the same entry and the same words as the Inbox row that was clicked,
- * with the same buttons, so the page does not make the reader find them again. With nothing in the Inbox for this
- * run, the one line about where its current stage stands.
- */
-function Situation({ items, summary, reload }: { items: Task[]; summary: string; reload: () => void }) {
-  const act = useAction()
-  if (!items.length) return summary ? <p className="lead" style={{ margin: '4px 0 10px', fontSize: 15 }}>{summary}</p> : null
-  return <div className="situation" style={{ margin: '4px 0 12px' }}>
-    {items.map(t => <div key={t.id} className="task" style={{ cursor: 'default' }}>
-      <span className={`pri p${t.priority}`} title={`priority ${t.priority}`} />
-      <div>
-        <div className="t">{t.title}</div>
-        <div className="d" style={{ fontSize: 14, maxWidth: '90ch' }}>{t.summary ?? t.detail}</div>
-        {t.deadline ? <div className="faint small">If nobody decides by {new Date(t.deadline.at).toLocaleString()}, {t.deadline.then}.</div> : null}
-        <TaskActions task={t} open={openTask} onDone={reload} act={act} />
-        {act.error ? <div className="error small">{act.error}</div> : null}
-      </div>
-    </div>)}
-  </div>
-}
-
-/**
- * A disclosure whose body is fetched the first time it is opened, and refetched on events only while it is open.
- * The heading — with its count — comes from the page; the body is what the page did not download to paint it.
- */
-function LazyDetails<T>({ summary, load, children, tick, inline, open: initiallyOpen }: { summary: React.ReactNode; load: () => Promise<T>; children: (data: T) => React.ReactNode; tick: number; inline?: boolean; open?: boolean }) {
-  const [open, setOpen] = useState(Boolean(initiallyOpen))
-  const q = useAsync(() => open ? load() : Promise.resolve(undefined as T | undefined), [open, open ? tick : 0])
-  return <details className={`disclosure${inline ? ' inline' : ''}`} open={open} onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{summary}</summary>
-    {open ? (q.error ? <div className="error">{q.error}</div> : q.data === undefined ? <div className="muted small">Loading…</div> : children(q.data)) : null}
-  </details>
-}
-
-/**
  * The panes of one stage that read more than the run carries: its step summaries, the gate feedback its reworks
  * were given, the abstract it handed on. One `runs.stage` call, made when the first of them is opened; the
  * headings and their counts are on the page before that.
  */
-function StageMore({ runId, stageId, tick, stepCount, reworks, hasAbstract, artefacts, focusStep }: { runId: string; stageId: string; tick: number; stepCount: number; reworks: number; hasAbstract: boolean; artefacts: Any[]; focusStep?: string }) {
+function StageMore({ runId, stageId, tick, stepCount, steps, reworks, hasAbstract, artefacts, focusStep }: { runId: string; stageId: string; tick: number; stepCount: number; steps: Any[]; reworks: number; hasAbstract: boolean; artefacts: Any[]; focusStep?: string }) {
   const [wanted, setWanted] = useState(Boolean(focusStep))
   const q = useAsync(() => wanted ? call<Any>('runs.stage', { id: runId, stage_id: stageId }) : Promise.resolve(undefined), [runId, stageId, wanted, wanted ? tick : 0])
   const body = (render: (x: Any) => React.ReactNode) => q.error ? <div className="error">{q.error}</div> : !q.data ? <div className="muted small">Loading…</div> : render(q.data)
-  const want = (e: React.SyntheticEvent<HTMLDetailsElement>) => { if (e.currentTarget.open) setWanted(true) }
+  const want = (o: boolean) => { if (o) setWanted(true) }
   const feedback = (x: Any) => <Decisions decisions={(x.decisions as Any[]).filter(d => ['blocked', 'rejected'].includes(d.outcome))} proposals={[]} />
+  const last = [...steps].sort((a, b) => b.created_at - a.created_at)[0]
   return <>
-    {reworks ? <details className="disclosure" onToggle={want}><summary>Gate feedback being worked in <span className="faint">{reworks} rework{reworks > 1 ? 's' : ''} · latest first</span></summary><div className="small">{body(feedback)}</div></details> : null}
-    <details className="disclosure" open={Boolean(focusStep)} onToggle={want}><summary>Steps ({stepCount} run{stepCount === 1 ? '' : 's'})</summary><div>{body(x => <Steps stepRuns={x.step_runs} artefacts={artefacts} decisions={x.decisions} {...(focusStep ? { focusStep } : {})} />)}</div></details>
-    {hasAbstract ? <details className="disclosure" onToggle={want}><summary>Abstract passed to the next stage</summary><div>{body(x => <Markdown text={x.abstract ?? ''} />)}</div></details> : null}
+    {reworks ? <Fold label="Gate feedback being worked in" count={`${reworks} rework${reworks > 1 ? 's' : ''}`} hint="what the jury asked for, latest first" onToggle={want} lazy><div className="small">{body(feedback)}</div></Fold> : null}
+    <Fold label="Steps" count={stepCount} hint={last ? <>last: {last.step_id} by {String(last.actor).split(':')[0]}, {String(last.state).replace(/_/g, ' ')}{last.cost_usd ? `, ${money(last.cost_usd)}` : ''}</> : 'not executed yet'} defaultOpen={Boolean(focusStep)} onToggle={want} lazy>{body(x => <Steps stepRuns={x.step_runs} artefacts={artefacts} decisions={x.decisions} {...(focusStep ? { focusStep } : {})} />)}</Fold>
+    {hasAbstract ? <Fold label="Abstract passed to the next stage" hint="what the next stage was told about this one" onToggle={want} lazy>{body(x => <Markdown text={x.abstract ?? ''} />)}</Fold> : null}
   </>
 }

@@ -29,3 +29,4 @@ legacy/**/dist/
 deploy/local/
 # written into a deployed copy by `make remote-deploy` (the copy has no .git to ask)
 .code-version
+vite.box.config.mts

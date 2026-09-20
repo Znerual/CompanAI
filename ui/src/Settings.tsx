@@ -96,7 +96,6 @@ export function Settings({ tick, page }: { tick: number; page: string }) {
       Endpoint fields live in the harness <code>{LLM}</code> section, credential values in the harness credential store; this console writes both and stores neither.
       {v.available ? null : ' The harness settings service is not mounted in this profile, so everything here is read-only.'}
     </div></div></div>
-    <SubNav tab="settings" pages={sections} active={section} />
     <div className="split">
       <div className="list">
         {sections.map(s => <a key={s.id} href={`#/settings/${s.id}`} className={`item ${section === s.id ? 'active' : ''}`}>

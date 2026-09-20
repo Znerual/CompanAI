@@ -46,19 +46,43 @@ export function go(path: string, query: Record<string, string | undefined> = {})
   location.hash = `#/${path.split('/').map(encodeURIComponent).join('/')}${qs ? `?${qs}` : ''}`
 }
 
-const TABS = [
-  { id: 'home', label: 'Home' }, { id: 'projects', label: 'Projects' }, { id: 'people', label: 'People' }, { id: 'meetings', label: 'Meetings' },
-  { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'index', label: 'Index' }, { id: 'usage', label: 'Usage' }, { id: 'audit', label: 'Audit' }, { id: 'settings', label: 'Settings' },
+/**
+ * Five doors, not ten. Each tab is a group of pages; the pages of the open group are listed under the top bar
+ * (`GroupNav`), so nothing that used to be a tab is more than one click further away.
+ */
+const TABS: { id: string; label: string; pages: { id: string; label: string }[] }[] = [
+  { id: 'home', label: 'Home', pages: [] },
+  { id: 'work', label: 'Work', pages: [{ id: 'projects', label: 'Projects' }, { id: 'meetings', label: 'Meetings' }] },
+  { id: 'company', label: 'Company', pages: [{ id: 'people', label: 'People' }, { id: 'communication', label: 'Communication' }, { id: 'library', label: 'Library' }, { id: 'index', label: 'Index' }] },
+  { id: 'records', label: 'Records', pages: [{ id: 'audit', label: 'Audit' }, { id: 'audit/scheduling', label: 'Scheduling' }, { id: 'usage', label: 'Usage' }] },
+  { id: 'settings', label: 'Settings', pages: [] },
 ]
 /** Which tab a page belongs under, for the highlight in the top bar. Every page renders in the full window. */
 const TAB_OF: Record<string, string> = {
-  projects: 'projects', project: 'projects', run: 'projects', proposal: 'projects', artefact: 'projects', write: 'projects', claim: 'projects',
-  message: 'projects',
-  people: 'people', persona: 'people', role: 'people',
-  meetings: 'meetings', meeting: 'meetings', communication: 'communication',
-  // Processes, guidelines and templates are pages of the Library tab; the things they hold belong to it too.
-  library: 'library', process: 'library', guideline: 'library', template: 'library',
-  index: 'index', usage: 'usage', audit: 'audit', settings: 'settings',
+  projects: 'work', project: 'work', run: 'work', proposal: 'work', artefact: 'work', write: 'work', claim: 'work', message: 'work', meetings: 'work', meeting: 'work',
+  people: 'company', persona: 'company', role: 'company', communication: 'company',
+  // Processes, guidelines and templates are pages of the Library; the things they hold belong to it too.
+  library: 'company', process: 'company', guideline: 'company', template: 'company', index: 'company',
+  usage: 'records', audit: 'records', settings: 'settings',
+}
+/** The page of the group that is open: the route's first segment, or `audit/scheduling` for that page of Audit. */
+function pageOf(route: Route): string {
+  const [top, id] = route.path
+  if (top === 'audit' && id === 'scheduling') return 'audit/scheduling'
+  const tab = TAB_OF[top ?? ''] ?? ''
+  const group = TABS.find(t => t.id === tab)
+  if (!group) return ''
+  const direct = group.pages.find(p => p.id === top)
+  if (direct) return direct.id
+  // A detail page belongs to the list it came from.
+  switch (top) { case 'meeting': return 'meetings'; case 'persona': case 'role': return 'people'; case 'process': case 'guideline': case 'template': return 'library'; default: return group.pages[0]?.id ?? '' }
+}
+function GroupNav({ route }: { route: Route }) {
+  const top = route.path[0] ?? ''
+  const group = TABS.find(t => t.id === (TAB_OF[top] ?? ''))
+  if (!group || group.pages.length < 2) return <span />
+  const page = pageOf(route)
+  return <nav className="groupnav">{group.pages.map(p => <a key={p.id} href={`#/${p.id}`} className={p.id === page ? 'active' : ''}>{p.label}</a>)}</nav>
 }
 
 export function App() {
@@ -86,12 +110,12 @@ export function App() {
   // Home is the inbox and the calendar, and nothing else. Everything else is a page in the full window: clicking an inbox
   // row or a calendar mark opens the thing itself, not a letterboxed copy of it in a third of the screen.
   const full = top !== ''
-  const tab = TAB_OF[top] ?? (full ? 'projects' : 'home')
+  const tab = TAB_OF[top] ?? (full ? 'work' : 'home')
   return (
     <div className="shell">
       <header className="topbar">
         <span className="brand">CompanAI</span>
-        {TABS.map(t => <a key={t.id} href={`#/${t.id === 'home' ? '' : t.id}`} className={tab === t.id ? 'active' : ''}>{t.label}</a>)}
+        {TABS.map(t => <a key={t.id} href={`#/${t.id === 'home' ? '' : t.pages[0]?.id ?? t.id}`} className={tab === t.id ? 'active' : ''}>{t.label}</a>)}
         <div className="right">
           <span><span className={`dot ${connected ? 'on' : ''}`} />{connected ? 'live' : 'reconnecting'}</span>
           <a href="/">Harness chat</a>
@@ -99,7 +123,7 @@ export function App() {
         </div>
       </header>
       {full ? <div className="focus"><div className="ops focusops">
-        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={back} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
+        <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={back} title="Back">‹ Back</button><GroupNav route={route} />{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
         <Ops route={route} tick={tick} onEvent={onEvent} />
       </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
         {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show the inbox"><span>Inbox</span></div> : <Inbox tick={tick} onEvent={onEvent} />}

@@ -499,9 +499,21 @@ An `Operator`'s list of what needs a person: gates to decide, requirements to su
 _Avoid_: Notifications, alerts, task list, todo, feed
 
 **Tab**:
-One destination in the top bar. A tab that holds more than one list holds them as `Page`s, never as more tabs.
+One destination in the top bar, a group of `Page`s: Home, Work (Projects, Meetings), Company (People, Communication, Library, Index), Records (Audit, Scheduling, Usage), Settings. A tab that holds more than one list holds them as `Page`s, never as more tabs.
 _Avoid_: Section, view, screen
 
 **Page**:
-One list or view inside a `Tab`, named in the tab's own strip and addressable on its own (`library/guidelines`, `audit/scheduling`). Library has Processes, Guidelines and Templates; Audit has Log and Scheduling.
+One list or view inside a `Tab`, named in the strip under the top bar and addressable on its own (`library/guidelines`, `audit/scheduling`). Library has Processes, Guidelines and Templates; Audit has Log and Scheduling.
 _Avoid_: Sub-tab, pane, panel
+
+**Tier**:
+Where on a page something stands, decided by what the reader needs from it (ADR 0039). Tier one is what `Needs you`; tier two is the state and why it is that state, always open; tier three is the `Ledger`. Every page has the three, in that order.
+_Avoid_: Section, above/below the fold as a name
+
+**Needs you**:
+Tier one of a page: the `Inbox` entries about the thing on the page, drawn with their reason, buttons and deadline, or one green line saying nothing does. Home, a project and a run show the same entry the same way.
+_Avoid_: Attention, action items, alerts
+
+**Ledger**:
+Tier three of a page: closed rows, each a label, a count, one fact from inside and a chevron, opened on intent. Housekeeping runs, older runs, artefacts, bookkeeping (ids, hashes, token counts) and manual intervention live here.
+_Avoid_: Details section, accordion, drawer, disclosure as a console name

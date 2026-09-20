@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { call, fmtDate } from './api.ts'
 import { State, useAction, useAsync } from './App.tsx'
+import { plain } from './ui.tsx'
 
 type Any = Record<string, any>
 
@@ -30,7 +31,7 @@ export function AutonomyBar({ tick }: { tick: number }) {
         <b>{d.enabled ? 'The company runs itself' : 'Autonomy is off'}</b>
         {' · '}{d.idle ? 'nothing executing' : 'work in flight'}
         {' · '}{d.projects.length ? `${d.projects.length} project${d.projects.length === 1 ? '' : 's'} with a goal` : 'no project has a goal yet'}
-        {last ? <> · last: {last.detail?.slice(0, 90)}</> : null}
+        {last ? <> · last: <span title={last.detail}>{plain(last.detail).slice(0, 110)}{plain(last.detail).length > 110 ? '…' : ''}</span></> : null}
       </div>
       <div className="row">
         <button className="quiet" disabled={act.busy} onClick={() => act.run(() => call('autonomy.tick'), q.reload)}>Look now</button>

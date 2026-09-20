@@ -27,6 +27,8 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
   // Unscoped, the calendar shows the projects this Operator watches — the same toggle the Inbox uses, so the two
   // halves of Home never disagree about what "yours" means. A calendar already scoped to a project ignores it.
   const [all] = usePersisted('inbox.all', false)
+  // Housekeeping ticks (reflections, question triage) are hidden by default: on the box they were 300 marks under 12 runs.
+  const [showHk, setShowHk] = usePersisted('cal.housekeeping', false)
   const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to, ...(scope?.project_id ? { project_id: scope.project_id } : {}), ...(scope?.run_id ? { run_id: scope.run_id } : {}), ...(all ? { all: true } : {}) }), [tick, qwin.from, qwin.to, scope?.project_id, scope?.run_id, all])
   // Drag to pan. A pointer that moves more than a few pixels becomes a drag and swallows the click that would otherwise open a mark.
   const svgRef = useRef<SVGSVGElement>(null)
@@ -74,6 +76,7 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
   }, [d, scope?.project_id, scope?.run_id])
   const W = 900, LX = 160, H0 = 46, LH = 44, PAD = 12
   const lanes = d?.lanes ?? []
+  const hkTotal = lanes.reduce((n, l) => n + ((l.housekeeping as Any[] | undefined)?.length ?? 0), 0)
   const meetingsByLane = new Map<string, Any[]>()
   const loose: Any[] = []
   for (const m of d?.meetings ?? []) {
@@ -112,6 +115,7 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
       <div className="row between" style={{ marginBottom: 6 }}>
         <div className="row">{heading ? <h2>{heading}</h2> : null}</div>
         <div className="toolbar">
+          <label className="small muted" style={{ display: 'flex', gap: 5, alignItems: 'center', marginRight: 6 }} title="Reflections and question triages, as ticks under the run they belong to"><input type="checkbox" style={{ width: 'auto', margin: 0 }} checked={showHk} onChange={e => setShowHk(e.target.checked)} />housekeeping{hkTotal ? ` (${hkTotal})` : ''}</label>
           <button className="quiet" onClick={() => { const f = startOfDay(Date.now()) - (to - from) * 0.65; setWin({ from: f, to: f + (to - from) }) }}>Today</button>
           <span className="sep" />
           <button className="iconbtn" onClick={() => zoom(2)} title="Zoom out">−</button>
@@ -138,10 +142,10 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
           return (
             <g key={l.run_id}>
               {r.first ? <GroupLabel name={projectName(l.project_id)} runs={r.group.lanes.length} color={color} y={groupTop} height={Math.max(LH, r.group.lanes.length * SUB + 8)} width={LX - 16} /> : null}
-              <text className="lanelabel p" x={Math.min(clampX(l.start) + 2, W - 120)} y={y - 7} style={{ fontSize: 10, pointerEvents: 'none' }}>{l.process_id}{l.housekeeping?.length ? ` · ${l.housekeeping.length} housekeeping` : ''}</text>
+              <text className="lanelabel p" x={Math.min(clampX(l.start) + 2, W - 120)} y={y - 7} style={{ fontSize: 10, pointerEvents: 'none' }}>{l.process_id}{showHk && l.housekeeping?.length ? ` · ${l.housekeeping.length} housekeeping` : ''}</text>
               <line className="run" x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
               {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
-              {(l.housekeeping ?? []).map((h: Any) => <g key={h.run_id} className={`housekeeping ${h.state}`} onClick={() => go(`run/${h.run_id}`)} style={{ cursor: 'pointer' }}><line x1={clampX(h.at)} y1={y + 5} x2={clampX(h.at)} y2={y + 10} stroke={color} strokeWidth={h.state === 'failed' ? 2.5 : 1.5} opacity={h.state === 'completed' ? 0.45 : 0.9} /><title>{h.process_id} · {h.state} (housekeeping of {l.process_id})</title></g>)}
+              {(showHk ? (l.housekeeping ?? []) : []).map((h: Any) => <g key={h.run_id} className={`housekeeping ${h.state}`} onClick={() => go(`run/${h.run_id}`)} style={{ cursor: 'pointer' }}><line x1={clampX(h.at)} y1={y + 5} x2={clampX(h.at)} y2={y + 10} stroke={color} strokeWidth={h.state === 'failed' ? 2.5 : 1.5} opacity={h.state === 'completed' ? 0.45 : 0.9} /><title>{h.process_id} · {h.state} (housekeeping of {l.process_id})</title></g>)}
               {(meetingsByLane.get(l.run_id) ?? []).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={color} />)}
             </g>
           )
@@ -150,7 +154,7 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
       </svg>
       <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
       </div>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span><span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping run (reflection, question triage) of the run above it</span><span>line colour = project · one group per project · click a run, gate or meeting to open it · drag to move{scope ? '' : ' · wheel to zoom'}</span></div>
+      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span>{showHk ? <span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping</span> : null}<span>click a line to open it · drag to move{scope ? '' : ' · wheel to zoom'}</span></div>
     </div>
   )
 }
