@@ -127,8 +127,13 @@ install -d -o companai -g companai -m 0700 "$DATA/.cache" "$DATA/.pnpm"
 BUILD_LOG=/var/log/companai-provision-build.log
 : > "$BUILD_LOG"
 build_ok=1
-for step in "cd $HARNESS && corepack pnpm install --frozen-lockfile && corepack pnpm build" \
-            "cd $SRV && corepack pnpm install && corepack pnpm build:ui"; do
+# `--prefer-offline --config.trust-lockfile=true`: pnpm 11 re-checks every lockfile entry against the registry for
+# minimumReleaseAge, and over this box's link those requests time out. The lockfiles were verified where they were
+# written; the box trusts them. Same line as BOX_INSTALL in the Makefile. Deploys fetch through the developer's
+# machine (scripts/registry-proxy.mjs over a reverse ssh tunnel); provisioning still reaches the registry directly.
+INSTALL="corepack pnpm install --frozen-lockfile --prefer-offline --config.trust-lockfile=true"
+for step in "cd $HARNESS && $INSTALL && corepack pnpm build" \
+            "cd $SRV && $INSTALL && corepack pnpm build:ui"; do
   echo "--- $step" >> "$BUILD_LOG"
   if ! as_companai "$step" >> "$BUILD_LOG" 2>&1; then
     build_ok=0

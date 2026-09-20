@@ -17,7 +17,25 @@ HOSTNAME  ?= companai.lan
 REMOTE    ?= companai.lan
 COMPOSE   ?= docker compose -f $(ROOT)/deploy/docker-compose.yml
 # What a copy onto the box must never touch: its own build, its own data, and the secrets that live only there.
-KEEP      := --exclude node_modules --exclude dsh_home --exclude ui/dist --exclude deploy/local --exclude .git
+# The copy to the staging directory uses the same list: ui/dist is rebuilt on the box, and every local build gives
+# it new hashed filenames, so shipping it is 4 MB per deploy that the box throws away — minutes on a lossy link.
+KEEP      := --exclude node_modules --exclude dsh_home --exclude ui/dist --exclude deploy/local --exclude .git --exclude .serena
+# How the box installs: through this machine. See remote-deploy.
+PROXY_PORT  ?= 3128
+BOX_INSTALL := corepack pnpm install --frozen-lockfile --prefer-offline --config.trust-lockfile=true
+BOX_ENV     := env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 CI=1 https_proxy=http://127.0.0.1:$(PROXY_PORT) HTTPS_PROXY=http://127.0.0.1:$(PROXY_PORT)
+# The deploy's ssh sessions: a TTY for sudo, and the box's loopback port $(PROXY_PORT) led back to the proxy here.
+BOX_SSH     := ssh -t -R 127.0.0.1:$(PROXY_PORT):127.0.0.1:$(PROXY_PORT) $(REMOTE)
+# Runs the proxy for the rest of the recipe (.ONESHELL) and stops it on the way out, whichever way that is.
+# A listener already on the port is not our proxy: a squid, or the proxy a killed deploy left behind. Installing
+# through it would work or not for reasons this recipe cannot see, so it refuses. And it waits for OUR proxy to be
+# both alive and answering; a proxy that died on start used to be waited for 5 s and then deployed past.
+define WITH_PROXY
+if (exec 3<>/dev/tcp/127.0.0.1/$(PROXY_PORT)) 2>/dev/null; then echo "!! something already listens on 127.0.0.1:$(PROXY_PORT); stop it or set PROXY_PORT" >&2; exit 1; fi
+node scripts/registry-proxy.mjs $(PROXY_PORT) & proxy=$$!; trap 'kill $$proxy 2>/dev/null' EXIT
+up=0; for i in $$(seq 1 50); do kill -0 $$proxy 2>/dev/null || break; (exec 3<>/dev/tcp/127.0.0.1/$(PROXY_PORT)) 2>/dev/null && { up=1; break; }; sleep 0.1; done
+[ "$$up" = 1 ] || { echo "!! the registry proxy did not come up on 127.0.0.1:$(PROXY_PORT)" >&2; exit 1; }
+endef
 LOCAL     := $(ROOT)/deploy/local
 LOG       := $(DSH_HOME)/dsh.log
 PIDFILE   := $(DSH_HOME)/dsh.pid
@@ -229,7 +247,7 @@ remote-provision:
 	@echo ">> copying the checkouts to $(REMOTE)"
 	@ssh $(REMOTE) 'sudo -n true 2>/dev/null || echo ">> you will be asked for your sudo password on the box"'
 	@ssh $(REMOTE) 'mkdir -p ~/companai-stage/companai ~/companai-stage/deepseek-harness'
-	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@rsync -a --delete --exclude node_modules --exclude .git --exclude packages/companai-bridge $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
 	@commit=$$(git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo 0000000)
 	ssh -t $(REMOTE) "sudo install -d /srv/companai /srv/deepseek-harness && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) COMPANAI_SKIP_TAILSCALE=$(if $(filter 0,$(TAILSCALE)),1,0) DSH_CLIENT_COMMIT_HASH=$$commit bash /srv/companai/deploy/provision.sh"
@@ -239,7 +257,7 @@ remote-provision:
 ## is interactive: it prints a URL and waits.
 ##   make remote-tailscale REMOTE=ruzickal@192.0.2.30
 remote-tailscale:
-	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh -t $(REMOTE) "sudo install -d /srv/companai && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/tailscale/setup.sh"
 
 ## remote-drain: stop the box taking new work and wait for what is running. DRAIN_TIMEOUT seconds (default 180).
@@ -256,13 +274,25 @@ remote-undrain:
 ##   Drains first: `recoverAfterRestart` fails every in-flight job with "interrupted by restart", and a run caught
 ##   that way three times running is failed for good. NO_DRAIN=1 skips it when the box is already stopped.
 ##   NO_INSTALL=1 skips `pnpm install` and `build:ui` on the box. The service runs TypeScript from source through
-##   tsx, so a change that touches no dependency and no console asset needs neither — and on a box whose link to
-##   the registry is unreliable, an install it did not need is the step most likely to fail the deploy. Leave it
-##   off whenever package.json, the lockfile or ui/ changed.
+##   tsx, so a change that touches no dependency and no console asset needs neither. Leave it off whenever
+##   package.json, the lockfile or ui/ changed.
+##   The box never talks to the registry itself: its link to registry.npmjs.org times out on metadata and on
+##   tarballs alike. Instead this machine runs scripts/registry-proxy.mjs for the length of the deploy and the ssh
+##   session leads the box's loopback port PROXY_PORT back to it, so pnpm on the box fetches through here — TLS end
+##   to end, only the registry hosts allowed. What travels over the slow link is just the tarballs the box's store
+##   lacks (shipping the whole store was measured: 910 MB at about 40 KB/s). pnpm 11 would also re-check every
+##   lockfile entry's `minimumReleaseAge` against the registry, 500-odd requests; that check ran here when the
+##   lockfile was written, so the box trusts it (`trustLockfile`), keeps it as it is (`--frozen-lockfile`) and takes
+##   what its store holds without asking whether it is stale (`--prefer-offline`).
+##   The sudo password is asked for first, then the drain runs — inside the same ssh session, through deploy/op.sh,
+##   because sudo's grant is per terminal and would not carry over from one ssh to the next. Done the other way round
+##   the prompt appeared only after the drain had waited on in-flight work, up to DRAIN_TIMEOUT, and a prompt
+##   that appears three minutes in is one somebody has to sit and wait for.
 remote-deploy:
-	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
-	$(if $(NO_DRAIN),,@$(MAKE) --no-print-directory remote-drain)
-	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && $(if $(NO_INSTALL),echo ">> NO_INSTALL=1: leaving node_modules and ui/dist as they are",sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui") && sudo systemctl restart companai' \
+	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@ssh $(REMOTE) "printf %s '$(shell git -C $(ROOT) rev-parse --short HEAD)$(if $(shell git -C $(ROOT) status --porcelain),-dirty,)' > companai-stage/companai/.code-version"
+	@$(WITH_PROXY)
+	@$(BOX_SSH) 'set -e; sudo -v && $(if $(NO_DRAIN),true,{ echo ">> draining (up to $(DRAIN_TIMEOUT)s)"; bash ~/companai-stage/companai/deploy/op.sh system.drain $(shell printf %s "{\"timeout_ms\": $$(expr $(DRAIN_TIMEOUT) \* 1000)}" | base64 -w0); echo; }) && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && $(if $(NO_INSTALL),echo ">> NO_INSTALL=1: leaving node_modules and ui/dist as they are",sudo -u companai $(BOX_ENV) bash -c "cd /srv/companai && $(BOX_INSTALL) && corepack pnpm build:ui") && sudo systemctl restart companai' \
 	  || { echo ">> deploy failed after draining; taking work again so the company is not left parked"; $(if $(NO_DRAIN),,$(MAKE) --no-print-directory remote-undrain;) exit 1; }
 	@$(MAKE) --no-print-directory remote-status
 	@$(MAKE) --no-print-directory remote-sandbox || true
@@ -284,8 +314,9 @@ remote-test:
 ## remote-ui: rebuild only the console on the box. No restart: the API serves ui/dist from disk per request, so a
 ##   rebuilt index.html points at the new hashed assets immediately. Use this for UI-only changes.
 remote-ui:
-	@rsync -a --delete --exclude node_modules --exclude .git --exclude dsh_home --exclude deploy/local $(ROOT)/ $(REMOTE):companai-stage/companai/
-	@ssh -t $(REMOTE) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm install && corepack pnpm build:ui"'
+	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
+	@$(WITH_PROXY)
+	@$(BOX_SSH) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai $(BOX_ENV) bash -c "cd /srv/companai && $(BOX_INSTALL) && corepack pnpm build:ui"'
 	@echo ">> console rebuilt; no restart needed. Reload the page."
 
 ## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd

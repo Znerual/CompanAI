@@ -19,6 +19,9 @@
  * Exit codes: 0 the operation succeeded, 1 it failed or could not be reached.
  */
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const argv = process.argv.slice(2)
 const flag = (name, fallback) => {
@@ -36,6 +39,12 @@ if (!op) {
   console.error('usage: node scripts/remote-op.mjs <op> [json-params] [--remote host] [--quiet]')
   process.exit(1)
 }
+// The op crosses the remote login shell as a bare word (op.sh takes it as $1), so it must be one: an op name is
+// letters, digits and underscores joined by dots, and anything else is refused here rather than run there.
+if (!/^[a-z0-9_]+(\.[a-z0-9_]+)*$/i.test(op)) {
+  console.error(`!! not an op name: ${op}`)
+  process.exit(1)
+}
 try {
   JSON.parse(params)
 } catch {
@@ -44,32 +53,19 @@ try {
 }
 
 // One ssh, one shell, so the cookie jar lives and dies on the box and no token is printed on this machine.
-// `--fail-with-body` keeps curl's exit code honest while still letting us read the error the API sent.
-// The op and the params cross a shell on the way, so they travel base64'd and are decoded there. Interpolated
-// instead, `{"reason":"costs $500"}` arrives as `costs 00`: JSON.stringify escapes quotes, and the remote shell
-// then expands `$5` inside them. `--fail-with-body` keeps curl's exit status honest while still printing what the
-// server said, so an HTTP error from the harness does not masquerade as "not JSON".
+// The box-side half is deploy/op.sh, fed to `bash -s` over stdin so the copy that runs is always this checkout's
+// and never a stale one in companai-stage. The op and the params cross a shell on the way, so the params travel
+// base64'd and op.sh decodes them there: interpolated instead, `{"reason":"costs $500"}` arrives as `costs 00`,
+// because JSON.stringify escapes quotes and the remote shell then expands `$5` inside them.
+const here = dirname(fileURLToPath(import.meta.url))
+const script = readFileSync(join(here, '..', 'deploy', 'op.sh'), 'utf8')
 const b64 = v => Buffer.from(v, 'utf8').toString('base64')
-const script = `set -e
-t=$(journalctl -u companai --no-pager -n 5000 | grep -ao 'token=[A-Za-z0-9_-]*' | tail -1)
-if [ -z "$t" ]; then echo '!! no launch token in the journal; is the unit running?' >&2; exit 1; fi
-jar=$(mktemp); body=$(mktemp)
-trap 'rm -f "$jar" "$body"' EXIT
-printf %s '${b64(params)}' | base64 -d > "$body"
-op=$(printf %s '${b64(op)}' | base64 -d)
-curl -sS -o /dev/null -c "$jar" -b "$jar" -L "http://127.0.0.1:${PORT}/?$t"
-curl -sS --fail-with-body -b "$jar" \\
-  -H 'content-type: application/json' \\
-  -H 'remote-user: policy:deploy' \\
-  -H 'remote-groups: companai-admins' \\
-  -X POST "http://127.0.0.1:${PORT}/companai/api/$op" \\
-  -d @"$body"`
 
 let body
 try {
   // 64 MiB, because the default is 1 MiB and `runs.list` on a busy company blows straight through it — the failure
   // reads as `spawnSync ssh ENOBUFS`, which says nothing about the answer having been too large.
-  body = execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', REMOTE, script], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  body = execFileSync('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', REMOTE, `bash -s -- ${op} ${b64(params)} ${PORT}`], { input: script, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 } catch (error) {
   console.error(`!! could not reach ${REMOTE}: ${error.stderr?.toString().trim() || error.message}`)
   process.exit(1)
