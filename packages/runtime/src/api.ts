@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Project, type Proposal, type ProcessRun, replayDefects } from '@companai/domain'
+import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects } from '@companai/domain'
 import type { ImportedSearch } from './search.ts'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
@@ -45,7 +45,9 @@ export class CompanaiApi {
     const actor = () => core.operators.actor()
 
     o('state', () => core.snapshot())
-    o('processes.list', () => engine.listProcesses())
+    // The library and the "start a run" pickers: a process's name, what it is for, and the shape of its stages — not
+    // the stage definitions, which are `processes.get`. On the box the full list was 101 KB, 86 KB of it stages.
+    o('processes.list', () => engine.listProcesses().map(({ stages, global_context, ...p }) => ({ ...p, stages: stages.map(st => ({ id: st.id, display_name: st.display_name, owner: st.owner, gate: { type: st.gate.type } })) })))
     o('processes.get', p => engine.process(s(p.id, 'id'), opt(p.version)))
     o('processes.versions', p => core.store.processes.versions(s(p.id, 'id')).map(v => ({ id: v.id, process_id: v.process_id, version: v.version, current: v.current, loaded_at: v.loaded_at, source_path: v.source_path ?? null })))
     o('processes.yaml', p => { const v = core.store.processes.versions(s(p.id, 'id')).find(x => x.version === (opt(p.version) ?? core.store.processes.require(s(p.id, 'id')).version)); if (!v) throw new ProcessError('version not found', 'BAD_REQUEST'); return { version: v.version, yaml: v.yaml } })
@@ -64,11 +66,45 @@ export class CompanaiApi {
     // `limit` used to be accepted and dropped, so every call built every run the company had ever started.
     o('runs.list', p => engine.listRunSummaries({ ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.state) ? { state: opt(p.state)! } : {}) }, num(p.limit)))
     o('runs.create', p => { const proc = engine.listProcesses().find(x => x.id === s(p.process_id, 'process_id')); if (proc && proc.human_start === false && !opt(p.initiator)) throw new ProcessError(`${proc.id} is started by the company itself (${proc.kind} process, human_start: false), not from the console`, 'NOT_ALLOWED'); return engine.createRun({ process_id: s(p.process_id, 'process_id'), ...(opt(p.initiator) ? { initiator: opt(p.initiator)! } : { initiator: 'human' }), ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), run_context: (p.run_context as Params | undefined) ?? (opt(p.brief) ? { topic: opt(p.brief) } : {}), ...(num(p.budget_cap_usd) !== undefined ? { budget_cap_usd: num(p.budget_cap_usd)! } : {}) }) })
-    // Artefact bodies are not part of the run view: the console fetches one with `artefacts.get` when its row is opened.
-    // Neither are proposal payloads. A payload is the whole gate pack — artefacts, step summaries, answered questions —
-    // and a run with a couple of dozen gates behind it carried 7 MB of them, refetched on every event, to show a
-    // graph that needs each proposal's stage and status. The one gate on screen is fetched with `proposals.get`.
-    o('runs.get', p => { const d = engine.runDetail(s(p.id, 'id')); return { ...d, artefacts: d.artefacts.map(({ content, ...a }) => ({ ...a, chars: content.length })), proposals: (d.proposals as Proposal[]).map(p => { const { payload, ...v } = viewProposal(core, p); return { ...v, payload_chars: JSON.stringify(payload).length } }) } })
+    // What a run page paints first, and nothing that sits behind a click. Measured on the box: the full detail of one
+    // run was 8 MB and the page asks for it again on every company event. Artefact bodies come with `artefacts.get`
+    // when a row is opened; a proposal's payload (the whole gate pack) with `proposals.get` for the gate on screen;
+    // step summaries, gate feedback and the abstract of a stage with `runs.stage` when its panes open; jury votes
+    // with `runs.decisions`; answered questions with `runs.questions`. What stays is what the graph, the header
+    // and every pane's heading need — the count where the heading shows a count.
+    o('runs.get', p => {
+      const d = engine.runDetail(s(p.id, 'id'))
+      const { open_questions, gate_feedback, abstracts, ...ctx } = d.run.run_context as Record<string, unknown> & { open_questions?: unknown; gate_feedback?: Record<string, unknown[]>; abstracts?: Record<string, string> }
+      const run = { ...d.run, run_context: { ...ctx, gate_feedback_rounds: Object.fromEntries(Object.entries(gate_feedback ?? {}).map(([k, v]) => [k, v.length])), abstract_stages: Object.keys(abstracts ?? {}) } }
+      return {
+        ...d, run,
+        artefacts: d.artefacts.map(a => artefactRow(a)),
+        proposals: (d.proposals as Proposal[]).map(p => { const { payload, jury, ...v } = viewProposal(core, p); return { ...v, payload_chars: JSON.stringify(payload).length, ...(jury ? { jury_votes: jury.votes.length } : {}) } }),
+        decisions: d.decisions.map(({ jury, ...x }) => ({ ...x, jury_votes: Array.isArray((jury as { votes?: unknown[] } | undefined)?.votes) ? (jury as { votes: unknown[] }).votes.length : 0 })),
+        step_runs: d.step_runs.map(({ summary, ...st }) => ({ ...st, summary_chars: summary?.length ?? 0 })),
+        questions: { ...d.questions, done: [], done_count: d.questions.done.length },
+        // What the Inbox says about this run, so the page opens on the same words the row was clicked for.
+        attention: inbox(core, engine, decisions, meetings).filter(it => it.ref_id === d.run.id || (it.ref_kind === 'proposal' && d.proposals.some(pp => pp.id === it.ref_id)) || (it.ref_kind === 'run' && it.parent_run_id === d.run.id)),
+      }
+    })
+    // The rest of one stage, read when its panes are opened: step summaries, the gate feedback its reworks were
+    // given, the abstract it handed on, and the verdicts with their jury votes.
+    o('runs.stage', p => {
+      const run = engine.run(s(p.id, 'id'))
+      const stageId = s(p.stage_id, 'stage_id')
+      const stageRunIds = new Set(core.store.stageRuns.list({ run_id: run.id }).filter(sr => sr.stage_id === stageId).map(sr => sr.id))
+      const ctx = runctx.view(run)
+      return {
+        step_runs: core.store.stepRuns.list({ run_id: run.id }).filter(sr => stageRunIds.has(sr.stage_run_id)),
+        gate_feedback: ((ctx.gate_feedback as Record<string, unknown[]> | undefined) ?? {})[stageId] ?? [],
+        abstract: ((ctx.abstracts as Record<string, string> | undefined) ?? {})[stageId] ?? null,
+        decisions: core.store.decisions.list({ run_id: run.id }).filter(x => x.stage_id === stageId),
+      }
+    })
+    // Every verdict on a run with its jury's votes: the "Decisions on this run" pane, which opens closed.
+    o('runs.decisions', p => { const run = engine.run(s(p.id, 'id')); return { decisions: core.store.decisions.list({ run_id: run.id }), proposals: core.store.proposals.list({ run_id: run.id }, { orderBy: 'created_at ASC' }).map(pp => ({ id: pp.id, stage_id: pp.stage_id, status: pp.status, ...(pp.jury ? { jury: { ...pp.jury, votes: pp.jury.votes.map(v => ({ ...v, crashed: voteCrashed(v), finding_text: voteFindingSafe(v) })) } } : {}) })) } })
+    // The questions already answered on a run — the "answered (n)" fold, which opens closed. On the box this was 220 KB of a run view.
+    o('runs.questions', p => { const run = engine.run(s(p.id, 'id')); return read.questionBuckets(runctx.questions(run)).done })
     o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? actor()); return { job } })
     o('runs.propose', async p => ({ proposal: await engine.proposeGate(s(p.id, 'id'), { ...(num(p.confidence) !== undefined ? { confidence: num(p.confidence)! } : {}), ...(opt(p.notes) ? { notes: opt(p.notes)! } : {}) }), run: engine.run(s(p.id, 'id')) }))
     o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? actor()))
@@ -92,7 +128,10 @@ export class CompanaiApi {
     o('runs.set_stage_usage_cap', p => engine.setStageUsageCap(s(p.id, 'id'), s(p.stage_id, 'stage_id'), p.cap_tokens === null ? undefined : num(p.cap_tokens), opt(p.actor) ?? actor()))
     o('runs.set_budget', p => engine.setBudgetCap(s(p.id, 'id'), num(p.cap_usd) ?? core.config.budget.defaultRunCapUsd, opt(p.actor) ?? actor()))
     o('proposals.pending', () => decisions.pending().map(p => viewProposal(core, p)))
-    o('proposals.get', p => viewProposal(core, decisions.proposal(s(p.id, 'id'))))
+    // The gate view renders the pack only under its "Full pack" tab and the answered questions and step summaries not
+    // at all — they are for the personas the pack is sent to. Measured on the box: 430 KB of a 445 KB proposal.
+    // `full: true` is that tab asking for it.
+    o('proposals.get', p => { const v = viewProposal(core, decisions.proposal(s(p.id, 'id'))); if (p.full === true) return v; const { artefact_pack, answered_questions, step_summaries, ...payload } = v.payload as Record<string, unknown>; return { ...v, payload: { ...payload, artefact_pack_chars: String(artefact_pack ?? '').length, answered_questions_count: Array.isArray(answered_questions) ? answered_questions.length : 0, step_summaries_count: Array.isArray(step_summaries) ? step_summaries.length : 0 } } })
     o('proposals.list', p => core.store.proposals.list({ ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     // The console is the human's seat: a decision with no `decided_by` is the human's own, not a role's. Deciding as
     // `roles.humanDecidesAs` (chairman) made the human indistinguishable from the chairman persona, and author≠reviewer
@@ -235,7 +274,21 @@ export class CompanaiApi {
     o('knowledge.search', async p => core.store.knowledge.search(await core.embeddings.embed(s(p.query, 'query')), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.top_k) ?? 8))
     o('knowledge.list', p => core.store.knowledge.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}) }, num(p.limit) ?? 100))
     o('projects.watching', () => core.operators.current()?.watching ?? [])
-    o('projects.list', () => { const spend = new Map(core.store.ledger.byProject().map(r => [r.project_id, r.cost_usd])); const month = new Map(core.store.ledger.byProject(Companai.monthStart()).map(r => [r.project_id, r.cost_usd])); return core.store.projects.list().map(p => ({ ...p, spent_usd: spend.get(p.id) ?? 0, month_spent_usd: month.get(p.id) ?? 0 })) })
+    // The run counts come with the project, counted over every run: the console used to count them from `runs.list`,
+    // which stops at the newest 200 — and on the box there were 282. `work` is what a person calls in progress; the
+    // reflections and question triages a run spawns are `housekeeping`, counted apart so the project page can show
+    // the same two numbers.
+    o('projects.list', () => {
+      const spend = new Map(core.store.ledger.byProject().map(r => [r.project_id, r.cost_usd])); const month = new Map(core.store.ledger.byProject(Companai.monthStart()).map(r => [r.project_id, r.cost_usd]))
+      const byProject = new Map<string, read.RunRow[]>()
+      for (const r of engine.listRuns()) if (r.project_id) byProject.set(r.project_id, [...(byProject.get(r.project_id) ?? []), r])
+      return core.store.projects.list().map(p => {
+        const rs = byProject.get(p.id) ?? []
+        const work = rs.filter(r => !r.housekeeping)
+        return { ...p, spent_usd: spend.get(p.id) ?? 0, month_spent_usd: month.get(p.id) ?? 0,
+          runs: { total: rs.length, work: work.length, active: work.filter(r => !r.finished).length, housekeeping_active: rs.filter(r => r.housekeeping && !r.finished).length, stages: work.filter(r => !r.finished).map(r => r.current_stage_id).filter((x): x is string => Boolean(x)) } }
+      })
+    })
     o('projects.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the project id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeProject(id, actor(), opt(p.reason) ?? '') })
     o('projects.create', p => core.specialists.createProject({ id: s(p.id, 'id'), created_by: opt(p.actor) ?? actor(), display_name: opt(p.display_name) ?? s(p.id, 'id'), ...(opt(p.description) ? { description: opt(p.description)! } : {}), process_ids: Array.isArray(p.process_ids) ? (p.process_ids as string[]) : [], ...(Array.isArray(p.protected_dirs) ? { protected_dirs: p.protected_dirs as { path: string; jury?: string[]; reason?: string }[] } : {}),
       ...(opt(p.kind) ? { kind: opt(p.kind) as 'delivery' | 'leit' } : {}), ...(p.charter ? { charter: charterParam(p.charter) } : {}), ...(num(p.monthly_cap_usd) !== undefined ? { monthly_cap_usd: num(p.monthly_cap_usd)! } : {}), ...(p.default_booking !== undefined ? { default_booking: Boolean(p.default_booking) } : {}) }))
@@ -465,7 +518,7 @@ export class CompanaiApi {
     o('deltas.list', p => core.store.deltas.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 200 }))
     o('jobs.list', p => core.store.jobs.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('jobs.get', p => core.store.jobs.require(s(p.id, 'id')))
-    o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500, ...(p.desc ? { desc: true } : {}) }))
+    o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(num(p.before_seq) !== undefined ? { before_seq: num(p.before_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500, ...(p.desc ? { desc: true } : {}) }))
     o('audit.verify', () => core.store.audit.verify())
     o('processes.tool_sets', () => engine.listToolSets())
     o('processes.company_roles', () => engine.listCompanyRoles())
@@ -489,7 +542,8 @@ export class CompanaiApi {
     o('timeline.list', p => timeline(core, num(p.from), num(p.to), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(p.all === true || opt(p.project_id) || opt(p.run_id) ? {} : { watched: (id?: string) => core.operators.reaches(id) }) }))
     o('projects.overview', p => {
       const id = s(p.id, 'id')
-      const runs = engine.listRuns({ project_id: id })
+      // List rows: the page lists them and never reads their working state, which on the box was most of the answer.
+      const runs = engine.listRuns({ project_id: id }).map(read.runListRow)
       const project = core.store.projects.get(id)
       // Spend is what the ledger booked to the project (runs, meetings, ad hoc chats of its personas); before the ledger
       // carried project ids only runs were attributable, so old projects fall back to the sum of their runs.
@@ -722,7 +776,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(search\.(list|get)|state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get)|deltas\.list)/
+export const READ_OPS = /^(search\.(list|get)|state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -1127,6 +1181,16 @@ function viewProposal(core: Companai, p: Proposal) {
  * who wrote it in words, what the step asked for, which artefacts it refers to by title, and whether a later
  * version replaced it. The ids stay; the header is what they mean.
  */
+/**
+ * An artefact as a run page lists it: what its row shows and what finds it again. Not its body (`artefacts.get`),
+ * not its participants, tags, lineage or path — on the box those were 60 KB of a run's 120 KB of artefact rows,
+ * and no row reads them.
+ */
+function artefactRow(a: Artefact & { content: string }) {
+  const { id, run_id, stage_id, step_id, meeting_id, title, kind, artefact_type, created_by, created_at, agent_session_id, content_hash, content } = a
+  return { id, run_id, stage_id, step_id, meeting_id, title, kind, artefact_type, created_by, created_at, agent_session_id, content_hash, chars: content.length }
+}
+
 export function artefactWithHeader(core: Companai, engine: ProcessEngine, id: string) {
   const a = core.store.artefacts.require(id)
   const run = a.run_id ? core.store.runs.get(a.run_id) : undefined

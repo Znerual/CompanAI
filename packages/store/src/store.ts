@@ -253,10 +253,12 @@ export class CompanaiStore {
     }),
     /** `desc: true` takes the NEWEST `limit` events (still returned oldest-first) — a console showing the last 400 of
      * 40 000 events would otherwise read the first 400 and never see today. */
-    list: (opts: { since_seq?: number; type?: string; ref_id?: string; limit?: number; desc?: boolean } = {}): AuditEvent[] => {
+    list: (opts: { since_seq?: number; before_seq?: number; type?: string; ref_id?: string; limit?: number; desc?: boolean } = {}): AuditEvent[] => {
       const clauses: string[] = []
       const params: (string | number)[] = []
       if (opts.since_seq !== undefined) { clauses.push('seq > ?'); params.push(opts.since_seq) }
+      // The page before the one on screen: `before_seq` is the oldest seq shown, `desc` and `limit` take the next page down.
+      if (opts.before_seq !== undefined) { clauses.push('seq < ?'); params.push(opts.before_seq) }
       if (opts.type) { clauses.push('type LIKE ?'); params.push(opts.type.replace(/\*/g, '%')) }
       if (opts.ref_id) { clauses.push('ref_id = ?'); params.push(opts.ref_id) }
       const limit = Math.max(0, Math.floor(Number.isFinite(opts.limit ?? 1000) ? (opts.limit ?? 1000) : 1000))

@@ -1,9 +1,9 @@
 import { call } from './api.ts'
-import { go, useAsync, useAction, usePersisted } from './App.tsx'
+import { go, useAsync, useAction, usePersisted, useScopedTick, type EventSink } from './App.tsx'
 import { useMe } from './Operator.tsx'
 
-type Option = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
-type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string
+export type Option = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
+export type Task = { id: string; kind: string; title: string; detail: string; project_id?: string; ref_kind: string; ref_id: string; created_at: number; due_at?: number; priority: number; parent_run_id?: string; focus_id?: string; stage_id?: string; step_id?: string
   summary?: string; where?: { project?: { id: string; name: string }; process?: { id: string; name: string }; stage?: { id: string; name: string }; parent?: { run_id: string; process: string } }
   options?: Option[]; recommended?: string; deadline?: { at: number; then: string } }
 
@@ -12,37 +12,24 @@ const reasonPrompt = (o: Option) => o.op === 'runs.answer_question' ? 'Your answ
 /** A `runs.answer_question` option needs the question id; the entry carries the run, the run page carries the questions. */
 const needsPage = (o: Option) => o.op === 'runs.answer_question'
 
-export function Inbox({ tick }: { tick: number }) {
+export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
   const me = useMe().data
   // Which projects this Operator follows. Per-Operator, so it is the server's, not this browser's; the toggle below
   // is the opposite — a view preference that belongs to the device (ADR 0019).
   const [all, setAll] = usePersisted('inbox.all', false)
-  const q = useAsync(() => call<Task[]>('inbox.list', all ? { all: true } : {}), [tick, all])
-  const projects = useAsync(() => call<{ id: string; display_name: string }[]>('projects.list'), [tick])
   const watching = useAsync(() => call<string[]>('projects.watching'), [tick])
+  // Only events in a watched project (or in none) move this list — with "show all" on, every event does.
+  const follows = watching.data ?? []
+  const itick = useScopedTick(onEvent, e => all || !e.project_id || follows.includes(e.project_id))
+  const q = useAsync(() => call<Task[]>('inbox.list', all ? { all: true } : {}), [itick, all])
+  const projects = useAsync(() => call<{ id: string; display_name: string }[]>('projects.list'), [tick])
   const act = useAction()
   const items = q.data ?? []
   const identified = Boolean(me?.identity_enabled && me.operator)
-  const follows = watching.data ?? []
   const name = (id: string | undefined) => id ? projects.data?.find(p => p.id === id)?.display_name ?? id : 'Company'
   // Grouped by project, groups ordered by their most urgent item; inside a group the order stays priority, due, recency.
   const groups: { project_id: string | undefined; items: Task[] }[] = []
   for (const t of items) { const g = groups.find(x => x.project_id === t.project_id); if (g) g.items.push(t); else groups.push({ project_id: t.project_id, items: [t] }) }
-  const openTask = (t: Task) => {
-    if (t.kind === 'question' && t.ref_kind === 'run') go(`run/${t.ref_id}`, { questions: '1' })
-    else if (t.ref_kind === 'proposal') go(`proposal/${t.ref_id}`)
-    // A failure opens the run at the step that died, or at its stage when only the stage is known.
-    // A blocked write claim opens on the conversation about it: the useful question is why the jury did not settle it.
-    else if (t.kind === 'claim' && t.focus_id) go(`claim/${t.focus_id}`)
-    else if (t.ref_kind === 'run') go(`run/${t.ref_id}`, { ...(t.step_id ? { step: t.step_id } : {}), ...(t.stage_id ? { stage: t.stage_id } : {}) })
-    else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
-    else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)
-    else if (t.ref_kind === 'message') go(`message/${t.ref_id}`, { ...(t.project_id ? { project: t.project_id } : {}) })
-    // A held write is its own decision: the path, the reason and the run that asked, on a page about nothing else.
-    else if (t.kind === 'write' && t.focus_id) go(`write/${t.focus_id}`)
-    else if (t.ref_kind === 'project') go(`project/${t.ref_id}`)
-    else go('audit')
-  }
   return (
     <section className="inbox">
       <div className="pane-head">
@@ -65,17 +52,7 @@ export function Inbox({ tick }: { tick: number }) {
               <div className="t">{t.title}</div>
               <div className="d">{t.summary ?? t.detail}</div>
               {t.deadline ? <div className="faint small">If nobody decides by {new Date(t.deadline.at).toLocaleString()}, {t.deadline.then}.</div> : null}
-              {t.options?.length ? <div className="row actions" onClick={e => e.stopPropagation()}>
-                {t.options.map(o => <button key={o.id} className={`small ${o.id === t.recommended ? 'primary' : o.id === 'reject' || o.id === 'remove' ? 'danger' : ''}`} disabled={act.busy} title={o.consequence}
-                  onClick={() => {
-                    if (needsPage(o)) { openTask(t); return }
-                    if (o.confirm && !confirm(o.confirm)) return
-                    let reason: string | undefined
-                    if (o.needs_reason) { const r = prompt(reasonPrompt(o)); if (r === null) return; if (!r.trim()) { alert('A decision needs a reason. It is what the audit chain keeps and what the personas read.'); return } reason = r.trim() }
-                    act.run(() => call(o.op, { ...o.args, ...(reason !== undefined ? { reason } : {}) }), () => q.reload())
-                  }}>{o.label}</button>)}
-                <a className="small faint" onClick={() => openTask(t)}>details</a>
-              </div> : null}
+              <TaskActions task={t} open={openTask} onDone={() => q.reload()} act={act} />
               {act.error ? <div className="error small">{act.error}</div> : null}
             </div>
             <div className="when">{t.due_at ? due(t.due_at) : ago(t.created_at)}</div>
@@ -99,4 +76,37 @@ export function due(ts: number): string {
   if (s < 3600) return `due in ${Math.ceil(s / 60)} min`
   if (s < 86400) return `due in ${Math.ceil(s / 3600)} h`
   return `due ${new Date(ts).toLocaleDateString()}`
+}
+
+/**
+ * The buttons of one inbox entry: what a person can do about it, in the entry's own words. Shared with the run page,
+ * which opens on the same entry so the click on the row and the page it lands on say the same thing.
+ */
+export function TaskActions({ task: t, open, onDone, act }: { task: Task; open: (t: Task) => void; onDone: () => void; act: ReturnType<typeof useAction> }) {
+  if (!t.options?.length) return null
+  return <div className="row actions" onClick={e => e.stopPropagation()}>
+    {t.options.map(o => <button key={o.id} className={`small ${o.id === t.recommended ? 'primary' : o.id === 'reject' || o.id === 'remove' ? 'danger' : ''}`} disabled={act.busy} title={o.consequence}
+      onClick={() => {
+        if (needsPage(o)) { open(t); return }
+        if (o.confirm && !confirm(o.confirm)) return
+        let reason: string | undefined
+        if (o.needs_reason) { const r = prompt(reasonPrompt(o)); if (r === null) return; if (!r.trim()) { alert('A decision needs a reason. It is what the audit chain keeps and what the personas read.'); return } reason = r.trim() }
+        void act.run(() => call(o.op, { ...o.args, ...(reason !== undefined ? { reason } : {}) }), onDone)
+      }}>{o.label}</button>)}
+    <a className="small faint" onClick={() => open(t)}>details</a>
+  </div>
+}
+
+/** Where an inbox entry opens: the run at its questions or failed step, the gate, the meeting, the held write. */
+export function openTask(t: Task): void {
+  if (t.kind === 'question' && t.ref_kind === 'run') go(`run/${t.ref_id}`, { questions: '1' })
+  else if (t.ref_kind === 'proposal') go(`proposal/${t.ref_id}`)
+  else if (t.kind === 'claim' && t.focus_id) go(`claim/${t.focus_id}`)
+  else if (t.ref_kind === 'run') go(`run/${t.ref_id}`, { ...(t.step_id ? { step: t.step_id } : {}), ...(t.stage_id ? { stage: t.stage_id } : {}) })
+  else if (t.ref_kind === 'meeting') go(`meeting/${t.ref_id}`)
+  else if (t.ref_kind === 'persona') go(`persona/${t.ref_id}`)
+  else if (t.ref_kind === 'message') go(`message/${t.ref_id}`, { ...(t.project_id ? { project: t.project_id } : {}) })
+  else if (t.kind === 'write' && t.focus_id) go(`write/${t.focus_id}`)
+  else if (t.ref_kind === 'project') go(`project/${t.ref_id}`)
+  else go('audit')
 }

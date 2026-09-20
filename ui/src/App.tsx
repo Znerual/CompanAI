@@ -102,7 +102,7 @@ export function App() {
         <div className="row between" style={{ marginBottom: 6 }}><button className="backbtn" onClick={back} title="Back">‹ Back</button>{top === 'meeting' ? <a className="small muted" href="#/meetings">Leave the meeting view</a> : <a className="small muted" href="#/">Home</a>}</div>
         <Ops route={route} tick={tick} onEvent={onEvent} />
       </div></div> : <div className="halves" ref={layout.rootRef} style={{ gridTemplateColumns: layout.leftCollapsed ? `34px 1fr` : layout.calCollapsed ? `1fr 34px` : `${layout.leftPx}px 6px 1fr` }}>
-        {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show the inbox"><span>Inbox</span></div> : <Inbox tick={tick} />}
+        {layout.leftCollapsed ? <div className="strip leftside" onClick={layout.expandLeft} title="Show the inbox"><span>Inbox</span></div> : <Inbox tick={tick} onEvent={onEvent} />}
         {!layout.leftCollapsed && !layout.calCollapsed ? <div className="vsplit" onMouseDown={layout.startLeftDrag} role="separator" aria-orientation="vertical" aria-label="Resize panes" /> : null}
         {layout.calCollapsed ? <div className="strip" onClick={layout.expandCal} title="Show the calendar"><span>Calendar</span></div> : <section className="right"><Calendar tick={tick} /></section>}
       </div>}
@@ -130,6 +130,23 @@ export function usePersisted<T>(key: string, initial: T): [T, (next: T) => void]
     try { localStorage.setItem(key, JSON.stringify(next)) } catch { /* private window */ }
     window.dispatchEvent(new CustomEvent(PERSISTED_EVENT, { detail: { key, value: next } }))
   }]
+}
+
+/**
+ * A refresh counter that moves only for the events a view is about. The page-wide `tick` moves for every durable
+ * event in the company; a run page that refetched on all of them was doing so several times a second while a hundred
+ * jobs ran elsewhere. Same 400 ms coalescing as the page. An event with neither a project nor a ref is about the
+ * company as a whole and always counts (ADR 0019).
+ */
+export function useScopedTick(onEvent: EventSink, concerns: (e: CompanaiEvent) => boolean): number {
+  const [tick, setTick] = useState(0)
+  const pred = useRef(concerns); pred.current = concerns
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const off = onEvent(e => { if (e.ephemeral) return; if ((!e.project_id && !e.ref_id) || pred.current(e)) { if (!timer) timer = setTimeout(() => { timer = undefined; setTick(t => t + 1) }, 400) } })
+    return () => { off(); if (timer) clearTimeout(timer) }
+  }, [onEvent])
+  return tick
 }
 
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): { data: T | undefined; error: string; reload: () => void; loading: boolean } {

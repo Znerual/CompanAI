@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { call, elapsed, fmtDate, fmtTime, fmtUsd, short } from './api.ts'
 import { State, SubNav, go, projectColor, useAction, useAsync, usePersisted, type EventSink, type Route } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
@@ -102,8 +102,9 @@ function ProjectActivity({ id, tick }: { id: string; tick: number }) {
   </>
 }
 
-function Crumbs({ runId, tick, extra }: { runId?: string; tick: number; extra?: { label: string }[] }) {
-  const run = useAsync(() => runId ? call<Any>('runs.get', { id: runId }) : Promise.resolve(undefined), [runId, tick])
+function Crumbs({ runId, extra }: { runId?: string; tick?: number; extra?: { label: string }[] }) {
+  // A run's project and process never change, so the crumbs read the run once — not on every event like the page under them.
+  const run = useAsync(() => runId ? call<Any>('runs.get', { id: runId }) : Promise.resolve(undefined), [runId])
   const r = run.data?.run
   return <div className="crumbs"><span><a href="#/projects">Projects</a></span>{r?.project_id ? <span><a href={`#/project/${r.project_id}`}>{r.project_id}</a></span> : null}{r ? <span><a href={`#/run/${r.id}`}>{run.data?.process.display_name}</a></span> : null}{extra?.map((e, i) => <span key={i}>{e.label}</span>)}</div>
 }
@@ -125,7 +126,8 @@ function Projects({ tick }: { tick: number }) {
   const list = (projects.data ?? []).filter(p => !filter || p.id.includes(filter) || p.display_name.toLowerCase().includes(filter.toLowerCase()))
   // `housekeeping` and `finished` come with the row: reflection and question triage are not "work in progress" to a
   // human reading the list, and what counts as either is the company's rule, not the console's.
-  const row = (p: Any) => { const pr = all.filter(r => r.project_id === p.id && !r.housekeeping); const active = pr.filter(r => !r.finished); return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}{p.kind === 'leit' ? <span className="state" style={{ marginLeft: 6 }}>Leitprojekt{p.default_booking ? ' · default booking' : ''}</span> : null}</div><div className="d">{active.length} active run{active.length === 1 ? '' : 's'} · {pr.length} total{p.spent_usd ? ` · spent ${fmtUsd(p.spent_usd)}` : ''}{p.kind === 'leit' && p.monthly_cap_usd !== undefined ? ` · this month ${fmtUsd(p.month_spent_usd)} of ${fmtUsd(p.monthly_cap_usd)}` : ''}{p.description ? ` · ${p.description}` : p.charter?.mission ? ` · ${p.charter.mission}` : ''}</div></div><div className="small muted">{active.map(r => r.current_stage_id).filter(Boolean).slice(0, 2).join(', ')}</div>{me?.identity_enabled && me.operator ? <button className="quiet small" disabled={watch.busy} title={follows.includes(p.id) ? 'Stop following this project' : 'Follow this project in your inbox and calendar'} onClick={e => { e.stopPropagation(); watch.run(() => call(follows.includes(p.id) ? 'operators.unwatch' : 'operators.watch', { project_id: p.id }), () => watching.reload()) }}>{follows.includes(p.id) ? 'Watching' : 'Watch'}</button> : null}</div> }
+  // Counts come with the project, over every run; `runs.list` stops at the newest 200 and counting from it lied.
+  const row = (p: Any) => { const c = p.runs ?? { total: 0, work: 0, active: 0, housekeeping_active: 0, stages: [] }; return <div key={p.id} className="rowitem" onClick={() => go(`project/${p.id}`)}><div><div className="t"><span className="swatch" style={{ background: projectColor(p.id) }} />{p.display_name}{p.kind === 'leit' ? <span className="state" style={{ marginLeft: 6 }}>Leitprojekt{p.default_booking ? ' · default booking' : ''}</span> : null}</div><div className="d">{c.active} active run{c.active === 1 ? '' : 's'}{c.housekeeping_active ? ` · ${c.housekeeping_active} housekeeping` : ''} · {c.work} total{p.spent_usd ? ` · spent ${fmtUsd(p.spent_usd)}` : ''}{p.kind === 'leit' && p.monthly_cap_usd !== undefined ? ` · this month ${fmtUsd(p.month_spent_usd)} of ${fmtUsd(p.monthly_cap_usd)}` : ''}{p.description ? ` · ${p.description}` : p.charter?.mission ? ` · ${p.charter.mission}` : ''}</div></div><div className="small muted">{(c.stages as string[]).slice(0, 2).join(', ')}</div>{me?.identity_enabled && me.operator ? <button className="quiet small" disabled={watch.busy} title={follows.includes(p.id) ? 'Stop following this project' : 'Follow this project in your inbox and calendar'} onClick={e => { e.stopPropagation(); watch.run(() => call(follows.includes(p.id) ? 'operators.unwatch' : 'operators.watch', { project_id: p.id }), () => watching.reload()) }}>{follows.includes(p.id) ? 'Watching' : 'Watch'}</button> : null}</div> }
   const leit = list.filter(p => p.kind === 'leit')
   const delivery = list.filter(p => p.kind !== 'leit')
   return <div>
@@ -171,7 +173,9 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
   const d = q.data
   if (q.error) return <div className="error">{q.error}</div>
   if (!d) return <div className="muted">Loading…</div>
-  const active = d.runs.filter((r: Any) => !r.finished)
+  // The same split as the project list: work in progress, and the reflections and triages that run beside it.
+  const active = d.runs.filter((r: Any) => !r.finished && !r.housekeeping)
+  const housekeeping = d.runs.filter((r: Any) => !r.finished && r.housekeeping)
   const past = d.runs.filter((r: Any) => r.finished)
   const isLeit = d.project.kind === 'leit'
   return <div>
@@ -181,8 +185,9 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
     {isLeit ? <LeitPanel project={d.project} overview={d} reload={q.reload} /> : null}
     {isLeit && showStart && processes.data ? <StartRun processes={processes.data} projects={[d.project]} defaultProject={id} defaultProcess="knowledge-index" onDone={rid => { setShowStart(false); go(`run/${rid}`) }} /> : null}
     {d.pending.length ? <><h3>Waiting for your decision</h3><div className="rows">{d.pending.map((p: Any) => <div key={p.id} className="rowitem" onClick={() => go(`proposal/${p.id}`)}><div><div className="t">{p.payload.stage_display} — {p.gate_type.replace('_', ' ')} gate</div><div className="d">{p.jury ? `jury: ${p.jury.synthesis.recommendation.replace('_', ' ')}` : 'jury not run'} · due {fmtDate(p.deadline_at)}</div></div><State v="pending" /></div>)}</div></> : null}
-    <h3>Processes in progress <span className="faint">each runs on its own; open one to steer, interrupt or decide</span></h3>
+    <h3>Processes in progress <span className="faint">{active.length} · each runs on its own; open one to steer, interrupt or decide</span></h3>
     <div className="rows">{active.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · {r.completed_stages.length} stages done{r.topic ? ` · ${String(r.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}{active.length === 0 ? <div className="muted small">No active runs.</div> : null}</div>
+    {housekeeping.length ? <details className="disclosure"><summary>Housekeeping running ({housekeeping.length}) <span className="faint">reflections and question triages the runs above spawned</span></summary><div className="rows">{housekeeping.map((r: Any) => <div key={r.id} className="rowitem" onClick={() => go(`run/${r.id}`)}><div><div className="t">{r.process_id}</div><div className="d">{r.current_stage_id ?? 'completed'} · for <a href={`#/run/${r.parent_run_id}`} onClick={e => e.stopPropagation()}>{r.parent_run_id}</a>{r.topic ? ` · ${String(r.topic).slice(0, 80)}` : ''}</div></div><State v={r.state} /></div>)}</div></details> : null}
     {/* The project's own axis. The calendar used to stand beside every page and dim what was not this project; a project
         that draws its own time is the same view without the coupling. */}
     <details className="disclosure" open onToggle={e => setTimeline(e.currentTarget.open)}><summary>This project over time <span className="faint">runs, gates and meetings on one axis</span></summary>{timeline ? <Calendar tick={tick} scope={{ project_id: id }} heading={null} /> : null}</details>
@@ -642,8 +647,38 @@ const KIND_LABEL: Record<LlmKind, string> = { request: 'request', prompt: 'promp
 /** Reuse the transcript's role styling: the kinds are ours, the look is the gate inspector's. */
 const KIND_CLASS: Record<LlmKind, string> = { request: 'system', prompt: 'user', reasoning: 'reasoning', answer: 'assistant', tool_call: 'tool-call', tool_result: 'tool-result', usage: 'usage', approval: 'approval', error: 'error' }
 
+const AUDIT_PAGE = 100
+/**
+ * The audit log, a page at a time. The newest page loads with the tab; a durable event fetches only what is newer
+ * than the top row; "older" fetches the page below the bottom one. It used to reload the last 400 rows on every event.
+ */
+function useAuditLog(onEvent: EventSink): { rows: Any[]; error: string; older: () => void; more: boolean; loading: boolean } {
+  const [rows, setRows] = useState<Any[]>([])
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [more, setMore] = useState(true)
+  const fetch = useCallback(async (params: Record<string, unknown>, place: 'newer' | 'older') => {
+    setLoading(true)
+    try {
+      const got = await call<Any[]>('audit.list', { ...params, limit: AUDIT_PAGE, desc: true })
+      setError('')
+      if (place === 'older' && got.length < AUDIT_PAGE) setMore(false)
+      setRows(cur => { const seen = new Set(cur.map(r => r.seq)); const fresh = got.filter(r => !seen.has(r.seq)); return place === 'newer' ? [...fresh, ...cur] : [...cur, ...fresh] })
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setLoading(false) }
+  }, [])
+  useEffect(() => { setRows([]); setMore(true); void fetch({}, 'newer') }, [fetch])
+  const top = useRef<number>(0); top.current = rows.reduce((m, r) => Math.max(m, r.seq as number), 0)
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const off = onEvent(e => { if (e.ephemeral) return; if (!timer) timer = setTimeout(() => { timer = undefined; void fetch(top.current ? { since_seq: top.current } : {}, 'newer') }, 400) })
+    return () => { off(); if (timer) clearTimeout(timer) }
+  }, [onEvent, fetch])
+  const bottom = rows.reduce((m, r) => Math.min(m, r.seq as number), Infinity)
+  return { rows, error, more, loading, older: () => { if (Number.isFinite(bottom)) void fetch({ before_seq: bottom }, 'older') } }
+}
+
 function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; runId?: string }) {
-  const audit = useAsync(() => call<Any[]>('audit.list', { limit: 400, desc: true }), [tick])
+  const audit = useAuditLog(onEvent)
   // `llm.sessions` filters by run on the server. A link from a failed run arrives with one, and then the page is that
   // run's traffic rather than the whole company's with a hint to type the id into the box.
   const llm = useAsync(() => call<Any[]>('llm.sessions', { limit: 200, ...(runId ? { run_id: runId } : {}) }), [tick, runId])
@@ -660,7 +695,7 @@ function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; run
   const [liveN, setLiveN] = useState(0)
   useEffect(() => onEvent(e => { if (e.ephemeral) setLiveN(n => n + 1) }), [onEvent])
   const q = filter.toLowerCase()
-  const events = showAudit ? (audit.data ?? []).filter(e => !q || [e.type, e.actor, e.ref_id, e.session_id].some(v => String(v ?? '').toLowerCase().includes(q))) : []
+  const events = showAudit ? audit.rows.filter(e => !q || [e.type, e.actor, e.ref_id, e.session_id].some(v => String(v ?? '').toLowerCase().includes(q))) : []
   const sessions = showLlm ? (llm.data ?? []).filter(x => !q || [x.label, x.actor, x.model, x.provider, x.session_id, x.run_id, x.kind].some((v: unknown) => String(v ?? '').toLowerCase().includes(q))) : []
   const rows = [
     ...events.map(e => ({ at: e.ts as number, key: `a${e.seq}`, event: e as Any, session: undefined })),
@@ -692,7 +727,9 @@ function Audit({ tick, onEvent, runId }: { tick: number; onEvent: EventSink; run
         {open === r.session.session_id ? <LlmCall sessionId={r.session.session_id} kinds={kinds} /> : null}
       </div>)}
     </div>
-    {rows.length === 0 ? <div className="empty">{!showAudit && !showLlm ? 'Both row kinds are switched off: switch on “audit events” or “LLM calls” above.' : 'Nothing matches this filter.'}</div> : null}
+    {rows.length === 0 && !audit.loading ? <div className="empty">{!showAudit && !showLlm ? 'Both row kinds are switched off: switch on “audit events” or “LLM calls” above.' : 'Nothing matches this filter.'}</div> : null}
+    {audit.error ? <p className="small error">Audit log unavailable: {audit.error}</p> : null}
+    {showAudit && audit.more ? <div className="row" style={{ marginTop: 8 }}><button className="quiet" disabled={audit.loading} onClick={audit.older}>{audit.loading ? 'Loading…' : `Older events (${AUDIT_PAGE} more)`}</button><span className="small faint">{audit.rows.length} loaded</span></div> : null}
   </div>
 }
 

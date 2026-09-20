@@ -123,3 +123,120 @@ describe('runs.get', () => {
     void core
   })
 })
+
+describe('runs.get', () => {
+  it('carries every proposal without its payload, and the payload comes back from proposals.get', async () => {
+    const { call, core } = api()
+    const run = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stage = core.store.runs.get(run.id)!.current_stage_id!
+    // A gate pack of the size the box actually grows: the largest proposal payload there was 430 KB, and one run had 26 of them.
+    core.store.proposals.put({ id: 'prop_big', run_id: run.id, process_id: 'research-to-product', stage_id: stage, gate_type: 'peer_review', status: 'pending', proposer: 'scientific', confidence: 0.8, risk: 'medium', payload: { artefact_pack: 'x'.repeat(400_000), stage_display: 'Design' }, prompt_hash: 'x', sla_seconds: 10, escalation: 'escalate', escalated_level: 0, deadline_at: Date.now() + 10_000, created_at: Date.now(), updated_at: Date.now() } as never)
+
+    const detail = await call('runs.get', { id: run.id }) as { proposals: Row[] }
+    const p = detail.proposals.find(x => x.id === 'prop_big')!
+    expect(p.payload).toBeUndefined()
+    expect(p.payload_chars).toBeGreaterThan(400_000)
+    // What the graph and the decisions list read stays.
+    for (const field of ['stage_id', 'status', 'headline', 'sequence', 'gate_artefacts']) expect(p[field], field).toBeDefined()
+    expect(JSON.stringify(detail).length).toBeLessThan(100_000)
+
+    // The gate view gets the payload without the pack, the answered questions and the step summaries it never
+    // renders unless asked; `full: true` is the "Full pack" tab asking.
+    const gate = await call('proposals.get', { id: 'prop_big' }) as Row
+    expect((gate.payload as Row).stage_display).toBe('Design')
+    expect((gate.payload as Row).artefact_pack).toBeUndefined()
+    expect((gate.payload as Row).artefact_pack_chars).toBe(400_000)
+    const full = await call('proposals.get', { id: 'prop_big', full: true }) as Row
+    expect(String((full.payload as Row).artefact_pack).length).toBe(400_000)
+  })
+
+  it('keeps step summaries, gate feedback, jury votes and answered questions behind their own reads', async () => {
+    const { call, core } = api()
+    const run = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stored = core.store.runs.get(run.id)!
+    const stage = stored.current_stage_id!
+    core.store.runs.put({ ...stored, run_context: { ...stored.run_context,
+      gate_feedback: { [stage]: [{ at: 1, by: 'jury', proposal_id: 'p', reason: 'x'.repeat(50_000), feedback: [], attempt: 1, fingerprint: 'f', accepted: [] }] },
+      abstracts: { [stage]: 'a'.repeat(20_000) },
+      open_questions: [{ id: 'q1', stage_id: stage, step_id: 's', actor: 'scientific:x', text: 'why?', asked_at: 1, escalated_at: 1, answer: 'y'.repeat(30_000), answered_by: 'human:you', answered_at: 2 }] } })
+    const sr = core.store.stageRuns.put({ id: 'sr1', run_id: run.id, stage_id: stage, attempt: 1, state: 'done', started_at: 1, ended_at: 2 } as never)
+    core.store.stepRuns.put({ id: 'st1', run_id: run.id, stage_run_id: sr.id, step_id: 's', actor: 'scientific:x', state: 'done', attempt: 1, started_at: 1, ended_at: 2, summary: 'z'.repeat(40_000), artefact_ids: [], tools_used: {}, tools_failed: {}, input_tokens: 1, output_tokens: 1, cost_usd: 0 } as never)
+
+    const detail = await call('runs.get', { id: run.id }) as Row
+    const text = JSON.stringify(detail)
+    expect(text.length).toBeLessThan(60_000)
+    const ctx = (detail.run as Row).run_context as Row
+    expect(ctx.gate_feedback).toBeUndefined()
+    expect(ctx.abstracts).toBeUndefined()
+    expect(ctx.open_questions).toBeUndefined()
+    expect(ctx.gate_feedback_rounds).toEqual({ [stage]: 1 })
+    expect(ctx.abstract_stages).toEqual([stage])
+    const step = (detail.step_runs as Row[])[0]!
+    expect(step.summary).toBeUndefined(); expect(step.summary_chars).toBe(40_000)
+    const questions = detail.questions as Row
+    expect(questions.done).toEqual([]); expect(questions.done_count).toBe(1)
+    expect(Array.isArray(detail.attention)).toBe(true)
+
+    const more = await call('runs.stage', { id: run.id, stage_id: stage }) as Row
+    expect(((more.step_runs as Row[])[0]!.summary as string).length).toBe(40_000)
+    expect((more.gate_feedback as Row[]).length).toBe(1)
+    expect((more.abstract as string).length).toBe(20_000)
+    const done = await call('runs.questions', { id: run.id }) as Row[]
+    expect(done.length).toBe(1); expect(String(done[0]!.answer).length).toBe(30_000)
+    const verdicts = await call('runs.decisions', { id: run.id }) as Row
+    expect(Array.isArray(verdicts.decisions)).toBe(true); expect(Array.isArray(verdicts.proposals)).toBe(true)
+  })
+})
+
+describe('audit.list', () => {
+  it('pages downwards from the oldest row on screen', async () => {
+    const { call, core } = api()
+    for (let i = 0; i < 12; i++) core.record('test/tick', 'system', { i })
+    const first = await call('audit.list', { limit: 5, desc: true }) as Row[]
+    expect(first.length).toBe(5)
+    const bottom = Math.min(...first.map(r => r.seq as number))
+    const next = await call('audit.list', { limit: 5, desc: true, before_seq: bottom }) as Row[]
+    expect(next.length).toBe(5)
+    expect(Math.max(...next.map(r => r.seq as number))).toBe(bottom - 1)
+    const newer = await call('audit.list', { since_seq: Math.max(...first.map(r => r.seq as number)) }) as Row[]
+    expect(newer).toEqual([])
+  })
+})
+
+describe('processes.list', () => {
+  it('names the stages without defining them', async () => {
+    const { call } = api()
+    const procs = await call('processes.list') as Row[]
+    const p = procs.find(x => x.id === 'research-to-product')!
+    const st = (p.stages as Row[])[0]!
+    expect(Object.keys(st).sort()).toEqual(['display_name', 'gate', 'id', 'owner'])
+    expect(p.global_context).toBeUndefined()
+  })
+})
+
+describe('projects.list', () => {
+  it('counts work and housekeeping apart, over every run', async () => {
+    const { call, core } = api()
+    core.specialists.createProject({ id: 'p1', created_by: 'human', display_name: 'P1', process_ids: [] })
+    // Creating a project may start the company's own project-start process; the counts below are relative to that.
+    const [before] = (await call('projects.list') as Row[]).filter(x => x.id === 'p1')
+    const base = before!.runs as { total: number; work: number; active: number; housekeeping_active: number }
+    const a = await call('runs.create', { process_id: 'research-to-product', project_id: 'p1' }) as { id: string }
+    await call('runs.create', { process_id: 'research-to-product', project_id: 'p1' })
+    // A reflection spawned by the first run: housekeeping, active, not "in progress" to a person.
+    const r = await call('runs.create', { process_id: 'research-to-product', project_id: 'p1' }) as { id: string }
+    const stored = core.store.runs.get(r.id)!
+    core.store.runs.put({ ...stored, run_context: { ...stored.run_context, source: { run_id: a.id } } })
+    const [p] = (await call('projects.list') as Row[]).filter(x => x.id === 'p1')
+    const counts = p!.runs as typeof base
+    const overview = await call('projects.overview', { id: 'p1' }) as { runs: Row[] }
+    // The company may start runs of its own alongside (a project start); what is asserted is the split, not the total.
+    expect(counts.housekeeping_active).toBe(base.housekeeping_active + 1)
+    expect(counts.total).toBeGreaterThanOrEqual(base.total + 3)
+    expect(counts.total).toBe(overview.runs.length)
+    expect(counts.work).toBe(overview.runs.filter(x => !x.housekeeping).length)
+    expect(counts.active).toBe(overview.runs.filter(x => !x.housekeeping && !x.finished).length)
+    expect(overview.runs.filter(x => x.housekeeping && !x.finished).length).toBe(counts.housekeeping_active)
+    expect(overview.runs.every(x => x.run_context === undefined)).toBe(true)
+  })
+})

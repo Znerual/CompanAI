@@ -57,7 +57,7 @@ export function call<T = unknown>(op: string, params: Json = {}): Promise<T> {
   })
 }
 
-export interface CompanaiEvent { type: string; actor: string; ref_kind?: string; ref_id?: string; payload: Json; ephemeral?: boolean; ts: number; seq?: number; replay?: boolean }
+export interface CompanaiEvent { type: string; actor: string; ref_kind?: string; ref_id?: string; project_id?: string; payload: Json; ephemeral?: boolean; ts: number; seq?: number; replay?: boolean }
 
 /**
  * Subscribe to the CompanAI event stream. Only one console tab per browser holds the server connection (Web Locks

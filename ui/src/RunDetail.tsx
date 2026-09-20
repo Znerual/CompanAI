@@ -1,18 +1,24 @@
+import type React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { call, fmtDate, fmtUsd, fmtWait, short } from './api.ts'
-import { State, go, useAction, useAsync, type EventSink } from './App.tsx'
+import { State, go, useAction, useAsync, useScopedTick, type EventSink } from './App.tsx'
 import { ArtefactBody, Markdown } from './Markdown.tsx'
 import { StageGraph, type Selection } from './StageGraph.tsx'
 import { Diff } from './GateInspect.tsx'
 import { GateDetail } from './GateDetail.tsx'
 import { Calendar } from './Calendar.tsx'
 import { isMe, useMe } from './Operator.tsx'
+import { TaskActions, openTask, type Task } from './Inbox.tsx'
 
 type Any = Record<string, any>
 
 /** One run: graph first, then only the selected stage or gate — everything else behind a click. */
-export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage, focusStep, focusQuestions }: { id: string; tick: number; onEvent: EventSink; gateStage?: string; proposalId?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
-  const d = useAsync(() => call<Any>('runs.get', { id }), [id, tick])
+export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focusStep, focusQuestions }: { id: string; tick?: number; onEvent: EventSink; gateStage?: string; proposalId?: string; focusStage?: string; focusStep?: string; focusQuestions?: boolean }) {
+  // Events about this run: its own, its proposals', its housekeeping runs'. The page-wide tick moves for everything.
+  const known = useRef<Set<string>>(new Set())
+  const rtick = useScopedTick(onEvent, e => e.ref_id === id || e.payload.run_id === id || e.payload.parent_run_id === id || (e.ref_id !== undefined && known.current.has(e.ref_id)))
+  const d = useAsync(() => call<Any>('runs.get', { id }), [id, rtick])
+  useEffect(() => { if (d.data) known.current = new Set([...(d.data.proposals as Any[]).map(p => p.id), ...(d.data.jobs as Any[]).map(j => j.id), ...(d.data.artefacts as Any[]).map(a => a.id)]) }, [d.data])
   // Other runs of the same process in the same project — a newer one supersedes this run, an older one is
   // history — come back with the run itself. They used to be a second call that could not even start until this
   // one answered, because it needed the process id: two round trips in series before the page could finish.
@@ -62,6 +68,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <div><div className="title">{process.display_name}</div><div className="meta">{run.topic ? `“${String(run.topic).slice(0, 110)}”` : run.id} · started by {run.initiator ?? 'unknown'} · <a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span className="small muted" style={{ marginLeft: 6 }} title="This run keeps the definition it started with">· the process definition has since changed (now v{d.data.latest_version})</span> : null}<SiblingRuns run={run} siblings={siblings} /></div></div>
         <div className="row"><State v={run.state} /><span className="small muted">{fmtUsd(budget.spent_usd)} / {fmtUsd(budget.cap_usd)}</span><div className="bar" style={{ width: 70 }}><div style={{ width: `${pct}%`, background: pct > 90 ? 'var(--bad)' : pct > 60 ? 'var(--warn)' : 'var(--accent)' }} /></div><UsageCap runId={id} usage={usage} state={run.state} reload={refresh} /></div>
       </div>
+      <Situation items={d.data.attention ?? []} summary={by_stage[run.current_stage_id]?.summary ?? ''} reload={refresh} />
       <StageGraph process={process} run={run} proposals={proposals} selected={selection} onSelect={s => setSel(s)} />
       {/* A run parked on a requirement explains itself in the block below; its `last_error` is the machinery talking. */}
       {run.last_error && run.state !== 'waiting_requirements' ? <div className="error" style={{ margin: '6px 0' }}>{run.last_error}</div> : null}
@@ -79,7 +86,7 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
       </div>
       {/* This run's own axis: its stages, gates, meetings and housekeeping over time, without the rest of the company on it.
           It is mounted only once opened — a closed disclosure still renders its children, and this one would poll. */}
-      <details className="disclosure" onToggle={e => setTimeline(e.currentTarget.open)}><summary>This run over time <span className="faint">gates, meetings and housekeeping runs on one axis</span></summary>{timeline ? <Calendar tick={tick} scope={{ run_id: id }} heading={null} /> : null}</details>
+      <details className="disclosure" onToggle={e => setTimeline(e.currentTarget.open)}><summary>This run over time <span className="faint">gates, meetings and housekeeping runs on one axis</span></summary>{timeline ? <Calendar tick={rtick} scope={{ run_id: id }} heading={null} /> : null}</details>
       <details className="disclosure intervene"><summary>Intervene manually <span className="faint">(the exception: the process runs on its own)</span></summary><div className="row">
         <button disabled={act.busy || run.state !== 'running' || Boolean(activeJob)} onClick={() => act.run(() => call('runs.execute', { id }), refresh)}>Execute the stage now</button>
         <button disabled={act.busy || run.state !== 'running' || artefacts.filter((a: Any) => a.stage_id === run.current_stage_id && !a.meeting_id).length === 0} onClick={() => act.run(async () => { await call<Any>('runs.propose', { id, confidence: 0.9 }); setSel({ kind: 'gate', id: run.current_stage_id }) }, refresh)}>Propose the gate now</button>
@@ -90,20 +97,18 @@ export function RunDetail({ id, tick, onEvent, gateStage, proposalId, focusStage
         <div className="log">{live.length ? live.slice(-200).map((l, i) => <div key={i}>{l}</div>) : <div className="muted">Waiting for the first tool call or sentence. A persona that is reading and thinking writes nothing until it acts.</div>}</div>
       </details> : null}
 
-      {selection.kind === 'gate' ? (selProposal ? <><div className="row between" style={{ margin: '14px 0 4px' }}><h2 style={{ margin: 0 }}>Gate after {selStage.display_name}</h2><State v={selProposal.status} /></div><GateDetail proposal={selProposal} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
+      {selection.kind === 'gate' ? (selProposal ? <><div className="row between" style={{ margin: '14px 0 4px' }}><h2 style={{ margin: 0 }}>Gate after {selStage.display_name}</h2><State v={selProposal.status} /></div><GatePane id={selProposal.id} tick={rtick} reload={refresh} /></> : <div className="empty">No proposal for this gate yet. Execute the stage, then propose the gate.</div>) : <>
         <h2 style={{ margin: '14px 0 2px' }}>{selStage.display_name}</h2>
         <p className="muted">{selStage.metadata.description} <span className="faint">— {summary}</span></p>
         <p className="small muted">Owner {selStage.owner} · gate {selStage.gate.type.replace('_', ' ')} · reviewers {selStage.gate.reviewers.join(', ') || 'ladder'} · cost {fmtUsd(budget.per_stage[selection.id])}</p>
         <TokenBudget tokens={view.tokens} />
-        {(((run.run_context.gate_feedback as Any) ?? {})[selection.id] as Any[] | undefined)?.length ? <details className="disclosure"><summary>Gate feedback being worked in <span className="faint">{(run.run_context.gate_feedback as Any)[selection.id].length} rework{(run.run_context.gate_feedback as Any)[selection.id].length > 1 ? 's' : ''} · latest first</span></summary><div className="small"><Decisions decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id && ['blocked', 'rejected'].includes(x.outcome))} proposals={proposals} /></div></details> : null}
         <details className="disclosure"><summary>Management card</summary><div><Markdown text={isCurrent && stage ? management_card : cardFallback(selStage)} /></div></details>
         <details className="disclosure" open={stageArtefacts.length > 0 && !isCurrent}><summary>Artefacts ({stageArtefacts.length})</summary><div><Artefacts versions={view.versions} byId={byId} /></div></details>
-        <details className="disclosure" open={Boolean(focusStep)}><summary>Steps ({stageStepRuns.length} run{stageStepRuns.length === 1 ? '' : 's'})</summary><div><Steps stepRuns={stageStepRuns} artefacts={stageArtefacts} decisions={d.data.decisions.filter((x: Any) => x.stage_id === selection.id)} {...(focusStep ? { focusStep } : {})} /></div></details>
+        <StageMore runId={id} stageId={selection.id} tick={rtick} stepCount={stageStepRuns.length} reworks={(run.run_context.gate_feedback_rounds as Record<string, number> | undefined)?.[selection.id] ?? 0} hasAbstract={((run.run_context.abstract_stages as string[] | undefined) ?? []).includes(selection.id)} artefacts={stageArtefacts} {...(focusStep ? { focusStep } : {})} />
         {isCurrent && requirements.length ? <details className="disclosure" open={requirements.some((r: Any) => r.blocking && !r.satisfied)}><summary>Gate requirements ({requirements.filter((r: Any) => r.satisfied).length}/{requirements.length} met)</summary><div><Requirements reqs={requirements} /></div></details> : null}
-        {run.run_context.abstracts?.[selection.id] ? <details className="disclosure"><summary>Abstract passed to the next stage</summary><div><Markdown text={run.run_context.abstracts[selection.id]} /></div></details> : null}
         {(questions.open.length || questions.forwarded.length || questions.triage.length || questions.done.length) ? <Questions run={run} buckets={questions} reload={d.reload} focus={Boolean(focusQuestions)} /> : null}
         {(run.run_context.steers as Any[] | undefined)?.length ? <details className="disclosure"><summary>Your steering ({(run.run_context.steers as Any[]).length})</summary><div>{(run.run_context.steers as Any[]).map((s, i) => <div key={i} className="small">{s.text} <span className="faint">{s.by}</span></div>)}</div></details> : null}
-        <details className="disclosure"><summary>Decisions on this run ({d.data.decisions.length})</summary><div className="small"><Decisions decisions={d.data.decisions} proposals={proposals} /></div></details>
+        <LazyDetails summary={<>Decisions on this run ({d.data.decisions.length})</>} tick={rtick} load={() => call<Any>('runs.decisions', { id })}>{(x: Any) => <div className="small"><Decisions decisions={x.decisions} proposals={x.proposals} /></div>}</LazyDetails>
       </>}
     </div>
   )
@@ -122,7 +127,7 @@ function appendDelta(log: string[], actor: string, delta: string): string[] {
 function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[] }) {
   const [open, setOpen] = useState<string | null>(null)
   const ordered = [...decisions].sort((a, b) => b.created_at - a.created_at)
-  return <div>{ordered.map((x, i) => { const prop = proposals.find((p: Any) => p.id === x.proposal_id); const votes: Any[] = prop?.jury?.votes ?? []; const isOpen = open === x.id; return <div key={x.id} className={`decision-row ${i === 0 ? 'latest' : ''}`}>
+  return <div>{ordered.map((x, i) => { const prop = proposals.find((p: Any) => p.id === x.proposal_id); const votes: Any[] = prop?.jury?.votes ?? x.jury?.votes ?? []; const isOpen = open === x.id; return <div key={x.id} className={`decision-row ${i === 0 ? 'latest' : ''}`}>
     <div className="row" style={{ cursor: 'pointer', gap: 8 }} onClick={() => setOpen(isOpen ? null : x.id)}><State v={x.outcome} /><span><b>{x.stage_id}</b> · {x.decided_by.split(':')[0]}{votes.length ? ` · ${votes.filter(v => !v.crashed).map(v => `${v.role} ${v.vote.replace('_', ' ')}`).join(', ')}` : ''}</span><span className="faint">{fmtDate(x.created_at)}</span></div>
     {isOpen ? <div className="small" style={{ padding: '4px 0 8px 14px' }}>{votes.length ? votes.map((v, k) => <div key={k} style={{ margin: '2px 0' }}><State v={v.crashed ? 'failed' : v.vote} /> <b>{v.role}</b>: {v.finding_text}{v.fix ? <div className="muted" style={{ marginLeft: 14 }}>Fix: {v.fix}</div> : null}</div>) : <div>{x.reason}</div>}<div className="mono faint">{x.hash.slice(0, 10)}{prop ? <> · <a href={`#/run/${prop.run_id}/gate/${prop.stage_id}?proposal=${prop.id}`}>open the gate</a></> : null}</div></div> : null}
   </div> })}</div>
@@ -281,7 +286,8 @@ function Questions({ run, buckets, reload, focus }: { run: Any; buckets: Buckets
   const ref = useRef<HTMLDetailsElement>(null)
   const people = useAsync(async () => run.project_id ? [...await call<Any[]>('personas.list', { project_id: run.project_id }), ...await call<Any[]>('personas.list', { project_id: 'company' })] : [], [run.project_id])
   useEffect(() => { if (focus && ref.current) { ref.current.open = true; ref.current.scrollIntoView({ behavior: 'smooth', block: 'start' }) } }, [focus, run.id])
-  const { open, forwarded, triage, done } = buckets
+  const { open, forwarded, triage } = buckets
+  const doneCount: number = (buckets as Any).done_count ?? buckets.done.length
   const who = (a: string) => a === 'unknown' ? 'an agent' : a.includes(':') ? <a href={`#/persona/${a}`}>{a.split(':')[0]}</a> : a
   const me = useMe().data
   const candidates = (q: OpenQ) => (people.data ?? []).filter(p => p.id !== q.actor)
@@ -305,13 +311,13 @@ function Questions({ run, buckets, reload, focus }: { run: Any; buckets: Buckets
     </div>
   }
   return <details ref={ref} className="disclosure" open={open.length > 0 || focus}>
-    <summary>Questions from the agents <span className="faint">{open.length} for you{forwarded.length ? ` · ${forwarded.length} forwarded` : ''}{triage.length ? ` · ${triage.length} in triage` : ''}{done.length ? ` · ${done.length} answered` : ''}</span></summary>
+    <summary>Questions from the agents <span className="faint">{open.length} for you{forwarded.length ? ` · ${forwarded.length} forwarded` : ''}{triage.length ? ` · ${triage.length} in triage` : ''}{doneCount ? ` · ${doneCount} answered` : ''}</span></summary>
     <div>
       <p className="small muted">Agents ask colleagues first; what nobody in the company can answer goes through a triage by management and the scientific lead and only then reaches you. Answer here (binding for later steps, messaged to the asker), forward it to a persona who answers on your behalf, or take a bigger topic to a meeting.</p>
       {open.length ? open.map(row) : <div className="small faint">Nothing waits for you on this run.</div>}
       {forwarded.length ? <details className="disclosure inline" open><summary>forwarded ({forwarded.length})</summary><div>{forwarded.map(row)}</div></details> : null}
       {triage.length ? <details className="disclosure inline"><summary>in triage ({triage.length})</summary><div>{triage.map(row)}</div></details> : null}
-      {done.length ? <details className="disclosure inline"><summary>answered ({done.length})</summary><div>{done.map(row)}</div></details> : null}
+      {doneCount ? <LazyDetails inline summary={<>answered ({doneCount})</>} tick={0} load={() => call<OpenQ[]>('runs.questions', { id: run.id })}>{(qs: OpenQ[]) => <div>{qs.map(row)}</div>}</LazyDetails> : null}
       {act.error ? <div className="error">{act.error}</div> : null}
     </div>
   </details>
@@ -325,4 +331,69 @@ function SiblingRuns({ run, siblings }: { run: Any; siblings: Any[] }) {
   const older = others.filter(r => r.created_at < run.created_at)
   if (newer.length) { const n = newer[0]; return <div className="small" style={{ marginTop: 2 }}><span className="state pending">older run</span> a newer run of this process exists: <a href={`#/run/${n.id}`}>{fmtDate(n.created_at)} · {n.state.replace(/_/g, ' ')}</a>{newer.length > 1 ? ` (+${newer.length - 1} more)` : ''}</div> }
   return <div className="small muted" style={{ marginTop: 2 }}>newest run of this process here · {older.length} older run{older.length === 1 ? '' : 's'}: {older.map((o, i) => <span key={o.id}>{i ? ', ' : ''}<a href={`#/run/${o.id}`}>{fmtDate(o.created_at)} · {o.state.replace(/_/g, ' ')}</a></span>)}</div>
+}
+
+/**
+ * The gate on screen, in full. The run carries every proposal's stage, status and verdict but not its payload —
+ * that is the whole gate pack, and a run with a couple of dozen gates behind it shipped 7 MB of them on every
+ * event to draw a graph that needs none of it. Only the one being looked at is fetched, here.
+ */
+function GatePane({ id, tick, reload }: { id: string; tick: number; reload: () => void }) {
+  const q = useAsync(() => call<Any>('proposals.get', { id }), [id, tick])
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!q.data) return <div className="muted">Loading the gate…</div>
+  return <GateDetail proposal={q.data} reload={() => { reload(); q.reload() }} />
+}
+
+/**
+ * What needs a person on this run, first — the same entry and the same words as the Inbox row that was clicked,
+ * with the same buttons, so the page does not make the reader find them again. With nothing in the Inbox for this
+ * run, the one line about where its current stage stands.
+ */
+function Situation({ items, summary, reload }: { items: Task[]; summary: string; reload: () => void }) {
+  const act = useAction()
+  if (!items.length) return summary ? <p className="lead" style={{ margin: '4px 0 10px', fontSize: 15 }}>{summary}</p> : null
+  return <div className="situation" style={{ margin: '4px 0 12px' }}>
+    {items.map(t => <div key={t.id} className="task" style={{ cursor: 'default' }}>
+      <span className={`pri p${t.priority}`} title={`priority ${t.priority}`} />
+      <div>
+        <div className="t">{t.title}</div>
+        <div className="d" style={{ fontSize: 14, maxWidth: '90ch' }}>{t.summary ?? t.detail}</div>
+        {t.deadline ? <div className="faint small">If nobody decides by {new Date(t.deadline.at).toLocaleString()}, {t.deadline.then}.</div> : null}
+        <TaskActions task={t} open={openTask} onDone={reload} act={act} />
+        {act.error ? <div className="error small">{act.error}</div> : null}
+      </div>
+    </div>)}
+  </div>
+}
+
+/**
+ * A disclosure whose body is fetched the first time it is opened, and refetched on events only while it is open.
+ * The heading — with its count — comes from the page; the body is what the page did not download to paint it.
+ */
+function LazyDetails<T>({ summary, load, children, tick, inline, open: initiallyOpen }: { summary: React.ReactNode; load: () => Promise<T>; children: (data: T) => React.ReactNode; tick: number; inline?: boolean; open?: boolean }) {
+  const [open, setOpen] = useState(Boolean(initiallyOpen))
+  const q = useAsync(() => open ? load() : Promise.resolve(undefined as T | undefined), [open, open ? tick : 0])
+  return <details className={`disclosure${inline ? ' inline' : ''}`} open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>{summary}</summary>
+    {open ? (q.error ? <div className="error">{q.error}</div> : q.data === undefined ? <div className="muted small">Loading…</div> : children(q.data)) : null}
+  </details>
+}
+
+/**
+ * The panes of one stage that read more than the run carries: its step summaries, the gate feedback its reworks
+ * were given, the abstract it handed on. One `runs.stage` call, made when the first of them is opened; the
+ * headings and their counts are on the page before that.
+ */
+function StageMore({ runId, stageId, tick, stepCount, reworks, hasAbstract, artefacts, focusStep }: { runId: string; stageId: string; tick: number; stepCount: number; reworks: number; hasAbstract: boolean; artefacts: Any[]; focusStep?: string }) {
+  const [wanted, setWanted] = useState(Boolean(focusStep))
+  const q = useAsync(() => wanted ? call<Any>('runs.stage', { id: runId, stage_id: stageId }) : Promise.resolve(undefined), [runId, stageId, wanted, wanted ? tick : 0])
+  const body = (render: (x: Any) => React.ReactNode) => q.error ? <div className="error">{q.error}</div> : !q.data ? <div className="muted small">Loading…</div> : render(q.data)
+  const want = (e: React.SyntheticEvent<HTMLDetailsElement>) => { if (e.currentTarget.open) setWanted(true) }
+  const feedback = (x: Any) => <Decisions decisions={(x.decisions as Any[]).filter(d => ['blocked', 'rejected'].includes(d.outcome))} proposals={[]} />
+  return <>
+    {reworks ? <details className="disclosure" onToggle={want}><summary>Gate feedback being worked in <span className="faint">{reworks} rework{reworks > 1 ? 's' : ''} · latest first</span></summary><div className="small">{body(feedback)}</div></details> : null}
+    <details className="disclosure" open={Boolean(focusStep)} onToggle={want}><summary>Steps ({stepCount} run{stepCount === 1 ? '' : 's'})</summary><div>{body(x => <Steps stepRuns={x.step_runs} artefacts={artefacts} decisions={x.decisions} {...(focusStep ? { focusStep } : {})} />)}</div></details>
+    {hasAbstract ? <details className="disclosure" onToggle={want}><summary>Abstract passed to the next stage</summary><div>{body(x => <Markdown text={x.abstract ?? ''} />)}</div></details> : null}
+  </>
 }

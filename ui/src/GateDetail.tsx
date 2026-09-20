@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { call, fmtDate, fmtUsd, short } from './api.ts'
-import { State, useAction } from './App.tsx'
+import { State, useAction, useAsync } from './App.tsx'
 import { Markdown } from './Markdown.tsx'
 import { ArtefactVersions, CrashLog, ReworkHistory, StageTimeline, VoteDetail } from './GateInspect.tsx'
 
@@ -89,7 +89,7 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
         {inspect === 'artefacts' ? <ArtefactVersions runId={p.run_id} stageId={p.stage_id} /> : null}
         {inspect === 'rework' ? <ReworkHistory runId={p.run_id} stageId={p.stage_id} /> : null}
         {inspect === 'card' ? <Markdown text={p.payload.management_card} /> : null}
-        {inspect === 'pack' ? <Markdown text={p.payload.artefact_pack} /> : null}
+        {inspect === 'pack' ? <FullPack id={p.id} /> : null}
         {inspect === 'ask' ? <div>
           <div className="row"><select style={{ width: 130 }} value={to} onChange={e => setTo(e.target.value)}>{['management', 'scientific', 'engineering', 'software_engineer', 'business', 'budget', 'librarian'].map(r => <option key={r}>{r}</option>)}</select><input placeholder="One question, short answer" value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && q) void ask() }} /></div>
           <div className="row" style={{ marginTop: 6 }}><button disabled={!q || asking} onClick={() => void ask()}>Ask</button><button disabled={!q || asking} onClick={() => void ask('deep_think')} title="Also start a background worker that compiles a memo artefact">Ask and compile memo</button></div>
@@ -112,3 +112,11 @@ export function GateDetail({ proposal: p, reload, onDecided }: { proposal: Any; 
 }
 
 export function proposalLabel(p: Any): string { return `${p.process_id} / ${p.stage_id} — ${p.gate_type.replace('_', ' ')} (${short(p.id, 14)})` }
+
+/** The pack as the personas received it — fetched when its tab is opened. On the box it was 80 KB of a proposal nothing else on this page reads. */
+function FullPack({ id }: { id: string }) {
+  const q = useAsync(() => call<Any>('proposals.get', { id, full: true }), [id])
+  if (q.error) return <div className="error">{q.error}</div>
+  if (!q.data) return <div className="muted small">Loading…</div>
+  return <Markdown text={q.data.payload.artefact_pack} />
+}
