@@ -229,7 +229,7 @@ export class Companai extends Service {
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
-    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, cwd: this.paths.workspaceDir, temperature: config.agents.temperature, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
+    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, maxToolCallsPerTurn: config.agents.maxToolCallsPerTurn, cwd: this.paths.workspaceDir, temperature: config.agents.temperature, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
     // Every model request passes its Endpoint's Allowance: the Window's rate makes a request wait, the Window's
     // total takes the Endpoint out of candidate selection (docs/adr/0006-endpoint-allowances.md). The rate is
     // claimed per request rather than per turn, because a turn is not a unit the provider bills in — see

@@ -43,7 +43,9 @@ export class MemoryEngine {
     }
     const stageRuns = this.store.stageRuns.list({ run_id: run.id, stage_id: p.stage_id })
     const steps = stageRuns.flatMap(sr => this.store.stepRuns.list({ stage_run_id: sr.id }))
-    const participants = [...new Set([...steps.map(s => s.actor), ...(rec.decided_by.includes(':') ? [rec.decided_by] : [])])].filter(a => a.includes(':'))
+    // Personas only: a gate a person decided as `human:you` put "human" into the fan-out, and three resumes of
+    // every such reflection failed on "Unknown role human".
+    const participants = [...new Set([...steps.map(s => s.actor), ...(rec.decided_by.includes(':') ? [rec.decided_by] : [])])].filter(a => a.includes(':') && !a.startsWith('human') && !a.startsWith('policy:'))
     if (!participants.length) return undefined
     const artefacts = this.store.artefacts.list({ run_id: run.id, stage_id: p.stage_id }).filter(a => !a.meeting_id && a.step_id !== 'reflection')
     // Cheap, short, clean, approved stages are not worth a reflection; medium ones get a short one.

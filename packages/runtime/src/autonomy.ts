@@ -139,10 +139,13 @@ export class Autonomy {
    * Something freed the company's hands (a run finished). Look at it shortly — coalesced, so ten runs finishing
    * together are one look, and never inside the caller's own transaction.
    */
-  nudge(delayMs = 1000): void {
-    if (!this.core.config.autonomy || this.nudged) return
-    // A run finishing is new information: whatever the company said last time, it is worth asking again.
-    this.askAgainAt.clear()
+  nudge(delayMs = 1000, finished?: ProcessRun): void {
+    if (!this.core.config.autonomy) return
+    // A run of the project finishing is new information: whatever the company said last time, it is worth asking
+    // again. A reflection or a triage finishing is not — those end every few minutes, and clearing the hold on
+    // each one had management asked whether the goal was met 69 times in an hour, and told 69 times that it was.
+    if (!finished || !this.isHousekeeping(finished)) this.askAgainAt.clear()
+    if (this.nudged) return
     this.nudged = setTimeout(() => { this.nudged = undefined; void this.tick() }, delayMs)
     this.nudged.unref?.()
   }
@@ -295,6 +298,9 @@ export class Autonomy {
         continue
       }
       if (run.state === 'failed' || run.state === 'interrupted') {
+        // A person who stopped a run stopped it. The supervisor resumes what fell over or what a deploy parked,
+        // never what somebody interrupted on purpose; that run waits in the Inbox for the same person.
+        if (run.state === 'interrupted' && typeof run.run_context.interrupted_by === 'string' && !String(run.run_context.interrupted_by).startsWith('policy:') && run.run_context.interrupted_by !== 'system') continue
         // A turn cut off at the answer ceiling fails the same way however often it is resumed: the stage needs more
         // room, not another attempt. One doubling, bounded, then the ordinary resume path.
         const tries = Number(run.run_context.autonomy_resumes ?? 0)
@@ -514,6 +520,8 @@ export class Autonomy {
     }
     if (s.action === 'goal_reached') {
       this.core.record('autonomy/goal-reached', manager.actor, { project_id: project.id, reason: s.reason ?? '' }, { kind: 'project', id: project.id })
+      // Met is met for a while: the question is asked again after the hold, or when a run of the project finishes.
+      this.askAgainAt.set(project.id, Date.now() + this.cfg.goalReachedHoldMs)
       return { project_id: project.id, action: 'goal-reached', detail: s.reason ?? 'management says the goal is met' }
     }
     if (s.action !== 'start' || !s.process_id) {
@@ -531,6 +539,8 @@ export class Autonomy {
       process_id: s.process_id, initiator: 'policy:autonomy', project_id: project.id, budget_cap_usd: cap,
       run_context: { topic: s.brief ?? project.goal!, goal: project.goal!, started_by_autonomy: true, rationale: s.reason ?? '' },
     })
+    // A run the company starts on its own has a `Usage cap` from the start; the supervisor may double it twice.
+    if (this.cfg.defaultRunUsageTokens > 0) this.engine.setUsageCap(run.id, this.cfg.defaultRunUsageTokens, 'policy:autonomy')
     this.askAgainAt.delete(project.id)
     return { project_id: project.id, run_id: run.id, action: 'run-started', detail: `${run.process_id} (cap $${cap.toFixed(2)}): ${s.reason ?? ''}`.slice(0, 200) }
   }

@@ -106,6 +106,10 @@ export interface Config {
     /** How often one run's `Usage cap` may be doubled after it ran out of tokens, and how far it may go. */
     maxUsageRaises: number
     usageCeilingTokens: number
+    /** The `Usage cap` a run the supervisor starts is given. 0 = none; the box ran one step to 35 million tokens without one. */
+    defaultRunUsageTokens: number
+    /** After management says the goal is met, how long before the project is asked again unless one of its own runs finishes. */
+    goalReachedHoldMs: number
   }
   /** How often a blocked gate may send a stage back for rework before the run stops for the human. */
   /** The secretary joins every project-process jury to check templates and guidelines. */
@@ -121,6 +125,8 @@ export interface Config {
      * off mid-thought publishes nothing. What bounds them instead is the context watchdog, the answer ceiling, the
      * Endpoint's Allowance and the Endpoint's own stream idle timeout.
      */
+    /** Tool calls one turn may make before its research tools close and it is asked for the result. 0 = unbounded; a box step made 162. */
+    maxToolCallsPerTurn: number
     maxParallel: number; stepTimeoutMs: number; juryTimeoutMs: number; askTimeoutMs: number; replyTimeoutMs: number; maxTokens: number
     wrapUpContextFraction: number; wrapUpTimeFraction: number; answerSoftFraction: number; answerCeilingRaiseMax: number
     /** `Compaction`: when a turn shortens its own history rather than being wrapped up (`compaction.ts`). */
@@ -288,11 +294,13 @@ export const Config: z<Config> = z.object({
     nextStepBackoffMs: z.number().default(900_000),
     maxUsageRaises: z.number().default(2),
     usageCeilingTokens: z.number().default(16_000_000),
+    defaultRunUsageTokens: z.number().min(0).default(4_000_000),
+    goalReachedHoldMs: z.number().min(0).default(6 * 3600_000),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
   maxReworks: z.number().min(0).default(3),
   artefactDigest: z.object({ afterVersions: z.number().min(2).default(4), maxChars: z.number().default(2_000) }).default({} as never),
-  agents: z.object({ maxParallel: z.number().default(4), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), /** Fallback `Answer ceiling` for an Endpoint that reports no maximum of its own. Where one is reported, the model's own number wins. */
+  agents: z.object({ maxParallel: z.number().default(4), maxToolCallsPerTurn: z.number().min(0).default(80), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), /** Fallback `Answer ceiling` for an Endpoint that reports no maximum of its own. Where one is reported, the model's own number wins. */
     maxTokens: z.number().default(16_384), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
     /**
      * When a turn's tools are closed and the persona is asked for its result: at this share of the model's context

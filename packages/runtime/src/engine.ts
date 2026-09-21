@@ -1645,7 +1645,7 @@ export class ProcessEngine {
     const run = this.run(runId)
     if (run.state === 'waiting_gate') throw new ProcessError('Run is waiting at a gate — decide or steer instead of interrupting', 'WAITING_GATE')
     if (run.state === 'completed' || run.state === 'aborted') throw new ProcessError(`Run is ${run.state}`, 'TERMINAL')
-    const updated = this.save({ ...run, state: 'interrupted', run_context: { ...run.run_context, interrupt_reason: reason } })
+    const updated = this.save({ ...run, state: 'interrupted', run_context: { ...run.run_context, interrupt_reason: reason, interrupted_by: actor } })
     this.aborts.get(runId)?.abort()
     this.core.record('process/interrupted', actor, { run_id: runId, reason, agents_cancelled: this.aborts.has(runId) }, { kind: 'run', id: runId })
     return updated

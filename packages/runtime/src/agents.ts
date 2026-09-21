@@ -103,7 +103,7 @@ export interface AgentSpec {
    * out of tokens. Everything the persona writes after this it writes with fewer options than the prompt implies,
    * which is a fact a later training set has to be able to see.
    */
-  onWrapUp?: (reason: 'context' | 'time' | 'usage') => void
+  onWrapUp?: (reason: 'context' | 'time' | 'usage' | 'tools') => void
   /**
    * `Compaction`: shorten this turn's history when the request grows past a share of the window, so the step goes
    * on rather than being wrapped up (see `compaction.ts`). Absent means the turn is never compacted, which is what
@@ -134,6 +134,7 @@ const REPORTING_TOOLS = new Set([SUBMIT_TOOL, 'companai_publish_artefact'])
 /** What the watchdog tells a persona when it closes the tools mid-turn. */
 export const WRAPUP_CONTEXT = 'Your context is nearly full: the research tools are closed for this turn. Publish what you have with companai_publish_artefact and finish with companai_submit — one more lookup and the request would be refused outright, losing the whole step.'
 export const WRAPUP_USAGE = 'This work has spent the tokens it was given: the research tools are closed for this turn. Publish what you have with companai_publish_artefact and finish with companai_submit — what comes after this turn waits for a person to give the work more, and a step that publishes nothing leaves them nothing to judge that by.'
+export const WRAPUP_TOOLS = 'This turn has made as many tool calls as one turn may: the research tools are closed. Publish what you have with companai_publish_artefact and finish with companai_submit; say in the summary what was not done.'
 export const WRAPUP_TIME = 'The time for this turn is nearly spent: the research tools are closed. Publish what you have with companai_publish_artefact and finish with companai_submit; what you could not verify belongs in the result as an open question, not in another lookup.'
 const DEFAULT_WRAPUP = { contextFraction: 0.75, timeFraction: 0.8 }
 /** Share of the Answer ceiling at which a persona is warned, by default. */
@@ -223,7 +224,7 @@ export class AgentRunner {
 
   /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
   private readonly pools = new Map<string, Semaphore>()
-  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; temperature?: number | undefined; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number }) {}
+  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; temperature?: number | undefined; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number; maxToolCallsPerTurn?: number }) {}
 
   /**
    * Adopt changed defaults (a console edit of `agents.*`). A turn already in flight keeps the timeout it started
@@ -270,6 +271,7 @@ export class AgentRunner {
     const answer = { ceiling: spec.maxTokens ?? this.defaults.maxTokens, warned: false, raises: 0 }
     const softFraction = spec.answerSoftFraction ?? DEFAULT_ANSWER_SOFT_FRACTION
     let live: Agent | undefined
+    const calls = { n: 0 }
     const watchdog: { closed?: string; ceiling: number } = {
       // Room for the answer itself is kept free: a window full of prompt has nowhere to put the reply.
       ceiling: wrapUpCeiling(spec.contextWindow, spec.maxTokens ?? this.defaults.maxTokens, wrap.contextFraction),
@@ -319,6 +321,17 @@ export class AgentRunner {
         // researched, was asked to wrap up, and had no way to hand the brief back.
         agentCtx.tools.guard(execution => {
           if (execution.name === SUBMIT_TOOL) return undefined
+          // How many calls this turn has made. A step on the box made 162 in one turn and spent 35 million tokens
+          // doing it; past the cap the tools close and the turn is asked for what it has, like the other watchdogs.
+          const cap = runner.defaults.maxToolCallsPerTurn ?? 0
+          if (!REPORTING_TOOLS.has(execution.name)) {
+            calls.n++
+            if (cap > 0 && calls.n > cap && !watchdog.closed) {
+              watchdog.closed = WRAPUP_TOOLS
+              spec.onWrapUp?.('tools')
+              spec.onIncident?.({ kind: 'error', detail: `tool-call watchdog: ${calls.n - 1} calls this turn — tools closed, asked for the result`, sessionId })
+            }
+          }
           if (watchdog.closed && !hooks.current.toolsClosed) return REPORTING_TOOLS.has(execution.name) ? undefined : watchdog.closed
           return hooks.current.toolsClosed
         })
@@ -433,6 +446,7 @@ export class AgentRunner {
         hooks.current = turnHooks
         capture?.reset()
         compaction.resetTurn()
+        calls.n = 0
         delete watchdog.closed
         const startSeq = agent.session.seq as number
         const ac = new AbortController()

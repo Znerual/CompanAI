@@ -60,7 +60,7 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   const autonomy = new Autonomy(ctx, core)
   autonomy.engine = engine
   autonomy.decisions = decisions
-  engine.onRunFinished = () => autonomy.nudge()
+  engine.onRunFinished = run => autonomy.nudge(1000, run)
   const meetings = new MeetingEngine(ctx, core, engine)
   core.meetings = meetings
   core.collaboration.engine = engine
