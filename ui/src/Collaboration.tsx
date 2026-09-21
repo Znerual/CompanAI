@@ -135,7 +135,7 @@ function TopologyGraph({ channels, name, selected, onSelect }: { channels: Chann
 /** Memories of a persona (owner) or of a project cohort: significance, scope, specificity, age, status; human actions. */
 export function Memories({ owner, projectId, tick }: { owner?: string; projectId?: string; tick: number }) {
   const [showRetired, setShowRetired] = useState(false)
-  const q = useAsync(() => owner ? call<Any[]>('memory.list', { owner, status: showRetired ? 'any' : 'active' }) : call<Any[]>('memory.cohort', { project_id: projectId }), [owner, projectId, tick, showRetired])
+  const q = useAsync(() => owner ? call<Any[]>('memory.list', { persona: owner, status: showRetired ? 'any' : 'active' }) : call<Any[]>('memory.cohort', { project_id: projectId }), [owner, projectId, tick, showRetired])
   const globals = useAsync(() => call<Any[]>('memory.list', { scope: 'global' }), [tick])
   const due = useAsync(() => projectId ? call<Any[]>('memory.due') : Promise.resolve([]), [projectId, tick])
   const act = useAction()

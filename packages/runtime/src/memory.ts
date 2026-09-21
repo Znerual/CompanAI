@@ -337,7 +337,16 @@ export class MemoryEngine {
   }
 
   // -- human control ------------------------------------------------------------------------------
-  list(filter: { owner?: string; project_id?: string; scope?: KnowledgeItem['scope']; status?: 'active' | 'retired' | 'any'; created_by?: string } = {}, limit = 200): KnowledgeItem[] {
+  list(filter: { owner?: string; project_id?: string; scope?: KnowledgeItem['scope']; status?: 'active' | 'retired' | 'any'; created_by?: string; persona?: string } = {}, limit = 200): KnowledgeItem[] {
+    // A persona's memories are what it owns personally plus what it wrote into a role, project or global scope
+    // (those carry the role or nothing as owner). `memory_count` counts every remember() call, so the page has to too.
+    if (filter.persona) {
+      const status = filter.status ?? 'active'
+      const own = this.store.knowledge.list({ scopes: [{ scope: 'instance', owner: filter.persona }], status, ...(filter.project_id ? { project_id: filter.project_id } : {}) }, limit)
+      const wrote = this.store.knowledge.list({ created_by: filter.persona, status, ...(filter.project_id ? { project_id: filter.project_id } : {}) }, limit)
+      const seen = new Set<string>()
+      return [...own, ...wrote].filter(m => !seen.has(m.id) && seen.add(m.id)).sort((a, b) => b.created_at - a.created_at).slice(0, limit)
+    }
     return this.store.knowledge.list({ ...(filter.scope ? { scopes: [{ scope: filter.scope, ...(filter.owner ? { owner: filter.owner } : {}) }] } : filter.owner ? { scopes: [{ scope: 'instance', owner: filter.owner }] } : {}), ...(filter.project_id ? { project_id: filter.project_id } : {}), status: filter.status ?? 'active', ...(filter.created_by ? { created_by: filter.created_by } : {}) }, limit)
   }
 }
