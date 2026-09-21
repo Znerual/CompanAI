@@ -167,10 +167,14 @@ export class ProcessEngine {
       if (opts.skip?.has(r.id) || r.waiting_proposal_id || !r.current_stage_id || r.run_context.deferred === true) continue
       const proc = this.store.processes.get(r.process_id, r.process_version)
       if (!proc || !this.autonomous(proc)) continue
-      // a stage with artefacts but no gate yet → propose; otherwise execute
+      // a stage with artefacts but no gate yet → propose; otherwise execute. A stage the gate sent back is owed a
+      // rework, whatever it has published: the artefacts there are the ones the gate refused. On the box a block
+      // landed during a drain (so its auto-execute was skipped), and the boot after the deploy proposed the gate
+      // again on the same bytes instead of running the rework.
+      const reworking = r.run_context.rework_stage === r.current_stage_id
       const hasArtefacts = this.store.artefacts.list({ run_id: r.id, stage_id: r.current_stage_id }).some(a => !a.meeting_id && a.step_id !== 'reflection')
       const done = this.store.stageRuns.list({ run_id: r.id, stage_id: r.current_stage_id }).some(sr => sr.state === 'done')
-      setTimeout(() => { if (hasArtefacts && done) void this.autoAdvance(r.id); else this.autoExecute(r.id) }, 0)
+      setTimeout(() => { if (hasArtefacts && done && !reworking) void this.autoAdvance(r.id); else this.autoExecute(r.id) }, 0)
       n++
     }
     for (const r of this.store.runs.list({ state: 'waiting_project_start' })) if (r.project_id && this.core.collaboration.approved(r.project_id)) this.releaseWaitingRuns(r.project_id, 'topology present at restart')

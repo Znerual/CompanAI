@@ -8,6 +8,11 @@
 import { describe, expect, it } from 'vitest'
 import { makeServices, type Script } from './harness.ts'
 
+async function until(pred: () => boolean, what: string, ms = 8000): Promise<void> {
+  const t0 = Date.now()
+  while (!pred()) { if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}`); await new Promise(r => setTimeout(r, 25)) }
+}
+
 const PROC = `
 id: rework-probe
 version: 1.0.0
@@ -154,6 +159,35 @@ describe('a rework interrupted before its first turn', () => {
     expect(calls.filter(c => c.spec.label.endsWith('/first')).length, 'the blocked attempt\'s work is not reused as settled').toBe(before + 1)
     const kept = core.store.audit.list({ ref_id: run.id }).filter(e => e.type === 'process/steps-kept' && (e.payload as { kept: string[] }).kept.includes('first'))
     expect(kept.length, 'nothing from before the block is kept').toBe(0)
+  })
+})
+
+describe('a gate blocked while the company was draining', () => {
+  it('runs the rework at the next boot instead of proposing the blocked work again', async () => {
+    // The rework's auto-execute is skipped while draining; the run sits in `running` with the rework marker set.
+    // Recovery must read that marker: the stage has artefacts and a done attempt, but they are what the gate refused.
+    let n = 0
+    const { engine, decisions, calls, core, run } = setup(script(() => false, () => `note ${++n}`))
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const p = await engine.proposeGate(run.id)
+    // Autonomous from here on, as memory-review is: the block would auto-execute the rework, were it not draining.
+    const proc = core.store.processes.require('rework-probe')
+    core.store.processes.put({ ...proc, auto_execute: true })
+    const drain = core.drain({ timeoutMs: 50 })
+    await decisions.decide(p!.id, 'blocked', 'human:chair', 'the method section is missing')
+    await drain
+    await new Promise(r => setTimeout(r, 20))
+    const before = calls.filter(c => c.spec.label.endsWith('/first')).length
+    expect(engine.run(run.id).state).toBe('running')
+    expect(engine.run(run.id).run_context.rework_stage, 'the block left its marker, nothing spent it').toBe('pair')
+    core.undrain()
+    engine.resumeAutonomous({ recover: true })
+    await until(() => calls.filter(c => c.spec.label.endsWith('/first')).length > before, 'the rework to run')
+    await until(() => engine.run(run.id).state === 'waiting_gate', 'the reworked gate')
+    const proposals = core.store.audit.list({ ref_id: run.id }).filter(e => e.type === 'process/waiting-gate')
+    expect(proposals.length, 'one gate for the first attempt, one for the rework; none for the blocked bytes').toBe(2)
   })
 })
 
