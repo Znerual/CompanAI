@@ -826,6 +826,20 @@ function openRequirements(engine: ProcessEngine, run: ProcessRun): RequirementEv
   } catch { return [] }
 }
 
+/**
+ * The raise offered on a run that stopped on its tokens: double what actually stopped it. A `usage_block` naming a
+ * stage means the stage's split ran out and the run's own cap is untouched by the raise; otherwise the run's cap is
+ * doubled. A run whose cap was cleared while it waited has nothing to double — inventing one from what it already
+ * spent would re-impose a bound somebody just removed — so it gets no option and is continued as it is.
+ */
+function usageRaiseOption(core: Companai, r: ProcessRun): InboxOption[] {
+  const block = r.run_context.usage_block as { scope: 'run' | 'stage'; stage_id?: string; cap_tokens: number } | undefined
+  if (block?.scope === 'stage' && block.stage_id) return [{ id: 'double_tokens', label: `Double the ${block.stage_id} split`, consequence: `The split reserved for ${block.stage_id} doubles to ${(block.cap_tokens * 2).toLocaleString()} tokens and the run continues; the run's own cap is unchanged.`, op: 'runs.set_stage_usage_cap', args: { id: r.id, stage_id: block.stage_id, cap_tokens: block.cap_tokens * 2 } }]
+  const cap = core.runUsageCap(r.id)
+  if (!(cap > 0)) return []
+  return [{ id: 'double_tokens', label: 'Double the tokens', consequence: `The Usage cap doubles to ${(cap * 2).toLocaleString()} tokens and the run continues.`, op: 'runs.set_usage_cap', args: { id: r.id, cap_tokens: cap * 2 } }]
+}
+
 /** One thing a person can do about an inbox entry, in the words the button shows and the console op it calls. */
 export type InboxOption = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
 export type InboxItem = {
@@ -919,6 +933,10 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
         options: [
           { id: 'resume', label: cont, consequence: r.state === 'failed' ? 'The current stage runs again; the gate feedback stays in the prompt.' : r.state === 'blocked_budget' ? 'Continues with the budget as set now.' : r.state === 'blocked_usage' ? 'Continues with the tokens as set now.' : 'Continues where it was interrupted.', op: 'runs.resume', args: { id: r.id } },
           ...(r.state === 'blocked_budget' ? [{ id: 'double', label: 'Double the budget', consequence: 'The cap doubles and the run continues.', op: 'runs.set_budget', args: { id: r.id, cap_usd: core.runCap(r.id) * 2 } }] : []),
+          // The tokens are raised from the same row that says they ran out. What is doubled is what stopped the run:
+          // a stage's split where the block names one, the run's own cap otherwise. A run whose cap was cleared while
+          // it waited has nothing to double and is continued instead, so it gets no option here.
+          ...(r.state === 'blocked_usage' ? usageRaiseOption(core, r) : []),
           { id: 'remove', label: 'Remove the run', consequence: 'The run, its stages and its artefacts are deleted. What it cost and decided stays on record.', op: 'runs.remove', args: { id: r.id, confirm: r.id }, confirm: `Remove the run ${r.id} for good?` },
         ],
         recommended: 'resume' })
@@ -1015,7 +1033,6 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
   // Unscoped, the head slice bounds what the company-wide calendar reads. Scoped, the slice would be the wrong end of the
   // table — a recent run's gates sit past the oldest 2000 — so the rows are read per run instead.
   const proposals = scoped ? runs.flatMap(r => core.store.proposals.list({ run_id: r.id }, { orderBy: 'created_at ASC' })) : core.store.proposals.list({}, { orderBy: 'created_at ASC', limit: 2000 })
-  const stageRuns = scoped ? runs.flatMap(r => core.store.stageRuns.list({ run_id: r.id }, { orderBy: 'created_at ASC' })) : core.store.stageRuns.list({}, { orderBy: 'created_at ASC', limit: 5000 })
   const ended = (r: ProcessRun) => r.state === 'completed' || r.state === 'aborted' ? r.updated_at : null
   // Housekeeping (reflection, question triage, process/guideline changes) hangs off the run it was spawned by.
   const housekeeping = new Map<string, { run_id: string; process_id: string; state: string; at: number; end: number | null }[]>()
@@ -1025,15 +1042,22 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
   const drawn = new Set(runs.map(r => r.id))
   for (const r of runs) {
     const parent = read.parentRunId(r)
-    if (parent && drawn.has(parent)) { const list = housekeeping.get(parent) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at, end: ended(r) }); housekeeping.set(parent, list) }
+    if (parent && drawn.has(parent)) { const list = housekeeping.get(parent) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at }); housekeeping.set(parent, list) }
     else primary.push(r)
   }
-  const lanes = primary.map(r => ({
-    run_id: r.id, process_id: r.process_id, project_id: r.project_id ?? null, state: r.state, start: r.created_at, end: ended(r), current_stage_id: r.current_stage_id ?? null,
-    stages: stageRuns.filter(sr => sr.run_id === r.id).map(sr => ({ stage_id: sr.stage_id, start: sr.started_at, end: sr.ended_at ?? null, state: sr.state })),
-    gates: proposals.filter(p => p.run_id === r.id).map(p => ({ proposal_id: p.id, stage_id: p.stage_id, gate_type: p.gate_type, at: p.created_at, deadline_at: p.deadline_at, status: p.status, decided_at: p.status === 'pending' ? null : p.updated_at })),
-    housekeeping: housekeeping.get(r.id) ?? [],
-  }))
+  // A run state that stops the run until a person acts. The calendar paints these, so the reader sees what waits for them
+  // without opening anything; the inbox says the same thing in words.
+  const STUCK = new Set(['failed', 'blocked_budget', 'blocked_usage', 'interrupted', 'waiting_requirements'])
+  const lanes = primary.map(r => {
+    const gates = proposals.filter(p => p.run_id === r.id).map(p => ({ proposal_id: p.id, stage_id: p.stage_id, gate_type: p.gate_type, at: p.created_at, deadline_at: p.deadline_at, status: p.status, decided_at: p.status === 'pending' ? null : p.updated_at, needs_you: p.status === 'pending' && gateNeedsPerson(p) }))
+    // The same three reasons the inbox has a row for: a gate reserved for the human, a question escalated to them, a run stopped.
+    const needsYou = gates.some(g => g.needs_you) || STUCK.has(r.state) || runctx.questions(r).some(read.waitsForHuman)
+    return {
+      run_id: r.id, process_id: r.process_id, project_id: r.project_id ?? null, state: r.state, start: r.created_at, end: ended(r), current_stage_id: r.current_stage_id ?? null,
+      needs_you: needsYou, gates,
+      housekeeping: housekeeping.get(r.id) ?? [],
+    }
+  })
   // Which lane a meeting sits on is decided here, not in the calendar: its linked run's lane, else any lane of its
   // project, else it floats on its own row.
   const laneOf = (m: { linked_run_id?: string | undefined; project_id?: string | undefined }) =>

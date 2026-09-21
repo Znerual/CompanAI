@@ -74,6 +74,9 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
   const state = activeJob ? { text: 'agents working', cls: 'running' } : runStateWords(run, { gate: selStage?.gate?.type })
   const canStop = ['running', 'executing'].includes(run.state)
   const canContinue = ['interrupted', 'failed', 'blocked_budget', 'blocked_usage'].includes(run.state)
+  // A run stopped on its tokens is stopped in the header, so the way past it belongs in the header too: the same
+  // raise the Bookkeeping fold offers, where nobody blocked looks for it.
+  const raise = run.state === 'blocked_usage' ? raiseUsage(id, usage) : null
   const stageIdx = process.stages.findIndex((s: Any) => s.id === selection.id)
   const owner = selStage?.owner ?? ''
   return (
@@ -88,6 +91,7 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
           {canStop ? <button disabled={act.busy} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button> : null}
           {canContinue ? <button className="primary" disabled={act.busy} title={run.state === 'failed' ? 'Runs the current stage again; the gate feedback stays in the prompt' : run.state === 'blocked_budget' ? 'Continues with the budget as set now' : run.state === 'blocked_usage' ? 'Continues with the tokens as set now' : 'Continues where it was interrupted'} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>{run.state === 'failed' ? 'Retry the stage' : 'Continue'}</button> : null}
           {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}
+          {run.state === 'blocked_usage' && raise ? <button disabled={act.busy} title={raise.title} onClick={() => act.run(raise.call, refresh)}>{raise.label}</button> : null}
           <button onClick={() => go('meeting/new', { run: id, project: run.project_id })}>Call a meeting</button>
           <MoreMenu items={[
             { label: run.run_context?.priority ? 'Drop the priority override' : 'Run in the foreground', title: run.run_context?.priority ? 'Back to the Priority this process implies' : 'Run this ahead of the project work it would otherwise yield to', onClick: () => act.run(() => call('runs.set_priority', { id, ...(run.run_context?.priority ? {} : { priority: 'foreground' }) }), refresh) },
@@ -203,6 +207,20 @@ function Decisions({ decisions, proposals }: { decisions: Any[]; proposals: Any[
 
 
 /**
+ * Raising what a run may spend in tokens. One action, offered in two places: the header, where a blocked run is read,
+ * and the Bookkeeping fold, where the cap itself is shown. What stopped the run is what gets doubled — its own cap, or
+ * the split reserved for one stage. A run whose cap was cleared while it waited has nothing to double, and inventing
+ * one from what it already spent would re-impose the bound somebody just removed; it is resumed from Continue instead.
+ */
+function raiseUsage(runId: string, usage?: Any): { label: string; title: string; call: () => Promise<unknown> } | null {
+  const cap: number = usage?.cap_tokens ?? 0
+  const block = usage?.block as { scope: 'run' | 'stage'; stage_id?: string; cap_tokens: number } | undefined
+  if (block?.scope === 'stage' && block.stage_id) return { label: `Double the ${block.stage_id} split`, title: `Doubles the split reserved for ${block.stage_id}; the run's own cap is untouched`, call: () => call('runs.set_stage_usage_cap', { id: runId, stage_id: block.stage_id, cap_tokens: block.cap_tokens * 2 }) }
+  if (cap > 0) return { label: 'Double the tokens', title: 'Doubles the tokens this run may spend', call: () => call('runs.set_usage_cap', { id: runId, cap_tokens: cap * 2 }) }
+  return null
+}
+
+/**
  * The `Usage cap`: what this run may spend on the hardware, beside what it may spend in money. A run has none unless
  * somebody gave it one (ADR 0025), and a run that reaches the one it was given stops with its work published and
  * waits here for someone to raise it.
@@ -213,22 +231,14 @@ function UsageCap({ runId, usage, state, reload }: { runId: string; usage?: Any;
   const cap: number = usage.cap_tokens ?? 0
   const used: number = usage.used_tokens ?? 0
   const blocked = state === 'blocked_usage'
-  const block = usage.block as { scope: 'run' | 'stage'; stage_id?: string; cap_tokens: number } | undefined
   const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0
-  // A run whose cap was cleared while it sat here has nothing to double, and inventing one from what it already
-  // spent would re-impose the bound somebody just removed. It is resumed from the Continue button above instead.
-  const raisable = block?.scope === 'stage' ? true : cap > 0
-  const raise = () => act.run(() => block?.scope === 'stage' && block.stage_id
-    ? call('runs.set_stage_usage_cap', { id: runId, stage_id: block.stage_id, cap_tokens: block.cap_tokens * 2 })
-    : call('runs.set_usage_cap', { id: runId, cap_tokens: cap * 2 }), reload)
+  const raise = raiseUsage(runId, usage)
   return <>
     <span className="small muted" title={cap > 0 ? 'Tokens this run may spend — input, output and cache — before it stops' : 'This run has no Usage cap: nothing bounds its tokens'}>
       {fmtTokens(used)}{cap > 0 ? ` / ${fmtTokens(cap)}` : ''} tokens
     </span>
     {cap > 0 ? <div className="bar" style={{ width: 70 }}><div style={{ width: `${Math.max(2, pct)}%`, background: blocked || pct >= 100 ? 'var(--bad)' : pct > 80 ? 'var(--warn)' : 'var(--accent)' }} /></div> : null}
-    {blocked && raisable ? <button className="quiet" disabled={act.busy} title={block?.scope === 'stage' ? `Doubles the split reserved for ${block.stage_id}; the run's own cap is untouched` : 'Doubles the tokens this run may spend'} onClick={raise}>
-      {block?.scope === 'stage' ? `Double the ${block.stage_id} split` : 'Double the tokens'}
-    </button> : null}
+    {blocked && raise ? <button className="quiet" disabled={act.busy} title={raise.title} onClick={() => act.run(raise.call, reload)}>{raise.label}</button> : null}
     {act.error ? <span className="error small">{act.error}</span> : null}
   </>
 }

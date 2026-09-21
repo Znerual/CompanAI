@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { makeServices, type Script } from './harness.ts'
+import { inbox } from '../src/api.ts'
 
 /** Publishes one artefact per step, so a stage that is allowed to run produces something. */
 const writes: Script = async (call, tools) => {
@@ -118,6 +119,46 @@ describe('the Usage cap', () => {
     expect(calls.filter(c => c.spec.label.startsWith('jury/') && c.spec.outOfTokens)).toHaveLength(0)
     // The turn's own usage is booked by then, so the watch answers with the sentence that closes its tools.
     expect(step.spec.outOfTokens!()).toMatch(/Usage cap/)
+  })
+
+  it('offers the raise in the inbox entry that says the tokens ran out, not only inside the run page', async () => {
+    const { services } = makeServices(writes)
+    const { engine, core, decisions, meetings } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, PER_TURN, 'human')
+    await engine.executeStageNow(run.id)
+    expect(engine.run(run.id).state).toBe('blocked_usage')
+    const item = inbox(core, engine, decisions, meetings).find(i => i.ref_id === run.id && i.kind === 'budget')!
+    const raise = item.options?.find(o => o.id === 'double_tokens')
+    expect(raise, 'a person told the run is out of tokens is told there how to give it more').toBeDefined()
+    expect(raise!.op).toBe('runs.set_usage_cap')
+    expect(raise!.args).toMatchObject({ id: run.id, cap_tokens: PER_TURN * 2 })
+  })
+
+  it('offers to raise the split, not the run cap, when a Stage split is what stopped the run', async () => {
+    const { services } = makeServices(writes)
+    const { engine, core, decisions, meetings } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, 1_000_000, 'human')
+    const first = engine.run(run.id).current_stage_id!
+    engine.setStageUsageCap(run.id, first, PER_TURN, 'human')
+    await engine.executeStageNow(run.id)
+    expect(engine.run(run.id).state).toBe('blocked_usage')
+    const item = inbox(core, engine, decisions, meetings).find(i => i.ref_id === run.id && i.kind === 'budget')!
+    const raise = item.options?.find(o => o.id === 'double_tokens')!
+    expect(raise.op, 'the run has tokens left; the split is the bound that stopped it').toBe('runs.set_stage_usage_cap')
+    expect(raise.args).toMatchObject({ id: run.id, stage_id: first, cap_tokens: PER_TURN * 2 })
+  })
+
+  it('offers no raise to a run whose cap was cleared while it waited: there is nothing to double', async () => {
+    const { services } = makeServices(writes)
+    const { engine, core, decisions, meetings } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, PER_TURN, 'human')
+    await engine.executeStageNow(run.id)
+    engine.setUsageCap(run.id, 0, 'human')
+    const item = inbox(core, engine, decisions, meetings).find(i => i.ref_id === run.id && i.kind === 'budget')!
+    expect(item.options?.some(o => o.id === 'double_tokens'), 'an unlimited run is continued, not raised').toBe(false)
   })
 })
 
