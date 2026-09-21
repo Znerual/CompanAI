@@ -127,6 +127,36 @@ describe('a stage that runs again', () => {
   })
 })
 
+describe('a rework interrupted before its first turn', () => {
+  it('does not keep the blocked attempt\'s steps when it is resumed', async () => {
+    // The shape seen on the box: the gate blocks, the rework starts (spending the marker), a deploy parks the run
+    // before any persona has taken a turn, and the resume treats the blocked attempt's step as already done.
+    let n = 0
+    let park = false
+    const { engine, decisions, calls, core, run } = setup(async (call, tools) => {
+      if (park) { engine.interrupt(run.id, 'paused for deploy', 'policy:deploy'); return { error: 'aborted' } }
+      return script(() => false, () => `note ${++n}`)(call, tools)
+    })
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    const p = await engine.proposeGate(run.id)
+    await decisions.decide(p!.id, 'blocked', 'human:chair', 'the method section is missing')
+    park = true
+    await engine.executeStageNow(run.id)
+    expect(engine.run(run.id).state).toBe('interrupted')
+    expect(engine.run(run.id).run_context.rework_stage, 'the marker was spent by the attempt the deploy killed').toBeUndefined()
+    park = false
+    const before = calls.filter(c => c.spec.label.endsWith('/first')).length
+    engine.resume(run.id, 'system')
+    const stage = await engine.executeStageNow(run.id)
+    expect(stage.state).toBe('done')
+    expect(calls.filter(c => c.spec.label.endsWith('/first')).length, 'the blocked attempt\'s work is not reused as settled').toBe(before + 1)
+    const kept = core.store.audit.list({ ref_id: run.id }).filter(e => e.type === 'process/steps-kept' && (e.payload as { kept: string[] }).kept.includes('first'))
+    expect(kept.length, 'nothing from before the block is kept').toBe(0)
+  })
+})
+
 describe('a rework that changed nothing', () => {
   it('goes to the human instead of round again', async () => {
     const { engine, decisions, core, run } = setup(script(() => false))

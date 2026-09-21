@@ -582,7 +582,7 @@ export class ProcessEngine {
       // refused anyway (the type is frozen), so the turn would buy nothing.
       const frozenKeys = new Set(Object.keys((run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}))
       const owes = (st: Step): string[] => st.expected_artefact_types.length ? st.expected_artefact_types : st.expected_artefact_kinds.length === 1 ? [st.id] : []
-      const settled = reworking ? new Set(steps.filter(st => owes(st).length > 0 && owes(st).every(k => frozenKeys.has(k))).map(st => st.id)) : this.stepsSettled(run.id, stage.id, stageRun.id)
+      const settled = reworking ? new Set(steps.filter(st => owes(st).length > 0 && owes(st).every(k => frozenKeys.has(k))).map(st => st.id)) : this.stepsSettled(run, stage.id, stageRun.id)
       const pending = steps.filter(st => !settled.has(st.id))
       if (settled.size) this.core.record('process/steps-kept', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, kept: [...settled], rerunning: pending.map(st => st.id) }, { kind: 'run', id: run.id })
       const groups = groupSteps(pending)
@@ -677,10 +677,19 @@ export class ProcessEngine {
    * their work is in the run; what re-running them would buy is a second copy. Only `done` counts — a step that was
    * cancelled or failed is exactly the one the new attempt exists for.
    */
-  private stepsSettled(runId: string, stageId: string, exceptStageRunId: string): Set<string> {
+  /**
+   * The steps of this stage that already finished, so a re-execution after a failure need not run them again.
+   * Only attempts *after the last gate block* count: what a blocked attempt published is exactly what the gate
+   * refused, and a resume that reused it would hand the jury the same bytes. On the box a rework was parked for a
+   * deploy before its first turn; the resume kept the blocked attempt's `proposal`, ran nothing, and the gate blocked
+   * byte-identical work twice more.
+   */
+  private stepsSettled(run: ProcessRun, stageId: string, exceptStageRunId: string): Set<string> {
     const out = new Set<string>()
-    for (const sr of this.store.stageRuns.list({ run_id: runId, stage_id: stageId })) {
-      if (sr.id === exceptStageRunId) continue
+    const feedback = ((run.run_context.gate_feedback as Record<string, GateFeedbackEntry[]> | undefined) ?? {})[stageId] ?? []
+    const blockedAttempt = feedback.length ? feedback[feedback.length - 1]!.attempt : 0
+    for (const sr of this.store.stageRuns.list({ run_id: run.id, stage_id: stageId })) {
+      if (sr.id === exceptStageRunId || sr.attempt <= blockedAttempt) continue
       for (const st of this.store.stepRuns.list({ stage_run_id: sr.id })) if (st.state === 'done') out.add(st.step_id)
     }
     return out
