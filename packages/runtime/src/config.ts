@@ -106,7 +106,7 @@ export interface Config {
     /** How often one run's `Usage cap` may be doubled after it ran out of tokens, and how far it may go. */
     maxUsageRaises: number
     usageCeilingTokens: number
-    /** The `Usage cap` a run the supervisor starts is given. 0 = none; the box ran one step to 35 million tokens without one. */
+    /** The `Usage cap` a run the supervisor starts is given. 0 = none (the default): a Free Endpoint is throttled, not capped (ADR 0025); set it only where the tokens cost money. */
     defaultRunUsageTokens: number
     /** After management says the goal is met, how long before the project is asked again unless one of its own runs finishes. */
     goalReachedHoldMs: number
@@ -294,7 +294,7 @@ export const Config: z<Config> = z.object({
     nextStepBackoffMs: z.number().default(900_000),
     maxUsageRaises: z.number().default(2),
     usageCeilingTokens: z.number().default(16_000_000),
-    defaultRunUsageTokens: z.number().min(0).default(4_000_000),
+    defaultRunUsageTokens: z.number().min(0).default(0),
     goalReachedHoldMs: z.number().min(0).default(6 * 3600_000),
   }).default({} as never),
   secretaryReviews: z.boolean().default(true),
