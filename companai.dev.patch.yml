@@ -242,13 +242,17 @@
           model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
           cacheDir: !!js dshHomePath('models')
         agents:
-          # The `Sampler` the company chooses, put on every call that names none of its own — agent turns included,
-          # because the harness takes no sampling settings for a session (see packages/runtime/src/sampler.ts).
+          # The `Sampler` the company chooses, carried on every agent session and put on every other call that names
+          # none of its own (see packages/runtime/src/sampler.ts and docs/adr/0040-...).
           # Pinned rather than left open: an endpoint's own default is a setting nobody here chose and nobody here
           # records a change to, so two answers produced under different server configurations would be
           # indistinguishable in the training set. A `Trace` records which of the two it was (`sampler_pinned`).
           # 0.7 is the value this company runs at; change it here and every turn changes with it, on the record.
           temperature: !!js Number(process.env.COMPANAI_TEMPERATURE ?? 0.7)
+          # `temperature` alone does not name a distribution: two answers at one temperature under different `top_p`
+          # came from two of them. These are the rest of it, and they now reach the wire (ADR 0040).
+          topP: !!js Number(process.env.COMPANAI_TOP_P ?? 0.95)
+          topK: !!js Number(process.env.COMPANAI_TOP_K ?? 40)
         budget:
           defaultRunCapUsd: 10
         slaTickSeconds: 60

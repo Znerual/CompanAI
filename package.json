@@ -30,7 +30,7 @@
     "zod": "^4.4.3"
   },
   "companai": {
-    "harnessDir": "../deepseek-harness",
+    "harnessDir": "../deepseek-harness-next",
     "harnessLinks": {
       "@deepseek-ai/cordis": "vendor/cordis",
       "@deepseek-ai/cordis-plugin-timer": "vendor/timer",
