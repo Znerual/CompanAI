@@ -34,7 +34,11 @@ export const TracePart = z.object({
   text: z.string().default(''),
   /** Tool name for a `tool-call` part. */
   name: z.string().optional(),
-  /** Tool arguments as the provider serialized them, never re-encoded. */
+  /**
+   * The tool call's arguments in the provider's parsed form — not as the model emitted them. The model writes its
+   * call in the endpoint's own syntax and the harness parses that before the `llm/stream` waterfall sees it, so
+   * the emitted text is recoverable only by re-rendering. Never re-encoded by us (ADR 0013, correction).
+   */
   arguments: z.string().optional(),
   /** Provider-assigned id of a `tool-call` part, needed to match the result that answered it. */
   tool_call_id: z.string().optional(),
