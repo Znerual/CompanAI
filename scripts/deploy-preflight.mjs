@@ -23,19 +23,30 @@ const REMOTE = flag('--remote', process.env.COMPANAI_REMOTE ?? 'companai.lan')
 const TIMEOUT = Number(flag('--timeout', '180'))
 const here = dirname(fileURLToPath(import.meta.url))
 
-const asked = spawnSync(process.execPath, [join(here, 'remote-op.mjs'), 'system.inflight', '{}', '--remote', REMOTE], { encoding: 'utf8' })
-if (asked.status !== 0) {
-  console.log(`>> could not ask ${REMOTE} what is running (${(asked.stderr || '').trim().split('\n').pop() || 'no answer'}); going on — a service that is not up has nothing to interrupt`)
+const op = (name, params) => spawnSync(process.execPath, [join(here, 'remote-op.mjs'), name, JSON.stringify(params), '--remote', REMOTE], { encoding: 'utf8' })
+const lastLine = r => (r.stderr || '').trim().split('\n').pop() || 'no answer'
+let stages
+const asked = op('system.inflight', {})
+if (asked.status === 0) {
+  try { stages = JSON.parse(asked.stdout)?.stages ?? [] } catch { console.log('>> system.inflight returned something that is not JSON; going on'); process.exit(0) }
+} else if (/error: 404/.test(asked.stderr || '')) {
+  // A box running code from before this op exists. `runs.list` is as old as the console: it gives the executing
+  // runs without their step, which is enough to know whether a drain would cut anything off.
+  const runs = op('runs.list', { state: 'executing', brief: true })
+  if (runs.status !== 0) { console.log(`>> could not ask ${REMOTE} what is running (${lastLine(runs)}); going on — a service that is not up has nothing to interrupt`); process.exit(0) }
+  let rows = []
+  try { rows = JSON.parse(runs.stdout) ?? [] } catch { rows = [] }
+  stages = rows.map(r => ({ run_id: r.id, process_id: r.process_id, stage_id: r.current_stage_id ?? '?', attempt: null, stage_age_ms: Date.now() - r.updated_at, step_id: null, actor: null, step_age_ms: null }))
+  if (stages.length) console.log(`>> ${REMOTE} runs code from before system.inflight; showing the executing runs from runs.list, without their steps`)
+} else {
+  console.log(`>> could not ask ${REMOTE} what is running (${lastLine(asked)}); going on — a service that is not up has nothing to interrupt`)
   process.exit(0)
 }
-let answer
-try { answer = JSON.parse(asked.stdout) } catch { console.log('>> system.inflight returned something that is not JSON; going on'); process.exit(0) }
-const stages = answer?.stages ?? []
 if (!stages.length) { console.log(`>> nothing is executing on ${REMOTE}; the drain will be immediate`); process.exit(0) }
 
 const mins = ms => ms === null || ms === undefined ? '-' : `${Math.floor(ms / 60_000)} min`
 const width = (rows, key) => Math.max(key.length, ...rows.map(r => String(r[key]).length))
-const shown = stages.map(s => ({ run: s.run_id, process: s.process_id, stage: `${s.stage_id} #${s.attempt}`, step: s.step_id ? `${s.step_id} (${s.actor ?? '?'})` : '(between steps)', 'step age': mins(s.step_age_ms), 'stage age': mins(s.stage_age_ms) }))
+const shown = stages.map(s => ({ run: s.run_id, process: s.process_id, stage: s.attempt === null ? s.stage_id : `${s.stage_id} #${s.attempt}`, step: s.step_id ? `${s.step_id} (${s.actor ?? '?'})` : s.attempt === null ? '(not known to this box)' : '(between steps)', 'step age': mins(s.step_age_ms), 'stage age': mins(s.stage_age_ms) }))
 const cols = Object.keys(shown[0])
 const w = Object.fromEntries(cols.map(c => [c, width(shown, c)]))
 const line = r => cols.map(c => String(r[c]).padEnd(w[c])).join('  ')
