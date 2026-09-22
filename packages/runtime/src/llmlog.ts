@@ -182,40 +182,34 @@ function identify(core: Companai, row: { step_run_id?: string | undefined; stage
  * Index of LLM sessions, newest first: one row per agent session with who ran it, on which route, and what it cost.
  * Built from the ledger (one row per model response) plus the sessions that failed before their first response.
  */
-export function sessions(core: Companai, opts: { run_id?: string; project_id?: string; meeting_id?: string; actor?: string; limit?: number } = {}): LlmSessionRow[] {
+export function sessions(core: Companai, opts: { run_id?: string; project_id?: string; meeting_id?: string; actor?: string; session_id?: string; limit?: number } = {}): LlmSessionRow[] {
   const rows = new Map<string, LlmSessionRow>()
-  const entries = core.store.ledger.list({
+  // Aggregated in SQL, newest session first: the ledger is far bigger than any row cap a JS fold could afford.
+  const limit = opts.limit ?? 200
+  for (const a of core.store.ledger.sessions({
     ...(opts.run_id ? { run_id: opts.run_id } : {}),
     ...(opts.project_id ? { project_id: opts.project_id } : {}),
     ...(opts.meeting_id ? { meeting_id: opts.meeting_id } : {}),
-  }, 20_000)
-  for (const e of entries) {
-    if (e.kind !== 'actual' || !e.agent_session_id) continue
-    if (opts.actor && e.actor !== opts.actor) continue
-    const prev = rows.get(e.agent_session_id)
-    const row: LlmSessionRow = prev ?? {
-      session_id: e.agent_session_id, first_at: e.ts, last_at: e.ts, requests: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0,
+    ...(opts.actor ? { actor: opts.actor } : {}),
+    ...(opts.session_id ? { agent_session_id: opts.session_id } : {}),
+  }, limit)) {
+    const e = a.last
+    rows.set(a.session_id, {
+      session_id: a.session_id, first_at: a.first_at, last_at: a.last_at, requests: a.requests, input_tokens: a.input_tokens, output_tokens: a.output_tokens, cost_usd: a.cost_usd,
+      provider: e.provider, model: e.model,
       ...identify(core, e),
       ...(e.actor ? { actor: e.actor } : {}), ...(e.run_id ? { run_id: e.run_id } : {}), ...(e.stage_id ? { stage_id: e.stage_id } : {}),
       ...(e.meeting_id ? { meeting_id: e.meeting_id } : {}), ...(e.proposal_id ? { proposal_id: e.proposal_id } : {}), ...(e.project_id ? { project_id: e.project_id } : {}),
-    }
-    row.first_at = Math.min(row.first_at, e.ts)
-    row.last_at = Math.max(row.last_at, e.ts)
-    row.requests += 1
-    row.input_tokens += e.input_tokens
-    row.output_tokens += e.output_tokens
-    row.cost_usd += e.cost_usd
-    row.provider = e.provider
-    row.model = e.model
-    rows.set(e.agent_session_id, row)
+    })
   }
   // A turn that died before its first assistant message never metered anything; the audit still names its session.
-  for (const ev of core.store.audit.list({ type: 'agent/*', limit: 2000 })) {
+  for (const ev of core.store.audit.list({ type: 'agent/*', limit: 2000, desc: true })) {
     const id = ev.session_id
     if (!id) continue
     const known = rows.get(id)
     if (known) { if (ev.type === 'agent/turn-failed') known.failed = true; continue }
     if (opts.run_id && ev.ref_id !== opts.run_id) continue
+    if (opts.session_id && id !== opts.session_id) continue
     if (opts.actor && ev.actor !== opts.actor) continue
     const label = String((ev.payload as { label?: string }).label ?? ev.type)
     rows.set(id, {
@@ -224,7 +218,7 @@ export function sessions(core: Companai, opts: { run_id?: string; project_id?: s
       ...(ev.ref_kind === 'run' && ev.ref_id ? { run_id: ev.ref_id } : {}),
     })
   }
-  return [...rows.values()].sort((a, b) => b.last_at - a.last_at).slice(0, opts.limit ?? 200)
+  return [...rows.values()].sort((a, b) => b.last_at - a.last_at).slice(0, limit)
 }
 
 /** One session's traffic: the index row (when we know it), the request header, and the messages of the wanted kinds. */
@@ -234,7 +228,7 @@ export async function session(ctx: Context, core: Companai, sessionId: string, o
   const parsed = parseSession(await readEvents(ctx, sessionId), maxChars)
   const messages = parsed.messages.filter(m => wanted.has(m.kind))
   const counts = Object.fromEntries(LLM_KINDS.map(k => [k, parsed.messages.filter(m => m.kind === k).length])) as Record<LlmKind, number>
-  const index = sessions(core, { limit: 20_000 }).find(r => r.session_id === sessionId)
+  const index = sessions(core, { session_id: sessionId, limit: 1 })[0]
   return {
     session_id: sessionId, model: parsed.model, system: parsed.system, tools: parsed.tools,
     counts, total: parsed.messages.length, messages: messages.slice(-(opts.limit ?? 500)),

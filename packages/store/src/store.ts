@@ -46,6 +46,8 @@ export interface LedgerSeriesQuery {
   provider?: string
   model?: string
 }
+/** One agent session as the ledger sums it, with its newest entry for who ran it and where. */
+export interface LedgerSessionAggregate { session_id: string; first_at: number; last_at: number; requests: number; input_tokens: number; output_tokens: number; cost_usd: number; last: LedgerEntry }
 export interface LedgerSeries {
   bucket: LedgerBucket
   bucket_ms: number
@@ -489,6 +491,23 @@ export class CompanaiStore {
       }
       const series = [...byKey.values()].sort((a, b) => (b.totals.input_tokens + b.totals.output_tokens) - (a.totals.input_tokens + a.totals.output_tokens))
       return { bucket, bucket_ms: width, from: buckets[0] ?? from, to, group_by: q.group_by, buckets, series, total }
+    },
+    /**
+     * One row per agent session, newest first, aggregated in SQL: the sums over all its `actual` entries and the
+     * newest entry itself (SQLite hands the bare `data` column from the row that holds MAX(ts)). Reading the
+     * entries and folding them in JS capped the index at the oldest 20 000 rows once the ledger outgrew that, so
+     * the audit pane's "LLM calls" showed nothing from the last days.
+     */
+    sessions: (where: Partial<Pick<LedgerEntry, 'run_id' | 'meeting_id' | 'project_id' | 'actor' | 'agent_session_id'>> = {}, limit = 200): LedgerSessionAggregate[] => {
+      const clauses = ["kind = 'actual'", 'agent_session_id IS NOT NULL']
+      const params: string[] = []
+      for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(k === 'actor' ? "json_extract(data, '$.actor') = ?" : `${k} = ?`); params.push(v) }
+      return (this.db.prepare(`SELECT agent_session_id AS session_id, MIN(ts) AS first_at, MAX(ts) AS last_at, COUNT(*) AS requests,
+        COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens, COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens,
+        COALESCE(SUM(cost_usd), 0) AS cost_usd, data
+        FROM ledger WHERE ${clauses.join(' AND ')} GROUP BY agent_session_id ORDER BY last_at DESC LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 200))}`)
+        .all(...params) as { session_id: string; first_at: number; last_at: number; requests: number; input_tokens: number; output_tokens: number; cost_usd: number; data: string }[])
+        .map(({ data, ...r }) => ({ ...r, last: LedgerEntry.parse(JSON.parse(data)) }))
     },
     list: (where: Partial<Pick<LedgerEntry, 'run_id' | 'stage_run_id' | 'step_run_id' | 'meeting_id' | 'proposal_id' | 'agent_session_id' | 'project_id'>> = {}, limit = 1000): LedgerEntry[] => {
       const clauses: string[] = []
