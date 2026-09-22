@@ -219,6 +219,36 @@ describe('a rework whose step had one deliverable accepted and one blocked', () 
   })
 })
 
+describe('a step refused on its deliverable contract', () => {
+  it('is told what it published and what was missing when it runs again', async () => {
+    let wrong = true
+    const { engine, core, calls, run } = setup(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }
+      const type = call.spec.label.endsWith('/second') && wrong ? 'status-note' : undefined
+      await publish.execute({ kind: 'markdown', ...(type ? { artefact_type: type } : {}), title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
+      return { structured: { summary: `done ${call.spec.label}` } }
+    })
+    const proc = core.store.processes.require('rework-probe')
+    core.store.processes.put({ ...proc, stages: proc.stages.map(s => s.id === 'pair' ? { ...s, steps: s.steps.map(st => st.id === 'second' ? { ...st, expected_artefact_types: ['impl-note'] } : st) } : s) })
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    const failed = await engine.executeStageNow(run.id)
+    expect(failed.state).toBe('failed')
+    expect(engine.run(run.id).last_error).toMatch(/missing expected artefact types: impl-note/)
+    wrong = false
+    engine.resume(run.id)
+    const again = await engine.executeStageNow(run.id)
+    expect(again.state).toBe('done')
+    const prompt = calls.filter(c => c.spec.label.endsWith('/second')).at(-1)!.prompt
+    expect(prompt).toContain('Your last attempt at this step was refused')
+    expect(prompt).toContain('missing expected artefact types: impl-note')
+    expect(prompt).toContain('artefact_type status-note')
+    // The first attempt was not told about a refusal there had not been.
+    expect(calls.filter(c => c.spec.label.endsWith('/second'))[0]!.prompt).not.toContain('was refused')
+  })
+})
+
 describe('a rework that changed nothing', () => {
   it('goes to the human instead of round again', async () => {
     const { engine, decisions, core, run } = setup(script(() => false))

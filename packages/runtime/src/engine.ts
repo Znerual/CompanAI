@@ -692,6 +692,20 @@ export class ProcessEngine {
    * deploy before its first turn; the resume kept the blocked attempt's `proposal`, ran nothing, and the gate blocked
    * byte-identical work twice more.
    */
+  /**
+   * The newest earlier attempt at this step that the engine refused on its deliverable contract (no artefact, or the
+   * owed kind/type missing), with what it did publish. A model or provider error is not this: nothing to correct there.
+   */
+  private lastRefusedAttempt(runId: string, stage: Stage, stepId: string, exceptStepRunId: string): LastAttempt | undefined {
+    const stageRuns = this.store.stageRuns.list({ run_id: runId, stage_id: stage.id })
+    const byStageRun = new Map(stageRuns.map(sr => [sr.id, sr.attempt]))
+    const prior = stageRuns.flatMap(sr => this.store.stepRuns.list({ stage_run_id: sr.id })).filter(st => st.step_id === stepId && st.id !== exceptStepRunId && st.state === 'failed' && !!st.error && /^(missing expected artefact|step produced no artefact)/.test(st.error)).sort((a, b) => a.started_at - b.started_at)
+    const last = prior[prior.length - 1]
+    if (!last) return undefined
+    const artefacts = last.artefact_ids.map(id => this.store.artefacts.get(id)).filter((a): a is Artefact => !!a).map(a => ({ id: a.id, title: a.title, artefact_type: a.artefact_type, kind: a.kind }))
+    return { error: last.error!, attempt: byStageRun.get(last.stage_run_id) ?? 0, artefacts }
+  }
+
   private stepsSettled(run: ProcessRun, stageId: string, exceptStageRunId: string): Set<string> {
     const out = new Set<string>()
     const feedback = ((run.run_context.gate_feedback as Record<string, GateFeedbackEntry[]> | undefined) ?? {})[stageId] ?? []
@@ -815,7 +829,7 @@ export class ProcessEngine {
     const readOnlyRoots = run.project_id ? this.core.workspace.readOnlyRootsFor(run.project_id, run.id) : []
     if (run.project_id) this.core.collaboration.ensureTopology(run.project_id)
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
-    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined)
+    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined, continuation ? undefined : this.lastRefusedAttempt(run.id, stage, step.id, stepRun.id))
     const route = this.core.specialists.routeFor(actor, this.core.route())
     // What the model behind this route can write in one answer. Nobody staffs it (ADR 0016).
     const maxTokens = this.core.maxTokensFor(route)
@@ -1892,9 +1906,17 @@ export function stepArtefacts(all: Artefact[], stageId: string): { shown: Artefa
   return { shown, hidden: relevant.length - shown.length }
 }
 
-function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }): string {
+/** What an earlier attempt at this step delivered and why the engine refused it: the binding correction for the next one. */
+export type LastAttempt = { error: string; attempt: number; artefacts: { id: string; title: string; artefact_type?: string | undefined; kind: string }[] }
+
+function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }, lastAttempt?: LastAttempt): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
   if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer (they declined, or nobody was scheduled): take your recommended answer and record the assumption in your artefact.`, '')
+  // A step that failed on its deliverable contract used to be run again with the same prompt, and on the box the
+  // same persona published the same three wrongly typed artefacts three attempts in a row. The refusal is now the
+  // first thing the next attempt reads.
+  if (lastAttempt) lines.push(`## Your last attempt at this step was refused (attempt ${lastAttempt.attempt}) — fix this first`, `The engine failed it: **${lastAttempt.error}**.`,
+    ...(lastAttempt.artefacts.length ? ['It published:', ...lastAttempt.artefacts.map(a => `- \`${a.id}\` ${a.title} [${a.kind}${a.artefact_type ? `, artefact_type ${a.artefact_type}` : ', no artefact_type'}]`), 'Those are published and readable; do not republish them unchanged. Deliver exactly what the refusal names, with the required artefact_type set on the publish call.'] : ['It published nothing. Publish the deliverable this step owes.']), '')
   if (continuation) lines.push(`## Continuation ${continuation.n} of ${step.max_continuations}: the work is not finished`, `A check after your previous turn found: ${continuation.reason}`, 'Continue exactly there. Do not repeat what is done; publish a short artefact for this part when you finish.', '')
   if (step.description) lines.push(step.description, '')
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
