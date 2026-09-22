@@ -407,17 +407,22 @@ export class Autonomy {
     // Read before the raise counter, not after: a run whose bound is gone is not asking for a raise, and a run that
     // spent its raises against the old bound would otherwise stay parked behind a wall nobody can point at.
     if (current <= 0) {
-      runctx.patch(this.store, run.id, { usage_block: undefined })
+      // The resume comes first. `resume` drops `usage_block` itself when it succeeds, and when it throws — the engine
+      // refusing the run's state — clearing the block here first would have deleted the only record of which bound
+      // stopped the run: the console could no longer name it, and the next pass could not tell this run apart from
+      // one that was never usage-blocked.
       try { this.engine.resume(run.id, 'policy:autonomy') } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error); return undefined }
       return { action: 'run-resumed', detail: 'the usage cap that stopped it is gone: nothing to raise, resumed' }
     }
     if (raises >= this.cfg.maxUsageRaises) return undefined
     const next = Math.min(current * 2, this.cfg.usageCeilingTokens)
     if (next <= current) return undefined
-    runctx.patch(this.store, run.id, { autonomy_usage_raises: raises + 1, usage_block: undefined })
+    // Raise the bound, then resume, and only count the raise once the run is moving: a resume the engine refuses
+    // would otherwise spend one of the run's raises against a bound nobody can name any more.
     if (stage !== undefined) this.engine.setStageUsageCap(run.id, stage, next, 'policy:autonomy')
     else this.engine.setUsageCap(run.id, next, 'policy:autonomy')
     try { this.engine.resume(run.id, 'policy:autonomy') } catch (error) { this.ctx.logger.warn('companai autonomy could not resume %s: %o', run.id, error); return undefined }
+    runctx.patch(this.store, run.id, { autonomy_usage_raises: raises + 1 })
     return { action: 'usage-raised', detail: `${stage !== undefined ? `stage ${stage} split` : 'usage cap'}: ${current.toLocaleString()} → ${next.toLocaleString()} tokens (raise ${raises + 1}/${this.cfg.maxUsageRaises}), then resumed` }
   }
 

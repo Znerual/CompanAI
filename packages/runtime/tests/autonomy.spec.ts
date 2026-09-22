@@ -512,6 +512,27 @@ describe('a run that spent its tokens', () => {
     expect(core.runUsageCap(run.id), 'the run never lacked tokens, so its cap is untouched').toBe(1_000_000)
   })
 
+  it('forgets nothing when the resume is refused: the bound that stopped the run is still named, and no raise is spent', async () => {
+    const { services } = autonomous(works, { autonomyPolicy: { gateGraceMs: 0, maxUsageRaises: 3 } })
+    const { engine, autonomy, core, decisions } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => ['waiting_gate', 'failed'].includes(engine.run(run.id).state), 'the stage to finish')
+    for (const p of decisions.pending()) decisions.withdraw(p.id, 'human', 'not what this test is about')
+    engine.setUsageCap(run.id, 100_000, 'human')
+    const block = { scope: 'run', used_tokens: 100_000, cap_tokens: 100_000 }
+    core.store.runs.put({ ...engine.run(run.id), state: 'blocked_usage', last_error: 'run spent its Usage cap', waiting_proposal_id: undefined as never, run_context: { ...engine.run(run.id).run_context, usage_block: block } })
+    // The engine refuses this run's state — the one case the old order lost the block over.
+    const refuse = () => { throw new Error('Run is in a state this test refuses to resume') }
+    const original = engine.resume.bind(engine)
+    ;(engine as unknown as { resume: typeof engine.resume }).resume = refuse as unknown as typeof engine.resume
+
+    expect((await autonomy.tick()).map(a => a.action), 'a refused resume is not an action').not.toContain('usage-raised')
+    expect(engine.run(run.id).run_context.usage_block, 'the console can still say which bound stopped it').toEqual(block)
+    expect(engine.run(run.id).run_context.autonomy_usage_raises, 'a raise nobody got the benefit of is not counted').toBeUndefined()
+    ;(engine as unknown as { resume: typeof engine.resume }).resume = original
+  })
+
   it('sets and clears a stage split for one run only', async () => {
     const { services } = autonomous(works)
     const { engine } = services
