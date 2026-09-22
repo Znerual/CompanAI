@@ -111,6 +111,19 @@ say "build"
 # lib/, nothing loads it, and tsdown stops the whole build on it. The copy on this machine is derived, never edited,
 # so removing it here is safe and keeps the box building when a development checkout happens to hold one.
 rm -rf "$HARNESS/packages/companai-bridge"
+# Build output whose package is gone. A package deleted or renamed upstream leaves its `lib/` behind in a
+# development checkout — `git switch` does not clean what it never tracked — and rsync carries that here. tsdown
+# then bundles the stale `lib/` and fails on an export its source no longer has: `packages/settings/settings-file`
+# stopped a whole deploy that way, still importing `SettingsProvider` from a settings package that had dropped it.
+# A workspace package always has a `package.json`; a directory here without one is output with nothing behind it.
+# Removing it also stops the `cannot delete non-empty directory` warnings, which are rsync refusing to remove these
+# directories because `--exclude node_modules` protects what is left inside them.
+while IFS= read -r orphan; do
+  [ -n "$orphan" ] || continue
+  echo "   removing build output with no package: ${orphan#"$HARNESS"/}"
+  rm -rf "$orphan"
+done < <(find "$HARNESS/packages" "$HARNESS/native" -mindepth 1 -maxdepth 2 -type d -not -path "*/node_modules*" \
+  -exec test -e '{}/lib' -o -e '{}/node_modules' ';' -exec test ! -e '{}/package.json' ';' -print 2>/dev/null)
 chown -R companai:companai "$SRV" "$HARNESS"
 # COREPACK_ENABLE_DOWNLOAD_PROMPT=0 is not optional here: corepack asks before fetching the pinned pnpm, and there is
 # no terminal to answer it, so the first build died at that prompt and took the rest of the provisioning with it.
