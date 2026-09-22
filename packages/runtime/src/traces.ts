@@ -69,6 +69,12 @@ export interface TraceContext extends Attribution {
    * the async context — and a counter that lives anywhere else has to be cleaned up when a turn ends.
    */
   calls?: number
+  /**
+   * The conversation this session's previous call interned. A turn sends the whole conversation plus one message,
+   * so the store keeps what was added and points at what it grew from; this is the pointer, and it lives on the
+   * context for the same reason the counter does — it is the one object every call of a session already finds.
+   */
+  messages_hash?: string
 }
 
 /**
@@ -217,7 +223,10 @@ export class Traces {
     if (!traces) return
     const finish = assembler.finish
     const failure = finish.kind === 'error' || finish.kind === 'aborted' ? finish.failure : undefined
-    const messagesHash = traces.intern('messages', JSON.stringify(options.messages))
+    // What this turn added, against what the last one sent. Only within a session: a delta across two sessions
+    // would tie one persona's conversation to another's for no saving, since they share no prefix anyway.
+    const messagesHash = traces.internMessages(JSON.stringify(options.messages), context.messages_hash)
+    if (found) context.messages_hash = messagesHash
     const systemHash = options.system ? traces.intern('system', options.system) : undefined
     const toolsHash = options.tools?.length ? traces.intern('tools', JSON.stringify(options.tools as ToolSchema[])) : undefined
     // The turn's own counter, read and advanced here so it counts calls that were made rather than calls that

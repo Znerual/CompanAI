@@ -121,5 +121,36 @@ export function migrationSteps(traces: TraceStore | undefined): Migration[] {
       for (const c of COLUMNS) db.exec(`CREATE INDEX IF NOT EXISTS idx_traces_${c} ON traces(${c})`)
     },
   })
+  steps.push({
+    /*
+     * Where a `messages` blob says which blob it grew from.
+     *
+     * A turn's conversation is the previous turn's plus one message, so storing each one whole made a session cost
+     * O(N²) in message bytes — 59 MB across 335 blobs on the box, against 1.7 MB of shards. A blob may now hold
+     * what its turn added and name its base; this column is what makes the base findable from the other end, which
+     * is what a prune needs before it may delete anything.
+     */
+    id: '0008-trace-blobs-base-hash',
+    up: db => {
+      if (!hasColumn(db, 'trace_blobs', 'base_hash')) db.exec('ALTER TABLE trace_blobs ADD COLUMN base_hash TEXT')
+      db.exec('CREATE INDEX IF NOT EXISTS idx_trace_blobs_base ON trace_blobs(base_hash)')
+    },
+  })
+  steps.push({
+    /*
+     * Re-store the message blobs already written as what each turn added.
+     *
+     * The column above lets a blob name its base; this is the corpus that predates it. Every turn of every session
+     * was stored whole, so the bytes are the sum of every prefix: 59 MB of messages across 335 blobs on the box,
+     * where keeping only each session's final conversation would have been 1 MB.
+     *
+     * Ordered by session and by `seq`, which is the order the turns were made in and therefore the order in which
+     * one grew out of the last. A blob is rewritten only when the rebuild hashes back to what it replaced, so a
+     * session whose turns are not prefixes of each other is left exactly as it was — this frees disk, it never
+     * decides what a Trace said.
+     */
+    id: '0009-trace-messages-as-deltas',
+    up: db => { void db; traces.restoreMessagesAsDeltas() },
+  })
   return steps
 }

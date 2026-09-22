@@ -50,6 +50,33 @@ function setup(): { ctx: Context; store: CompanaiStore; traces: Traces; call: (o
 const request = { provider: 'ait-internal', model: 'qwen3.8-flash-next', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], system: 'be brief', temperature: 0, maxTokens: 256 }
 
 describe('trace capture', () => {
+  it('stores each turn of a session as what it added, and reads every one back whole', async () => {
+    const { store, traces, call } = setup()
+    // Turn-sized rather than word-sized: an envelope naming its base costs ~90 characters, so a conversation
+    // smaller than that is rightly stored whole and would prove nothing here.
+    const say = (n: number) => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turn ${i}: ${String(i).repeat(400)}` }))
+    // Three turns of one session, each sending the whole conversation plus one more message — the shape that made
+    // a session cost O(N²) in message bytes when every turn was stored whole.
+    await traces.within({ run_id: 'run_1' }, async () => {
+      for (let n = 1; n <= 3; n++) await call({ ...request, sessionId: 'sess_a', messages: say(n) }, answer({ text: 'ok' }))
+    })
+    const rows = store.traces!.list().sort((a, b) => a.at - b.at)
+    expect(rows).toHaveLength(3)
+    for (let i = 0; i < 3; i++) {
+      expect(store.traces!.blob(rows[i]!.messages_hash!), 'the whole conversation of that turn').toBe(JSON.stringify(say(i + 1)))
+    }
+    const bases = store.db.prepare('SELECT count(*) n FROM trace_blobs WHERE base_hash IS NOT NULL').get() as unknown as { n: number }
+    expect(bases.n, 'the turns after the first are stored against the one before them').toBe(2)
+  })
+
+  it('does not build one session\'s conversation out of another\'s', async () => {
+    const { store, traces, call } = setup()
+    await traces.within({ run_id: 'run_1' }, () => call({ ...request, sessionId: 'sess_a', messages: [{ role: 'user', content: 'mine' }] }, answer({ text: 'ok' })))
+    await traces.within({ run_id: 'run_2' }, () => call({ ...request, sessionId: 'sess_b', messages: [{ role: 'user', content: 'theirs' }] }, answer({ text: 'ok' })))
+    const bases = store.db.prepare('SELECT count(*) n FROM trace_blobs WHERE base_hash IS NOT NULL').get() as unknown as { n: number }
+    expect(bases.n, 'two sessions share no history, so neither is stored against the other').toBe(0)
+  })
+
   it('books the tokens of every response, including the ones the agent loop never accepts as a message', async () => {
     const { traces, call } = setup()
     const booked: { provider: string; model: string; usage: { inputTokens: number; outputTokens: number }; sessionId: string; attribution: Record<string, unknown> }[] = []
