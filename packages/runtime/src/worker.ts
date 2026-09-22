@@ -11,7 +11,9 @@
  * (a run's stage, or a meeting) and reads anything by id.
  */
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import type { ArtefactKind, Priority } from '@companai/domain'
+import { sha256, type ArtefactKind, type Priority } from '@companai/domain'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { TurnHooks } from './agents.ts'
 import type { Attribution, Companai } from './core.ts'
 import type { Specialists } from './specialists.ts'
@@ -148,6 +150,47 @@ export function readArtefactTool(core: Companai): ToolDefinition {
     async execute(args) {
       const a = core.store.artefacts.get(args.artefact_id)
       return a ? `# ${a.title} [${a.kind}]\n\n${a.content}` : `artefact ${args.artefact_id} not found`
+    },
+  })
+}
+
+/**
+ * The canonical digest of an artefact or workspace file. One definition for the step and for the worker it spawns: a
+ * worker on the box was briefed to call it and had to report the tool did not exist, because only steps carried it.
+ */
+export function digestTool(core: Companai, projectId: string | undefined): ToolDefinition {
+  return defineTool({
+    name: 'companai_digest',
+    description: 'The canonical digest of an artefact, a workspace file, or an exact fragment of one. Cite what this returns — never a hash you worked out yourself. A reviewer checking your citation calls the same tool on the same thing and gets the same answer, which is the only way the two of you can agree about bytes.',
+    parameters: {
+      artefact_id: { type: 'string', description: 'Digest this artefact\'s content. Use this or `path`.' },
+      path: { type: 'string', description: 'Digest this file, relative to the project workspace.' },
+      fragment: { type: 'string', description: 'Digest only this exact substring of the content, and report how many times it occurs. Use it when you are citing a passage rather than a whole file.' },
+    },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    async execute(args) {
+      let content: string
+      let what: string
+      if (args.artefact_id) {
+        const a = core.store.artefacts.get(args.artefact_id)
+        if (!a) return `artefact ${args.artefact_id} not found`
+        content = a.content; what = `${args.artefact_id} (${a.title})`
+      } else if (args.path) {
+        const root = projectId ? core.workspace.rootFor(projectId) : undefined
+        if (!root) return 'this run has no project workspace, so there is no path to read'
+        const full = resolve(root, args.path)
+        if (!full.startsWith(resolve(root))) return 'that path leaves the project workspace'
+        if (!existsSync(full)) return `${args.path} does not exist`
+        content = readFileSync(full, 'utf8'); what = args.path
+      } else return 'name an artefact_id or a path'
+
+      if (!args.fragment) return `${what}: sha256 ${sha256(content)} (${content.length} chars)`
+      // The failure this exists for: a table cited a digest of a passage, a reviewer looked for the passage
+      // and found it 0 times, and neither could tell whether the digest or the quotation was wrong. Now the
+      // count comes back with the digest, so "it is not in there" is visible before anything is published.
+      const occurrences = args.fragment ? content.split(args.fragment).length - 1 : 0
+      if (occurrences === 0) return `${what}: that fragment occurs 0 times — do not cite it. Check the exact text (whitespace included) against the content first.`
+      return `${what}: the fragment occurs ${occurrences}x, sha256 ${sha256(args.fragment)}; the whole content is sha256 ${sha256(content)}`
     },
   })
 }

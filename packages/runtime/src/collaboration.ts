@@ -20,7 +20,7 @@ import type { Job } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
-import { publishArtefactTool, readArtefactTool, runWorker } from './worker.ts'
+import { digestTool, publishArtefactTool, readArtefactTool, runWorker } from './worker.ts'
 import * as runctx from './runcontext.ts'
 
 export class Collaboration {
@@ -296,7 +296,12 @@ export class Collaboration {
       ...core.documents.tools(input.run.project_id ? { projectRoot: core.workspace.rootFor(input.run.project_id) } : {}),
       publishArtefactTool(core, input.actor, { kind: 'run', process_id: input.process_id, process_version: input.process_version, stage_id: input.stage_id, step_id: input.step_id, run_id: input.run.id, ...(input.run.project_id ? { project_id: input.run.project_id } : {}) }, published),
       readArtefactTool(core),
+      digestTool(core, input.run.project_id),
     ]
+  }
+  /** What a worker spawned from this step may call: its scoped tools plus the role's harness tools. */
+  workerToolNames(input: { actor: string; run: ProcessRun; stage_id: string; step_id: string; process_id: string; process_version: string }): string[] {
+    return [...this.workerTools(input, []).map(t => t.name), ...this.core.specialists.resolveActor(input.actor, input.run.project_id).role.tools]
   }
 
   /**

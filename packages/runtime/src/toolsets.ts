@@ -12,7 +12,11 @@ export function registerCompanyToolSets(engine: ProcessEngine, core: Companai): 
   engine.registerToolSet('project_templates', 'Review the company templates for a new project: adopt, adapt or set aside each one.', ({ run, actor }) => core.templates.projectStartTools(run, actor))
   engine.registerToolSet('reflection', 'Store memories and propose process changes after a decided gate.', ({ run, actor }) => core.memory.reflectionTools(run, actor))
   engine.registerToolSet('memory_review', 'List, keep, merge, re-scope or retire a cohort\'s memories; nominate global candidates.', ({ run, actor }) => core.memory.reviewTools(run, actor), ({ run }) => core.memory.reviewCheck(run))
-  engine.registerToolSet('process_change', 'Read a process definition and submit a new version of it.', ({ run, actor }) => core.memory.processChangeTools(run, actor))
+  engine.registerToolSet('process_change', 'Read a process definition and submit a new version of it.', ({ run, actor }) => core.memory.processChangeTools(run, actor),
+    // The gate's effect stores `run_context.proposed_process`; a draft step that published its memo but never called
+    // companai_propose_process_version left the chairman approving nothing (`approved without a proposed process
+    // version` on the box, run_10c347c419eb). The check sends the step back for the missing call instead.
+    ({ run }) => run.run_context.proposed_process ? undefined : 'no new process version has been proposed yet: submit the full YAML with companai_propose_process_version (the memo alone is not the deliverable)')
   engine.registerToolSet('guidelines', 'Read the current guidelines and propose a new version or a retirement.', ({ run, actor }) => core.guidelines.tools(run, actor))
   engine.registerToolSet('triage', 'Answer, forward or escalate the questions a run has for the human.', ({ run, actor }) => engine.triageTools(run, actor))
   engine.registerToolSet('catalogue', 'Survey the charter roots of a Leitprojekt, annotate what was found and write the library index.', ({ run, actor, onPublished }) => core.catalogue.tools(run, actor, onPublished), ({ run, step }) => core.catalogue.unfinished(run, step))

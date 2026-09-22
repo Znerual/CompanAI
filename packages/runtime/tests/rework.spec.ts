@@ -298,6 +298,58 @@ describe('a step whose owed type the jury already froze', () => {
   })
 })
 
+describe('a worker brief that names a tool nobody has', () => {
+  it('is refused before the worker is spawned, with the real tool names', async () => {
+    let reply = ''
+    const { engine, run } = setup(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }
+      if (call.spec.label.endsWith('/first')) {
+        const spawn = tools.get('companai_spawn_worker') as unknown as { execute: (a: unknown, e: unknown) => Promise<string> }
+        reply = await spawn.execute({ title: 'nested', brief: 'Call companai_spawn_worker for each artefact and companai_send_message the results.', expected: 'a table' }, {})
+      }
+      await publish.execute({ kind: 'markdown', title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
+      return { structured: { summary: `done ${call.spec.label}` } }
+    })
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    await engine.executeStageNow(run.id)
+    expect(reply).toMatch(/^not spawned: the brief names companai_spawn_worker, companai_send_message/)
+    expect(reply).toContain('companai_digest')
+    expect(engine.run(run.id).state).not.toBe('failed')
+  })
+})
+
+describe('a process-change draft that never proposed the version', () => {
+  it('is sent back by the tool set\'s check instead of reaching the chairman empty-handed', async () => {
+    let proposeOnSecondTurn = false
+    const { services, calls } = makeServices(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }
+      await publish.execute({ kind: 'markdown', title: 'Change memo', content: 'what changed' }, {})
+      if (proposeOnSecondTurn && call.prompt.includes('Continuation')) {
+        const propose = tools.get('companai_propose_process_version') as unknown as { execute: (a: unknown, e: unknown) => Promise<string> }
+        const read = tools.get('companai_read_process') as unknown as { execute: (a: unknown, e: unknown) => Promise<string> }
+        const yaml = (await read.execute({ process_id: 'rework-probe' }, {})).replace(/version: ['"]?1\.0\.0['"]?/, 'version: 1.0.1')
+        const accepted = await propose.execute({ yaml, summary: 'bumped' }, {})
+        if (!/recorded/.test(accepted)) throw new Error(`propose refused: ${accepted}`)
+      }
+      proposeOnSecondTurn = true
+      return { structured: { summary: 'memo published' } }
+    })
+    const { engine, core } = services
+    engine.registerProcess(PROC, 'test', 'human')
+    const run = engine.createRun({ process_id: 'process-change', initiator: 'chairman:company:default', run_context: { topic: 'bump it', target_process_id: 'rework-probe', base_version: '1.0.0' } })
+    await until(() => ['waiting_gate', 'completed', 'failed'].includes(engine.run(run.id).state), 'the draft stage to finish')
+    expect(engine.run(run.id).state).not.toBe('failed')
+    const continued = core.store.audit.list({ ref_id: run.id }).filter(e => e.type === 'process/step-continued')
+    expect(continued.length, 'the first turn published the memo and no version: the check sends it back once, and sees the version the second turn proposed').toBe(1)
+    expect((continued[0]!.payload as { reason: string }).reason).toContain('companai_propose_process_version')
+    expect(engine.run(run.id).run_context.proposed_process).toMatchObject({ process_id: 'rework-probe', version: '1.0.1' })
+    expect(calls.filter(c => c.spec.label.includes('/draft/')).length).toBe(2)
+  })
+})
+
 describe('a rework that changed nothing', () => {
   it('goes to the human instead of round again', async () => {
     const { engine, decisions, core, run } = setup(script(() => false))

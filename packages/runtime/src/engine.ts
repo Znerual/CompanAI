@@ -16,6 +16,7 @@ import { BudgetExceededError, UsageExceededError, type Companai } from './core.t
 import type { DecisionChain } from './decisions.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 import * as read from './readmodels.ts'
+import { digestTool } from './worker.ts'
 import * as runctx from './runcontext.ts'
 import * as policy from './steppolicy.ts'
 import type { OpenQuestion } from './runcontext.ts'
@@ -789,7 +790,10 @@ export class ProcessEngine {
       // check but published nothing is progress, not a failure: the tool set's rows are the work product.
       const sets = this.toolSetsFor(proc, stage, step).map(name => this.toolSets.get(name)!)
       const hasCheck = sets.some(t => t.check)
-      const check = () => sets.map(t => t.check?.({ run, proc, stage, step, actor: actor.actor })).find(Boolean)
+      // On the run as it is now, not as it was when the stage started: a check that reads `run_context` (the
+      // process-change tool set looks for `proposed_process`) saw the stale copy and sent a step back for work its
+      // last turn had just recorded.
+      const check = () => { const fresh = this.store.runs.get(run.id) ?? run; return sets.map(t => t.check?.({ run: fresh, proc, stage, step, actor: actor.actor })).find(Boolean) }
       let before = check()
       // A provider hiccup (LM Studio 500 on a malformed tool call, a dropped stream, an idle timeout) before any progress
       // is retried with a fresh agent a bounded number of times; the human is asked only when the error persists.
@@ -964,7 +968,7 @@ export class ProcessEngine {
     // thing in a step that asks it who the colleagues are.
     if (projectId) collab.ensureTopology(projectId)
     const hasColleagues = projectId ? collab.contacts(projectId, actor).length > 0 : false
-    return [
+    const tools: ToolDefinition[] = [
       ...companyTools,
       ...this.core.workspace.escalationTools(run, actor, stepRunId),
       this.core.guidelines.readTool(),
@@ -1022,6 +1026,12 @@ export class ProcessEngine {
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
           if (!stepRun) return 'workers are only available inside a process step'
+          // A worker has fewer tools than the step that spawns it. A brief that tells it to call one it does not have
+          // ("companai_digest", before workers got it) spends the worker's whole turn finding that out; the names
+          // are known here, so the persona is told before anything is spawned.
+          const known = new Set(collab.workerToolNames({ actor, run, stage_id: stage.id, step_id: step.id, process_id: proc.id, process_version: proc.version }))
+          const unknown = [...new Set(`${args.brief} ${args.expected}`.match(/companai_[a-z0-9_]+/g) ?? [])].filter(n => !known.has(n))
+          if (unknown.length) return `not spawned: the brief names ${unknown.join(', ')}, which the worker does not have. A worker's tools: ${[...known].filter(n => n.startsWith('companai_')).sort().join(', ')} plus your role's harness tools. Rewrite the brief with these, or do that part yourself.`
           // A refusal here is the company pausing for a deploy, not a fault in the step. Told plainly, the persona
           // finishes the step itself and the stage completes — which is exactly what the drain is waiting for.
           // Thrown instead, the drain would break the work it is politely waiting on.
@@ -1098,40 +1108,7 @@ export class ProcessEngine {
         // Waiting for an answer belongs with the messaging that asks for one.
         core.scheduler.awaitReplyTool(),
       ] : []),
-      defineTool({
-        name: 'companai_digest',
-        description: 'The canonical digest of an artefact, a workspace file, or an exact fragment of one. Cite what this returns — never a hash you worked out yourself. A reviewer checking your citation calls the same tool on the same thing and gets the same answer, which is the only way the two of you can agree about bytes.',
-        parameters: {
-          artefact_id: { type: 'string', description: 'Digest this artefact\'s content. Use this or `path`.' },
-          path: { type: 'string', description: 'Digest this file, relative to the project workspace.' },
-          fragment: { type: 'string', description: 'Digest only this exact substring of the content, and report how many times it occurs. Use it when you are citing a passage rather than a whole file.' },
-        },
-        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
-        async execute(args) {
-          let content: string
-          let what: string
-          if (args.artefact_id) {
-            const a = core.store.artefacts.get(args.artefact_id)
-            if (!a) return `artefact ${args.artefact_id} not found`
-            content = a.content; what = `${args.artefact_id} (${a.title})`
-          } else if (args.path) {
-            const root = run.project_id ? core.workspace.rootFor(run.project_id) : undefined
-            if (!root) return 'this run has no project workspace, so there is no path to read'
-            const full = resolve(root, args.path)
-            if (!full.startsWith(resolve(root))) return 'that path leaves the project workspace'
-            if (!existsSync(full)) return `${args.path} does not exist`
-            content = readFileSync(full, 'utf8'); what = args.path
-          } else return 'name an artefact_id or a path'
-
-          if (!args.fragment) return `${what}: sha256 ${sha256(content)} (${content.length} chars)`
-          // The failure this exists for: a table cited a digest of a passage, a reviewer looked for the passage
-          // and found it 0 times, and neither could tell whether the digest or the quotation was wrong. Now the
-          // count comes back with the digest, so "it is not in there" is visible before anything is published.
-          const occurrences = args.fragment ? content.split(args.fragment).length - 1 : 0
-          if (occurrences === 0) return `${what}: that fragment occurs 0 times — do not cite it. Check the exact text (whitespace included) against the content first.`
-          return `${what}: the fragment occurs ${occurrences}x, sha256 ${sha256(args.fragment)}; the whole content is sha256 ${sha256(content)}`
-        },
-      }),
+      digestTool(core, run.project_id),
       defineTool({
         name: 'companai_read_artefact',
         description: 'Read a prior artefact of this run (or any artefact by id). A superseded version returns its opening and points at the current version and the stage digest; `full: true` returns it whole.',
@@ -1179,6 +1156,7 @@ export class ProcessEngine {
         },
       }),
     ]
+    return tools
   }
 
   participantSnapshots(run: ProcessRun, actor?: string) {

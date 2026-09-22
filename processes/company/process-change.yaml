@@ -1,5 +1,5 @@
 id: process-change
-version: 1.0.3
+version: 1.0.4
 display_name: Change a process definition
 kind: company
 company_role: process_change
@@ -29,7 +29,10 @@ stages:
           write the complete new YAML with a bumped version and submit it with companai_propose_process_version
           (it validates). Publish a markdown memo: what changed and why.
         expected_artefact_kinds: [markdown]
-        timeout_seconds: 900
+        # Writing the full YAML of a large process on the local model took 15 to 17 minutes on the box; 900 s cut three
+        # runs off mid-write. The continuations are for the tool set's check: the version must actually be proposed.
+        timeout_seconds: 2400
+        max_continuations: 2
     gate:
       type: chairman
       reviewers: [chairman]
