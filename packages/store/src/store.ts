@@ -166,8 +166,10 @@ export class CompanaiStore {
    * `traces.unreferenced` is bytes in a shard that no pointer row addresses (ADR 0015's record without its index).
    * `traces_without_usage` is the other half of ADR 0013's invariant: a `Trace` and the ledger row for the same
    * response must join one to one, and the only join available without a trace id on the ledger is per session.
-   * A session with fewer `actual` rows than Traces is a call the company made and did not book. Both are reported
-   * rather than repaired: what to do about them depends on what they turn out to be.
+   * A session with fewer `actual` rows than Traces *that reported tokens* is a call the company made and did not
+   * book. Responses the endpoint reported no usage for are left out: there is nothing to book, they happen, and
+   * counting them left the number permanently nonzero — which is a detector that can never fire meaningfully
+   * again. Both are reported rather than repaired: what to do about them depends on what they turn out to be.
    */
   doctor(): { tables: Record<string, { rows: number; unreadable: number }>; unreadable_total: number; traces_without_usage: number } {
     const tables: Record<string, { rows: number; unreadable: number }> = {}
@@ -179,8 +181,13 @@ export class CompanaiStore {
     let unbooked = 0
     if (this.traces) {
       const r = this.traces.doctor(); tables['traces'] = r; total += r.unreadable
+      // Only the responses that reported tokens are counted. A response the endpoint reported no usage for has
+      // nothing to book, so counting it made this number rise and never fall — and a detector that is permanently
+      // nonzero cannot say anything about the next real fault. `usage_tokens IS NULL` is the honest exclusion: the
+      // endpoint said nothing. Rows written before the column existed are null too, so a database that predates it
+      // reads 0 here rather than a number made up out of what it cannot know.
       unbooked = Number((this.db.prepare(`SELECT COALESCE(SUM(MAX(0, t.n - COALESCE(l.n, 0))), 0) AS missing FROM
-        (SELECT agent_session_id s, count(*) n FROM traces WHERE agent_session_id IS NOT NULL GROUP BY agent_session_id) t
+        (SELECT agent_session_id s, count(*) n FROM traces WHERE agent_session_id IS NOT NULL AND usage_tokens > 0 GROUP BY agent_session_id) t
         LEFT JOIN (SELECT agent_session_id s, count(*) n FROM ledger WHERE kind = 'actual' AND agent_session_id IS NOT NULL GROUP BY agent_session_id) l
         ON l.s = t.s`).get() as unknown as { missing: number } | undefined)?.missing ?? 0)
     }

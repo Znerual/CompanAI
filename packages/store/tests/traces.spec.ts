@@ -244,6 +244,22 @@ describe('TraceStore', () => {
     s.close()
   })
 
+  it('does not count a response the endpoint reported no usage for: there is nothing to book', () => {
+    const { s } = store()
+    const add = (session: string) => s.ledger.add({ ts: Date.now(), kind: 'actual', agent_session_id: session, provider: 'test', model: 'fake', input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    s.traces!.append(trace({ agent_session_id: 'sess_a' }))
+    add('sess_a')
+    // Seen on the box: an agent turn that came back with `usage` absent altogether. It has no ledger row and
+    // should not: counting it kept the number at 1 forever, which is a detector that can never fire again.
+    const { usage: _none, ...withoutUsage } = trace({ agent_session_id: 'sess_a', finish: 'stop' }) as Record<string, unknown>
+    s.traces!.append(withoutUsage as never)
+    expect(s.doctor().traces_without_usage, 'the endpoint said nothing, so nothing is missing').toBe(0)
+    // A response that did report tokens and was not booked is still the fault this counts.
+    s.traces!.append(trace({ agent_session_id: 'sess_a', finish: 'max-tokens' }))
+    expect(s.doctor().traces_without_usage).toBe(1)
+    s.close()
+  })
+
   it('counts the responses a session traced and never booked, which is ADR 0013\'s other direction', () => {
     const { s } = store()
     const add = (session: string) => s.ledger.add({ ts: Date.now(), kind: 'actual', agent_session_id: session, provider: 'test', model: 'fake', input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
