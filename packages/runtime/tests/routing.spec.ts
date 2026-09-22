@@ -1,9 +1,9 @@
 /** Routing config: the read-side migration from the old single-route shape to Tiers of Candidates. */
 import { describe, expect, it } from 'vitest'
-import { Config, embeddingMode, endpointPolicy, endpointRoutes, resolveModels } from '../src/config.ts'
+import { plainConfig, embeddingMode, endpointPolicy, endpointRoutes, resolveModels } from '../src/config.ts'
 
 const config = (models: Record<string, unknown>, rest: Record<string, unknown> = {}) =>
-  Config({ dataDir: '/tmp/companai-routing', models, ...rest } as never)
+  plainConfig({ dataDir: '/tmp/companai-routing', models, ...rest })
 
 describe('resolveModels', () => {
   it('reads a tier dict in rank order, with the head route from the first candidate', () => {

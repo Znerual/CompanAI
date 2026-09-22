@@ -4,7 +4,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
-import { Context, Service } from '@deepseek-ai/cordis'
+import { Context, Service, type Volatile } from '@deepseek-ai/cordis'
 import {
   ARTEFACT_EXT, DEFAULT_PRICING, artefactContentHash, costUsd, newId, parsePricingYaml, preflightEstimateUsd,
   runPriority, ratingProvenance, type Rating, type Artefact, type ArtefactKind, type ParticipantSnapshot, type Priority, type ProcessRun, type Project, type PricingTable, type Usage, DEFAULT_GATE_TYPES, type GateType, type GateTypePolicy } from '@companai/domain'
@@ -17,7 +17,7 @@ import { CharsPerToken, type AgentCompaction, type CompactionPass, type RouteCal
 const CHARS_PER_TOKEN_KEY = 'compaction.chars_per_token'
 /** How much of an elided body the summarizing `Direct call` is shown. A summary of the first pages is still a summary. */
 const COMPACTION_SUMMARY_INPUT_CHARS = 24_000
-import { resolveModels, type Config, type ModelRoute, type ResolvedModels } from './config.ts'
+import { resolveModels, type Config, type ModelRoute, type ResolvedModels, configSnapshot, LIVE_FIELDS, type LiveConfig } from './config.ts'
 import { Backends } from './backends.ts'
 import { Endpoints, classifyFailure } from './endpoints.ts'
 import { Operators } from './operators.ts'
@@ -28,6 +28,7 @@ import { DirectLlm } from './llm.ts'
 // Caller-input errors speak the runtime's own vocabulary, which the API maps to a status code. The import points
 // back at a module that imports this one; it is referenced inside a method body, never while either is evaluating.
 import { ProcessError } from './engine.ts'
+import { TextStreams } from './textstream.ts'
 import { Traces, type TraceContext } from './traces.ts'
 import { codeVersion } from './codeversion.ts'
 import { Sampler } from './sampler.ts'
@@ -120,6 +121,8 @@ export class Companai extends Service {
   readonly traces: Traces
   /** The sampling settings the company puts on a call that names none. */
   readonly sampler: Sampler
+  /** Live answer text, taken off the `llm/stream` waterfall and handed to whoever is watching that session. */
+  readonly textStreams: TextStreams
   readonly runner: AgentRunner
   readonly embeddings: Embeddings
   readonly specialists: Specialists
@@ -146,12 +149,34 @@ export class Companai extends Service {
   /** The host logger, for the modules that hang off this service (re-embedding, recovery). */
   get logger(): Context['logger'] { return this.ctx.logger }
 
+  /** The plugin's own Config as the Loader validated it: plain fields, plus one stable reference per live field. */
+  private readonly live: LiveConfig
+  /** The snapshot last handed out, and the references it was read from, so an unchanged read costs one comparison. */
   private currentConfig: Config
-  /** The live configuration: the resolved `companai` settings section while one is attached, else the patch row. */
-  get config(): Config { return this.currentConfig }
+  private currentRefs: readonly unknown[]
 
-  constructor(ctx: Context, config: Config) {
+  /**
+   * The configuration as it stands right now.
+   *
+   * There is no change event to hang off: the harness keeps live fields as references and a committed edit reaches
+   * whoever next reads one. So the references are read here, on every access, and the snapshot is rebuilt only when
+   * one of them hands back something new — which is cheap, because a reference returns the same frozen object until
+   * its value changes. Anything derived from the configuration rather than read out of it is re-derived there, by
+   * {@link applyConfig}, at the moment the change is first seen.
+   */
+  get config(): Config {
+    const refs = LIVE_FIELDS.map(field => (this.live[field] as Volatile<unknown>).get())
+    if (refs.every((ref, i) => ref === this.currentRefs[i])) return this.currentConfig
+    this.currentRefs = refs
+    this.applyConfig(configSnapshot(this.live))
+    return this.currentConfig
+  }
+
+  constructor(ctx: Context, live: LiveConfig) {
     super(ctx, 'companai')
+    this.live = live
+    this.currentRefs = LIVE_FIELDS.map(field => (live[field] as Volatile<unknown>).get())
+    const config = configSnapshot(live)
     this.currentConfig = config
     this.models = resolveModels(config.models)
     const rootDir = resolve(process.env.COMPANAI_ROOT ?? process.cwd())
@@ -235,7 +260,9 @@ export class Companai extends Service {
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
     this.specialists.guidelineSource = this.guidelines
-    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, maxToolCallsPerTurn: config.agents.maxToolCallsPerTurn, cwd: this.paths.workspaceDir, temperature: config.agents.temperature, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs })
+    this.textStreams = new TextStreams(ctx)
+    ctx.effect(() => this.textStreams.install(), 'companai: live answer text')
+    this.runner = new AgentRunner(ctx, { maxTokens: config.agents.maxTokens, stepTimeoutMs: config.agents.stepTimeoutMs, maxToolCallsPerTurn: config.agents.maxToolCallsPerTurn, cwd: this.paths.workspaceDir, temperature: config.agents.temperature, topP: config.agents.topP, topK: config.agents.topK, seed: config.agents.seed, maxConcurrentPerProvider: config.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: config.agents.workerConcurrentPerProvider, backgroundFloorMs: config.agents.backgroundFloorMs }, this.textStreams)
     // Every model request passes its Endpoint's Allowance: the Window's rate makes a request wait, the Window's
     // total takes the Endpoint out of candidate selection (docs/adr/0006-endpoint-allowances.md). The rate is
     // claimed per request rather than per turn, because a turn is not a unit the provider bills in — see
@@ -263,7 +290,7 @@ export class Companai extends Service {
     this.runner.configure({ maxTokens: next.agents.maxTokens, stepTimeoutMs: next.agents.stepTimeoutMs,
       // Passed unconditionally, including as `undefined`: `configure` merges, so a conditional spread would leave a
       // temperature pinned forever once set, while the `Sampler` (which reads its thunk fresh) stopped pinning.
-      temperature: next.agents.temperature, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider, backgroundFloorMs: next.agents.backgroundFloorMs })
+      temperature: next.agents.temperature, topP: next.agents.topP, topK: next.agents.topK, seed: next.agents.seed, maxConcurrentPerProvider: next.agents.maxConcurrentPerProvider, workerConcurrentPerProvider: next.agents.workerConcurrentPerProvider, backgroundFloorMs: next.agents.backgroundFloorMs })
     this.ctx.logger.info('companai: settings applied — tiers %s', this.models.tiers.map(t => `${t.name}=${t.candidates.map(c => `${c.provider}/${c.model}`).join('|')}`).join(', '))
   }
 

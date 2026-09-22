@@ -9,11 +9,12 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
+import type { TextStreams } from './textstream.ts'
 import { DEFAULT_BACKGROUND_FLOOR_MS, Semaphore } from './mutex.ts'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createUserMessage, type TokenUsage } from '@deepseek-ai/dsh-llm'
-import { PERSONA_SECTION } from '@deepseek-ai/dsh-system-prompt'
+import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import { defineTool, ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext, type ToolGuard } from '@deepseek-ai/dsh-tools'
 import type { ModelRoute } from './config.ts'
 import type { Priority } from '@companai/domain'
@@ -31,6 +32,26 @@ export const SUBMIT_TOOL = 'companai_submit'
 export const RESULT_ALREADY_RECORDED = 'result already recorded'
 
 const SUBMIT_INSTRUCTION = `When your work is complete you MUST report the result by calling the \`${SUBMIT_TOOL}\` tool with arguments matching its parameter schema exactly. A plain text answer does not count as a result.`
+
+/**
+ * What the company says into a turn that is already running: a steer, a deadline, a message from another persona.
+ *
+ * Declared as this producer's own kind because the harness has no catch-all `plugin` source — every producer names
+ * itself, so a transcript can say who spoke rather than that a plugin did.
+ */
+export interface CompanaiMessageSource {
+  readonly kind: 'companai'
+  /** A runtime account shown without expanding the row (`notice` context form). */
+  readonly form: 'notice'
+  /** One-line account of what the company said. */
+  readonly summary: string
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    companai: CompanaiMessageSource
+  }
+}
 
 export interface UsageReport { provider: string; model: string; usage: TokenUsage; sessionId: string }
 
@@ -224,7 +245,7 @@ export class AgentRunner {
 
   /** `<provider>` → main pool, `<provider>#worker` → worker pool. Held for the duration of one turn (prompt → idle). */
   private readonly pools = new Map<string, Semaphore>()
-  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; temperature?: number | undefined; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number; maxToolCallsPerTurn?: number }) {}
+  constructor(private readonly ctx: Context, private defaults: { maxTokens: number; stepTimeoutMs: number; cwd: string; temperature?: number | undefined; topP?: number | undefined; topK?: number | undefined; seed?: number | undefined; maxConcurrentPerProvider?: number; workerConcurrentPerProvider?: number; backgroundFloorMs?: number; maxToolCallsPerTurn?: number }, readonly streams?: TextStreams) {}
 
   /**
    * Adopt changed defaults (a console edit of `agents.*`). A turn already in flight keeps the timeout it started
@@ -258,6 +279,10 @@ export class AgentRunner {
     // The route we ask for, logged before the harness resolves it: a persona staffed on the small tier was observed
     // running on the primary model, and without this line there is no way to tell who changed it.
     spec.onSession?.(sessionId)
+    // What the persona is writing, as it writes it. The session log no longer carries a per-delta event — an
+    // assistant message embeds the stream it was folded from and lands once the answer is finished — so the live
+    // surfaces read the deltas off the `llm/stream` waterfall instead ({@link TextStreams}).
+    this.streams?.bind(sessionId, text => hooks.current.onText?.(text))
     ctx.logger.info('companai agent %s → %s/%s (session %s)', spec.label, spec.route.provider, spec.route.model, sessionId.slice(0, 8))
 
     // Whether the tools are still open this turn, and the request size at which they are taken away. Reset on every
@@ -305,10 +330,22 @@ export class AgentRunner {
     const handle: AgentHandle = await ctx.agents.create({
       sessionId,
       meta: { cwd: spec.cwd ?? this.defaults.cwd, ...(spec.parentSession ? { parentSession: SessionId(spec.parentSession) } : {}) },
-      agentOptions: { provider: spec.route.provider, model: spec.route.model, maxTokens: spec.maxTokens ?? this.defaults.maxTokens },
+      // The sampler the company chose travels with the session. `AgentOptions` carries it now, so the loop seeds
+      // its request header from it and every request of the session goes out pinned — where it used to be put on
+      // one waterfall late, because the header had nowhere to carry it and the frozen request refused it.
+      agentOptions: {
+        provider: spec.route.provider, model: spec.route.model, maxTokens: spec.maxTokens ?? this.defaults.maxTokens,
+        ...(this.defaults.temperature !== undefined ? { temperature: this.defaults.temperature } : {}),
+        ...(this.defaults.topP !== undefined ? { topP: this.defaults.topP } : {}),
+        ...(this.defaults.topK !== undefined ? { topK: this.defaults.topK } : {}),
+        ...(this.defaults.seed !== undefined ? { seed: this.defaults.seed } : {}),
+      },
       setup: (agentCtx: Context) => {
         scope = agentCtx
-        agentCtx.systemPrompt.section({ name: PERSONA_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA'), text: spec.persona })
+        // The deployment persona is two sections now, a prefix and a suffix around the harness's own content. A
+        // persona of this company is not an addition to that content, so it takes the prefix — first, ahead of
+        // everything — and a scoped section shadows the global one of the same name.
+        agentCtx.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'), text: spec.persona })
         // A persona is a member of a company, not a user of this harness. The harness's own openers told it that it
         // is an AI agent powered by DeepSeek Harness, where the harness checkout lives, and how the Web GUI's HMR
         // works — a page it cannot see, about a product it is not working on, ahead of its own role. A scoped section
@@ -336,27 +373,16 @@ export class AgentRunner {
           return hooks.current.toolsClosed
         })
         for (const tool of spec.scopedTools ?? []) agentCtx.tools.register(tool)
-        // Every request carries the ceiling as it stands now, not as the first request logged it — and the sampler
-        // the company chose, which can only be put on here.
-        //
-        // Not in `agentOptions`: the harness's `AgentOptions` declares provider, model, `reasoningEffort` and
-        // `maxTokens` and nothing else, and the loop's seed config is built from exactly those, so a temperature
-        // passed there is dropped without a word. Not on the `llm/stream` waterfall either: by then the loop has
-        // deep-frozen the request and `applySampler` can only decline (`sampler.ts`). This waterfall is the one
-        // place left — it returns a fresh object, and what it returns becomes the logged request header, so the
-        // loop's own invariant (which compares `options.temperature` against `header.config.temperature`) agrees
-        // with it rather than rejecting it. `maxTokens` has been carried this way all along.
+        // Every request carries the ceiling as it stands now, not as the first request logged it: the persona may
+        // raise it mid-turn, and the loop would otherwise send what the first request logged. The sampler is not
+        // set here any more — it is on `agentOptions` and therefore already in the header this returns.
         agentCtx.on('agent/request', async (_payload, next) => {
           const config = await next()
           // `Compaction` happens here because this is the last await before the loop sends, and because the pass
           // writes to the session rather than to the request: the loop derived this request's messages already, so
           // what a pass frees reaches the request after it (see `compaction.ts`).
           await compaction.run()
-          return {
-            ...config,
-            maxTokens: answer.ceiling,
-            ...(this.defaults.temperature !== undefined ? { temperature: this.defaults.temperature } : {}),
-          }
+          return { ...config, maxTokens: answer.ceiling }
         })
         if (spec.compaction) compaction.registerPin(agentCtx)
 
@@ -384,8 +410,7 @@ export class AgentRunner {
         agentCtx.on('session/event', (_session, event) => {
           const h = hooks.current
           h.onEvent?.(event)
-          if (event.type === 'assistant/chunk' && event.data.chunk.type === 'text-delta') h.onText?.(event.data.chunk.text)
-          else if (event.type === 'tool/call') h.onToolCall?.(event.data.name, event.data.arguments)
+          if (event.type === 'tool/call') h.onToolCall?.(event.data.name, event.data.arguments)
           else if (event.type === 'assistant/message' && event.data.usage) {
             spec.onUsage?.({ provider: event.data.message.source.provider, model: event.data.message.source.model, usage: event.data.usage, sessionId })
             // What the last request actually cost in context: the input plus whatever was read from cache is the whole prompt.
@@ -401,7 +426,7 @@ export class AgentRunner {
               const canRaise = spec.ceilingLimit !== undefined && spec.ceilingLimit > answer.ceiling
               live?.inject(createUserMessage({
                 content: [{ type: 'text', text: `Your last answer used ${out} of the ${answer.ceiling} tokens one answer may be (the Answer ceiling). An answer that reaches it is cut off mid-sentence and publishes nothing. Either finish now — publish what you have in several shorter artefacts — or, if the next answer genuinely needs to be longer, call ${CEILING_TOOL} first with the number you need and why${canRaise ? '' : ' (not available to you here: write it shorter or in parts)'}.` }],
-                source: { kind: 'plugin', plugin: 'companai', form: 'notice', summary: 'answer ceiling nearly reached' },
+                source: { kind: 'companai', form: 'notice', summary: 'answer ceiling nearly reached' },
               }))
               spec.onIncident?.({ kind: 'error', detail: `answer ceiling soft limit: ${out}/${answer.ceiling} tokens — persona warned`, sessionId })
             }
@@ -504,9 +529,9 @@ export class AgentRunner {
         if (captured) result.structured = captured.value
         return result
       },
-      inject(text) { agent.inject(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'plugin', plugin: 'companai', form: 'notice', summary: text.slice(0, 100) } })) },
+      inject(text) { agent.inject(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'companai', form: 'notice', summary: text.slice(0, 100) } })) },
       cancel(reason) { agent.cancel({ kind: 'hook', reason }) },
-      async dispose() { runner.live.delete(sessionId); await handle.dispose() },
+      async dispose() { runner.live.delete(sessionId); runner.streams?.release(sessionId); await handle.dispose() },
     }
     this.live.set(sessionId, persona)
     return persona

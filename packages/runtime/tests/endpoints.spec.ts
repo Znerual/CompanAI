@@ -1,6 +1,6 @@
 /** Endpoint policy, health thresholds, probes, and the Candidate chain a failing turn walks. */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { Config, resolveModels, type Config as ConfigType } from '../src/config.ts'
+import { plainConfig, resolveModels, type Config as ConfigType } from '../src/config.ts'
 import { classifyFailure, Endpoints, type EndpointHost } from '../src/endpoints.ts'
 import type { BackendDirectory, ProbeResult } from '../src/backends.ts'
 
@@ -10,7 +10,7 @@ const TIERS = {
 }
 
 function setup(overrides: Record<string, unknown> = {}, probe: (route: string) => ProbeResult = () => ({ ok: true, ms: 1 }), start = 1_000_000) {
-  const config = Config({ dataDir: '/tmp/companai-endpoints', models: { tiers: TIERS }, freeProviders: ['lmstudio', 'lmstudio-laptop'], ...overrides } as never) as ConfigType
+  const config = plainConfig({ dataDir: '/tmp/companai-endpoints', models: { tiers: TIERS }, freeProviders: ['lmstudio', 'lmstudio-laptop'], ...overrides })
   const events: { type: string; payload: Record<string, unknown> }[] = []
   let now = start
   let booked = 0

@@ -1,17 +1,19 @@
 /**
- * The `companai` settings section: the console's write surface for this plugin's own configuration.
+ * The console's write surface for this plugin's own configuration.
  *
- * The section layers over the plugin's patch row, so a saved field wins over the `!!js` expression that supplied
- * it — including across restarts — and unsetting a field returns it to that expression. Live fields reach the next
- * turn through {@link Companai.applyConfig}; the fields resolved once at construction keep what they booted with.
+ * The configuration lives in the plugin's own Cordis Config, in the profile the Loader composed it from. A field
+ * the console may change while the company runs is `.volatile()` in that schema, so a committed edit is written to
+ * the profile, reconciled by the Loader, and read by whoever next reads the reference — no section of our own, no
+ * second durable document, and no remount. Fields resolved once at construction keep what they booted with, and
+ * `RESTART_FIELDS` are saved but take effect on the next boot.
  *
  * @module
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
-import { Config, endpointPolicy, resolveModels } from './config.ts'
+import { configSnapshot, endpointPolicy, resolveModels, type Config, type LiveConfig } from './config.ts'
 
-/** Namespace this plugin owns in `$DSH_HOME/settings.yaml`. */
+/** The profile entry this plugin is addressed by, which is what the settings service keys a form on. */
 export const COMPANAI_NS = 'companai'
 
 /** Config fields resolved once at construction: the console shows them, nobody may write them. */
@@ -38,24 +40,53 @@ export function validateConfig(value: Config): void {
 }
 
 /**
- * Install the section on a context. The change hook receives the newly resolved config, read back through the
- * source thunk the settings service hands us (`onChange` itself carries no value).
+ * Refuse a console write that would leave the company unable to run a turn.
+ *
+ * The cross-field rules used to run inside the settings section's own `validate`, which no longer exists: the
+ * profile takes the write and the Loader reconciles it, and neither knows that a tier with no enabled endpoint is
+ * a company that cannot staff a stage. So the ops are applied to the configuration as it stands and the result is
+ * validated here, before anything is persisted — a refusal the operator sees, rather than a company that boots
+ * into a state nothing can run in.
+ *
+ * @param current - the configuration as it stands.
+ * @param ops - the edits the console is asking for.
+ * @throws whatever {@link validateConfig} throws, naming the rule the write would break.
+ */
+export function checkCompanaiWrite(current: Config, ops: readonly { op: 'set' | 'unset'; path: readonly string[]; value?: unknown }[]): void {
+  const next = structuredClone(current) as unknown as Record<string, unknown>
+  for (const op of ops) {
+    let node = next
+    for (const part of op.path.slice(0, -1)) {
+      const child = node[part]
+      if (child === null || typeof child !== 'object') { node[part] = {}; }
+      node = node[part] as Record<string, unknown>
+    }
+    const last = op.path[op.path.length - 1]!
+    if (op.op === 'set') node[last] = op.value
+    else delete node[last]
+  }
+  validateConfig(next as unknown as Config)
+}
+
+/**
+ * Let the console show this plugin's configuration, and hand back the reader for it.
+ *
+ * There is no section to install any more. A plugin declares every configurable value in its own Cordis Config,
+ * marks the live ones `.volatile()`, and the settings service enumerates those fields for its forms; a committed
+ * edit is written to the profile and reaches the plugin through the Loader's ordinary reconciliation, with no
+ * remount and no notification. So this registers the page policy and nothing else.
+ *
+ * What replaces the old `onChange` is reading at the point of use: {@link configSnapshot} re-reads every live
+ * reference, and a reference hands back the same frozen snapshot until the value behind it changes. A caller can
+ * therefore tell a changed configuration from an unchanged one by identity alone, which is what
+ * {@link Companai.config} does.
  *
  * @param ctx - the plugin context that owns the registration.
- * @param entry - the plugin's own patch-row config, which becomes the section's base layer.
- * @param onChange - called with the resolved config at attach, at detach, and after every committed write.
- * @returns a thunk for the currently authoritative config, whether or not a settings service is mounted.
+ * @param live - the plugin's own config as the Loader validated it, live fields still as references.
+ * @returns a thunk for the current configuration, whether or not a settings service is mounted.
  */
-export function installCompanaiSettings(ctx: Context, entry: Config, onChange: (next: Config) => void): () => Config {
-  let source = () => entry
+export function installCompanaiSettings(ctx: Context, live: LiveConfig): () => Config {
   const settings = (ctx as { settings?: Context['settings'] }).settings
-  if (!settings) return source
-  settings.installSection(ctx, COMPANAI_NS, Config, entry, {
-    setSource: current => { source = current },
-    onChange: () => {
-      try { onChange(source()) } catch (error) { ctx.logger.warn('companai: applying changed settings failed: %s', String(error)) }
-    },
-    validate: validateConfig,
-  })
-  return () => source()
+  if (settings) ctx.effect(() => settings.configure({ auto: true }), 'companai: settings page')
+  return () => configSnapshot(live)
 }

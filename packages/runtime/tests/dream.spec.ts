@@ -358,7 +358,7 @@ describe('starting a cycle when a stage closes', () => {
   it('starts none when the company turned the trigger off', () => {
     const c = core()
     const { proposal, decision } = closed(c, { stageRecords: true })
-    ;(c.config as { dream: { auto: boolean } }).dream.auto = false
+    c.applyConfig({ ...c.config, dream: { ...c.config.dream, auto: false } })
     expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
   })
 })

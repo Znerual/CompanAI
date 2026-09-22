@@ -182,15 +182,15 @@ class FakeSession {
     return this.nodes.map(seq => (this.log[seq] as FakeEvent).data['message'])
   }
 
-  append(type: string, data: Record<string, unknown>, opts: { surfaceOp: { op: 'replace'; start: number; end: number }; sourceEventSeqs: number[] }): void {
+  append(type: string, data: Record<string, unknown>, opts: { surfaceOp: { op: 'replace'; startSeq: number; endSeq: number }; sourceEventSeqs: number[] }): void {
     const seq = this.log.length
     this.log.push({ type, seq, data })
-    const index = this.nodes.indexOf(opts.surfaceOp.start)
-    if (index === -1) throw new Error(`surface replace: start seq ${opts.surfaceOp.start} not found in surface`)
+    const index = this.nodes.indexOf(opts.surfaceOp.startSeq)
+    if (index === -1) throw new Error(`surface replace: start seq ${opts.surfaceOp.startSeq} not found in surface`)
     this.nodes.splice(index, 1, seq)
     const message = data['message'] as { content: ({ content?: { text: string }[]; type?: string; text?: string })[] }
     const first = message.content[0]!
-    this.appended.push({ start: opts.surfaceOp.start, end: opts.surfaceOp.end, text: first.content ? first.content[0]!.text : (first.text ?? '') })
+    this.appended.push({ start: opts.surfaceOp.startSeq, end: opts.surfaceOp.endSeq, text: first.content ? first.content[0]!.text : (first.text ?? '') })
   }
 }
 
@@ -486,7 +486,9 @@ describe('what the real session accepts', () => {
     }
 
     call(name: string, callId: string): void {
-      this.push({ type: 'assistant/message', data: { turn: 1, step: 1, message: createAssistantMessage({ content: [{ type: 'tool-call', id: callId, name, arguments: '{}' }], source: { provider: 'lmstudio', model: 'qwen' } }) }, surfaceOp: 'append', sourceEventSeqs: [] })
+      // No `sourceEventSeqs` on an assistant message: it embeds the source stream it was folded from, and the
+      // session refuses an event that names one as well.
+      this.push({ type: 'assistant/message', data: { turn: 1, step: 1, message: createAssistantMessage({ content: [{ type: 'tool-call', id: callId, name, arguments: '{}' }], source: { provider: 'lmstudio', model: 'qwen' } }) }, surfaceOp: 'append' })
       this.push({ type: 'tool/call', data: { turn: 1, step: 1, callId, name, arguments: '{}' } })
     }
 
@@ -629,7 +631,7 @@ describe('a pass the session partly refuses', () => {
     const first = fake.nodes[0]!
     const append = fake.append.bind(fake)
     fake.append = (type, data, opts) => {
-      if (opts.surfaceOp.start === first) throw new Error('tool/result surface replacement may change only content')
+      if (opts.surfaceOp.startSeq === first) throw new Error('tool/result surface replacement may change only content')
       append(type, data, opts)
     }
     const pass = await compact({

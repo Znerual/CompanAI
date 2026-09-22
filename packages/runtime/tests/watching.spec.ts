@@ -8,7 +8,8 @@ type Item = { id: string; kind: string; project_id?: string }
 function api() {
   const { services, ctx } = makeServices(async () => ({ text: 'ok' }))
   const { core, engine, decisions, meetings, autonomy } = services
-  core.config.identity.enabled = true
+  // The configuration is a frozen snapshot of the profile's live references; a test changes it by applying one.
+  core.applyConfig({ ...core.config, identity: { ...core.config.identity, enabled: true } })
   const a = new CompanaiApi(ctx as never, core, engine, decisions, meetings, autonomy)
   // Through `invoke`, not the raw op: enrolment, the admin check and the audit row are all on that path.
   const invoke = (a as never as { invoke: (op: string, p: Record<string, unknown>) => Promise<{ status: number; body: { ok: boolean; value?: unknown; error?: { message: string } } }> }).invoke.bind(a)
@@ -64,7 +65,7 @@ describe('the Inbox an Operator is shown', () => {
 
   it('is the whole company when nobody is identified', async () => {
     const { call, core } = api()
-    core.config.identity.enabled = false
+    core.applyConfig({ ...core.config, identity: { ...core.config.identity, enabled: false } })
     await blockedRun(core, call, 'atlas')
     const items = await call('inbox.list') as Item[]
     expect(items.some(i => i.project_id === 'atlas')).toBe(true)

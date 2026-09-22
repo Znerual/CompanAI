@@ -124,13 +124,13 @@ describe('an options object that cannot take a pin', () => {
 })
 
 /**
- * The sampler on the agent path. Neither `agentOptions` nor the `llm/stream` waterfall can carry it — the harness
- * takes no sampling settings when a session is created, and by the time the waterfall runs the loop has frozen its
- * request — so it goes on the `agent/request` waterfall, which is what the loop folds its header from.
+ * The sampler on the agent path. It travels on `AgentOptions`, which the harness now takes when a session is
+ * created, so the loop seeds its request header from it and every request of that session goes out pinned. It used
+ * to be put on the `agent/request` waterfall instead, because the header had nowhere to carry it.
  */
 describe('the sampler an agent turn runs under', () => {
-  /** Create an agent far enough to capture what its `agent/request` handler returns. */
-  async function requestConfig(temperature?: number): Promise<Record<string, unknown>> {
+  /** Create an agent far enough to capture the options it was created with, and what `agent/request` returns. */
+  async function created(sampler: { temperature?: number; topP?: number; topK?: number; seed?: number } = {}): Promise<{ agentOptions: Record<string, unknown>; request: Record<string, unknown> }> {
     const handlers: ((p: unknown, next: () => Promise<Any>) => Promise<Any>)[] = []
     const ctx = new Context()
     const agentCtx = {
@@ -138,27 +138,36 @@ describe('the sampler an agent turn runs under', () => {
       tools: { restrict: () => undefined, guard: () => undefined, register: () => undefined },
       on: (event: string, handler: (p: unknown, next: () => Promise<Any>) => Promise<Any>) => { if (event === 'agent/request') handlers.push(handler) },
     }
+    let agentOptions: Record<string, unknown> = {}
     ;(ctx as unknown as { agents: unknown }).agents = {
-      create: async (opts: { setup: (c: unknown) => void }) => {
+      create: async (opts: { setup: (c: unknown) => void; agentOptions?: Record<string, unknown> }) => {
+        agentOptions = opts.agentOptions ?? {}
         opts.setup(agentCtx)
         throw new Error('stop here: the request config is the thing under test')
       },
     }
-    const runner = new AgentRunner(ctx, { maxTokens: 4096, stepTimeoutMs: 1000, cwd: '/tmp', ...(temperature !== undefined ? { temperature } : {}) })
+    const runner = new AgentRunner(ctx, { maxTokens: 4096, stepTimeoutMs: 1000, cwd: '/tmp', ...sampler })
     await runner.create({ label: 't', persona: 'p', route: { provider: 'ait-internal', model: 'm' } } as never).catch(() => undefined)
     expect(handlers).toHaveLength(1)
-    return await handlers[0]!({}, async () => ({ provider: 'ait-internal', model: 'm' }))
+    return { agentOptions, request: await handlers[0]!({}, async () => ({ provider: 'ait-internal', model: 'm' })) }
   }
 
-  it('puts the company\'s temperature on the request the loop folds its header from', async () => {
-    expect(await requestConfig(0.7)).toMatchObject({ model: 'm', temperature: 0.7 })
+  it('creates the session with every sampler field the company pinned', async () => {
+    const { agentOptions } = await created({ temperature: 0.7, topP: 0.9, topK: 40, seed: 11 })
+    expect(agentOptions).toMatchObject({ model: 'm', temperature: 0.7, topP: 0.9, topK: 40, seed: 11 })
   })
 
-  it('names no temperature when the company pinned none, leaving the endpoint its own', async () => {
-    expect(await requestConfig()).not.toHaveProperty('temperature')
+  it('names nothing the company did not pin, leaving those to the endpoint', async () => {
+    const { agentOptions } = await created({ temperature: 0.7 })
+    expect(agentOptions).toMatchObject({ temperature: 0.7 })
+    expect(agentOptions).not.toHaveProperty('topP')
+    expect(agentOptions).not.toHaveProperty('topK')
+    expect(agentOptions).not.toHaveProperty('seed')
   })
 
-  it('still carries the answer ceiling, which has always travelled this way', async () => {
-    expect(await requestConfig(0.7)).toHaveProperty('maxTokens')
+  it('leaves the sampler off the per-request waterfall, which now carries only the answer ceiling', async () => {
+    const { request } = await created({ temperature: 0.7 })
+    expect(request).toHaveProperty('maxTokens')
+    expect(request, 'the header already carries it; restating it here is a second place to get it wrong').not.toHaveProperty('temperature')
   })
 })

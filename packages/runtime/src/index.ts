@@ -7,7 +7,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-timer'
-import { Config } from './config.ts'
+import { Config, type LiveConfig } from './config.ts'
 import { registerCompanyToolSets } from './toolsets.ts'
 import { Companai } from './core.ts'
 import { DecisionChain } from './decisions.ts'
@@ -51,7 +51,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /** Build the service graph on a context (used by the plugin and by tests). */
-export function createCompanai(ctx: Context, config: Config): CompanaiServices {
+export function createCompanai(ctx: Context, config: LiveConfig): CompanaiServices {
   const core = new Companai(ctx, config)
   const engine = new ProcessEngine(ctx, core)
   const decisions = new DecisionChain(ctx, core)
@@ -92,7 +92,7 @@ export function createCompanai(ctx: Context, config: Config): CompanaiServices {
   return services
 }
 
-export function apply(ctx: Context, config: Config): void {
+export function apply(ctx: Context, config: LiveConfig): void {
   const services = createCompanai(ctx, config)
   const { core, engine, decisions, meetings, autonomy } = services
   const loaded = engine.loadProcessDir()
@@ -101,12 +101,12 @@ export function apply(ctx: Context, config: Config): void {
 
   registerCompanaiTools(ctx, core, engine, decisions, meetings)
 
-  // The console's write surface: the `companai` settings section layers over this patch row, and a committed change
-  // reaches the next turn. `installSection` hands back no value, so the new config is read through the source thunk.
+  // The console's write surface. The live fields are references on this plugin's own Config, so a committed change
+  // reaches the next read of `core.config` — there is nothing to hand back and nothing to notify.
   ctx.inject(['settings'], settingsCtx => {
     core.backends.attachSettings(settingsCtx)
     settingsCtx.effect(() => () => core.backends.detachSettings(), 'companai: detach settings')
-    installCompanaiSettings(settingsCtx, config, next => core.applyConfig(next))
+    installCompanaiSettings(settingsCtx, config)
   })
   // The credential values behind an Endpoint's `apiKeyEnv`: described and written, never read back to the console.
   ctx.inject(['credentials'], credentialsCtx => {
@@ -129,7 +129,9 @@ export function apply(ctx: Context, config: Config): void {
     // Memory reviews run only when the company is idle (no stage executing, no live meeting).
     timerCtx.interval(() => { core.memory.scheduleIfIdle().catch(e => ctx.logger.warn('companai memory review tick failed: %o', e)) }, Math.max(30, config.slaTickSeconds) * 1000)
     // The company looks at itself: gates nobody decided, runs that fell over, and a project with a goal and free hands.
-    timerCtx.interval(() => { autonomy.tick().catch(e => ctx.logger.warn('companai autonomy tick failed: %o', e)) }, Math.max(30, config.autonomyPolicy.tickSeconds) * 1000)
+    // The tick interval is read once, like every other timer here; the policy behind it is live, and each tick
+    // reads the rest of it fresh through `core.config`.
+    timerCtx.interval(() => { autonomy.tick().catch(e => ctx.logger.warn('companai autonomy tick failed: %o', e)) }, Math.max(30, core.config.autonomyPolicy.tickSeconds) * 1000)
   })
   // Whatever was in flight when the process died is put back to work (or, with recovery off, parked for a human); every step is audited.
   const envResume = process.env.COMPANAI_RESUME_ON_RESTART

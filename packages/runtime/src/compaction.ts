@@ -292,7 +292,12 @@ export interface SessionLike {
   eventAt(seq: number): SessionEvent | undefined
   snapshotEvents(): readonly SessionEvent[]
   deriveMessages(): Message[]
-  append(type: 'tool/result' | 'assistant/message', data: ToolResultEventData | AssistantEventData, opts: { surfaceOp: { op: 'replace'; start: number; end: number }; sourceEventSeqs: number[] }): unknown
+  /**
+   * `sourceEventSeqs` says which events a replacement was derived from. A `tool/result` needs it. An
+   * `assistant/message` must not carry it: the harness refuses one that does, because such an event embeds the
+   * source stream it was folded from and naming the source twice is the two records disagreeing waiting to happen.
+   */
+  append(type: 'tool/result' | 'assistant/message', data: ToolResultEventData | AssistantEventData, opts: { surfaceOp: { op: 'replace'; startSeq: number; endSeq: number }; sourceEventSeqs?: number[] }): unknown
 }
 
 type AssistantEventData = { turn: number; step: number; message: { content: unknown[] } & Record<string, unknown>; usage?: unknown; interrupted?: true }
@@ -317,7 +322,11 @@ type ToolResultEventData = { turn: number; step: number; message: ToolResultMess
 
 /** The model-facing text of a tool result, joined across its blocks the way a provider would read it. */
 export function resultBody(message: ToolResultMessage): string {
-  const blocks = message.content.flatMap(block => block.type === 'tool-result' ? block.content : [block])
+  // A result written by an older build wraps its blocks in a `tool-result` block, which the current block union no
+  // longer has. Both shapes are read, so a session that predates the change is still measured correctly.
+  const blocks = (message.content as readonly unknown[]).flatMap(block => (block as { type?: string })?.type === 'tool-result'
+    ? (block as { content: unknown[] }).content
+    : [block])
   return blocks.map(block => (block as { text?: string }).text ?? '').join('')
 }
 
@@ -428,17 +437,26 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
     let stubbed = false
     let removed = 0
     const isText = (b: unknown): b is { type: 'text'; text: string } => (b as { type?: string })?.type === 'text' && typeof (b as { text?: unknown }).text === 'string'
-    const content = event.data.message.content.map(block => {
-      if (block.type !== 'tool-result') return block
-      const inner = (block as { content: unknown[] }).content
+    // The text blocks are taken wherever they sit. A tool result reaches the session in two shapes — its blocks
+    // wrapped in a `tool-result` block, and its blocks directly on the message — and only the wrapped one used to
+    // be read. Against a harness that writes the flat shape, every pass stubbed nothing, freed nothing and
+    // reported itself exhausted, which is a compaction that quietly does not compact.
+    const stub = (blocks: readonly unknown[]): unknown[] => {
       const kept: unknown[] = []
-      for (const b of inner) {
+      for (const b of blocks) {
         if (!isText(b)) { kept.push(b); continue }
         removed += b.text.length
         if (!stubbed) { kept.push({ type: 'text', text }); stubbed = true }
       }
-      return { ...block, content: kept }
-    })
+      return kept
+    }
+    // The wrapped shape is not in the harness's current block union, and a session written by an older build still
+    // holds it — so it is recognised at runtime and typed as what it is rather than asserted away.
+    const wrapped = (b: unknown): b is { type: 'tool-result'; content: unknown[] } =>
+      (b as { type?: string })?.type === 'tool-result' && Array.isArray((b as { content?: unknown }).content)
+    const content = (event.data.message.content as readonly unknown[]).flatMap(block => wrapped(block)
+      ? [{ ...block, content: stub(block.content) }]
+      : stub([block]))
     if (!stubbed) continue
     try {
       // Everything but the result blocks' own text is carried over verbatim. The harness compares the rest of
@@ -448,7 +466,7 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
       input.session.append('tool/result', {
         ...event.data,
         message: { ...event.data.message, content } as unknown as ToolResultMessage,
-      }, { surfaceOp: { op: 'replace', start: elision.seq, end: elision.seq }, sourceEventSeqs: [elision.seq] })
+      }, { surfaceOp: { op: 'replace', startSeq: elision.seq, endSeq: elision.seq }, sourceEventSeqs: [elision.seq] })
     } catch (error) {
       // One result the session would not let go of must not lose the elisions already written: without this, a
       // pass that half succeeded would report nothing, and the persona would be left holding stubs that point at
@@ -476,7 +494,9 @@ export async function compact(input: CompactionInput): Promise<CompactionPass | 
       input.session.append('assistant/message', {
         ...data,
         message: { ...data.message, content: data.message.content.map(b => (b as { type?: string }).type === 'reasoning' ? { ...(b as object), text: '' } : b) },
-      }, { surfaceOp: { op: 'replace', start: a.seq, end: a.seq }, sourceEventSeqs: [a.seq] })
+        // No `sourceEventSeqs`: an assistant message carries its own source stream, and the harness refuses a
+        // replacement that names one as well.
+      }, { surfaceOp: { op: 'replace', startSeq: a.seq, endSeq: a.seq } })
     } catch (error) {
       input.onRefused?.({ seq: a.seq, callId: '', tool: 'reasoning', ref: String(a.seq), chars: a.chars, body: '' }, error)
       continue

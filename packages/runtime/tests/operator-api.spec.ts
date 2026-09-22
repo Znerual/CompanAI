@@ -7,7 +7,9 @@ import { makeServices } from './harness.ts'
 function api(identity = true) {
   const { services, ctx } = makeServices(async () => ({ text: 'ok' }))
   const { core, engine, decisions, meetings, autonomy } = services
-  core.config.identity.enabled = identity
+  // The configuration is a frozen snapshot of the profile's live references, so a test changes it the way the
+  // company does when a field is edited: by applying a new one.
+  core.applyConfig({ ...core.config, identity: { ...core.config.identity, enabled: identity } })
   const a = new CompanaiApi(ctx as never, core, engine, decisions, meetings, autonomy)
   const call = async (op: string, params: Record<string, unknown> = {}) => {
     const fn = a.ops.get(op)
@@ -65,7 +67,7 @@ describe('what the console needs to explain itself', () => {
     // The roster screen renders a users.yml block for a new person; a hardcoded group name would silently make
     // nobody an admin in a company that renamed it.
     const { call, core, as } = api()
-    core.config.identity.adminGroup = 'companai-bosses'
+    core.applyConfig({ ...core.config, identity: { ...core.config.identity, adminGroup: 'companai-bosses' } })
     const me = await core.operators.run(as('root', 'companai-bosses'), () => call('operators.me')) as { admin_group?: string; operator: { level: string } }
     expect(me.admin_group).toBe('companai-bosses')
     expect(me.operator.level).toBe('admin')

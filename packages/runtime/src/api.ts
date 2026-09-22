@@ -19,7 +19,7 @@ import { embeddingMode } from './config.ts'
 import { diskUsage } from './disk.ts'
 import { TraceExport, pruneTraces } from './dataset.ts'
 import { LLM_NS } from './backends.ts'
-import { BOOT_ONLY_FIELDS, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
+import { BOOT_ONLY_FIELDS, checkCompanaiWrite, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
 import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript as llmTranscript } from './llmlog.ts'
 import { MAX_JURY_RETRIES, type DecisionChain } from './decisions.ts'
 import { LIST_RUNS_LIMIT, ProcessError, type ProcessEngine, type RequirementEvaluation } from './engine.ts'
@@ -459,6 +459,9 @@ export class CompanaiApi {
         if (op.op !== 'set' && op.op !== 'unset') throw new ProcessError(`unknown op ${String(op.op)}`, 'BAD_REQUEST')
         if (ns === COMPANAI_NS && (BOOT_ONLY_FIELDS as readonly string[]).includes(op.path[0]!)) throw new ProcessError(`${op.path[0]} is resolved at boot and cannot be changed from the console`, 'NOT_ALLOWED')
       }
+      // The cross-field rules, checked against what the write would produce. A tier left with no enabled endpoint
+      // is a company that cannot staff a stage, and the schema cannot say so on its own.
+      if (ns === COMPANAI_NS) checkCompanaiWrite(core.config, ops)
       await core.backends.mutate(ns, ops.map(op => (op.op === 'set' ? { op: 'set', path: op.path, value: op.value } : { op: 'unset', path: op.path })), num(p.revision))
       core.record('settings/changed', opt(p.actor) ?? actor(), { ns, paths: ops.map(op => `${op.op} ${op.path.join('.')}`) })
       return { ok: true }

@@ -1,11 +1,11 @@
-/** The `companai` settings section: what a write may say, and what a committed change changes. */
+/** The `companai` configuration: what a write may say, and what a committed change changes. */
 import { describe, expect, it } from 'vitest'
-import { Config } from '../src/config.ts'
-import { validateConfig } from '../src/settings.ts'
+import { plainConfig } from '../src/config.ts'
+import { checkCompanaiWrite, validateConfig } from '../src/settings.ts'
 import { CompanaiApi } from '../src/api.ts'
 import { makeServices } from './harness.ts'
 
-const cfg = (over: Record<string, unknown>) => Config({ dataDir: '/tmp/companai-settings', ...over } as never)
+const cfg = (over: Record<string, unknown>) => plainConfig({ dataDir: '/tmp/companai-settings', ...over })
 
 const TIERS = {
   small: { rank: 1, candidates: [{ endpoint: 'lmstudio', model: 'gemma' }] },
@@ -58,6 +58,28 @@ describe('applyConfig', () => {
     const before = core.paths.dbPath
     core.applyConfig(cfg({ dataDir: '/tmp/somewhere-else', models: { tiers: TIERS } }))
     expect(core.paths.dbPath).toBe(before)
+  })
+})
+
+describe('a console write that would stop the company', () => {
+  it('is refused before it is persisted, by the rules the schema cannot express', () => {
+    const current = cfg({ models: { tiers: TIERS } })
+    // Disabling the only endpoint a tier can run on leaves a stage nothing to staff.
+    expect(() => checkCompanaiWrite(current, [{ op: 'set', path: ['endpoints', 'mistral'], value: { enabled: false } }]))
+      .toThrow(/has no enabled endpoint/)
+  })
+
+  it('lets an ordinary edit through, and reads the path it is written at', () => {
+    const current = cfg({ models: { tiers: TIERS } })
+    expect(() => checkCompanaiWrite(current, [{ op: 'set', path: ['agents', 'maxParallel'], value: 8 }])).not.toThrow()
+    // An unset returns the field to what the composition supplies, which is still a valid company.
+    expect(() => checkCompanaiWrite(current, [{ op: 'unset', path: ['endpoints', 'mistral'] }])).not.toThrow()
+  })
+
+  it('checks what the write would produce, not what it was handed', () => {
+    const current = cfg({ models: { tiers: TIERS } })
+    expect(() => checkCompanaiWrite(current, [{ op: 'set', path: ['models', 'defaultTier'], value: 'huge' }]))
+      .toThrow(/defaultTier "huge" is not a tier/)
   })
 })
 

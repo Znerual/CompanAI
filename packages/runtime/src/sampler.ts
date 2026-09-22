@@ -7,17 +7,18 @@
  * off-policy correction unsound and a `Re-roll` spread uninterpretable.
  *
  * The settings are applied at the `llm/stream` waterfall for the same reason a `Trace` is taken there (ADR 0013):
- * it is the one place every model call passes through, whether the agent loop built the request or a direct call
- * did. The agent loop cannot be reached any other way — the harness's `AgentOptions` carries no sampling settings
- * at all, so a session cannot be created with one.
+ * it is the one place every model call passes through. That covers the calls nobody staffed a session for — a
+ * direct call, a summary, a JSON extraction. An agent turn is pinned earlier and better: `AgentOptions` carries
+ * the sampler now, so the loop seeds its request header with it and every request of that session goes out under
+ * it, rather than each one being caught here.
  *
  * What a caller asked for always wins. JSON extraction asks for `temperature: 0` because it needs the same answer
  * shape every time, and a company-wide default must not quietly raise it.
  *
- * Only `temperature` actually reaches the wire today: `GenerateOptions` carries no `top_p`, `top_k` or `seed`, and
- * the OpenAI-compatible adapter forwards only `temperature`, `maxTokens` and `sessionId` from it. The rest are
- * written here anyway, and capture records whatever is present, so the day the harness passes them through they
- * are already being set and already being recorded. Until then they are named in the issue rather than pretended.
+ * All four fields reach the wire. `GenerateOptions` carries `top_p`, `top_k` and `seed`, and the
+ * OpenAI-compatible adapter forwards them in the sampling bag that llama.cpp, LM Studio and vLLM accept; the
+ * native DeepSeek API takes `top_p` and has neither of the others, so a request pinning those reaches it with
+ * them unset (ADR 0040).
  *
  * @module @companai/runtime/sampler
  */

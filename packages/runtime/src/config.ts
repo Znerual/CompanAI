@@ -1,5 +1,6 @@
 /** Plugin configuration (schemastery — validated by the Loader from the patch row). */
 import z from '@deepseek-ai/schemastery'
+import type { Volatile } from '@deepseek-ai/cordis'
 import { DEFAULT_BACKGROUND_FLOOR_MS } from './mutex.ts'
 import type { ScheduleWindow } from './allowance.ts'
 import type { CompactionSettings } from './compaction.ts'
@@ -141,12 +142,12 @@ export interface Config {
     replyDrainPerGap: number
     /**
      * The `Sampler` the company chooses for every model call that names none of its own — agent turns included,
-     * applied at the `llm/stream` waterfall because the harness takes no sampling settings for a session. Unset
+     * carried on the session for an agent turn, and applied at the `llm/stream` waterfall for everything else. Unset
      * leaves it to whatever the Endpoint was configured with, which is a setting nobody here chose and nobody
      * here records a change to; a `Trace` says which of the two produced it (`sampler_pinned`).
      *
-     * Only `temperature` reaches the wire today — `GenerateOptions` carries no `top_p`, `top_k` or `seed` — but
-     * the others are set and recorded already, so they start working the day the harness passes them through.
+     * All four reach the wire as far as each endpoint's API takes them (ADR 0040), and a `Trace` records what was
+     * actually sent.
      */
     temperature?: number
     topP?: number
@@ -207,7 +208,18 @@ const scheduleWindow = z.object({
   label: z.string().default(''),
 })
 
-export const Config: z<Config> = z.object({
+/**
+ * The plugin's configuration, as the Loader validates it.
+ *
+ * Every field the console may change while the company runs is `.volatile()`: the Loader hands back a stable
+ * reference per field rather than a value, and a committed edit reaches the next read of that reference without
+ * remounting the plugin (the harness's profile-owned live configuration). Everything else is read once — the
+ * directories a company is opened from, and the fields whose effect is a restart — and is left plain.
+ *
+ * Nothing in the company reads this shape. {@link configSnapshot} turns it back into a plain {@link Config}, which
+ * is what every call site has always held; the references are re-read there, once, on each snapshot.
+ */
+export const Config: z<Config, LiveConfig> = z.object({
   dataDir: z.string().required(),
   processesDir: z.string().default('processes'),
   guidelinesDir: z.string().default('guidelines'),
@@ -224,20 +236,20 @@ export const Config: z<Config> = z.object({
     // A dict keyed by tier name is what the settings window writes (a dict key is path-addressable, an array index
     // is not); the array form is the shape the patch rows used before and is migrated by `resolveModels`.
     tiers: z.union([z.dict(tier), z.array(tier)]).default({} as never),
-  }).default({} as never),
+  }).default({} as never).volatile(),
   endpoints: z.dict(z.object({
     enabled: z.boolean().default(true),
     free: z.boolean().default(false),
     displayName: z.string().default(''),
     schedule: z.array(scheduleWindow).default([]),
-  })).default({} as never),
+  })).default({} as never).volatile(),
   health: z.object({
     failureThreshold: z.number().default(2),
     successThreshold: z.number().default(1),
     probeIntervalMs: z.number().default(30_000),
     probeTimeoutMs: z.number().default(5_000),
     downCooldownMs: z.number().default(300_000),
-  }).default({} as never),
+  }).default({} as never).volatile(),
   embeddings: z.object({
     mode: z.union(['local', 'openai-compatible', 'lexical', '']).default(''),
     /** Old name for `mode`; still read when `mode` is empty. */
@@ -259,7 +271,7 @@ export const Config: z<Config> = z.object({
      * bounded (ADR 0025 supersedes the cap half of ADR 0016).
      */
     defaultRunUsageTokens: z.number().min(0).default(0),
-  }).default({ defaultRunCapUsd: 10 } as never),
+  }).default({ defaultRunCapUsd: 10 } as never).volatile(),
   meeting: z.object({
     maxSpeakersPerTurn: z.number().default(2), replySentences: z.number().default(2), allowCrosstalk: z.boolean().default(true),
     /** Rounds of preparation; 0 = as many as the window carries. */
@@ -279,11 +291,11 @@ export const Config: z<Config> = z.object({
     prepRefreshGraceMs: z.number().default(86_400_000),
     /** The wrap-up turn's own wall clock. A local 27B writing a Pre-read from a full context needs more than the two and a half minutes this used to get. */
     prepWrapupTimeoutMs: z.number().default(300_000),
-  }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never),
-  memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5), housekeepingLanes: z.number().min(0).default(2) }).default({} as never),
-  dream: z.object({ auto: z.boolean().default(true) }).default({} as never),
-  collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().min(0).default(0) }).default({} as never),
-  autonomy: z.boolean().default(true),
+  }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never).volatile(),
+  memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5), housekeepingLanes: z.number().min(0).default(2) }).default({} as never).volatile(),
+  dream: z.object({ auto: z.boolean().default(true) }).default({} as never).volatile(),
+  collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().min(0).default(0) }).default({} as never).volatile(),
+  autonomy: z.boolean().default(true).volatile(),
   autonomyPolicy: z.object({
     tickSeconds: z.number().default(120),
     gateGraceMs: z.number().default(1_800_000),
@@ -296,10 +308,10 @@ export const Config: z<Config> = z.object({
     usageCeilingTokens: z.number().default(16_000_000),
     defaultRunUsageTokens: z.number().min(0).default(0),
     goalReachedHoldMs: z.number().min(0).default(6 * 3600_000),
-  }).default({} as never),
-  secretaryReviews: z.boolean().default(true),
-  maxReworks: z.number().min(0).default(3),
-  artefactDigest: z.object({ afterVersions: z.number().min(2).default(4), maxChars: z.number().default(2_000) }).default({} as never),
+  }).default({} as never).volatile(),
+  secretaryReviews: z.boolean().default(true).volatile(),
+  maxReworks: z.number().min(0).default(3).volatile(),
+  artefactDigest: z.object({ afterVersions: z.number().min(2).default(4), maxChars: z.number().default(2_000) }).default({} as never).volatile(),
   agents: z.object({ maxParallel: z.number().default(4), maxToolCallsPerTurn: z.number().min(0).default(80), stepTimeoutMs: z.number().min(0).default(0), juryTimeoutMs: z.number().min(0).default(0), askTimeoutMs: z.number().min(0).default(0), replyTimeoutMs: z.number().min(0).default(0), /** Fallback `Answer ceiling` for an Endpoint that reports no maximum of its own. Where one is reported, the model's own number wins. */
     maxTokens: z.number().default(16_384), maxConcurrentPerProvider: z.number().default(4), workerConcurrentPerProvider: z.number().default(2), workerTimeoutMs: z.number().min(0).default(0), backgroundFloorMs: z.number().default(DEFAULT_BACKGROUND_FLOOR_MS), replyDrainPerGap: z.number().min(0).default(3),
     /**
@@ -348,7 +360,7 @@ export const Config: z<Config> = z.object({
     topP: z.number(),
     topK: z.number(),
     seed: z.number(),
-  }).default({} as never),
+  }).default({} as never).volatile(),
   resumeOnRestart: z.boolean().default(true),
   /**
    * Who is at the console. Authentication happens in front of the harness (ADR 0017); these are the headers the
@@ -362,15 +374,44 @@ export const Config: z<Config> = z.object({
     groupsHeader: z.string().default('remote-groups'),
     adminGroup: z.string().default('companai-admins'),
     logoutUrl: z.string().default('/logout'),
-  }).default({} as never),
-  gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never),
-  defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']),
-  roles: z.object({ humanDecidesAs: z.string().default('chairman'), defaultAddressee: z.string().default('management'), staffer: z.string().default('budget') }).default({} as never),
-  freeProviders: z.array(z.string()).default(['lmstudio']),
+  }).default({} as never).volatile(),
+  gates: z.dict(z.object({ jury: z.array(z.string()).default([]), deciders: z.array(z.string()).default([]), risk: z.string().default('medium') })).default({} as never).volatile(),
+  defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']).volatile(),
+  roles: z.object({ humanDecidesAs: z.string().default('chairman'), defaultAddressee: z.string().default('management'), staffer: z.string().default('budget') }).default({} as never).volatile(),
+  freeProviders: z.array(z.string()).default(['lmstudio']).volatile(),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),
   projectsDir: z.string().default(''),
 })
+/** Config fields that change while the company runs, held as references the Loader keeps current. */
+export const LIVE_FIELDS = ['models', 'endpoints', 'health', 'budget', 'meeting', 'memory', 'dream', 'collaboration', 'autonomy', 'autonomyPolicy', 'secretaryReviews', 'maxReworks', 'artefactDigest', 'agents', 'identity', 'gates', 'defaultJury', 'roles', 'freeProviders'] as const
+
+/** The Loader's own view: the plain fields, plus one stable reference per live field. */
+export type LiveConfig = Omit<Config, typeof LIVE_FIELDS[number]> & { [K in typeof LIVE_FIELDS[number]]: Volatile<Config[K]> }
+
+/**
+ * Read every live reference once and hand back the plain configuration the company is written against.
+ *
+ * A reference returns the same frozen snapshot until the value behind it changes, so a caller that holds the
+ * result can tell a changed configuration from an unchanged one by identity, without comparing any of it.
+ */
+/**
+ * Validate one configuration and read it straight back as a plain snapshot.
+ *
+ * What the Loader does in two steps, for a caller that holds the whole input and wants the whole value: a test, or
+ * anything outside the plugin's own lifecycle. Inside it, the two steps stay apart — the references are what make a
+ * committed edit visible without a remount.
+ */
+export function plainConfig(input: unknown): Config {
+  return configSnapshot(Config(input as never))
+}
+
+export function configSnapshot(live: LiveConfig): Config {
+  const out = { ...live } as Record<string, unknown>
+  for (const field of LIVE_FIELDS) out[field] = (live[field] as Volatile<unknown>).get()
+  return out as unknown as Config
+}
+
 
 export interface ResolvedModels {
   /** Head route of the default tier; the route the plain calls use. */
