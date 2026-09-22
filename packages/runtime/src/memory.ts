@@ -13,7 +13,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { parseProcessYaml, compareSemver, serializeProcessYaml, type DecisionRecord, type ProcessRun, type Proposal, hasCompanyRole } from '@companai/domain'
+import { bestScore, parseProcessYaml, compareSemver, serializeProcessYaml, treeCost, type DecisionRecord, type ProcessRun, type Proposal, hasCompanyRole } from '@companai/domain'
 import type { KnowledgeItem } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
@@ -68,6 +68,7 @@ export class MemoryEngine {
       ...steps.map(s => `- step \`${s.step_id}\` by ${s.actor}: ${s.state}${s.error ? ` (${s.error})` : ''} — ${s.summary?.slice(0, 300) ?? 'no summary'} · $${s.cost_usd.toFixed(3)}`),
       '', '## Artefacts', ...(artefacts.length ? artefacts.map(a => `- \`${a.id}\` ${a.title} [${a.kind}] by ${a.created_by}`) : ['- none']),
       '', '## Jury', jury,
+      '', ...this.searchSection(run.id, p.stage_id),
       '', Array.isArray(p.payload.open_questions) && (p.payload.open_questions as unknown[]).length ? `## Open questions to the human\n${(p.payload.open_questions as unknown[]).map(q => `- ${typeof q === 'string' ? q : JSON.stringify(q)}`).join('\n')}` : '',
     ].join('\n')
     // Created at the gate, executed when the company is idle: reflection must not take a persona's lock ahead of real work.
@@ -77,6 +78,62 @@ export class MemoryEngine {
     })
     this.core.record('memory/reflection-started', 'system', { reflection_run_id: reflection.id, source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, participants, mode, stage_cost_usd: cost }, { kind: 'run', id: run.id })
     return reflection
+  }
+
+  /**
+   * What the stage's search tried, for the reflection to read.
+   *
+   * A reflection used to see the stage's steps, its artefacts and the jury — what happened — and nothing about what
+   * else was on the table. A persona then wrote down impressions, because impressions were all it had. The tree
+   * holds the rest: the candidates that lost, what they scored, and what they cost, which is what turns "we should
+   * try smaller inputs next time" into "configs above 1280px never repaid their GPU-minutes on this dataset".
+   *
+   * The losers are the point, so they are listed beside the winner rather than summarised away — a search that
+   * reports only its winner makes every policy look free (ADR 0036). Nothing is invented where there is no tree:
+   * a stage that searched nothing contributes no section at all.
+   */
+  private searchSection(runId: string, stageId: string): string[] {
+    // A tree belongs to the run, not to one stage — a search spans the stages that pursue it. Where its nodes name
+    // the steps they were proposed from, the ones from this stage are what the reflection is about; where they do
+    // not, the run's trees are shown as they are rather than guessed at.
+    const stepRunIds = new Set(this.store.stageRuns.list({ run_id: runId, stage_id: stageId }).flatMap(sr => this.store.stepRuns.list({ stage_run_id: sr.id }).map(st => st.id)))
+    const trees = this.store.searchTrees.list({ run_id: runId }).filter(t => {
+      const nodes = this.store.searchNodes.list({ tree_id: t.id })
+      const placed = nodes.filter(n => n.step_run_id !== undefined)
+      return placed.length ? placed.some(n => stepRunIds.has(n.step_run_id!)) : nodes.length > 0
+    })
+    if (!trees.length) return []
+    const out: string[] = ['## What the search tried']
+    for (const tree of trees) {
+      const nodes = this.store.searchNodes.list({ tree_id: tree.id })
+      if (!nodes.length) continue
+      const best = bestScore(nodes, tree.objective)
+      const spent = treeCost(nodes)
+      const settled = nodes.filter(n => n.state === 'scored')
+      const dropped = nodes.filter(n => n.state === 'abandoned')
+      const broke = nodes.filter(n => n.state === 'failed')
+      const score = (n: { score?: number | undefined }) => n.score === undefined ? 'no score' : `${tree.objective.metric} ${n.score}`
+      const cost = (c: { gpu_ms?: number | undefined; wall_ms: number; evaluations: number }) => `${c.gpu_ms !== undefined ? `${Math.round(c.gpu_ms / 60_000)} GPU-min` : `${Math.round(c.wall_ms / 60_000)} min`}, ${c.evaluations} evaluation(s)`
+      out.push(
+        '', `### ${tree.question}`,
+        `Objective: ${tree.objective.metric} (${tree.objective.direction}${tree.objective.floor !== undefined ? `, floor ${tree.objective.floor}` : ''}). ` +
+        `${nodes.length} candidate(s): ${settled.length} scored, ${dropped.length} abandoned, ${broke.length} failed. ` +
+        `Best ${best === undefined ? 'none yet' : best}. Spent ${cost(spent)}.`,
+        '',
+        'What was tried, including what was not kept — an abandoned branch is a decision the search made, and what',
+        'it cost is what says whether the decision was a good one:',
+        ...nodes.map(n => `- [${n.state}] \`${n.move}\` — ${score(n)}, ${cost(n.cost)}${n.abandoned_reason ? ` · stopped: ${n.abandoned_reason}` : ''}${n.diagnosis ? ` · repaired: ${n.diagnosis}` : ''}`),
+      )
+      const signals = nodes.flatMap(n => n.signals.map(sig => ({ move: n.move, sig })))
+      if (signals.length) {
+        out.push('', 'What the runs said before they finished (this is gone once the score exists):',
+          ...signals.slice(-12).map(({ move, sig }) => `- \`${move}\`: ${sig.kind}${sig.at_step !== undefined ? ` at step ${sig.at_step}` : ''}${sig.value !== undefined ? ` = ${sig.value}` : ''}${sig.text ? ` — ${sig.text.slice(0, 200)}` : ''}`))
+      }
+    }
+    out.push('', 'A lesson from this is about the shape of the search — which moves paid for themselves and which did',
+      'not — and it is worth writing down only where the numbers above support it. Do not turn an impression into a',
+      'memory because the table is there.')
+    return out
   }
 
   /** Tools for reflection steps (in addition to the regular step tools). */
