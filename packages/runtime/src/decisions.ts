@@ -138,8 +138,14 @@ export class DecisionChain {
     // crash between them used to leave a settled proposal with nothing in the chain to say who settled it.
     const rec = this.store.transaction(() => {
       this.store.proposals.put({ ...p, status: status as Proposal['status'], updated_at: Date.now() })
+      // Which Attempt this verdict is about, named here rather than reconstructed later. At this moment it is not
+      // in doubt: the run is waiting on this gate, so the stage's newest `StageRun` is the work being judged. A
+      // reader coming back to it months later has only timestamps, and two gates on one stage in the same
+      // millisecond would attach the label to the wrong Attempt with nothing downstream able to tell (ADR 0021).
+      const judgedAttempt = this.stageRunJudged(p.run_id, p.stage_id)
       const record = this.store.decisions.append({
         proposal_id: p.id, run_id: p.run_id, process_id: p.process_id, stage_id: p.stage_id, outcome, decided_by: decidedBy, reason, delta,
+        ...(judgedAttempt ? { stage_run_id: judgedAttempt } : {}),
         approved_payload_hash: approved ? proposalPromptHash(p.payload, p.confidence, p.risk) : undefined as never, jury: p.jury ?? undefined as never,
       })
       this.core.record(approved ? 'decision/approved' : blocked ? 'decision/blocked' : 'decision/rejected', decidedBy, { proposal_id: p.id, run_id: p.run_id, stage_id: p.stage_id, outcome, reason, decision_id: record.id, hash: record.hash, delta_ops: delta.length, jury: p.jury?.synthesis.recommendation ?? null }, { kind: 'proposal', id: p.id })

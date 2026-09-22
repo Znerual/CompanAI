@@ -33,16 +33,56 @@ function attempt(c: Companai, over: { run_id: string; stage_id: string; attempt:
  * wall clock, and two decisions written in the same millisecond make the window that separates one Attempt's gate
  * from the next Attempt's ambiguous — which is a flaky test, not a flaky rule.
  */
-function decide(c: Companai, over: { run_id: string; stage_id: string; outcome: string; decided_by: string; reason?: string; at?: number }) {
+function decide(c: Companai, over: { run_id: string; stage_id: string; outcome: string; decided_by: string; reason?: string; at?: number; stage_run_id?: string }) {
   const record = c.store.decisions.append({
     proposal_id: `prop_${over.run_id}`, run_id: over.run_id, process_id: 'proc', stage_id: over.stage_id,
     outcome: over.outcome as never, decided_by: over.decided_by, reason: over.reason ?? 'because',
+    ...(over.stage_run_id ? { stage_run_id: over.stage_run_id } : {}),
     delta: [{ op: 'replace', path: '/title', value: 'A better title', old: 'A title' }],
   } as never)
   if (over.at === undefined) return record
   c.store.db.prepare("UPDATE decisions SET data = json_set(data, '$.created_at', ?), created_at = ? WHERE id = ?").run(over.at, over.at, record.id)
   return { ...record, created_at: over.at }
 }
+
+describe('which Attempt a decision judged', () => {
+  it('joins by the Attempt the decision names, not by when it was written', () => {
+    const c = core()
+    const first = attempt(c, { run_id: 'run_j', stage_id: 'draft', attempt: 1 })
+    const second = attempt(c, { run_id: 'run_j', stage_id: 'draft', attempt: 2 })
+    // Both gates in the same millisecond, and written in the opposite order to the Attempts they judged: the exact
+    // case the time window gets wrong and cannot notice.
+    decide(c, { run_id: 'run_j', stage_id: 'draft', outcome: 'approved', decided_by: 'human', reason: 'the rework reads well', at: 5000, stage_run_id: second.stageRunId })
+    decide(c, { run_id: 'run_j', stage_id: 'draft', outcome: 'blocked', decided_by: 'human', reason: 'thin evidence', at: 5000, stage_run_id: first.stageRunId })
+
+    expect(attemptLabel(c, first.stageRunId)!.outcome, 'the first Attempt was blocked, whenever the record was written').toBe('blocked')
+    expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
+  })
+
+  it('falls back to the window for records written before a decision could name its Attempt', () => {
+    const c = core()
+    const first = attempt(c, { run_id: 'run_o', stage_id: 'draft', attempt: 1 })
+    const second = attempt(c, { run_id: 'run_o', stage_id: 'draft', attempt: 2 })
+    // No `stage_run_id`: the shape every record in the chain had until now.
+    decide(c, { run_id: 'run_o', stage_id: 'draft', outcome: 'blocked', decided_by: 'human', at: 1500 })
+    decide(c, { run_id: 'run_o', stage_id: 'draft', outcome: 'approved', decided_by: 'human', at: 2500 })
+
+    expect(attemptLabel(c, first.stageRunId)!.outcome).toBe('blocked')
+    expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
+  })
+
+  it('does not let the window steal a decision that names another Attempt', () => {
+    const c = core()
+    const first = attempt(c, { run_id: 'run_m', stage_id: 'draft', attempt: 1 })
+    const second = attempt(c, { run_id: 'run_m', stage_id: 'draft', attempt: 2 })
+    // Written inside the first Attempt's window, and about the second. The first Attempt has no label at all,
+    // which is the honest answer: nothing judged it.
+    decide(c, { run_id: 'run_m', stage_id: 'draft', outcome: 'approved', decided_by: 'human', at: 1500, stage_run_id: second.stageRunId })
+
+    expect(attemptLabel(c, first.stageRunId)!.outcome, 'a label about different work is worse than no label').toBeUndefined()
+    expect(attemptLabel(c, second.stageRunId)!.outcome).toBe('approved')
+  })
+})
 
 describe('what an Attempt was worth as a lesson', () => {
   it('carries the gate outcome, who decided it, and why', () => {

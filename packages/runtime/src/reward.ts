@@ -105,12 +105,21 @@ function provenanceOf(decision: DecisionRecord): LabelProvenance {
  * judged afterwards, so `ended_at` falls before its own gate speaks and would exclude nearly every decision.
  */
 function decisionFor(core: Companai, attempt: StageRun): DecisionRecord | undefined {
+  const here = core.store.decisions.list({ run_id: attempt.run_id }).filter(d => d.stage_id === attempt.stage_id)
+  // A decision that names the Attempt it judged is joined by key, which is the whole point of the field.
+  const named = here.filter(d => d.stage_run_id === attempt.id).sort((a, b) => a.created_at - b.created_at)[0]
+  if (named) return named
+  // Records written before the field existed have only their clock. The window is the Attempt's start up to the
+  // start of the next one — correct for every case observed, and a reconstruction all the same: two gates inside
+  // one millisecond, or a decision written under clock skew, would hand the label to the wrong Attempt. Anything
+  // that names its Attempt is excluded here, or an old-shaped window would steal a labelled decision from the
+  // Attempt that actually owns it.
   const later = core.store.stageRuns.list({ run_id: attempt.run_id })
     .filter(r => r.stage_id === attempt.stage_id && r.attempt > attempt.attempt)
     .sort((a, b) => a.started_at - b.started_at)[0]
   const until = later?.started_at ?? Number.MAX_SAFE_INTEGER
-  return core.store.decisions.list({ run_id: attempt.run_id })
-    .filter(d => d.stage_id === attempt.stage_id && d.created_at >= attempt.started_at && d.created_at <= until)
+  return here
+    .filter(d => d.stage_run_id === undefined && d.created_at >= attempt.started_at && d.created_at <= until)
     .sort((a, b) => a.created_at - b.created_at)[0]
 }
 

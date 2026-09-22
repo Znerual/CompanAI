@@ -116,6 +116,26 @@ describe('a stage that runs again', () => {
     expect(calls.filter(c => c.spec.label.endsWith('/second')).length, 'and the one that failed is').toBe(2)
   })
 
+  it('records which Attempt each gate judged, so the label is joined by key and not by clock', async () => {
+    let n = 0
+    const { engine, decisions, core, run } = setup(script(() => false, () => `note ${++n}`))
+    // `poll` has no gate; `pair` is the stage with one.
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    const first = await engine.executeStageNow(run.id)
+    const p1 = await engine.proposeGate(run.id)
+    await decisions.decide(p1!.id, 'blocked', 'human:chair', 'the method section is missing')
+    const second = await engine.executeStageNow(run.id)
+    const p2 = await engine.proposeGate(run.id)
+    await decisions.decide(p2!.id, 'approved', 'human:chair', 'that is the method')
+
+    const records = core.store.decisions.list({ run_id: run.id }).filter(d => d.stage_id === 'pair').sort((a, b) => a.created_at - b.created_at)
+    expect(records.map(d => d.stage_run_id)).toEqual([first.id, second.id])
+    expect(records.map(d => d.outcome)).toEqual(['blocked', 'approved'])
+    // The chain still verifies: a new field changes the hash of new records, never of the ones already in it.
+    expect(core.store.decisions.verify()).toMatchObject({ ok: true })
+  })
+
   it('runs the whole stage again when a gate blocked it, because the feedback is binding on all of it', async () => {
     let n = 0
     const { engine, decisions, calls, run } = setup(script(() => false, () => `note ${++n}`))

@@ -96,6 +96,13 @@ export const DecisionRecord = z.object({
   run_id: z.string(),
   process_id: z.string(),
   stage_id: z.string(),
+  /**
+   * The `Attempt` this decision judged. Absent on records written before the field existed, which is what
+   * `reward.ts` keeps its time-window fallback for; the chain is hash-chained, so the older records verify
+   * unchanged. Without it the join from a Reward back to the work it is about is a reconstruction, and two gates
+   * on one stage inside the same millisecond would label the wrong Attempt with nothing looking amiss (ADR 0021).
+   */
+  stage_run_id: z.string().optional(),
   outcome: DecisionOutcome,
   decided_by: z.string(),
   reason: z.string(),
