@@ -140,6 +140,14 @@ describe('the restart-recovery counter', () => {
     services.engine.resume('run_s', 'human')
     expect(c.store.runs.require('run_s').run_context.restart_recoveries).toBeUndefined()
   })
+
+  it('and so is the deploy-park tally: what a person resumed is a fresh try, not the fourth park', () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    c.store.runs.put({ id: 'run_t', process_id: 'p', process_version: '1', state: 'failed', completed_stages: [], participants: [], run_context: { deploy_parks: 4 }, stage_attempt: {}, created_at: 0, updated_at: 0 } as never)
+    services.engine.resume('run_t', 'human')
+    expect(c.store.runs.require('run_t').run_context.deploy_parks).toBeUndefined()
+  })
 })
 
 describe('a planned stop is not an interruption', () => {

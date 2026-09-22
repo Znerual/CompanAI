@@ -1734,7 +1734,9 @@ export class ProcessEngine {
     // naming a cap that no longer applies, and the company raising the wrong one.
     // `restart_recoveries` goes too: a person putting the run back to work is not one of the restarts the cap is
     // counting, and leaving the tally behind means the next deploy inherits a run that is already two strikes down.
-    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, restart_recoveries: _recovered, ...ctx0 } = run.run_context
+    // `deploy_parks` likewise: on the box a run resumed by hand after its third park was failed again by the very next
+    // deploy, because the resume kept the tally and recovery counted that park as the fourth.
+    const { pending_effect: _dropped, autonomy_stopped: _resumed, usage_block: _unblocked, restart_recoveries: _recovered, deploy_parks: _parked, ...ctx0 } = run.run_context
     // The rework cap counts from here: the blocks before this resume are the loop the person just stopped.
     const stageId = run.current_stage_id
     const priorBlocks = stageId ? (((ctx0.gate_feedback as Record<string, unknown[]> | undefined) ?? {})[stageId] ?? []).length : 0
