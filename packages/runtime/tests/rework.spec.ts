@@ -427,4 +427,37 @@ describe('a stage caught by the company shutting down', () => {
     expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-stopped')).toBe(true)
     expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-failed')).toBe(false)
   })
+
+  it('is stopped when the turn reports the teardown rather than throwing it', async () => {
+    // What the box actually does: the agent is disposed under a running turn and the turn comes back with its
+    // error as a result. The stage then finishes normally with a failed step, which is a different path from the
+    // one above — and it used to write `failed` onto the run, so a deploy left live projects reading as broken.
+    const disposed: Script = async call => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      return { error: 'aborted ({"kind":"disposed"})' }
+    }
+    const { engine, core, run } = setup(disposed)
+    const stageRun = await engine.executeStageNow(run.id)
+    expect(stageRun.state).toBe('cancelled')
+    expect(stageRun.error).toMatch(/shutting down/)
+    const after = engine.run(run.id)
+    expect(after.state, 'recovery looks for `executing` on the next boot').toBe('executing')
+    expect(after.last_error ?? 'none').toBe('none')
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-stopped')).toBe(true)
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-failed')).toBe(false)
+  })
+
+  it('is failed, not stopped, when a real failure lands beside the teardown', async () => {
+    // One step cut off by the teardown and one that genuinely broke is a stage that failed. Reading the whole
+    // stage as a shutdown because part of it was would hide the failure until someone read the step rows.
+    const mixed: Script = async call => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      return { error: call.spec.label.includes('business') ? 'TIMEOUT: Request timed out.' : 'aborted ({"kind":"disposed"})' }
+    }
+    const { engine, core, run } = setup(mixed)
+    const stageRun = await engine.executeStageNow(run.id)
+    expect(stageRun.state).toBe('failed')
+    expect(engine.run(run.id).state).toBe('failed')
+    expect(core.store.audit.list({ ref_id: run.id }).some(e => e.type === 'process/stage-failed')).toBe(true)
+  })
 })

@@ -648,16 +648,25 @@ export class ProcessEngine {
       const finished = await this.withRun(runId, async run => {
         // A human interrupt (or abort) that arrived while the steps ran wins over the stage outcome.
         const halted = run.state === 'interrupted' || run.state === 'aborted' || abort.signal.aborted
+        // The company going down is not the stage failing — the same reading the catch below applies, needed here
+        // too because a turn cut off by the teardown does not always throw: the agent reports `aborted
+        // ({"kind":"disposed"})` as its result, the step records it as an ordinary failure, and the stage used to
+        // aggregate that into a failed run. On the box a restart left the `reflect` stage of a live project marked
+        // failed for exactly this. Every fatal step has to be the shutdown for this to hold: one real failure
+        // beside it is a stage that failed, whatever else happened at the same moment.
+        const shutdown = !halted && failed.length > 0 && failed.every(f => policy.shuttingDown(f))
         // So does the run having moved on. A stage execution can outlive the gate that judged its stage — a restart
         // re-executes a stage whose earlier attempt is still in flight, and the straggler lands after the gate was
         // approved and the run advanced or completed. Its artefacts are kept on its own stage run, but it may not
         // write the run back to `running`: doing so resurrected a completed run, and the auto-advance that followed
         // then failed it for having no current stage, so a run that did its job and was approved read as broken.
         const late = !halted && (run.current_stage_id !== stage.id || run.state === 'completed')
-        const sr = this.store.stageRuns.put({ ...stageRun, state: halted || late ? 'cancelled' : failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(halted ? { error: `stage ${run.state} before it finished` } : late ? { error: `the run had already moved on to ${run.current_stage_id ?? 'the end of its process'}` } : failed.length ? { error: failed.join('; ') } : {}) })
-        if (!halted && !late) this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
+        const sr = this.store.stageRuns.put({ ...stageRun, state: halted || late || shutdown ? 'cancelled' : failed.length ? 'failed' : 'done', artefact_ids: produced, cost_usd: cost, ended_at: Date.now(), ...(halted ? { error: `stage ${run.state} before it finished` } : late ? { error: `the run had already moved on to ${run.current_stage_id ?? 'the end of its process'}` } : shutdown ? { error: `stopped while the company was shutting down: ${failed.join('; ')}` } : failed.length ? { error: failed.join('; ') } : {}) })
+        // A run stopped by the teardown is left `executing`, which is what `recovery.ts` looks for on the next
+        // boot; writing `failed` here is what made a deploy leave a page of runs reading as broken work.
+        if (!halted && !late && !shutdown) this.save({ ...run, state: failed.length ? 'failed' : 'running', ...(failed.length ? { last_error: failed.join('; ') } : {}) })
         if (late) this.core.record('process/stage-late', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, run_state: run.state, current_stage_id: run.current_stage_id ?? null }, { kind: 'run', id: run.id })
-        else this.core.record(halted ? 'process/stage-halted' : failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed, state: halted ? run.state : undefined }, { kind: 'run', id: run.id })
+        else this.core.record(halted ? 'process/stage-halted' : shutdown ? 'process/stage-stopped' : failed.length ? 'process/stage-failed' : 'process/stage-executed', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: sr.id, artefact_ids: produced, cost_usd: cost, errors: failed, state: halted ? run.state : undefined }, { kind: 'run', id: run.id })
         return sr
       })
       // A stage that got all the way through is the evidence the counter was waiting for. Without this reset the
