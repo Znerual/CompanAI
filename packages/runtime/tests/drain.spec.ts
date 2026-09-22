@@ -403,3 +403,27 @@ describe('a boot that never became ready is a boot failure, not a crash of the r
     expect(s.core.boot()?.ready_at).toBeDefined()
   })
 })
+
+describe('what a deploy would interrupt', () => {
+  it('names each executing run with its stage, attempt, current step and how long the step has run', () => {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    const now = Date.now()
+    c.store.runs.put({ id: 'run_i', process_id: 'experiment-series', process_version: '1', state: 'executing', current_stage_id: 'pilot', completed_stages: [], participants: [], run_context: {}, stage_attempt: { pilot: 12 }, created_at: 0, updated_at: 0 } as never)
+    c.store.jobs.put({ id: 'job_i', kind: 'stage-execution', title: 'pilot', status: 'running', requested_by: 'system', ref: { run_id: 'run_i' }, created_at: now - 40 * 60_000, updated_at: 0 } as never)
+    c.store.stageRuns.put({ id: 'stg_i', run_id: 'run_i', stage_id: 'pilot', attempt: 12, state: 'running', artefact_ids: [], cost_usd: 0, started_at: now - 40 * 60_000 } as never)
+    c.store.stepRuns.put({ id: 'stp_i', stage_run_id: 'stg_i', run_id: 'run_i', step_id: 'implement', actor: 'software_engineer', state: 'running', artefact_ids: [], cost_usd: 0, input_tokens: 0, output_tokens: 0, tool_calls: 0, tools_used: {}, tool_errors: 0, tools_failed: {}, tool_refusals: 0, started_at: now - 36 * 60_000 } as never)
+    // A job of another kind is not a stage and is not listed.
+    c.store.jobs.put({ id: 'job_w', kind: 'meeting-worker', title: 'memo', status: 'running', requested_by: 'system', ref: { meeting_id: 'm' }, created_at: 0, updated_at: 0 } as never)
+
+    const rows = services.engine.inflight()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ run_id: 'run_i', process_id: 'experiment-series', stage_id: 'pilot', attempt: 12, step_id: 'implement', actor: 'software_engineer' })
+    expect(rows[0]!.step_age_ms).toBeGreaterThanOrEqual(36 * 60_000 - 1000)
+    expect(rows[0]!.stage_age_ms).toBeGreaterThanOrEqual(40 * 60_000 - 1000)
+  })
+
+  it('is empty when nothing is executing', () => {
+    expect(makeServices(async () => ({ text: 'ok' })).services.engine.inflight()).toEqual([])
+  })
+})

@@ -283,6 +283,10 @@ remote-undrain:
 ##   apart booted into a crash loop (issue #21).
 ##   Before the restart, deploy/import-check.sh loads the runtime's entry module on the box against the installed
 ##   harness. If it does not load, the deploy stops with the old service still running. NO_CHECK=1 skips it.
+##   Before anything is copied, scripts/deploy-preflight.mjs lists the stages a drain would interrupt, with the age
+##   of the step each one is in, and asks. A parked stage loses its attempt, and a persona step can run 50 minutes;
+##   whether to wait (DRAIN_TIMEOUT), to come back later, or to go ahead is the person's call (issue #20).
+##   FORCE=1 skips the question; without a terminal the deploy stops rather than guess.
 ##   The box never talks to the registry itself: its link to registry.npmjs.org times out on metadata and on
 ##   tarballs alike. Instead this machine runs scripts/registry-proxy.mjs for the length of the deploy and the ssh
 ##   session leads the box's loopback port PROXY_PORT back to it, so pnpm on the box fetches through here — TLS end
@@ -297,6 +301,7 @@ remote-undrain:
 ##   that appears three minutes in is one somebody has to sit and wait for.
 HARNESS_REV := $(shell git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo unknown)
 remote-deploy:
+	@$(if $(FORCE)$(NO_DRAIN),true,node scripts/deploy-preflight.mjs --remote $(REMOTE) --timeout $(DRAIN_TIMEOUT))
 	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh $(REMOTE) "printf %s '$(shell git -C $(ROOT) rev-parse --short HEAD)$(if $(shell git -C $(ROOT) status --porcelain),-dirty,)' > companai-stage/companai/.code-version"
 	@boxrev=$$(ssh $(REMOTE) 'cat /srv/deepseek-harness/.code-version 2>/dev/null || true'); ship=0

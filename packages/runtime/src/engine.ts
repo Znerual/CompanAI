@@ -62,6 +62,16 @@ export type ToolSetCheck = (ctx: { run: ProcessRun; proc: Process; stage: Stage;
 /** How a run parked by a deploy says so, and what recovery matches on to bring it back. */
 export const DEPLOY_PARK_REASON = 'paused for deploy'
 
+/** One stage a deploy would interrupt: see `ProcessEngine.inflight`. */
+export interface InflightStage {
+  run_id: string; process_id: string; project_id: string | null; stage_id: string; attempt: number
+  /** Since the stage attempt began. */
+  stage_age_ms: number
+  step_id: string | null; actor: string | null
+  /** Since the current step began; null when the stage is between steps. */
+  step_age_ms: number | null
+}
+
 /** How many runs a list returns when the caller names no number. Above this, a console wants a filter, not more rows. */
 export const LIST_RUNS_LIMIT = 200
 
@@ -1680,6 +1690,35 @@ export class ProcessEngine {
    */
   parkForDeploy(runId: string, note?: string): ProcessRun {
     return this.interrupt(runId, note ? `${DEPLOY_PARK_REASON}: ${note}` : DEPLOY_PARK_REASON, 'policy:deploy')
+  }
+
+  /**
+   * What a deploy would interrupt right now: every stage being executed, with the step it is in and how long that
+   * step has been running.
+   *
+   * Read before a drain, by the person about to deploy. The drain's own timeout is a default, and the default is
+   * what bites: on the box four deploys in one afternoon each landed inside a persona step that needs 25 to 50
+   * minutes, each one parked the run after 180 s, and the attempt was lost every time (issue #20). Whether to wait
+   * for a step 36 minutes in, or to come back later, is a decision the deploy cannot make and the person can —
+   * once it is shown what is there.
+   */
+  inflight(): InflightStage[] {
+    const now = Date.now()
+    const rows: InflightStage[] = []
+    for (const job of this.store.jobs.list({ status: 'running' })) {
+      if (job.kind !== 'stage-execution' || typeof job.ref.run_id !== 'string') continue
+      const run = this.store.runs.get(job.ref.run_id)
+      if (!run || !run.current_stage_id) continue
+      const stageRun = this.store.stageRuns.list({ run_id: run.id, stage_id: run.current_stage_id }).filter(sr => sr.state === 'running').sort((a, b) => b.started_at - a.started_at)[0]
+      const step = this.store.stepRuns.list({ run_id: run.id, state: 'running' }).filter(sr => !stageRun || sr.stage_run_id === stageRun.id).sort((a, b) => b.started_at - a.started_at)[0]
+      rows.push({
+        run_id: run.id, process_id: run.process_id, project_id: run.project_id ?? null, stage_id: run.current_stage_id,
+        attempt: stageRun?.attempt ?? run.stage_attempt[run.current_stage_id] ?? 1,
+        stage_age_ms: now - (stageRun?.started_at ?? job.created_at),
+        step_id: step?.step_id ?? null, actor: step?.actor ?? null, step_age_ms: step ? now - step.started_at : null,
+      })
+    }
+    return rows.sort((a, b) => (b.step_age_ms ?? b.stage_age_ms) - (a.step_age_ms ?? a.stage_age_ms))
   }
 
   interrupt(runId: string, reason = 'human interrupt', actor = 'human'): ProcessRun {

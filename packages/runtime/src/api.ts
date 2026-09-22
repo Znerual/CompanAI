@@ -271,6 +271,8 @@ export class CompanaiApi {
       park: id => { engine.parkForDeploy(id, 'still running when the drain timed out') },
     }))
     o('system.undrain', () => { core.undrain(); return { draining: core.draining } })
+    // What a drain would cut off, for the person deciding whether to deploy now. A read: anyone at the console may ask.
+    o('system.inflight', () => ({ draining: core.draining, stages: engine.inflight() }))
     o('traces.adopt', () => {
       const traces = core.store.traces
       if (!traces) throw new ProcessError('this company keeps no traces', 'NOT_FOUND')
