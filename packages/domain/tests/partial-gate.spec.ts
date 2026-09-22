@@ -6,7 +6,7 @@
  * be frozen because nothing could be recognised as a second version of the same thing.
  */
 import { describe, expect, it } from 'vitest'
-import { JuryVote, acceptedDeliverables, artefactTitleKey, deliverableKey, stageFingerprint } from '../src/index.ts'
+import { JuryVote, acceptedDeliverables, artefactTitleKey, deliverableFamily, deliverableKey, sameDeliverable, stageFingerprint } from '../src/index.ts'
 
 const vote = (over: Partial<ReturnType<typeof JuryVote.parse>> & { role: string }) =>
   JuryVote.parse({ vote: 'approve', rationale: 'r', ...over })
@@ -24,6 +24,25 @@ describe('deliverableKey', () => {
     // And this is the case that failed in the real run: the marker is mid-title, so the fallback cannot save it.
     expect(deliverableKey({ title: 'Design (rework 1, closing): claim surface corrected' }))
       .not.toBe(deliverableKey({ title: 'Design (rework 2, closing): claim surface corrected' }))
+  })
+})
+
+describe('deliverableFamily', () => {
+  it('reads the same type through spelling, case and separators', () => {
+    for (const v of ['implementation-note', 'implementation_note', 'Implementation note', ' IMPLEMENTATION-NOTE ']) expect(deliverableFamily(v)).toBe('implementation-note')
+  })
+
+  it('reads a variant suffix as the type it varies: the dodge that got past the freeze on the box', () => {
+    for (const v of ['implementation-note-rework', 'implementation-note-v2', 'implementation_note_2', 'implementation-note-final', 'implementation-note-revised', 'implementation-note-updated', 'implementation-note-new', 'implementation-note-rework-2']) {
+      expect(deliverableFamily(v), v).toBe('implementation-note')
+      expect(sameDeliverable(v, 'implementation-note'), v).toBe(true)
+    }
+  })
+
+  it('does not fold a different type into a frozen one', () => {
+    expect(sameDeliverable('implementation-note', 'implementation-plan')).toBe(false)
+    expect(sameDeliverable('metrics-table', 'metrics')).toBe(false)
+    expect(sameDeliverable('v2-analysis', 'analysis')).toBe(false)
   })
 })
 

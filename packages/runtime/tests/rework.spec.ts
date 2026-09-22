@@ -246,7 +246,8 @@ describe('a step refused on its deliverable contract', () => {
       if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
       const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }
       const type = call.spec.label.endsWith('/second') && wrong ? 'status-note' : undefined
-      await publish.execute({ kind: 'markdown', ...(type ? { artefact_type: type } : {}), title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
+      // The wrong type on purpose, and confirmed: the tool asks once about a type the step was not asked for.
+      await publish.execute({ kind: 'markdown', ...(type ? { artefact_type: type, confirm_new_type: true } : {}), title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
       return { structured: { summary: `done ${call.spec.label}` } }
     })
     const proc = core.store.processes.require('rework-probe')
@@ -279,7 +280,7 @@ describe('a step whose owed type the jury already froze', () => {
       const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<{ refused?: string } | string> }
       if (call.spec.label.endsWith('/second')) {
         if (round === 0) await publish.execute({ kind: 'markdown', artefact_type: 'impl-note', title: 'Implementation note', content: 'how it was built' }, {})
-        await publish.execute({ kind: 'markdown', artefact_type: 'status-note', title: 'Status', content: `status ${round}` }, {})
+        await publish.execute({ kind: 'markdown', artefact_type: 'status-note', title: 'Status', content: `status ${round}`, confirm_new_type: true }, {})
       } else await publish.execute({ kind: 'markdown', title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
       return { structured: { summary: `done ${call.spec.label}` } }
     })

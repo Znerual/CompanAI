@@ -119,7 +119,7 @@ What a stage owes, across every version of it: its `Artefact type` where it has 
 _Avoid_: Output, document, file, artefact
 
 **Frozen**:
-A `Deliverable` every juror accepted, whatever their vote was. It is not shown to that gate again, the next rework is told not to touch it, and publishing under its key is refused. Freezing is one-way inside a stage, which is why it takes every juror rather than most of them — and why silence from an abstaining juror does not hold a Deliverable open.
+A `Deliverable` every juror accepted, whatever their vote was. It is not shown to that gate again, the next rework is told not to touch it, and publishing under its key is refused — under the key however it is spelled, and under the key with a suffix that only says "again" (`-rework`, `-v2`): a renamed copy of an accepted Deliverable is the accepted Deliverable, and does not replace it. Freezing is one-way inside a stage, which is why it takes every juror rather than most of them — and why silence from an abstaining juror does not hold a Deliverable open.
 _Avoid_: Approved, locked, signed off, final
 
 **Stalled rework**:

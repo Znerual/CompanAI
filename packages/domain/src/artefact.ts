@@ -121,6 +121,33 @@ export function deliverableKey(a: { artefact_type?: string | undefined; title: s
   return a.artefact_type?.trim() || artefactTitleKey(a.title)
 }
 
+/**
+ * A suffix that says "a variant of" rather than "a different thing": `-rework`, `-v2`, `-2`, `-final`, `-revised`,
+ * `-updated`, `-new`, alone or stacked. Anchored at the end of a slug, never in the middle: `v2-analysis` is its own
+ * type, and `metrics` is not a variant of `metrics-table`.
+ */
+export const DELIVERABLE_VARIANT_SUFFIX = /(?:-(?:rework|v\d+|\d+|final|revised|updated|new))+$/
+
+/**
+ * What type a deliverable key names once spelling and variant suffixes are set aside.
+ *
+ * `deliverableKey` says which artefacts are one deliverable; this says which *keys* are. A jury's `accept` names
+ * a type as "Implementation note", the step declared `implementation-note`, and on the box a persona whose
+ * `implementation-note` was frozen published an `implementation-note-rework` and the freeze did not apply (issue
+ * #25): the key was one edit away from the frozen one and nothing read them as the same. A key's family is the
+ * key slugged and stripped of what only says "again".
+ */
+export function deliverableFamily(key: string): string {
+  const slug = key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const stripped = slug.replace(DELIVERABLE_VARIANT_SUFFIX, '')
+  return stripped || slug
+}
+
+/** Whether two deliverable keys name the same type: see `deliverableFamily`. */
+export function sameDeliverable(a: string, b: string): boolean {
+  return deliverableFamily(a) === deliverableFamily(b)
+}
+
 export function artefactTitleKey(title: string): string {
   return title.trim().toLowerCase().replace(/\s*[(\[][^)\]]*[)\]]\s*$/, '').replace(/\s*[—–-]\s*(updated|revised|final|v\d+|rework\s*\d*)\s*$/i, '').replace(/\s+/g, ' ').trim()
 }
