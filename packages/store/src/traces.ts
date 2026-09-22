@@ -93,7 +93,7 @@ export interface TraceQuery {
   limit?: number
 }
 
-const COLUMNS = ['origin', 'run_id', 'stage_id', 'stage_run_id', 'judges_stage_run_id', 'step_run_id', 'meeting_id', 'proposal_id', 'project_id', 'actor', 'agent_session_id', 'guidelines_version', 'finish'] as const
+export const COLUMNS = ['origin', 'run_id', 'stage_id', 'stage_run_id', 'judges_stage_run_id', 'step_run_id', 'meeting_id', 'proposal_id', 'project_id', 'actor', 'agent_session_id', 'guidelines_version', 'finish'] as const
 
 /** 64 MiB: big enough that a busy day is a handful of files, small enough to copy one out for an experiment. */
 const DEFAULT_MAX_SHARD_BYTES = 64 * 1024 * 1024
@@ -117,31 +117,11 @@ export class TraceStore {
       CREATE TABLE IF NOT EXISTS trace_scores (trace_id TEXT PRIMARY KEY, at REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, answer_logprob REAL NOT NULL, reproduced INTEGER, data BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_traces_at ON traces(at);
       CREATE INDEX IF NOT EXISTS idx_trace_scores_model ON trace_scores(model);`)
-    this.migrate()
-    for (const c of COLUMNS) this.db.exec(`CREATE INDEX IF NOT EXISTS idx_traces_${c} ON traces(${c})`)
+    // The columns a later version added, and the indexes over them, are numbered steps in `steps.ts` — they used to
+    // be a `PRAGMA table_info` sweep here, which worked and could not be asked what it had done. The store runs the
+    // steps immediately after this constructor, so nothing touches a Trace row before the shape is current.
     this.shard = this.resumeShard()
     this.shardBytes = this.sizeOf(this.shard)
-  }
-
-  /**
-   * Add the columns a later version put on a Trace. `CREATE TABLE IF NOT EXISTS` never touches a table that already
-   * exists, so without this a store written by an earlier build keeps its old shape and every `append` fails on the
-   * missing column — silently, because capture is not allowed to fail a turn. Existing rows take the default, which
-   * is the honest answer for them: a Trace written before `origin` existed was the company's own work.
-   */
-  private migrate(): void {
-    const have = new Set((this.db.prepare('PRAGMA table_info(traces)').all() as unknown as { name: string }[]).map(c => c.name))
-    const added: [string, string][] = [
-      ['origin', "TEXT NOT NULL DEFAULT 'company'"], ['stage_id', 'TEXT'],
-      ['system_hash', 'TEXT'], ['tools_hash', 'TEXT'], ['messages_hash', 'TEXT'],
-      // A row written before capture stamped its own shape is version 0, and stood in no turn anyone counted.
-      ['schema_version', 'INTEGER NOT NULL DEFAULT 0'], ['seq', 'INTEGER'],
-      // A jury vote is about an Attempt without being part of it, and had nowhere to say so.
-      ['judges_stage_run_id', 'TEXT'],
-      // Export filters on this, so it has to be answerable without decompressing every frame first.
-      ['sampler_pinned', 'INTEGER'],
-    ]
-    for (const [name, type] of added) if (!have.has(name)) this.db.exec(`ALTER TABLE traces ADD COLUMN ${name} ${type}`)
   }
 
   /**

@@ -9,7 +9,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { Migration } from './migrations.ts'
-import type { TraceStore } from './traces.ts'
+import { COLUMNS, type TraceStore } from './traces.ts'
 
 /**
  * The tables the store writes by hand, as opposed to the ones a `JsonRepo` derives from its schema. Idempotent, and
@@ -77,8 +77,8 @@ export function migrationSteps(traces: TraceStore | undefined): Migration[] {
       UPDATE traces SET project_id = (SELECT p.project_id FROM personas p WHERE p.id = traces.actor AND p.project_id <> 'company') WHERE project_id IS NULL AND actor IS NOT NULL;`),
   })
   steps.push({
-    // A jury vote is about an Attempt without being one, so it had no column to say which. `TraceStore`'s own
-    // column sweep adds it on open; this step is here so the history names it rather than leaving it implicit.
+    // A jury vote is about an Attempt without being one, so it had no column to say which. Named here rather than
+    // left to the sweep `TraceStore` used to run on open; 0007 is where the rest of that sweep went.
     id: '0005-traces-judges-column',
     up: db => {
       if (!hasColumn(db, 'traces', 'judges_stage_run_id')) db.exec('ALTER TABLE traces ADD COLUMN judges_stage_run_id TEXT')
@@ -93,6 +93,32 @@ export function migrationSteps(traces: TraceStore | undefined): Migration[] {
     up: db => {
       if (!hasColumn(db, 'traces', 'sampler_pinned')) db.exec('ALTER TABLE traces ADD COLUMN sampler_pinned INTEGER')
       db.exec('CREATE INDEX IF NOT EXISTS idx_traces_sampler_pinned ON traces(sampler_pinned)')
+    },
+  })
+  steps.push({
+    /*
+     * What `TraceStore` used to do for itself on every open: a `PRAGMA table_info` sweep that added whichever of
+     * these columns was missing, and then the indexes. It worked and it produced no incident — and it was a second
+     * mechanism for the store's shape, next to this one, that could not be asked what it had done.
+     *
+     * Every column is guarded by its own `hasColumn`, which is what lets a database that ran the old sweep adopt
+     * this step without redoing it. Adoption keys off the table's actual shape rather than off a `kv` marker,
+     * because the sweep never wrote one: it was idempotent and recorded nothing, which is the complaint.
+     *
+     * A row written before `origin` existed was the company's own work, and before `schema_version` existed stood
+     * in no turn anyone counted — so the defaults are the honest answer for those rows, not merely a filler.
+     */
+    id: '0007-traces-column-sweep',
+    up: db => {
+      const added: [string, string][] = [
+        ['origin', "TEXT NOT NULL DEFAULT 'company'"], ['stage_id', 'TEXT'],
+        ['system_hash', 'TEXT'], ['tools_hash', 'TEXT'], ['messages_hash', 'TEXT'],
+        ['schema_version', 'INTEGER NOT NULL DEFAULT 0'], ['seq', 'INTEGER'],
+      ]
+      for (const [name, type] of added) if (!hasColumn(db, 'traces', name)) db.exec(`ALTER TABLE traces ADD COLUMN ${name} ${type}`)
+      // The indexes came off the constructor with the columns: they cannot be created before the columns exist, and
+      // after this step they never are.
+      for (const c of COLUMNS) db.exec(`CREATE INDEX IF NOT EXISTS idx_traces_${c} ON traces(${c})`)
     },
   })
   return steps

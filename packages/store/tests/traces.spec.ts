@@ -259,6 +259,35 @@ describe('TraceStore', () => {
     s.close()
   })
 
+  it('brings a database written before the later columns existed up to shape, and records that it did', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companai-traces-old-'))
+    const path = join(dir, 'companai.sqlite')
+    // A store as an earlier build wrote it: the first shape of `traces`, and no history table at all.
+    const old = new DatabaseSync(path)
+    old.exec(`CREATE TABLE traces (id TEXT PRIMARY KEY, at REAL NOT NULL, shard TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
+      provider TEXT NOT NULL, model TEXT NOT NULL, finish TEXT NOT NULL, run_id TEXT, stage_run_id TEXT, step_run_id TEXT,
+      meeting_id TEXT, proposal_id TEXT, project_id TEXT, actor TEXT, agent_session_id TEXT, guidelines_version TEXT, agent_loop INTEGER NOT NULL DEFAULT 0)`)
+    old.exec(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, agent_loop)
+      VALUES ('trc_old', 1, 'traces-2026-01-01-000.jsonl.zst', 0, 1, 'test', 'fake', 'stop', 0)`)
+    old.close()
+
+    const s = new CompanaiStore({ path, tracesDir: join(dir, 'traces') })
+    const columns = (s.db.prepare('PRAGMA table_info(traces)').all() as unknown as { name: string }[]).map(c => c.name)
+    for (const c of ['origin', 'stage_id', 'system_hash', 'tools_hash', 'messages_hash', 'schema_version', 'seq', 'judges_stage_run_id', 'sampler_pinned']) {
+      expect(columns, `${c} is on the table`).toContain(c)
+    }
+    // The row that predates the columns takes the defaults, which is the honest answer for it.
+    expect(s.db.prepare("SELECT origin, schema_version FROM traces WHERE id = 'trc_old'").get()).toMatchObject({ origin: 'company', schema_version: 0 })
+    // And, unlike the sweep this replaced, the database can now say what it has run.
+    expect(s.migrations).toContain('0007-traces-column-sweep')
+    s.close()
+
+    // Opening it again runs nothing: a step runs once.
+    const again = new CompanaiStore({ path, tracesDir: join(dir, 'traces') })
+    expect(again.migrations).toEqual([])
+    again.close()
+  })
+
   it('is absent, not broken, when no traces directory is configured', () => {
     const s = CompanaiStore.memory()
     expect(s.traces).toBeUndefined()
