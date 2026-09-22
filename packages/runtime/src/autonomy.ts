@@ -237,12 +237,12 @@ export class Autonomy {
       .map(role => this.core.specialists.resolveActor(role, run.project_id))
       // Only someone the gate's own rules would let decide it: asking management to close a chairman gate was
       // refused after the turn was spent, every tick.
-      .filter(a => a.actor !== p.proposer && isAuthorizedDecider(a.actor, gate, authority))
+      .filter(a => !this.decisions.isAuthor(p, a.actor) && isAuthorizedDecider(a.actor, gate, authority))
     // Someone who did not sit on the jury is the better decider. But a juror deciding is still better than a gate that
     // never closes: it now has the whole picture — every vote, the card, the artefacts — which it did not have when it voted.
     const decider = candidates.find(a => !p.jury?.votes.some(v => v.instance_id === a.actor)) ?? candidates[0]
     if (!decider) {
-      this.markUndecidable(p, 'every authority that may decide this gate proposed it or already voted')
+      this.markUndecidable(p, 'every authority that may decide this gate wrote its work or already voted')
       return { project_id: run.project_id ?? '', run_id: run.id, proposal_id: p.id, action: 'gate-undecidable', detail: 'no authority left that may decide it and did not propose or vote on it; it waits for a person' }
     }
     const voted = Boolean(p.jury?.votes.some(v => v.instance_id === decider.actor))

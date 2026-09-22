@@ -67,3 +67,29 @@ describe('a gate that accepts part of a stage', () => {
     expect(after.last_error).toContain('the last rework changed nothing')
   })
 })
+
+describe('who counts as the author of a gate\'s work', () => {
+  it('is whoever did the stage\'s work, not whoever started the run', async () => {
+    const { core, engine, decisions } = setup()
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'chairman:company:default' })
+    const stage = core.store.runs.require(run.id).current_stage_id!
+    const proc = core.store.processes.require('research-to-product')
+    core.publishArtefact({ run_id: run.id, process_id: proc.id, process_version: proc.version, stage_id: stage, kind: 'markdown', artefact_type: 'design-doc', title: 'Design', content: 'by management', created_by: 'management:p:default' } as never)
+    const propose = (id: string) => core.store.proposals.put({ id, run_id: run.id, process_id: proc.id, stage_id: stage, gate_type: 'peer_review', status: 'pending', proposer: 'chairman:company:default', confidence: 0.8, risk: 'medium', payload: { gate: { ...proc.stages[0]!.gate, reviewers: ['chairman'], decided_by: 'jury' } }, prompt_hash: 'x', sla_seconds: 10, escalation: 'escalate', escalated_level: 0, deadline_at: Date.now() + 10_000, created_at: Date.now(), updated_at: Date.now() } as never)
+    expect(decisions.authorsOf(propose('prop_who'))).toEqual(['management:p:default'])
+    // The one who only filed the run is no author of it; the filer may decide.
+    expect(decisions.isAuthor(core.store.proposals.require('prop_who'), 'chairman:company:default')).toBe(false)
+    const rec = await decisions.decide('prop_who', 'approved', 'chairman:company:default', 'good')
+    expect(rec.outcome).toBe('approved')
+  })
+
+  it('still refuses a proposer who did the work', async () => {
+    const { core, engine, decisions } = setup()
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'scientific:p:default' })
+    const stage = core.store.runs.require(run.id).current_stage_id!
+    const proc = core.store.processes.require('research-to-product')
+    core.publishArtefact({ run_id: run.id, process_id: proc.id, process_version: proc.version, stage_id: stage, kind: 'markdown', artefact_type: 'design-doc', title: 'Design', content: 'by scientific', created_by: 'scientific:p:default' } as never)
+    core.store.proposals.put({ id: 'prop_self', run_id: run.id, process_id: proc.id, stage_id: stage, gate_type: 'peer_review', status: 'pending', proposer: 'scientific:p:default', confidence: 0.8, risk: 'medium', payload: { gate: { ...proc.stages[0]!.gate, reviewers: ['scientific'], decided_by: 'jury' } }, prompt_hash: 'x', sla_seconds: 10, escalation: 'escalate', escalated_level: 0, deadline_at: Date.now() + 10_000, created_at: Date.now(), updated_at: Date.now() } as never)
+    await expect(decisions.decide('prop_self', 'approved', 'scientific:p:default', 'mine')).rejects.toThrow(/Author≠Reviewer/)
+  })
+})

@@ -165,7 +165,9 @@ describe('process engine end-to-end (scripted agents)', () => {
         expect(ask.answer.length).toBeLessThanOrEqual(400)
       }
       // author ≠ reviewer + authorization
+      // The proposer here is the stage's owner, who did the work: refused as its author.
       await expect(decisions.decide(proposal!.id, 'approved', proposal!.proposer, 'self')).rejects.toThrow(/Author≠Reviewer/)
+      expect(decisions.authorsOf(proposal!)).toContain(proposal!.proposer)
       const rec = await decisions.decide(proposal!.id, 'approved', approvers[stageId]!, `approve ${stageId}`)
       expect(rec.outcome).toBe('approved')
       await expect(decisions.decide(proposal!.id, 'approved', 'chairman', 'again')).rejects.toThrow(/already/)

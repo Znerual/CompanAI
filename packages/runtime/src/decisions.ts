@@ -73,6 +73,25 @@ export class DecisionChain {
    * the votes land two to four seconds behind it — and a proposal may be discussed again long after the run moved
    * on. Undefined when the stage has no run at all: a proposal raised outside a stage has no Attempt to judge.
    */
+  /**
+   * Whether `decidedBy` may not judge this proposal as one of its authors. The measure is the proposer, as it always
+   * was — but only where the proposer did work in the stage (or nobody has yet). The proposer is the run's initiator,
+   * and an initiator who filed the run and wrote nothing is not an author: on the box the chairman filed a process
+   * change out of a reflection, management wrote the new version, the chairman was the gate's only reviewer, voted
+   * approve, and was refused as the author of work it never did. The gate then waited 13 hours for a person,
+   * because autonomy's fallback excluded the proposer too. Stage authors sitting on a jury are the roster's business
+   * (`jury/authors-excluded`), not this check's: company processes have management judge management's staffing.
+   */
+  isAuthor(p: Proposal, decidedBy: string): boolean {
+    const authors = this.stageAuthors(p.run_id, p.stage_id)
+    const proposerWorked = !authors.length || authors.some(a => violatesAuthorReviewer(a, p.proposer))
+    return proposerWorked && violatesAuthorReviewer(p.proposer, decidedBy)
+  }
+  /** The authors of the work a gate is about, for the record: the stage's, or the proposer where nobody worked yet. */
+  authorsOf(p: Proposal): string[] {
+    const authors = this.stageAuthors(p.run_id, p.stage_id)
+    return authors.length ? authors : [p.proposer]
+  }
   /** Who did the work the gate is about: the actors of the judged attempt's steps. */
   private stageAuthors(runId: string, stageId: string): string[] {
     // Every attempt, not the last one: a restart's attempt can have no steps at all (the box's attempt 36), and
@@ -95,7 +114,7 @@ export class DecisionChain {
     return this.engine.withRun(p0.run_id, async () => {
       const p = this.proposal(proposalId)
       if (p.status !== 'pending') throw new ProcessError(`Proposal ${proposalId} is already ${p.status}`, 'ALREADY_DECIDED')
-      if (violatesAuthorReviewer(p.proposer, decidedBy)) throw new ProcessError(`Author≠Reviewer: ${decidedBy} cannot decide a proposal made by ${p.proposer}`, 'AUTHOR_IS_REVIEWER')
+      if (this.isAuthor(p, decidedBy)) throw new ProcessError(`Author≠Reviewer: ${decidedBy} cannot decide a proposal made by ${p.proposer}`, 'AUTHOR_IS_REVIEWER')
       const gate = p.payload.gate as Stage['gate']
       // Closing an unrecoverable gate on the safe side is not an act of authority: the policy may block a gate nobody
       // came to decide, and may never approve one. Everything else goes through the gate's own ladder (ADR 0007).
@@ -166,7 +185,7 @@ export class DecisionChain {
     // Jurors that crashed (provider error, timeout) did not vote: the jury is run again with backoff instead of waiting for the human.
     const crashed = votes.filter(v => v.vote === 'abstain' && v.rationale.startsWith('agent failed:'))
     if (crashed.length && !votes.some(v => v.vote === 'approve' || v.vote === 'reject' || v.vote === 'block')) return this.scheduleJuryRetry(proposalId, crashed.map(v => `${v.role}: ${v.rationale.slice(0, 160)}`))
-    const decider = votes.map(v => v.instance_id ?? v.role).find(id => !violatesAuthorReviewer(p.proposer, id) && isAuthorizedDecider(id, gate, this.authority()))
+    const decider = votes.map(v => v.instance_id ?? v.role).find(id => !this.isAuthor(p, id) && isAuthorizedDecider(id, gate, this.authority()))
     const summary = votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 160)}`).join(' | ')
     if (!decider) { this.core.record('decision/jury-undecided', 'system', { proposal_id: p.id, reason: 'no reviewer may decide (author = reviewer); waits for the human', votes: summary }, { kind: 'proposal', id: p.id }); return undefined }
     // The secretary judges form; substance (and the abort decision) belongs to the other jurors.
