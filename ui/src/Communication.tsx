@@ -25,7 +25,9 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
   // `info` is bookkeeping between personas (seen, noted): 200 of 600 messages on the box, and never the one somebody looks for.
   const [kinds, setKinds] = usePersisted<Record<string, boolean>>('comm.kinds', { info: false, finding: true, request: true, answer: true, handoff: true })
   const [channelKinds, setChannelKinds] = usePersisted<Record<string, boolean>>('comm.channels', { pair: true, report: true, hub: false })
-  const [perMessage, setPerMessage] = usePersisted('comm.permessage', false)
+  // Draw: one arrow per pair, or one per message. Until the operator picks, the page decides from the count: few
+  // messages read best one by one, hundreds only as bundles.
+  const [draw, setDraw] = usePersisted<'auto' | 'pair' | 'message'>('comm.draw', 'auto')
   const [fade, setFade] = usePersisted('comm.fade', true)
   const [who, setWho] = useState<string>(query.who ?? '')
   const [pair, setPair] = useState<string | null>(null)
@@ -35,15 +37,24 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
   const topologies = useAsync(() => call<Any[]>('collab.topologies_all'), [tick])
   const runs = useAsync(() => project ? call<Any[]>('runs.list', { project_id: project, limit: 200, housekeeping: false, brief: true }) : Promise.resolve([] as Any[]), [project, tick])
   const processes = useAsync(() => call<Any[]>('processes.list'), [tick])
-  const msgs = useAsync(() => call<Any[]>('collab.messages_all', { ...(project ? { project_id: project } : {}), ...(runId ? { run_id: runId } : {}), ...(stage ? { stage_id: stage } : {}), limit: 1000, text_chars: 200 }), [project, runId, stage, tick])
+  const scopeArgs = { ...(project ? { project_id: project } : {}), ...(runId ? { run_id: runId } : {}), ...(stage ? { stage_id: stage } : {}), text_chars: 200 }
+  const msgs = useAsync(() => call<Any[]>('collab.messages_all', { ...scopeArgs, limit: 1000 }), [project, runId, stage, tick])
+  // The newest thousand is one project's chatter on a busy box; the picked persona's own messages come in a second
+  // query so its list is complete even when none of them made the thousand.
+  const whoMsgs = useAsync(() => who ? call<Any[]>('collab.messages_all', { ...scopeArgs, actor: who, limit: 1000 }) : Promise.resolve([] as Any[]), [who, project, runId, stage, tick])
   const name = (a: string) => a === 'human' ? 'You' : personas.data?.find(p => p.id === a)?.display_name ?? a.split(':')[0]
   const projectOf = (a: string) => a === 'human' ? null : (a.split(':')[1] ?? null)
   const since = WINDOWS.find(w => w.id === win)?.ms
-  const all = msgs.data ?? []
+  // A message sent on a channel, not to a person, has no `to`. On a two-member channel (a pair, a report line) the
+  // other member is the addressee all the same; without this the report traffic drew as a dashed line and nowhere else.
+  const channelOf = useMemo(() => { const map = new Map<string, Channel>(); for (const t of topologies.data ?? []) for (const c of t.channels as Channel[]) map.set(`${t.project_id}/${c.id}`, c); return map }, [topologies.data])
+  const merged = useMemo(() => { const seen = new Set<string>(); return [...(msgs.data ?? []), ...(whoMsgs.data ?? [])].filter(m => !seen.has(m.id) && seen.add(m.id)) }, [msgs.data, whoMsgs.data])
+  const all = useMemo(() => merged.map(m => { if (m.to) return m; const c = channelOf.get(`${m.project_id}/${m.channel_id}`); const other = c && c.members.length === 2 ? c.members.find(x => x !== m.from) : undefined; return other ? { ...m, to: other, to_implied: true, channel_name: c!.name } : { ...m, channel_name: c?.name } }), [merged, channelOf])
   const inWindow = useMemo(() => all.filter(m => !since || m.created_at >= Date.now() - since), [all, since])
   const byKind = useMemo(() => Object.fromEntries(KINDS.map(k => [k, inWindow.filter(m => m.kind === k).length])), [inWindow])
   const kindOk = inWindow.filter(m => kinds[m.kind] !== false)
-  const touches = (m: Any, a: string) => m.from === a || m.to === a
+  // A channel message reaches every member; a persona that only listens on a group is still touched by it.
+  const touches = (m: Any, a: string) => m.from === a || m.to === a || (!m.to && (channelOf.get(`${m.project_id}/${m.channel_id}`)?.members.includes(a) ?? false))
   const list = who ? kindOk.filter(m => touches(m, who)) : kindOk
   const stages = useMemo(() => [...new Set(all.map(m => m.stage_id).filter(Boolean))] as string[], [all])
   const topos = (topologies.data ?? []).filter(t => !project || t.project_id === project)
@@ -69,10 +80,11 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
     }
     return [...map.entries()].map(([key, p]) => ({ key, ...p, kind: Object.entries(p.kinds).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'info' }))
   }, [list])
+  const perMessage = draw === 'message' || (draw === 'auto' && list.length <= 80)
   const selectedPair = pair ? pairs.find(p => p.key === pair) ?? null : null
   const channelMsgs = list.filter(m => !m.to)
   const shown = selectedPair ? [...selectedPair.messages].sort((a, b) => b.created_at - a.created_at) : who ? [...list].sort((a, b) => b.created_at - a.created_at) : [...list].sort((a, b) => b.created_at - a.created_at).slice(0, 40)
-  const reset = () => { setProject(''); setRunId(''); setStage(''); setWho(''); setPair(null); setWin('7d'); setKinds({ info: false, finding: true, request: true, answer: true, handoff: true }) }
+  const reset = () => { setProject(''); setRunId(''); setStage(''); setWho(''); setPair(null); setWin('7d'); setDraw('auto'); setKinds({ info: false, finding: true, request: true, answer: true, handoff: true }) }
   const runLabel = (r: Any) => `${processes.data?.find(p => p.id === r.process_id)?.display_name ?? r.process_id} · ${String(r.state).replace(/_/g, ' ')} · ${rel(r.created_at)}`
   return <div className="comm">
     <div className="comm3">
@@ -107,14 +119,14 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
           <label className="ck"><input type="checkbox" checked={channelKinds.hub === true} onChange={e => setChannelKinds({ ...channelKinds, hub: e.target.checked })} /> groups, all hands <span className="faint">boxes{channelMsgs.length ? ` · ${channelMsgs.length} channel messages` : ''}</span></label>
         </div>
         <div style={{ marginTop: 'auto' }}>
-          <div className="lbl">DRAW</div>
-          <label className="ck"><input type="radio" name="draw" checked={!perMessage} onChange={() => setPerMessage(false)} /> one arrow per pair, width = messages</label>
-          <label className="ck" title={list.length > 80 ? 'Too many messages in this window for one arrow each; narrow the filters' : undefined}><input type="radio" name="draw" checked={perMessage && list.length <= 80} disabled={list.length > 80} onChange={() => setPerMessage(true)} /> one arrow per message <span className="faint">(up to 80)</span></label>
+          <div className="lbl">DRAW {draw === 'auto' ? <span className="faint">chosen by count</span> : <a className="faint" onClick={() => setDraw('auto')} title="Let the page choose: one arrow per message up to 80, bundles above">auto</a>}</div>
+          <label className="ck"><input type="radio" name="draw" checked={!perMessage} onChange={() => setDraw('pair')} /> one arrow per pair, width = messages</label>
+          <label className="ck" title={list.length > 300 ? `${list.length} arrows: slow to draw, dense to read; narrow the window or kinds` : undefined}><input type="radio" name="draw" checked={perMessage} onChange={() => setDraw('message')} /> one arrow per message{list.length > 300 ? <span className="faint"> ({list.length}, dense)</span> : null}</label>
         </div>
       </aside>
       <section className="commmain">
         {topologies.data && !topos.length ? <p className="small muted">No message topology yet{project ? ` for ${project}` : ''}: a project gets its channels with its first persona (default) or when project-start decides them.</p> : null}
-        <CommGraph actors={actors} topos={topos} pairs={pairs} messages={perMessage && list.length <= 80 ? list : null} channelMsgs={channelMsgs} channelKinds={channelKinds} name={name} projectOf={projectOf} active={active} fade={fade} who={who} onWho={a => { setWho(who === a ? '' : a); setPair(null) }} selected={pair} onSelect={k => { setPair(pair === k ? null : k); setOpenMsg(null) }} />
+        <CommGraph actors={actors} topos={topos} pairs={pairs} messages={perMessage ? list : null} channelMsgs={channelMsgs} channelKinds={channelKinds} name={name} projectOf={projectOf} active={active} fade={fade} who={who} onWho={a => { setWho(who === a ? '' : a); setPair(null) }} selected={pair} onSelect={k => { setPair(pair === k ? null : k); setOpenMsg(null) }} />
         <div className="legend-inline">{KINDS.filter(k => k !== 'info').map(k => <span key={k}><i style={{ background: KIND_COLOR[k] }} />{k}</span>)}<span><i style={{ background: 'var(--rule)', height: 1 }} />topology</span><span>width = messages in the window · click an arrow to list them · click a persona to keep only its arrows</span></div>
       </section>
       <aside className="commlist">
@@ -124,7 +136,10 @@ export function Communication({ tick, query }: { tick: number; query: Record<str
             : <><div className="t">Newest messages <span className="muted" style={{ fontWeight: 400 }}>{Math.min(40, list.length)} of {list.length}</span></div><div className="small muted">click an arrow or a persona to narrow</div></>}
         </div>
         <div style={{ overflow: 'auto', minHeight: 0, flex: '1 1 auto' }}>
-          {shown.length ? shown.map(m => <MessageRow key={m.id} m={m} name={name} open={openMsg === m.id} onOpen={() => setOpenMsg(openMsg === m.id ? null : m.id)} thread={list.filter(x => x.id === m.in_reply_to || x.in_reply_to === m.id)} onPick={setOpenMsg} />) : <div className="small muted" style={{ padding: '10px 0' }}>{all.length ? 'No message matches the filters.' : 'No messages yet. Agents message each other from inside their steps; every message and delivery is audited.'}</div>}
+          {shown.length ? shown.map(m => <MessageRow key={m.id} m={m} name={name} open={openMsg === m.id} onOpen={() => setOpenMsg(openMsg === m.id ? null : m.id)} thread={list.filter(x => x.id === m.in_reply_to || x.in_reply_to === m.id)} onPick={setOpenMsg} />)
+            : who && whoMsgs.loading ? <div className="small muted" style={{ padding: '10px 0' }}>Loading {name(who)}'s messages…</div>
+            : who ? <div className="small muted" style={{ padding: '10px 0' }}>{name(who)} sent and received {(whoMsgs.data ?? []).length ? `${plural((whoMsgs.data ?? []).length, 'message')} in this scope, none in the ${WINDOWS.find(w => w.id === win)?.label ?? ''} window with the kinds ticked` : 'no message in this scope yet'}. Its dashed and solid lines are the topology: channels it may use, drawn whether or not a message went through.</div>
+            : <div className="small muted" style={{ padding: '10px 0' }}>{all.length ? 'No message matches the filters.' : 'No messages yet. Agents message each other from inside their steps; every message and delivery is audited.'}</div>}
         </div>
       </aside>
     </div>
@@ -137,7 +152,7 @@ function MessageRow({ m, name, open, onOpen, thread, onPick }: { m: Any; name: (
   const full = useAsync(() => open && m.text_cut ? call<Any>('collab.message', { id: m.id }).then(x => String(x.message.text)) : Promise.resolve(undefined), [open, m.id])
   const text = full.data ?? m.text
   return <div className={`msgrow ${open ? 'open' : ''}`} onClick={onOpen}>
-    <div className="m"><span><span style={{ color: KIND_COLOR[m.kind] }}>{m.kind}</span> · {name(m.from)} → {m.to ? name(m.to) : 'channel'} · {rel(m.created_at)}</span>{m.run_id ? <a href={`#/run/${m.run_id}`} onClick={e => e.stopPropagation()}>{m.stage_id ?? 'run'}</a> : null}</div>
+    <div className="m"><span><span style={{ color: KIND_COLOR[m.kind] }}>{m.kind}</span> · {name(m.from)} → {m.to ? name(m.to) : m.channel_name ?? 'channel'}{m.to_implied ? <span className="faint" title={`sent on the channel "${m.channel_name}", not addressed`}> via {m.channel_name}</span> : null} · {rel(m.created_at)}</span>{m.run_id ? <a href={`#/run/${m.run_id}`} onClick={e => e.stopPropagation()}>{m.stage_id ?? 'run'}</a> : null}</div>
     {open ? <div className="txt">{text}{m.text_cut && full.data === undefined ? <span className="faint"> … loading the rest</span> : null}</div> : <div className="t"><Clip text={m.text} /></div>}
     {open ? <div className="small faint" style={{ marginTop: 6 }}>{fmtTime(m.created_at)}{m.artefact_ids?.length ? <> · artefacts: {m.artefact_ids.map((a: string, i: number) => <span key={a}>{i ? ', ' : ''}<a href={`#/artefact/${a}`} target="_blank" rel="noreferrer" onClick={e => e.stopPropagation()}>{a}</a></span>)}</> : null} · seen by {(m.read_by ?? []).filter((x: string) => x !== m.from).map(name).join(', ') || 'nobody yet'} · <a href={`#/message/${m.id}?project=${encodeURIComponent(m.project_id)}`} onClick={e => e.stopPropagation()}>open</a></div> : null}
     {open && thread.length ? <div style={{ marginTop: 8 }}><div className="small muted">Thread</div>{thread.map(x => <div key={x.id} className="small" style={{ padding: '4px 0', borderTop: '1px solid var(--rule-2)', cursor: 'pointer' }} onClick={e => { e.stopPropagation(); onPick(x.id) }}><span style={{ color: KIND_COLOR[x.kind] }}>{x.kind}</span> {name(x.from)}: {plain(x.text).slice(0, 160)}</div>)}</div> : null}
@@ -172,8 +187,11 @@ function CommGraph({ actors, topos, pairs, messages, channelMsgs, channelKinds, 
   // Bundled: one path per direction, bowed to one side so A→B and B→A do not overlap.
   const bundled = pairs.filter(p => pos.has(p.from) && pos.has(p.to)).map(p => ({ p, d: curve(pos.get(p.from)!, pos.get(p.to)!, 18 * (p.from < p.to ? 1 : -1)), w: 1.5 + 6 * Math.sqrt(p.n / maxN), color: KIND_COLOR[p.kind] ?? '#888' }))
   // Per message: fanned out per pair, as before.
+  // Per message: fanned out per pair inside a band of at most 240 px, so a pair with 500 messages stays on the canvas.
+  const drawn = (messages ?? []).filter(m => m.to && pos.has(m.from) && pos.has(m.to))
+  const perPair = new Map<string, number>(); for (const m of drawn) { const k = [m.from, m.to].sort().join('|'); perPair.set(k, (perPair.get(k) ?? 0) + 1) }
   const pairIndex = new Map<string, number>()
-  const single = (messages ?? []).filter(m => m.to && pos.has(m.from) && pos.has(m.to)).map(m => { const key = [m.from, m.to].sort().join('|'); const n = pairIndex.get(key) ?? 0; pairIndex.set(key, n + 1); const off = (n % 2 ? -1 : 1) * (12 + 14 * Math.floor(n / 2)) * (m.from < m.to ? 1 : -1); return { m, d: curve(pos.get(m.from)!, pos.get(m.to)!, off), color: KIND_COLOR[m.kind] ?? '#888', key: `${m.from}→${m.to}` } })
+  const single = drawn.map(m => { const key = [m.from, m.to].sort().join('|'); const n = pairIndex.get(key) ?? 0; pairIndex.set(key, n + 1); const total = perPair.get(key)!; const step = Math.min(14, 240 / Math.max(1, total)); const off = (n - (total - 1) / 2) * step + (m.from < m.to ? 8 : -8); return { m, d: curve(pos.get(m.from)!, pos.get(m.to)!, off), color: KIND_COLOR[m.kind] ?? '#888', key: `${m.from}→${m.to}` } })
   const dimmed = (key: string, from: string, to: string) => (selected && selected !== key) || (who && from !== who && to !== who)
   return <svg className="commgraph" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Communication graph">
     <defs>{Object.entries(KIND_COLOR).map(([k, c]) => <marker key={k} id={`arr-${k}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill={c} /></marker>)}</defs>

@@ -358,9 +358,12 @@ export class CompanaiApi {
     // `text_chars` cuts each text to that many characters (`text_cut: true` says so); a graph of a thousand messages
     // wants who wrote to whom and when, and reads one text at a time through `collab.message`. On the box the
     // uncut thousand were 3.1 MB.
+    // `actor` keeps the messages one persona sent or received, before the limit cuts: on the box one project writes
+    // 90% of the traffic, and the newest thousand held nothing of a quieter project's personas who spoke four days ago.
     o('collab.messages_all', p => {
-      const stage = opt(p.stage_id); const cut = num(p.text_chars)
-      const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: (num(p.limit) ?? 500) * 4 }).filter(m => p.all === true || opt(p.project_id) || core.operators.reaches(m.project_id)).slice(0, num(p.limit) ?? 500).reverse()
+      const stage = opt(p.stage_id); const cut = num(p.text_chars); const who = opt(p.actor); const limit = num(p.limit) ?? 500
+      const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', ...(who ? {} : { limit: limit * 4 }) })
+        .filter(m => (!who || m.from === who || m.to === who) && (p.all === true || opt(p.project_id) || core.operators.reaches(m.project_id))).slice(0, limit).reverse()
       const scoped = stage ? list.filter(m => m.stage_id === stage) : list
       return cut ? scoped.map(m => m.text.length > cut ? { ...m, text: m.text.slice(0, cut), text_cut: true } : m) : scoped
     })
