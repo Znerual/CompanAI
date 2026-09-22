@@ -218,6 +218,10 @@ export class TraceStore {
    * One blob, whole. A `messages` blob may be stored as what its turn added to the turn before it, so this walks
    * back to the last turn stored whole and rebuilds forward. The walk is bounded: a chain that does not terminate
    * is a corrupt corpus, and returning nothing says so louder than recursing until the stack gives out.
+   *
+   * A chain is as long as its session had turns — 168 at the deepest measured on the box — and that is accepted
+   * rather than capped (ADR 0015). A conversation is read by `Export` and by `Scoring`, both deliberate passes,
+   * never on a turn's own path. Re-basing on a full snapshot every N turns is the lever if that ever changes.
    */
   blob(hash: string): string | undefined {
     const seen = new Set<string>()
