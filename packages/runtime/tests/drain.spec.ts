@@ -30,6 +30,31 @@ describe('drain', () => {
     expect(report).toMatchObject({ waited_for: 1, finished: 1, still_running: 0, timed_out: false })
   })
 
+  it('lets a job that settles after the store closed do so without taking the process down', async () => {
+    // The shape a restart produces: the agents are disposed, every turn in flight rejects, and the store is closed
+    // in the same disposer — so the job's own bookkeeping ran against a closed database, threw `database is not
+    // open` from inside a promise nobody awaits, and the shutdown ended in `dsh: fatal load failure`.
+    const c = core()
+    const { gate, release } = held()
+    const { done } = c.startJob('stage-execution', 'interrupted by the restart', 'human', {}, async () => {
+      await gate
+      throw new Error('aborted ({"kind":"disposed"})')
+    })
+    c.store.close()
+    release()
+    const job = await done
+    expect(job.status, 'the last status it managed to write stands').toBe('running')
+  })
+
+  it('lets a job that succeeds after the store closed settle just as quietly', async () => {
+    const c = core()
+    const { gate, release } = held()
+    const { done } = c.startJob('stage-execution', 'finished as the lights went out', 'human', {}, async () => { await gate; return { ok: true } })
+    c.store.close()
+    release()
+    await expect(done).resolves.toMatchObject({ status: 'running' })
+  })
+
   it('returns at once when nothing is in flight', async () => {
     const report = await core().drain({ timeoutMs: 5000 })
     expect(report).toMatchObject({ waited_for: 0, finished: 0, still_running: 0, timed_out: false })

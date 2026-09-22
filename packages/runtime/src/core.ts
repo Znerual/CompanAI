@@ -802,13 +802,17 @@ export class Companai extends Service {
       this.emitEphemeral('job/running', 'system', { job_id: job.id, kind, title }, { kind: 'job', id: job.id })
       try {
         const result = await work(job)
-        job = this.store.jobs.put({ ...job, status: 'done', ...(result ? { result } : {}), updated_at: Date.now() })
-        this.record('job/done', 'system', { job_id: job.id, kind, title, result: result ?? null }, { kind: 'job', id: job.id })
+        if (this.settles(job)) {
+          job = this.store.jobs.put({ ...job, status: 'done', ...(result ? { result } : {}), updated_at: Date.now() })
+          this.record('job/done', 'system', { job_id: job.id, kind, title, result: result ?? null }, { kind: 'job', id: job.id })
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        job = this.store.jobs.put({ ...job, status: 'failed', error: message, updated_at: Date.now() })
         this.ctx.logger.warn('companai job %s (%s) failed: %o', job.id, kind, error)
-        this.record('job/failed', 'system', { job_id: job.id, kind, title, error: message }, { kind: 'job', id: job.id })
+        if (this.settles(job)) {
+          job = this.store.jobs.put({ ...job, status: 'failed', error: message, updated_at: Date.now() })
+          this.record('job/failed', 'system', { job_id: job.id, kind, title, error: message }, { kind: 'job', id: job.id })
+        }
       }
       return job
     })()
@@ -816,6 +820,25 @@ export class Companai extends Service {
     this.inflight.add(done)
     void done.finally(() => this.inflight.delete(done))
     return { job, done }
+  }
+
+  /**
+   * Whether a settling job may still write down what became of it.
+   *
+   * The process is torn down from one disposer: the agents are disposed, which makes every turn in flight reject,
+   * and the store is closed in the same step. Those rejections arrive afterwards, so the job's own bookkeeping ran
+   * against a closed database — `database is not open`, thrown from inside a promise nobody awaits, which Node
+   * reports as an unhandled rejection and the harness as `dsh: fatal load failure`. A restart ended that way on the
+   * box every time it had work in flight.
+   *
+   * A job that cannot record its outcome has not lost anything that matters: the record would describe a process
+   * that no longer exists, and `recovery.ts` decides on the next boot what became of the work — which is what it
+   * already does for every job the restart interrupted.
+   */
+  private settles(job: Job): boolean {
+    if (!this.store.closed) return true
+    this.ctx.logger.debug('companai: job %s settled after the store closed; the next boot decides what became of it', job.id)
+    return false
   }
 
   // -- draining: letting what is running finish before the process goes away -----------------------------------------

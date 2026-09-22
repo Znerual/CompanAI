@@ -187,7 +187,19 @@ export class CompanaiStore {
     return { tables, unreadable_total: total, traces_without_usage: unbooked }
   }
 
-  close(): void { this.db.close() }
+  /**
+   * Whether this store has been closed.
+   *
+   * Asked by whoever writes on the way down. The process is torn down from one disposer, so work that was still in
+   * flight settles *after* the database is closed, and every write it then makes throws `database is not open` —
+   * one of which escaped as an unhandled rejection and took the shutdown down with it (`dsh: fatal load failure`).
+   * What such a write would have recorded is bookkeeping about a process that no longer exists; recovery decides
+   * what became of that work on the next boot.
+   */
+  get closed(): boolean { return this.isClosed }
+  private isClosed = false
+
+  close(): void { this.isClosed = true; this.db.close() }
 
   /** Reentrant: nested calls become savepoints, so store helpers that transact can be composed by callers. */
   transaction<T>(fn: () => T): T {
