@@ -887,9 +887,13 @@ export class ProcessEngine {
       if (missing.length) error = `missing expected artefact kinds: ${missing.join(', ')}`
     }
     // The format is not the thing: a step that owes a feasibility memo has not delivered it by publishing some markdown.
+    // A type the jury already accepted is delivered: it is frozen, the publish tool refuses it, and a step that owed it
+    // and one other thing could satisfy neither rule at once — the box's `implement` was failed four attempts running
+    // for not republishing the note the gate had frozen.
     if (step.expected_artefact_types.length && !error) {
       const types = new Set(artefactIds.map(id => this.store.artefacts.require(id).artefact_type).filter(Boolean))
-      const missing = step.expected_artefact_types.filter(t => !types.has(t))
+      const frozen = (this.run(run.id).run_context.accepted_deliverables ?? {})[stage.id] ?? {}
+      const missing = step.expected_artefact_types.filter(t => !types.has(t) && !frozen[t])
       if (missing.length) error = `missing expected artefact types: ${missing.join(', ')}`
     }
     const done: StepRun = {

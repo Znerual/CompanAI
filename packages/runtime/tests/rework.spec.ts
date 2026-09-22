@@ -269,6 +269,35 @@ describe('a step refused on its deliverable contract', () => {
   })
 })
 
+describe('a step whose owed type the jury already froze', () => {
+  it('is not failed for leaving the frozen deliverable alone', async () => {
+    // The step owes `impl-note` and also published a status note. The jury accepts the note and blocks the status.
+    // On rework the step may not republish the note (frozen, refused) and must not be failed for not doing so.
+    let round = 0
+    const { engine, core, run } = setup(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<{ refused?: string } | string> }
+      if (call.spec.label.endsWith('/second')) {
+        if (round === 0) await publish.execute({ kind: 'markdown', artefact_type: 'impl-note', title: 'Implementation note', content: 'how it was built' }, {})
+        await publish.execute({ kind: 'markdown', artefact_type: 'status-note', title: 'Status', content: `status ${round}` }, {})
+      } else await publish.execute({ kind: 'markdown', title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
+      return { structured: { summary: `done ${call.spec.label}` } }
+    })
+    const proc = core.store.processes.require('rework-probe')
+    core.store.processes.put({ ...proc, stages: proc.stages.map(s => s.id === 'pair' ? { ...s, steps: s.steps.map(st => st.id === 'second' ? { ...st, expected_artefact_types: ['impl-note'] } : st) } : s) })
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    expect((await engine.executeStageNow(run.id)).state).toBe('done')
+    const p = await engine.proposeGate(run.id)
+    engine.resolveGate(run.id, p!.id, 'blocked', 'the status is thin', false, 'human:chair', ['say more'], ['impl-note'])
+    expect(Object.keys(engine.run(run.id).run_context.accepted_deliverables?.pair ?? {})).toEqual(['impl-note'])
+    round = 1
+    const rework = await engine.executeStageNow(run.id)
+    expect(rework.state, 'the frozen type counts as delivered').toBe('done')
+    expect(engine.run(run.id).last_error ?? '').not.toMatch(/missing expected artefact types/)
+  })
+})
+
 describe('a rework that changed nothing', () => {
   it('goes to the human instead of round again', async () => {
     const { engine, decisions, core, run } = setup(script(() => false))
