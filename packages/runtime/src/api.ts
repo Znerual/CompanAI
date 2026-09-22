@@ -16,6 +16,7 @@ import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, v
 import type { ImportedSearch } from './search.ts'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
+import { diskUsage } from './disk.ts'
 import { TraceExport, pruneTraces } from './dataset.ts'
 import { LLM_NS } from './backends.ts'
 import { BOOT_ONLY_FIELDS, COMPANAI_NS, RESTART_FIELDS } from './settings.ts'
@@ -443,6 +444,9 @@ export class CompanaiApi {
         available: core.backends.available,
       }
     })
+    // What the company has written, measured when the screen asks. `dbstat` scans the database, so this is never
+    // on the page-wide tick — a read the console polls would sweep the volume every few seconds.
+    o('settings.disk', () => diskUsage(core.paths, core.store.db))
     o('settings.mutate', async p => {
       const ns = s(p.ns, 'ns')
       const ops = Array.isArray(p.ops) ? p.ops as { op: 'set' | 'unset'; path: string[]; value?: unknown }[] : []
@@ -802,7 +806,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(search\.(list|get)|state|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
+export const READ_OPS = /^(search\.(list|get)|state|settings\.(describe|disk)|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))

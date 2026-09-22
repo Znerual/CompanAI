@@ -121,6 +121,26 @@ describe('settings ops', () => {
     expect(view.embedding_mode).toBe('lexical')
   })
 
+  it('measures the disk: every area under the data directory, and the tables inside the store', async () => {
+    const { api: a, core } = api()
+    const v = await call(a, 'settings.disk', {}) as {
+      data_dir: string; total: number
+      areas: { id: string; path: string; bytes: number; files: number; missing: boolean }[]
+      db: { bytes: number; free_bytes: number; breakdown: boolean; tables: { name: string; bytes: number; rows: number }[] }
+      volume: { size: number; free: number } | null
+    }
+    expect(v.data_dir).toBe(core.paths.dataDir)
+    expect(v.areas.map(x => x.id)).toEqual(['db', 'traces', 'artefacts', 'projects', 'workspace'])
+    expect(v.areas.find(x => x.id === 'projects')!.path).toBe(core.paths.projectsDir)
+    // The store is open, so it has tables and the one the runs live in is among them.
+    expect(v.db.tables.map(t => t.name)).toContain('runs')
+    // The breakdown is ranked, and the total is the sum of the areas — never more than the volume holds.
+    const sizes = v.db.breakdown ? v.db.tables.map(t => t.bytes) : []
+    expect([...sizes].sort((x, y) => y - x)).toEqual(sizes)
+    expect(v.total).toBe(v.areas.reduce((n, x) => n + x.bytes, 0))
+    if (v.volume) expect(v.volume.free).toBeLessThanOrEqual(v.volume.size)
+  })
+
   it('reports a missing settings service as an error rather than pretending a write happened', async () => {
     const { api: a } = api()
     await expect(call(a, 'settings.mutate', { ns: 'companai', ops: [{ op: 'set', path: ['autonomy'], value: true }] }))

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { call } from './api.ts'
-import { SubNav, useAction, useAsync } from './App.tsx'
+import { useAction, useAsync, useScopedTick, type EventSink } from './App.tsx'
 import { useMe } from './Operator.tsx'
 import { Operators } from './Operators.tsx'
 
@@ -29,11 +29,32 @@ interface SettingsView {
   available: boolean
 }
 
+/** What `settings.disk` answers with. */
+interface DiskArea { id: string; label: string; path: string; bytes: number; files: number; hint: string; missing: boolean }
+interface DiskUsage {
+  data_dir: string
+  total: number
+  areas: DiskArea[]
+  db: { path: string; bytes: number; wal: number; page_size: number; free_bytes: number; tables: { name: string; bytes: number; rows: number }[]; breakdown: boolean }
+  volume: { size: number; free: number } | null
+  measured_at: number
+  took_ms: number
+}
+
 const COMPANAI = 'companai'
 /** An endpoint route is its identity in the settings tree, so the console holds it to the same shape the API does. */
 const ROUTE_SLUG = /^[a-z][a-z0-9-]*$/
 const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const
 const emptyWindow = (): ScheduleWindow => ({ days: [], from: '06:00', to: '19:00', closed: false, rate: 0, total: 0, concurrency: 0, label: '' })
+/** Bytes in the unit a person reads them in. Binary units, because that is what a filesystem reports. */
+const bytes = (n: number) => {
+  if (n < 1024) return `${n} B`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB']
+  let v = n / 1024
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1 }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`
+}
 const fmtTokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
 /** What the schedule is doing to this endpoint right now, in one clause. */
 function allowanceLine(a: EndpointRow['allowance']): string {
@@ -62,39 +83,54 @@ const SECTIONS = [
   { id: 'agents', label: 'Agents and meetings', hint: 'timeouts, concurrency, rounds' },
   { id: 'other', label: 'Everything else', hint: 'memory, gates, roles, jury' },
   { id: 'paths', label: 'Paths', hint: 'resolved at boot, read-only' },
+  { id: 'disk', label: 'Disk usage', hint: 'what the company has written' },
 ]
 /** The roster is an admin's screen. With identity off it is shown to everyone, because then there is no member to hide it from. */
 const OPERATORS_PAGE = { id: 'operators', label: 'Operators', hint: 'who has signed in, and who may act' }
 
+/** The events a settings screen is about: a setting or credential written, an endpoint's health or allowance moving,
+ * the roster changing. A busy company emits several durable events a second; on the page-wide tick the screen fetched
+ * `settings.describe` at every one of them (measured: a steady stream of it in the network tab), for a view that shows none of it. */
+const concernsSettings = (e: { type: string; payload: Record<string, unknown> }) =>
+  e.type.startsWith('settings/') || e.type.startsWith('endpoint/') || e.type.startsWith('credentials/') || e.type.startsWith('embeddings/')
+  || (e.type === 'user/action' && typeof e.payload.op === 'string' && (e.payload.op.startsWith('operators.') || e.payload.op.startsWith('settings.')))
+
 /** Settings: endpoints, tiers, and the rest of this plugin's configuration. Sections left, fields right. */
-export function Settings({ tick, page }: { tick: number; page: string }) {
+export function Settings({ onEvent, page }: { onEvent: EventSink; page: string }) {
+  const tick = useScopedTick(onEvent, concernsSettings)
   const q = useAsync(() => call<SettingsView>('settings.describe'), [tick])
   const meq = useMe()
   const me = meq.data
   // Only an admin is offered the roster; the server refuses its writes to anyone else either way (ADR 0022).
-  const sections = me && (!me.identity_enabled || me.operator?.level === 'admin') ? [...SECTIONS, OPERATORS_PAGE] : SECTIONS
-  // A link straight to the roster arrives before `operators.me` does; without this it renders Endpoints and jumps.
-  // A failure has to say so and leave the nav on screen, or the page is a dead end with no way off it.
-  if (page === 'operators' && !me) return <div>
-    <div className="header"><div><div className="title">Settings</div></div></div>
-    <SubNav tab="settings" pages={[...SECTIONS, OPERATORS_PAGE]} active="operators" />
-    {meq.error ? <div className="error">{meq.error}</div> : <div className="muted">Loading…</div>}
-  </div>
+  // A link straight to the roster arrives before `operators.me` does; until it lands the roster stays in the nav,
+  // so the page neither renders Endpoints nor jumps once identity is known.
+  const sections = !me
+    ? (page === 'operators' ? [...SECTIONS, OPERATORS_PAGE] : SECTIONS)
+    : (!me.identity_enabled || me.operator?.level === 'admin' ? [...SECTIONS, OPERATORS_PAGE] : SECTIONS)
   const section = sections.some(s => s.id === page) ? page : 'endpoints'
-  if (section === 'operators') return <div>
-    <div className="header"><div><div className="title">Settings</div></div></div>
-    <SubNav tab="settings" pages={sections} active={section} />
-    <Operators tick={tick} />
-  </div>
   const v = q.data
-  if (q.error) return <div className="error">{q.error}</div>
-  if (!v) return <div className="muted">Loading…</div>
-  const companai = v.namespaces.find(n => n.ns === COMPANAI)
-  const llm = v.namespaces.find(n => n.ns === LLM)
+  const companai = v?.namespaces.find(n => n.ns === COMPANAI)
+  const llm = v?.namespaces.find(n => n.ns === LLM)
+  // The roster is its own service, so it neither waits on `settings.describe` nor fails with it.
+  const body = section === 'operators'
+    ? (meq.error ? <div className="error">{meq.error}</div> : !me ? <div className="muted">Loading…</div> : <Operators tick={tick} />)
+    : q.error ? <div className="error">{q.error}</div>
+    : !v ? <div className="muted">Loading…</div>
+    : <>
+      {section === 'endpoints' ? <EndpointsSection view={v} llm={llm} companai={companai} reload={q.reload} /> : null}
+      {section === 'tiers' ? <TiersSection view={v} companai={companai} reload={q.reload} /> : null}
+      {section === 'embeddings' ? <EmbeddingsSection view={v} companai={companai} reload={q.reload} /> : null}
+      {section === 'company' ? <FieldsSection ns={companai} keys={['budget', 'autonomy', 'secretaryReviews', 'collaboration', 'slaTickSeconds']} view={v} reload={q.reload} /> : null}
+      {section === 'health' ? <FieldsSection ns={companai} keys={['health']} view={v} reload={q.reload} note="A qualifying failure is a refused connection, a gateway error, an evicted model or a missing credential — never a slow answer: a local 27B model thinks for minutes before its first token." /> : null}
+      {section === 'agents' ? <FieldsSection ns={companai} keys={['agents', 'meeting']} view={v} reload={q.reload} note="A turn reads these when it starts; a turn already in flight keeps what it began with. The per-Endpoint concurrency limit and the background floor are the exception: a pool already in use keeps both until the next boot." /> : null}
+      {section === 'other' ? <FieldsSection ns={companai} keys={['memory', 'gates', 'defaultJury', 'roles', 'resumeOnRestart', 'freeProviders']} view={v} reload={q.reload} note="freeProviders is the old shape of an endpoint's free flag; set it per endpoint instead." /> : null}
+      {section === 'paths' ? <PathsSection ns={companai} view={v} /> : null}
+      {section === 'disk' ? <DiskSection /> : null}
+    </>
   return <div>
     <div className="header"><div><div className="title">Settings</div><div className="meta">
       Endpoint fields live in the harness <code>{LLM}</code> section, credential values in the harness credential store; this console writes both and stores neither.
-      {v.available ? null : ' The harness settings service is not mounted in this profile, so everything here is read-only.'}
+      {!v || v.available ? null : ' The harness settings service is not mounted in this profile, so everything here is read-only.'}
     </div></div></div>
     <div className="split">
       <div className="list">
@@ -102,16 +138,7 @@ export function Settings({ tick, page }: { tick: number; page: string }) {
           <div className="t">{s.label}</div><div className="d small muted">{s.hint}</div>
         </a>)}
       </div>
-      <div>
-        {section === 'endpoints' ? <EndpointsSection view={v} llm={llm} companai={companai} reload={q.reload} /> : null}
-        {section === 'tiers' ? <TiersSection view={v} companai={companai} reload={q.reload} /> : null}
-        {section === 'embeddings' ? <EmbeddingsSection view={v} companai={companai} reload={q.reload} /> : null}
-        {section === 'company' ? <FieldsSection ns={companai} keys={['budget', 'autonomy', 'secretaryReviews', 'collaboration', 'slaTickSeconds']} view={v} reload={q.reload} /> : null}
-        {section === 'health' ? <FieldsSection ns={companai} keys={['health']} view={v} reload={q.reload} note="A qualifying failure is a refused connection, a gateway error, an evicted model or a missing credential — never a slow answer: a local 27B model thinks for minutes before its first token." /> : null}
-        {section === 'agents' ? <FieldsSection ns={companai} keys={['agents', 'meeting']} view={v} reload={q.reload} note="A turn reads these when it starts; a turn already in flight keeps what it began with. The per-Endpoint concurrency limit and the background floor are the exception: a pool already in use keeps both until the next boot." /> : null}
-        {section === 'other' ? <FieldsSection ns={companai} keys={['memory', 'gates', 'defaultJury', 'roles', 'resumeOnRestart', 'freeProviders']} view={v} reload={q.reload} note="freeProviders is the old shape of an endpoint's free flag; set it per endpoint instead." /> : null}
-        {section === 'paths' ? <PathsSection ns={companai} view={v} /> : null}
-      </div>
+      <div>{body}</div>
     </div>
   </div>
 }
@@ -442,6 +469,57 @@ function PathsSection({ ns, view }: { ns?: NamespaceView; view: SettingsView }) 
       {view.boot_only.map(k => <div key={k} style={{ display: 'contents' }}><dt>{k}</dt><dd className="mono">{String(value[k] ?? '(default)')}</dd></div>)}
     </dl></div>
     <p className="small muted">Saved but only applied on the next boot: {view.restart_fields.join(', ')}.</p>
+  </div>
+}
+
+/** What the company has written to disk. Measured on demand — see `settings.disk`. */
+function DiskSection() {
+  const [nonce, setNonce] = useState(0)
+  const q = useAsync(() => call<DiskUsage>('settings.disk'), [nonce])
+  const v = q.data
+  return <div>
+    <div className="row between"><h2>Disk usage</h2><button onClick={() => setNonce(n => n + 1)} disabled={!v && !q.error}>Measure again</button></div>
+    <p className="small muted">Every area under the data directory, measured when this screen asks for it. The walk reads the whole tree and the database breakdown scans every page, so it is not on the live tick: nothing here moves until you measure again.</p>
+    {q.error ? <div className="error">{q.error}</div> : null}
+    {!v ? (q.error ? null : <div className="muted">Measuring…</div>) : <>
+      <div className="facts"><dl>
+        <div style={{ display: 'contents' }}><dt>Data directory</dt><dd className="mono">{v.data_dir}</dd></div>
+        <div style={{ display: 'contents' }}><dt>Written</dt><dd>{bytes(v.total)}{v.volume ? ` · ${bytes(v.volume.free)} free of ${bytes(v.volume.size)} on the volume` : ''}</dd></div>
+        <div style={{ display: 'contents' }}><dt>Measured</dt><dd>{new Date(v.measured_at).toLocaleString()} · took {v.took_ms} ms</dd></div>
+      </dl></div>
+      <table className="ranking">
+        <thead><tr><th>Area</th><th className="num">Size</th><th className="num">Share</th><th className="num">Files</th></tr></thead>
+        <tbody>
+          {v.areas.map(a => <tr key={a.id} className="sub">
+            <td><div>{a.label}{a.missing ? <span className="faint"> · not written yet</span> : null}</div><div className="d small muted">{a.hint}</div><div className="small mono muted">{a.path}</div></td>
+            <td className="num">{bytes(a.bytes)}</td>
+            <td className="num"><div className="bar" style={{ minWidth: 60 }}><div style={{ width: `${v.total ? Math.round((a.bytes / v.total) * 100) : 0}%` }} /></div></td>
+            <td className="num">{a.files.toLocaleString()}</td>
+          </tr>)}
+        </tbody>
+      </table>
+      <details className="disclosure">
+        <summary>Inside the database <span className="faint">{bytes(v.db.bytes)}{v.db.wal ? ` + ${bytes(v.db.wal)} write-ahead log` : ''}</span></summary>
+        <div>
+          <p className="small muted">
+            {v.db.breakdown
+              ? 'Each table with its indexes charged to it. Space a delete freed stays in the file until it is reused: '
+              : 'This SQLite build has no dbstat, so a table is ranked by its rows and its bytes are unknown. Space a delete freed stays in the file until it is reused: '}
+            {bytes(v.db.free_bytes)} of the file is free pages.
+          </p>
+          <table className="ranking">
+            <thead><tr><th>Table</th><th className="num">Size</th><th className="num">Rows</th></tr></thead>
+            <tbody>
+              {v.db.tables.map(t => <tr key={t.name} className="sub">
+                <td className="mono">{t.name}</td>
+                <td className="num">{v.db.breakdown ? bytes(t.bytes) : '—'}</td>
+                <td className="num">{t.rows.toLocaleString()}</td>
+              </tr>)}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </>}
   </div>
 }
 
