@@ -152,5 +152,23 @@ export function migrationSteps(traces: TraceStore | undefined): Migration[] {
     id: '0009-trace-messages-as-deltas',
     up: db => { void db; traces.restoreMessagesAsDeltas() },
   })
+  steps.push({
+    /*
+     * What a response reported it cost, on the row.
+     *
+     * `store.doctor` asks whether a Trace and the usage row for the same response join one to one (ADR 0013), and
+     * it could only do that by counting traces against ledger rows per session. A response the endpoint reported
+     * no usage for then looks exactly like a metering fault: the count is short, nothing is wrong, and the number
+     * never returns to zero — which is a detector that cannot catch the next real fault. Usage lives in the
+     * compressed frame, so the check needs it on the row.
+     *
+     * Rows written before this stay null and fall back to the old reading, because what they cost is in their
+     * frames and decompressing the corpus to backfill would cost more than the question is worth.
+     */
+    id: '0010-traces-usage-tokens',
+    up: db => {
+      if (!hasColumn(db, 'traces', 'usage_tokens')) db.exec('ALTER TABLE traces ADD COLUMN usage_tokens INTEGER')
+    },
+  })
   return steps
 }

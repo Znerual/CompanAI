@@ -13,7 +13,7 @@
  * on a service that is not up, and the deploy's own steps say so if the box is unreachable altogether.
  */
 import { spawnSync } from 'node:child_process'
-import { readSync as fsReadSync } from 'node:fs'
+import { closeSync, openSync, readSync as fsReadSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -55,11 +55,16 @@ console.log('   ' + line(Object.fromEntries(cols.map(c => [c, c]))))
 for (const r of shown) console.log('   ' + line(r))
 console.log(`\n   A parked stage loses its attempt. Pass DRAIN_TIMEOUT=<seconds> to wait longer, FORCE=1 to skip this question.\n`)
 
-if (!process.stdin.isTTY) { console.error('!! no terminal to ask on; not deploying. Pass FORCE=1 to deploy without asking.'); process.exit(1) }
+// Read from the terminal itself, not from fd 0: touching `process.stdin` puts fd 0 into non-blocking mode, and a
+// synchronous read on it then returns EAGAIN at once — the question was printed and answered "no" in the same
+// instant. /dev/tty is blocking, and is the terminal whether or not make redirected stdin.
+let tty
+try { tty = openSync('/dev/tty', 'r') } catch { console.error('!! no terminal to ask on; not deploying. Pass FORCE=1 to deploy without asking.'); process.exit(1) }
 process.stdout.write('   Drain now? [y/N] ')
 const buf = Buffer.alloc(64)
 let n = 0
-try { n = fsReadSync(0, buf, 0, buf.length, null) } catch { n = 0 }
+try { n = fsReadSync(tty, buf, 0, buf.length, null) } catch { n = 0 }
+closeSync(tty)
 const reply = buf.toString('utf8', 0, n).trim().toLowerCase()
 if (reply === 'y' || reply === 'yes') process.exit(0)
 console.log('>> not deploying')

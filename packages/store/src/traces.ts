@@ -68,6 +68,14 @@ export interface TraceRecord {
    * unknown, not false — and for the filter that reads it, unknown is the thing being filtered out anyway.
    */
   sampler_pinned: number | null
+  /**
+   * What the response reported it cost, input plus output, or null where it reported nothing at all.
+   *
+   * On the row rather than only in the frame so the store can ask the one question a metering fault turns on —
+   * did a response that cost tokens get booked — without decompressing the corpus. Null is a real answer and a
+   * different one from zero: the endpoint said nothing, so there is nothing to book and nothing wrong.
+   */
+  usage_tokens: number | null
   step_run_id: string | null
   meeting_id: string | null
   proposal_id: string | null
@@ -129,7 +137,7 @@ export class TraceStore {
       run_id TEXT, stage_id TEXT, stage_run_id TEXT, judges_stage_run_id TEXT, step_run_id TEXT, meeting_id TEXT, proposal_id TEXT, project_id TEXT,
       actor TEXT, agent_session_id TEXT, guidelines_version TEXT, priority TEXT, agent_loop INTEGER NOT NULL DEFAULT 0,
       system_hash TEXT, tools_hash TEXT, messages_hash TEXT,
-      schema_version INTEGER NOT NULL DEFAULT 0, seq INTEGER, sampler_pinned INTEGER);
+      schema_version INTEGER NOT NULL DEFAULT 0, seq INTEGER, sampler_pinned INTEGER, usage_tokens INTEGER);
       CREATE TABLE IF NOT EXISTS trace_blobs (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, bytes BLOB NOT NULL, length INTEGER NOT NULL, created_at REAL NOT NULL, base_hash TEXT);
       CREATE TABLE IF NOT EXISTS trace_scores (trace_id TEXT PRIMARY KEY, at REAL NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, answer_logprob REAL NOT NULL, reproduced INTEGER, data BLOB NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_traces_at ON traces(at);
@@ -278,13 +286,14 @@ export class TraceStore {
       messages_hash: trace.request.messages_hash,
       schema_version: trace.schema_version, seq: trace.seq ?? null,
       sampler_pinned: trace.request.sampler_pinned ? 1 : 0,
+      usage_tokens: trace.usage ? trace.usage.input_tokens + trace.usage.output_tokens : null,
     }
   }
 
   private insert(rec: TraceRecord): void {
-    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, judges_stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash, schema_version, seq, sampler_pinned)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.judges_stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash, rec.schema_version, rec.seq, rec.sampler_pinned)
+    this.db.prepare(`INSERT INTO traces (id, at, shard, offset, length, provider, model, finish, origin, run_id, stage_id, stage_run_id, judges_stage_run_id, step_run_id, meeting_id, proposal_id, project_id, actor, agent_session_id, guidelines_version, priority, agent_loop, system_hash, tools_hash, messages_hash, schema_version, seq, sampler_pinned, usage_tokens)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(rec.id, rec.at, rec.shard, rec.offset, rec.length, rec.provider, rec.model, rec.finish, rec.origin, rec.run_id, rec.stage_id, rec.stage_run_id, rec.judges_stage_run_id, rec.step_run_id, rec.meeting_id, rec.proposal_id, rec.project_id, rec.actor, rec.agent_session_id, rec.guidelines_version, rec.priority, rec.agent_loop, rec.system_hash, rec.tools_hash, rec.messages_hash, rec.schema_version, rec.seq, rec.sampler_pinned, rec.usage_tokens)
   }
 
   /**
