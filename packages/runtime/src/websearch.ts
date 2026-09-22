@@ -209,14 +209,11 @@ export class SonarSearchProvider implements WebSearchProvider {
     const finish = assembler.finish
     if (finish.kind === 'aborted') throw new WebError('web search aborted', 'WEB_ABORTED')
     if (finish.kind === 'error') throw searchErrorFor(finish.failure)
-    // The tokens are the company's, booked to whoever the turn belongs to, so the usage row and the Trace of this
-    // same call carry one key set between them.
-    const usage = assembler.usage
-    const core = this.ctx.companai
-    if (usage) core.meter({ provider: this.o.id, model: this.o.model, usage, sessionId: '' }, core.traces.current() ?? {})
+    // The tokens are booked at the `llm/stream` waterfall with every other call, to whoever the turn belongs to,
+    // so the usage row and the Trace of this same call carry one key set between them.
     // An envelope with no usage is spend the company cannot see. It is not worth failing the search over, and it is
     // certainly not worth passing over in silence: the last time this went quiet it stayed quiet for 25 searches.
-    else this.ctx.logger.warn('companai: %s/%s answered without a usage block, so this search is unbooked', this.o.id, this.o.model)
+    if (!assembler.usage) this.ctx.logger.warn('companai: %s/%s answered without a usage block, so this search is unbooked', this.o.id, this.o.model)
     const text = assembler.blocks().filter(b => b.type === 'text').map(b => (b as { text: string }).text).join('')
     let body: SonarResponse
     try { body = JSON.parse(text) as SonarResponse } catch (error) { throw new SearchError('web search returned no JSON', 'WEB_PROVIDER_ERROR', { final: true }, { cause: error }) }

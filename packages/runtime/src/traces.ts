@@ -19,6 +19,13 @@
  * work in exactly the case nobody would notice. Marking keeps both, and `Export` leaves the unplaced ones behind,
  * which is where the boundary belongs anyway (ADR 0014).
  *
+ * The tokens are booked from here too, for the same reason the Trace is taken here: this is the one place that
+ * sees every response, and a meter reading a different event reads a different set of calls. It used to read
+ * `assistant/message`, which the agent loop emits for a message it accepted — so a response cut off at
+ * `max-tokens`, or a wrap-up the watchdog asked for, was fully recorded as a Trace and never booked at all. On
+ * the box every Trace whose `finish` was not `tool-calls` was missing its usage row, which is the join ADR 0013
+ * says must hold. Booking where the call is made makes it hold by construction rather than by watching for it.
+ *
  * Capture never fails a turn. Every write is wrapped, because a company that stops answering because it could
  * not write down how it answered has its priorities backwards.
  *
@@ -121,6 +128,12 @@ export class Traces {
   /** Model calls that reached the waterfall with no keys: another part of the harness, or work we failed to place. */
   private unplaced = 0
 
+  /**
+   * Book a response's tokens. Set by the core, which owns pricing and the booking project; capture only knows
+   * which call it was and whose work it is. A company whose core has not set it still keeps Traces.
+   */
+  meter?: (report: { provider: string; model: string; usage: TraceUsage; sessionId: string }, attribution: Attribution) => void
+
   constructor(private readonly ctx: Context, private readonly store: CompanaiStore) {}
 
   /** Bind a harness session's keys, from the moment an agent is given one: its loop's calls carry only that id. */
@@ -162,12 +175,10 @@ export class Traces {
 
   /** Install the waterfall. Returns the disposer; a company with no traces directory installs nothing. */
   install(): () => void {
-    if (!this.store.traces) {
-      // Said out loud, once: a company that keeps no Traces cannot learn from its own work, and the only way to
-      // find that out otherwise is to go looking for data that was never written.
-      this.ctx.logger.warn('companai: no traces directory is configured, so no model call is being recorded — this company cannot learn from its own work')
-      return () => {}
-    }
+    // Said out loud, once: a company that keeps no Traces cannot learn from its own work, and the only way to
+    // find that out otherwise is to go looking for data that was never written. The waterfall is installed all
+    // the same, because the meter rides on it and a company that keeps no Traces still books its tokens.
+    if (!this.store.traces) this.ctx.logger.warn('companai: no traces directory is configured, so no model call is being recorded — this company cannot learn from its own work')
     return this.ctx.on('llm/stream', (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) => this.capture(options, next), { global: true })
   }
 
@@ -192,11 +203,18 @@ export class Traces {
   }
 
   private write(options: GenerateOptions, assembler: BlockAssembler, started: number): void {
-    const traces = this.store.traces
-    if (!traces) return
     const found = this.contextFor(options)
     const context = found ?? {}
     if (!found) this.unplaced++
+    const usage = toUsage(assembler.usage)
+    // Only the company's own calls are booked: the person's own harness chat runs in this process and passes the
+    // same waterfall, and the ledger is the company's spend, not the machine's. A response that reports nothing —
+    // a request the endpoint refused before it ran — has nothing to book.
+    if (found && usage && (usage.input_tokens > 0 || usage.output_tokens > 0)) {
+      this.meter?.({ provider: options.provider, model: options.model, usage, sessionId: options.sessionId ? String(options.sessionId) : '' }, context)
+    }
+    const traces = this.store.traces
+    if (!traces) return
     const finish = assembler.finish
     const failure = finish.kind === 'error' || finish.kind === 'aborted' ? finish.failure : undefined
     const messagesHash = traces.intern('messages', JSON.stringify(options.messages))
@@ -220,7 +238,7 @@ export class Traces {
       parts: toParts(assembler.blocks()),
       finish: FINISH[finish.kind] ?? 'unknown',
       ...(failure ? { failure: { code: failure.code, message: failure.message } } : {}),
-      ...(toUsage(assembler.usage) ? { usage: toUsage(assembler.usage)! } : {}),
+      ...(usage ? { usage } : {}),
       duration_ms: Date.now() - started,
       ...(options.sessionId ? { agent_session_id: String(options.sessionId) } : {}),
       agent_loop: isAgentLoopRequest(options),

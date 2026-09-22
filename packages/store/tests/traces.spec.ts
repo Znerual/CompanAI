@@ -219,12 +219,43 @@ describe('TraceStore', () => {
   it('counts the pointer rows that no longer address readable bytes', () => {
     const { s, dir } = store()
     const kept = s.traces.append(trace())
-    expect(s.traces.doctor()).toEqual({ rows: 1, unreadable: 0 })
+    expect(s.traces.doctor()).toEqual({ rows: 1, unreadable: 0, unreferenced: 0 })
     writeFileSync(join(dir, 'traces', kept.shard), '')
-    expect(s.traces.doctor()).toEqual({ rows: 1, unreadable: 1 })
+    expect(s.traces.doctor()).toEqual({ rows: 1, unreadable: 1, unreferenced: 0 })
     // And the company's own check reports it beside every other table.
-    expect(s.doctor().tables['traces']).toEqual({ rows: 1, unreadable: 1 })
+    expect(s.doctor().tables['traces']).toEqual({ rows: 1, unreadable: 1, unreferenced: 0 })
     expect(s.doctor().unreadable_total).toBe(1)
+    s.close()
+  })
+
+  it('counts the bytes that no pointer row addresses, which is the direction nothing counted', () => {
+    const { s } = store()
+    const written = s.traces!.append(trace())
+    expect(s.traces!.doctor().unreferenced, 'a healthy shard is addressed end to end').toBe(0)
+    // The failure found on the box: the frames are intact and the rows that pointed at them are gone.
+    s.traces!.db.exec(`DELETE FROM traces WHERE id = '${written.id}'`)
+    const after = s.traces!.doctor()
+    expect(after.rows).toBe(0)
+    expect(after.unreadable, 'no row is broken — there is no row').toBe(0)
+    expect(after.unreferenced, 'and the bytes of that Trace are still on disk, seen by nobody').toBeGreaterThan(0)
+    // Adoption is the repair, and it puts the count back to zero.
+    expect(s.traces!.adoptOrphans().adopted).toBe(1)
+    expect(s.traces!.doctor().unreferenced).toBe(0)
+    s.close()
+  })
+
+  it('counts the responses a session traced and never booked, which is ADR 0013\'s other direction', () => {
+    const { s } = store()
+    const add = (session: string) => s.ledger.add({ ts: Date.now(), kind: 'actual', agent_session_id: session, provider: 'test', model: 'fake', input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0 })
+    s.traces!.append(trace({ agent_session_id: 'sess_a' }))
+    add('sess_a')
+    expect(s.doctor().traces_without_usage, 'one Trace, one usage row: the join holds').toBe(0)
+    // A response the meter never saw: on the box this was every Trace whose finish was not `tool-calls`.
+    s.traces!.append(trace({ agent_session_id: 'sess_a', finish: 'max-tokens' }))
+    expect(s.doctor().traces_without_usage).toBe(1)
+    // A session with no Trace at all is not this failure, and must not be counted as one.
+    add('sess_b')
+    expect(s.doctor().traces_without_usage).toBe(1)
     s.close()
   })
 

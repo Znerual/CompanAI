@@ -174,8 +174,6 @@ export class Companai extends Service {
     this.pricing = existsSync(this.paths.pricingPath) ? parsePricingYaml(readFileSync(this.paths.pricingPath, 'utf8')) : DEFAULT_PRICING
     this.hub = new EventHub(ctx)
     this.llm = new DirectLlm(ctx)
-    // A direct call names no session, so it books by attribution alone. Callers that know what the call was for pass it.
-    this.llm.book = (usage, route, attribution) => { this.meter({ provider: route.provider, model: route.model, usage, sessionId: '' }, attribution) }
     this.llm.attribute = (attribution, fn) => this.traces.within(this.traceContext({}, attribution), fn)
     // A direct call fails over like an agent turn does, within its own Tier and under the same budget gate
     // (docs/adr/0027-a-direct-call-is-not-an-agent-turn.md). The Tier is the boundary: a cheap call must not become
@@ -204,6 +202,14 @@ export class Companai extends Service {
     // `finally` of a live stream.
     ctx.logger.info('companai build %s', codeVersion() ?? 'unknown')
     this.traces = new Traces(ctx, this.store)
+    // Every response is booked where it is captured: one waterfall, one row, and a Trace that joins to it by
+    // construction (ADR 0013). Reading `assistant/message` instead missed every response the agent loop never
+    // accepted as a message — a turn cut off at `max-tokens`, or a wrap-up — which on the box was every Trace
+    // whose `finish` was not `tool-calls`.
+    this.traces.meter = (report, attribution) => this.meter({
+      provider: report.provider, model: report.model, sessionId: report.sessionId,
+      usage: { inputTokens: report.usage.input_tokens, outputTokens: report.usage.output_tokens, cacheReadTokens: report.usage.cache_read_tokens, cacheWriteTokens: report.usage.cache_write_tokens },
+    }, attribution)
     ctx.effect(() => this.traces.install(), 'companai: trace capture')
     this.sampler = new Sampler(ctx, () => ({
       ...(this.config.agents.temperature !== undefined ? { temperature: this.config.agents.temperature } : {}),
@@ -400,7 +406,6 @@ export class Companai extends Service {
         maxTokens: spec.maxTokens ?? this.maxTokensFor(route), ...(this.contextWindowFor(route) !== undefined ? { contextWindow: this.contextWindowFor(route)! } : {}), wrapUp: this.wrapUp,
         answerSoftFraction: this.config.agents.answerSoftFraction, ceilingLimit: this.ceilingLimitFor(route, spec.maxTokens ?? this.maxTokensFor(route)),
         compaction: this.compactionFor(route, attribution, () => context, ref),
-        onUsage: r => this.meter(r, attribution),
         onIncident: i => {
           this.ctx.logger.warn('companai agent %s [%s] %s: %s', spec.label, i.sessionId.slice(0, 8), i.kind, i.detail)
           this.emitEphemeral(`agent/${i.kind}`, attribution.actor ?? 'agent', { label: spec.label, session_id: i.sessionId, detail: i.detail, route }, ref)
@@ -474,7 +479,6 @@ export class Companai extends Service {
       // A meeting agent lives for many rounds on one session, so `turn` is reassigned per round: the pass reads
       // whichever keys object is current rather than the one this agent was created with.
       compaction: this.compactionFor(route, attribution, () => turn, ref),
-      onUsage: r => this.meter(r, attribution),
       onSession: id => this.traces.bind(id, turn),
       onWrapUp: reason => { turn.wrap_up = reason },
       onCeilingRaise: (maxTokens, reason) => { turn.ceiling_raised = true; spec.onCeilingRaise?.(maxTokens, reason) },

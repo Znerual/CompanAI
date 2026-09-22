@@ -159,16 +159,32 @@ export class CompanaiStore {
 
   static memory(): CompanaiStore { return new CompanaiStore({ path: ':memory:' }) }
 
-  /** Rows that no longer parse with the current schemas (skipped by `list`, kept on disk), per table. */
-  doctor(): { tables: Record<string, { rows: number; unreadable: number }>; unreadable_total: number } {
+  /**
+   * Rows that no longer parse with the current schemas (skipped by `list`, kept on disk), per table — plus the two
+   * things about the Trace corpus that nothing else counts.
+   *
+   * `traces.unreferenced` is bytes in a shard that no pointer row addresses (ADR 0015's record without its index).
+   * `traces_without_usage` is the other half of ADR 0013's invariant: a `Trace` and the ledger row for the same
+   * response must join one to one, and the only join available without a trace id on the ledger is per session.
+   * A session with fewer `actual` rows than Traces is a call the company made and did not book. Both are reported
+   * rather than repaired: what to do about them depends on what they turn out to be.
+   */
+  doctor(): { tables: Record<string, { rows: number; unreadable: number }>; unreadable_total: number; traces_without_usage: number } {
     const tables: Record<string, { rows: number; unreadable: number }> = {}
     let total = 0
     for (const repo of [this.projects, this.personas, this.runs, this.stageRuns, this.stepRuns, this.proposals, this.artefacts, this.meetings, this.turns, this.deltas, this.jobs, this.modelRequests, this.topologies, this.messages, this.guidelines, this.templates, this.writeRequests, this.processRecords, this.decisionRepo] as unknown as JsonRepo<{ id: string }>[]) {
       const r = repo.doctor(); tables[repo.table] = r; total += r.unreadable
     }
     // Traces are not a JsonRepo: their rows point at bytes in a shard, and those bytes can go missing under them.
-    if (this.traces) { const r = this.traces.doctor(); tables['traces'] = r; total += r.unreadable }
-    return { tables, unreadable_total: total }
+    let unbooked = 0
+    if (this.traces) {
+      const r = this.traces.doctor(); tables['traces'] = r; total += r.unreadable
+      unbooked = Number((this.db.prepare(`SELECT COALESCE(SUM(MAX(0, t.n - COALESCE(l.n, 0))), 0) AS missing FROM
+        (SELECT agent_session_id s, count(*) n FROM traces WHERE agent_session_id IS NOT NULL GROUP BY agent_session_id) t
+        LEFT JOIN (SELECT agent_session_id s, count(*) n FROM ledger WHERE kind = 'actual' AND agent_session_id IS NOT NULL GROUP BY agent_session_id) l
+        ON l.s = t.s`).get() as unknown as { missing: number } | undefined)?.missing ?? 0)
+    }
+    return { tables, unreadable_total: total, traces_without_usage: unbooked }
   }
 
   close(): void { this.db.close() }

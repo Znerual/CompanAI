@@ -307,24 +307,45 @@ export class TraceStore {
   }
 
   /**
-   * How many pointer rows no longer address readable bytes. Counted by arithmetic against each shard's size rather
-   * than by decompressing every Trace: a store of any size would be unusable to check otherwise, and a row that
-   * points past the end of its file is the failure that actually happens.
+   * How many pointer rows no longer address readable bytes, and how many bytes no pointer row addresses.
+   *
+   * Both counted by arithmetic against each shard's size rather than by decompressing every Trace: a store of any
+   * size would be unusable to check otherwise.
+   *
+   * The two directions fail differently and only one of them used to be counted. A row without bytes is what a
+   * deleted or truncated shard leaves behind. Bytes without a row are Traces the company made and cannot see —
+   * 310 of them were found on the always-on box by counting frames with `zstd` by hand, months after the fact,
+   * and nothing in the store would have said so. `unreferenced` is the cheap version of that count: a shard's
+   * size less what its rows address. It does not say how many Traces are in those bytes; it says there are some,
+   * which is the thing worth knowing on the day it happens. `adoptOrphans` does the expensive, exact version.
    */
-  doctor(): { rows: number; unreadable: number } {
+  doctor(): { rows: number; unreadable: number; unreferenced: number } {
     const rows = this.db.prepare('SELECT shard, offset, length FROM traces').all() as unknown as { shard: string; offset: number; length: number }[]
     const sizes = new Map<string, number>()
+    const addressed = new Map<string, number>()
+    const sizeOf = (shard: string): number => {
+      let size = sizes.get(shard)
+      if (size === undefined) {
+        const path = join(this.dir, shard)
+        size = existsSync(path) ? statSync(path).size : 0
+        sizes.set(shard, size)
+      }
+      return size
+    }
     let unreadable = 0
     for (const r of rows) {
-      let size = sizes.get(r.shard)
-      if (size === undefined) {
-        const path = join(this.dir, r.shard)
-        size = existsSync(path) ? statSync(path).size : 0
-        sizes.set(r.shard, size)
-      }
-      if (r.offset + r.length > size) unreadable++
+      if (r.offset + r.length > sizeOf(r.shard)) unreadable++
+      else addressed.set(r.shard, (addressed.get(r.shard) ?? 0) + r.length)
     }
-    return { rows: rows.length, unreadable }
+    // Every shard on disk, not only the ones with rows: a shard whose rows all went missing is in no row at all,
+    // and that is the case this exists for.
+    let unreferenced = 0
+    if (existsSync(this.dir)) {
+      for (const shard of readdirSync(this.dir).filter(f => f.endsWith('.jsonl.zst'))) {
+        unreferenced += Math.max(0, sizeOf(shard) - (addressed.get(shard) ?? 0))
+      }
+    }
+    return { rows: rows.length, unreadable, unreferenced }
   }
 
   hydrate(id: string): HydratedTrace | undefined {

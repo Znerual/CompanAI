@@ -50,6 +50,28 @@ function setup(): { ctx: Context; store: CompanaiStore; traces: Traces; call: (o
 const request = { provider: 'ait-internal', model: 'qwen3.8-flash-next', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], system: 'be brief', temperature: 0, maxTokens: 256 }
 
 describe('trace capture', () => {
+  it('books the tokens of every response, including the ones the agent loop never accepts as a message', async () => {
+    const { traces, call } = setup()
+    const booked: { provider: string; model: string; usage: { inputTokens: number; outputTokens: number }; sessionId: string; attribution: Record<string, unknown> }[] = []
+    traces.meter = (report, attribution) => { booked.push({ ...report, usage: { inputTokens: report.usage.input_tokens, outputTokens: report.usage.output_tokens }, attribution: attribution as Record<string, unknown> }) }
+    // A turn cut off at its token ceiling: fully captured, and — when the meter read `assistant/message` — never booked.
+    await traces.within({ run_id: 'run_1', actor: 'writer:alpha' }, () => call(request, answer({ text: 'half an ans', finish: { type: 'finish', reason: { kind: 'max-tokens' } } })))
+    expect(booked, 'a response with tokens on it is a response that was paid for').toHaveLength(1)
+    expect(booked[0]).toMatchObject({ provider: 'ait-internal', model: 'qwen3.8-flash-next', usage: { inputTokens: 120, outputTokens: 9 } })
+    expect(booked[0]!.attribution, 'booked to the same keys the Trace carries, so the two join').toMatchObject({ run_id: 'run_1', actor: 'writer:alpha' })
+  })
+
+  it('books nothing for a call nobody opened a context for, nor for a response that reports no tokens', async () => {
+    const { traces, call } = setup()
+    const booked: unknown[] = []
+    traces.meter = r => { booked.push(r) }
+    // The person's own harness chat: same waterfall, not the company's spend.
+    await call(request, answer({ text: 'hello' }))
+    // A request the endpoint refused before it ran: captured, with nothing to book.
+    await traces.within({ run_id: 'run_1' }, () => call(request, [{ type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } }, { type: 'finish', reason: { kind: 'error', failure: { code: 'endpoint', message: 'refused' } } } as never]))
+    expect(booked).toHaveLength(0)
+  })
+
   it('writes one trace per model call, with the answer in the parts the model emitted', async () => {
     const { store, traces, call } = setup()
     await traces.within({}, () => call(request, answer({ reasoning: 'the question is simple', text: 'hello' })))
