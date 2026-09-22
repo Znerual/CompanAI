@@ -889,7 +889,15 @@ export class ProcessEngine {
     const spent = this.core.store.ledger.sum({ step_run_id: stepRun.id }).cost_usd - before.cost_usd
     const artefactIds = [...new Set([...published, ...(structured?.artefact_ids ?? []).filter(id => this.store.artefacts.has(id))])]
     let error = result.error
-    if (!error && artefactIds.length === 0) error = 'step produced no artefact (findings must be published with companai_publish_artefact)'
+    // What the jury has already accepted from this stage, which the publish tool refuses to let a step publish
+    // again. Read once: both the no-artefact guard and the type check below turn on it.
+    const frozenHere = (this.run(run.id).run_context.accepted_deliverables ?? {})[stage.id] ?? {}
+    // A step that owes only deliverables the jury froze has nothing left to publish, and publishing nothing is the
+    // correct outcome rather than an empty-handed one. Without this it was failed for producing no artefact — the
+    // guard ran before the type check that knows about freezing — and it is reachable whenever the frozen
+    // deliverable was published by a *different* step of the stage, because then the rework does not skip this one.
+    const owesOnlyFrozen = step.expected_artefact_types.length > 0 && step.expected_artefact_types.every(t => frozenHere[t])
+    if (!error && artefactIds.length === 0 && !owesOnlyFrozen) error = 'step produced no artefact (findings must be published with companai_publish_artefact)'
     if (step.expected_artefact_kinds.length && !error) {
       const kinds = new Set(artefactIds.map(id => this.store.artefacts.require(id).kind))
       const missing = step.expected_artefact_kinds.filter(k => !kinds.has(k as ArtefactKind))
@@ -901,8 +909,7 @@ export class ProcessEngine {
     // for not republishing the note the gate had frozen.
     if (step.expected_artefact_types.length && !error) {
       const types = new Set(artefactIds.map(id => this.store.artefacts.require(id).artefact_type).filter(Boolean))
-      const frozen = (this.run(run.id).run_context.accepted_deliverables ?? {})[stage.id] ?? {}
-      const missing = step.expected_artefact_types.filter(t => !types.has(t) && !frozen[t])
+      const missing = step.expected_artefact_types.filter(t => !types.has(t) && !frozenHere[t])
       if (missing.length) error = `missing expected artefact types: ${missing.join(', ')}`
     }
     const done: StepRun = {

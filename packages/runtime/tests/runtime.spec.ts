@@ -754,6 +754,9 @@ describe('company processes: project start, messaging, topology change, reflecti
     expect(() => collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'research:collab-p:default', text: 'hi' })).toThrow(/no shared channel/)
     // a bare role name addresses the member of that role the sender can reach
     expect(collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering', kind: 'info', text: 'by role', run_id: run.id }).to).toBe('engineering:collab-p:default')
+    // and never the sender: a persona writing to its own role means the others, and resolving it to itself would
+    // deliver to nobody while reporting success. Unresolved, it fails loudly and the persona can correct itself.
+    expect(() => collab.send({ project_id: 'collab-p', from: 'engineering:collab-p:default', to: 'engineering', kind: 'info', text: 'to my own role' })).toThrow(/cannot reach engineering/)
     expect(events).toContain('message/blocked')
     const digest = collab.inboxDigest('collab-p', 'engineering:collab-p:default', { run_id: run.id })
     expect(digest).toContain('p95 is 4.1s')

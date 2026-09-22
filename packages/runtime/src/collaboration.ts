@@ -192,11 +192,16 @@ export class Collaboration {
     const t = this.topology(input.project_id)
     if (!t) throw new ProcessError(`project ${input.project_id} has no message topology yet (project-start has not passed its gate)`, 'BAD_STATE')
     // Personas write `to: "engineering"` for `engineering:<project>:default` often enough (11 of 136 sends on one
-    // box night) that the bare role is taken as an address: the one member of the topology with that role, the one
-    // the sender can reach first. Two members of one role, or none, leave the name as written and the send fails as before.
+    // box night) that the bare role is taken as an address: among the topology's members of that role, the first
+    // the sender can reach, else the only one there is. With no such member the name is left as written and the
+    // send fails as before, which is what tells the persona to address somebody who exists.
+    //
+    // The sender is never a candidate. A persona of that role writing to its own role name means the others, and
+    // resolving it to itself delivered a message to nobody and reported success — where leaving it unresolved
+    // fails loudly and the persona can correct itself.
     if (input.to && !input.to.includes(':') && input.to !== 'human') {
       const role = input.to.replace(/^@/, '')
-      const members = [...new Set(t.channels.flatMap(c => c.members))].filter(m => m.split(':')[0] === role)
+      const members = [...new Set(t.channels.flatMap(c => c.members))].filter(m => m.split(':')[0] === role && m !== input.from)
       const pick = members.find(m => routeBetween(t, input.from, m)) ?? (members.length === 1 ? members[0] : undefined)
       if (pick) input = { ...input, to: pick }
     }
