@@ -33,7 +33,7 @@ describe('deliverableFamily', () => {
   })
 
   it('reads a variant suffix as the type it varies: the dodge that got past the freeze on the box', () => {
-    for (const v of ['implementation-note-rework', 'implementation-note-v2', 'implementation_note_2', 'implementation-note-final', 'implementation-note-revised', 'implementation-note-updated', 'implementation-note-new', 'implementation-note-rework-2']) {
+    for (const v of ['implementation-note-rework', 'implementation-note-v2', 'implementation-note-final', 'implementation-note-revised', 'implementation-note-updated', 'implementation-note-new', 'implementation-note-rework-2', 'implementation-note-rework-v2']) {
       expect(deliverableFamily(v), v).toBe('implementation-note')
       expect(sameDeliverable(v, 'implementation-note'), v).toBe(true)
     }
@@ -43,6 +43,7 @@ describe('deliverableFamily', () => {
     expect(sameDeliverable('implementation-note', 'implementation-plan')).toBe(false)
     expect(sameDeliverable('metrics-table', 'metrics')).toBe(false)
     expect(sameDeliverable('v2-analysis', 'analysis')).toBe(false)
+    expect(sameDeliverable('experiment-1', 'experiment-2'), 'a bare number is a name, not a variant').toBe(false)
   })
 })
 

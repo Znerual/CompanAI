@@ -243,11 +243,13 @@ describe('a run parked for a deploy comes back by itself', () => {
     expect(String(run.run_context.interrupt_reason)).toMatch(/^paused for deploy/)
   })
 
-  it('is picked up on the next boot and put back to work', () => {
+  it('is picked up on the next boot and put back to work once the boot is ready', async () => {
     const s = parked()
     s.engine.parkForDeploy('run_parked')
-    const report = recoverAfterRestart(s, { recover: true })
+    const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 0 })
     expect(report.runs_unparked).toEqual(['run_parked'])
+    expect(s.core.store.runs.require('run_parked').state, 'parked until the boot is ready').toBe('interrupted')
+    await new Promise(r => setTimeout(r, 10))
     const after = s.core.store.runs.require('run_parked')
     expect(after.state).toBe('running')
     expect(after.run_context.interrupt_reason).toBeUndefined()
@@ -391,8 +393,9 @@ describe('a boot that never became ready is a boot failure, not a crash of the r
   it('leaves the tally alone when the previous boot never reached ready', () => {
     const s = executing()
     recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
-    // The process died during activation: no ready mark. The run is back in `executing` as the dying boot left it.
-    s.core.store.runs.put({ ...s.core.store.runs.require('run_b'), state: 'executing' })
+    // The process died during activation: no ready mark, and the run is still `executing`, because recovery does not
+    // move it until the boot is ready.
+    expect(s.core.store.runs.require('run_b').state).toBe('executing')
     s.core.store.jobs.put({ id: 'job_c', kind: 'stage-execution', title: 'mid-stage', status: 'running', requested_by: 'human', ref: { run_id: 'run_b' }, created_at: 0, updated_at: 0 } as never)
     const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
     expect(report.boot_failure).toBe(true)
@@ -407,6 +410,7 @@ describe('a boot that never became ready is a boot failure, not a crash of the r
     recoverAfterRestart(s, { recover: true, readyAfterMs: 0 })
     await tick(5)
     expect(s.core.boot()?.ready_at).toBeDefined()
+    // ...and crashes again mid-stage.
     s.core.store.runs.put({ ...s.core.store.runs.require('run_b'), state: 'executing' })
     const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
     expect(report.boot_failure).toBe(false)
@@ -420,8 +424,10 @@ describe('a boot that never became ready is a boot failure, not a crash of the r
     const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 40 })
     expect(report.runs_reexecuted).toEqual(['run_b'])
     expect(started).toEqual([])
+    expect(s.core.store.runs.require('run_b').state, 'still as the crash left it').toBe('executing')
     await tick(80)
     expect(started).toEqual(['run_b'])
+    expect(s.core.store.runs.require('run_b').state).toBe('running')
     expect(s.core.boot()?.ready_at).toBeDefined()
   })
 })

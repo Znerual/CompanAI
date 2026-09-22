@@ -99,7 +99,8 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
   for (const stepRun of core.store.stepRuns.list({ state: 'running' })) core.store.stepRuns.put({ ...stepRun, state: 'cancelled', error: stopped, ended_at: now })
   for (const stageRun of core.store.stageRuns.list({ state: 'running' })) core.store.stageRuns.put({ ...stageRun, state: 'cancelled', error: stopped, ended_at: now })
 
-  // 2. Runs caught mid-stage: back to `running`, and — when recovering — the stage is executed again.
+  // 2. Runs caught mid-stage: back to `running` and — when recovering — the stage executed again, once the boot is ready.
+  const reenter: { id: string; from: 'executing' | 'interrupted'; reason: string }[] = []
   for (const run of core.store.runs.list({ state: 'executing' })) {
     // A planned stop or a boot failure leaves the tally alone: it is counting crashes, and this was not one.
     const recoveries = excused ? Number(run.run_context.restart_recoveries ?? 0) : Number(run.run_context.restart_recoveries ?? 0) + 1
@@ -114,8 +115,10 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
       report.runs_given_up.push(run.id)
       continue
     }
-    core.store.runs.put({ ...run, state: 'running', run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
-    core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: planned ? 'planned drain: the stage is picked up where it was left' : bootFailure ? 'boot failure: the previous boot never came up, the stage is picked up where it was left' : `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
+    // The tally is written now; the run stays `executing` until the boot is ready and its stage really starts. A
+    // boot that dies in between leaves the run exactly as the crash did, which is what lets the next boot see it.
+    core.store.runs.put({ ...run, run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
+    reenter.push({ id: run.id, from: 'executing', reason: planned ? 'planned drain: the stage is picked up where it was left' : bootFailure ? 'boot failure: the previous boot never came up, the stage is picked up where it was left' : `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` })
     report.runs_reexecuted.push(run.id)
   }
   // 2b. Runs the deploy parked. They were stopped by the restart and nobody decided anything about them, so they go
@@ -124,21 +127,21 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
     for (const run of core.store.runs.list({ state: 'interrupted' })) {
       if (!String(run.run_context.interrupt_reason ?? '').startsWith(DEPLOY_PARK_REASON)) continue
       const parks = Number(run.run_context.deploy_parks ?? 0) + 1
-      const { interrupt_reason: _parked, ...ctx } = run.run_context
       if (parks > MAX_DEPLOY_PARKS) {
+        const { interrupt_reason: _parked, ...ctx } = run.run_context
         core.store.runs.put({ ...run, state: 'failed', last_error: `parked by ${MAX_DEPLOY_PARKS} deploys in a row without finishing the stage; not re-entered automatically — resume to retry`, run_context: { ...ctx, deploy_parks: parks }, updated_at: now })
         core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: `parked by ${parks} deploys; not re-entered automatically` }, { kind: 'run', id: run.id })
         report.runs_given_up.push(run.id)
         continue
       }
-      core.store.runs.put({ ...run, state: 'running', run_context: { ...ctx, deploy_parks: parks }, updated_at: now })
-      core.record('process/resumed', 'system', { run_id: run.id, from: 'interrupted', reason: `parked for a deploy (${parks}/${MAX_DEPLOY_PARKS}); the deploy is over` }, { kind: 'run', id: run.id })
+      // Same as above: the tally now, the park lifted when the boot is ready. `interrupt_reason` stays until then so
+      // that a boot which dies first leaves a Deploy park, not a run a person seems to have stopped.
+      core.store.runs.put({ ...run, run_context: { ...run.run_context, deploy_parks: parks }, updated_at: now })
+      reenter.push({ id: run.id, from: 'interrupted', reason: `parked for a deploy (${parks}/${MAX_DEPLOY_PARKS}); the deploy is over` })
       report.runs_unparked.push(run.id)
     }
   }
 
-  // The stage executions start after the rest of the bookkeeping, so their step runs see a consistent store.
-  const toExecute = [...report.runs_reexecuted, ...report.runs_unparked]
 
   // 3. Meetings.
   for (const m of core.store.meetings.list({ status: ['live', 'preparing', 'closing'] })) {
@@ -188,9 +191,20 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
   report.requests_rescheduled = core.scheduler.resume()
   const start = () => {
     core.markBootReady()
-    report.runs_continued = engine.resumeAutonomous({ recover: opts.recover, skip: new Set(toExecute) })
-    for (const runId of toExecute) { try { engine.executeStage(runId, 'system') } catch (error) { core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) } }
-    if (toExecute.length || report.runs_continued) core.logger.info('companai: boot ready — %d stage(s) re-entered, %d run(s) continue', toExecute.length, report.runs_continued)
+    const started: string[] = []
+    for (const { id, from, reason } of reenter) {
+      // Only a run still as recovery left it. A person who acted on it in the meantime has decided for themselves.
+      const run = core.store.runs.get(id)
+      if (!run || run.state !== from || (from === 'interrupted' && !String(run.run_context.interrupt_reason ?? '').startsWith(DEPLOY_PARK_REASON))) continue
+      const { interrupt_reason: _lifted, ...ctx } = run.run_context
+      core.store.runs.put({ ...run, state: 'running', run_context: from === 'interrupted' ? ctx : run.run_context, updated_at: Date.now() })
+      core.record('process/resumed', 'system', { run_id: id, from, reason }, { kind: 'run', id })
+      started.push(id)
+    }
+    report.runs_continued = engine.resumeAutonomous({ recover: opts.recover, skip: new Set(started) })
+    for (const runId of started) { try { engine.executeStage(runId, 'system') } catch (error) { core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) } }
+    core.record('system/reentered', 'system', { runs_reexecuted: started, runs_continued: report.runs_continued, skipped: reenter.filter(r => !started.includes(r.id)).map(r => r.id) })
+    if (started.length || report.runs_continued) core.logger.info('companai: boot ready — %d stage(s) re-entered, %d run(s) continue', started.length, report.runs_continued)
   }
   const timer = setTimeout(start, readyAfterMs)
   timer.unref?.()

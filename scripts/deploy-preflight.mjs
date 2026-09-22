@@ -48,10 +48,9 @@ if (!process.stdin.isTTY) { console.error('!! no terminal to ask on; not deployi
 process.stdout.write('   Drain now? [y/N] ')
 const buf = Buffer.alloc(64)
 let n = 0
-try { n = readSync(0, buf) } catch { n = 0 }
+try { n = fsReadSync(0, buf, 0, buf.length, null) } catch { n = 0 }
 const reply = buf.toString('utf8', 0, n).trim().toLowerCase()
 if (reply === 'y' || reply === 'yes') process.exit(0)
 console.log('>> not deploying')
 process.exit(1)
 
-function readSync(fd, b) { return fsReadSync(fd, b, 0, b.length, null) }

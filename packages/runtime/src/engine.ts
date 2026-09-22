@@ -1013,7 +1013,7 @@ export class ProcessEngine {
           const key = deliverableKey({ ...(artefactType ? { artefact_type: artefactType } : {}), title: args.title })
           // Matched by family, not by string: `implementation-note-rework` is the frozen `implementation-note` with a
           // suffix, and on the box that suffix was how a second copy of an accepted deliverable reached the jury.
-          const frozenKey = Object.keys(frozen).find(k => k === key || sameDeliverable(k, key))
+          const frozenKey = Object.keys(frozen).find(k => sameDeliverable(k, key))
           if (frozenKey) return { refused: `\`${key}\` is \`${frozenKey}\`, which was accepted by the jury (${frozen[frozenKey]!.artefact_id}) and is frozen; the accepted version stands${frozenKey === key ? '' : ', and a renamed copy does not replace it'}. Publish only what the gate sent back; if it genuinely has to change, say so in your result and the gate decides.` }
           // A type this step was not asked for, and that nothing in the stage has published yet, is a new deliverable
           // the jury will judge as such. It is asked about once, because the usual reason for one is a persona
@@ -1021,7 +1021,7 @@ export class ProcessEngine {
           // nothing in particular, so nothing it publishes is a surprise.
           if (artefactType && args.confirm_new_type !== true && step.expected_artefact_types.length && !step.expected_artefact_types.some(t => sameDeliverable(t, artefactType))) {
             const seen = core.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).some(a => !a.meeting_id && a.artefact_type && sameDeliverable(a.artefact_type, artefactType))
-            if (!seen) return { refused: `\`${artefactType}\` is not a type this step was asked for (${step.expected_artefact_types.length ? step.expected_artefact_types.map(t => `\`${t}\``).join(', ') : 'it declares none'}) and nothing in this stage has published one. The jury would judge it as a new deliverable. If that is what you mean, publish again with confirm_new_type: true; if you meant a deliverable that was refused as frozen, the accepted version stands and there is nothing to publish.` }
+            if (!seen) return { refused: `\`${artefactType}\` is not a type this step was asked for (${step.expected_artefact_types.map(t => `\`${t}\``).join(', ')}) and nothing in this stage has published one. The jury would judge it as a new deliverable. If that is what you mean, publish again with confirm_new_type: true; if you meant a deliverable that was refused as frozen, the accepted version stands and there is nothing to publish.` }
           }
           const art = core.publishArtefact({ tags, process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(artefactType ? { artefact_type: artefactType } : {}), ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           published.push(art.id)

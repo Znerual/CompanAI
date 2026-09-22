@@ -122,11 +122,18 @@ export function deliverableKey(a: { artefact_type?: string | undefined; title: s
 }
 
 /**
- * A suffix that says "a variant of" rather than "a different thing": `-rework`, `-v2`, `-2`, `-final`, `-revised`,
- * `-updated`, `-new`, alone or stacked. Anchored at the end of a slug, never in the middle: `v2-analysis` is its own
- * type, and `metrics` is not a variant of `metrics-table`.
+ * A suffix that says "a variant of" rather than "a different thing": `-rework`, `-rework-2`, `-v2`, `-final`,
+ * `-revised`, `-updated`, `-new`, alone or stacked. Anchored at the end of a slug, never in the middle: `v2-analysis`
+ * is its own type, and `metrics` is not a variant of `metrics-table`. A bare number is not a variant: `experiment-1`
+ * and `experiment-2` are two deliverables a process may well declare, and folding them would freeze the second
+ * when the first is accepted.
  */
-export const DELIVERABLE_VARIANT_SUFFIX = /(?:-(?:rework|v\d+|\d+|final|revised|updated|new))+$/
+export const DELIVERABLE_VARIANT_SUFFIX = /(?:-(?:rework(?:-\d+)?|v\d+|final|revised|updated|new))+$/
+
+/** A key as a slug: lower case, runs of anything but letters and digits as one hyphen. */
+export function deliverableSlug(key: string): string {
+  return key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+}
 
 /**
  * What type a deliverable key names once spelling and variant suffixes are set aside.
@@ -138,7 +145,7 @@ export const DELIVERABLE_VARIANT_SUFFIX = /(?:-(?:rework|v\d+|\d+|final|revised|
  * key slugged and stripped of what only says "again".
  */
 export function deliverableFamily(key: string): string {
-  const slug = key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+  const slug = deliverableSlug(key)
   const stripped = slug.replace(DELIVERABLE_VARIANT_SUFFIX, '')
   return stripped || slug
 }
