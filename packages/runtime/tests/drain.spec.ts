@@ -55,6 +55,28 @@ describe('drain', () => {
     await expect(done).resolves.toMatchObject({ status: 'running' })
   })
 
+  it('tears down in order: agents first, then the jobs they were running get a moment to write, then the store', async () => {
+    // The disposer used to dispose the agents and close the store in one step, so a job whose turn had just been
+    // aborted found the database closed when it went to write `failed`. Here the store waits for what is in flight.
+    const c = core()
+    const { gate, release } = held()
+    const { done } = c.startJob('stage-execution', 'settling on the way down', 'human', {}, async () => { await gate; throw new Error('aborted ({"kind":"disposed"})') })
+    const closing = c.teardown({ settleMs: 1000 })
+    release()
+    await closing
+    expect(c.store.closed).toBe(true)
+    expect((await done).status, 'the failure was written before the store closed').toBe('failed')
+  })
+
+  it('does not wait forever for a job that will not settle', async () => {
+    const c = core()
+    c.startJob('stage-execution', 'never settles', 'human', {}, () => new Promise(() => {}))
+    const t0 = Date.now()
+    await c.teardown({ settleMs: 50 })
+    expect(Date.now() - t0).toBeLessThan(1000)
+    expect(c.store.closed).toBe(true)
+  })
+
   it('returns at once when nothing is in flight', async () => {
     const report = await core().drain({ timeoutMs: 5000 })
     expect(report).toMatchObject({ waited_for: 0, finished: 0, still_running: 0, timed_out: false })

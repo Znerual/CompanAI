@@ -51,6 +51,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Where the "this stop was asked for AND was granted" mark lives, so it survives the process that set it. */
 const PLANNED_STOP = 'system.planned_stop'
+/** How long the store waits for in-flight jobs after the agents are disposed. The launcher force-exits at 5 s after SIGTERM. */
+const TEARDOWN_SETTLE_MS = 3_000
 const BOOT = 'system.boot'
 
 /** One start of the process: when it began, and when it had been up long enough to be called ready. */
@@ -276,7 +278,7 @@ export class Companai extends Service {
     // claimed per request rather than per turn, because a turn is not a unit the provider bills in — see
     // `admission.ts` and ADR 0032.
     paceRequests(ctx, this.endpoints.allowances, () => this.config.agents.maxTokens)
-    ctx.effect(() => async () => { await this.runner.disposeAll(); this.store.close() }, 'companai: close store')
+    ctx.effect(() => () => this.teardown(), 'companai: close store')
     ctx.logger.info('companai ready — db %s, embeddings %s, roles %s', this.paths.dbPath, this.embeddings.describe(), this.specialists.listRoles().map(r => r.role).join(','))
   }
 
@@ -824,6 +826,30 @@ export class Companai extends Service {
     this.inflight.add(done)
     void done.finally(() => this.inflight.delete(done))
     return { job, done }
+  }
+
+  /**
+   * Take the process down in order: the agents, then the jobs they were running, then the store.
+   *
+   * Disposing an agent makes its turn reject, and the job that owned the turn goes to write `failed`. Closing the
+   * store in the same step as the dispose meant that write met a closed database — `database is not open` from
+   * `JsonRepo.write`, out of a promise nobody awaited, reported as `dsh: fatal load failure` at every stop with
+   * work in flight (issue #22). So the store now waits for the in-flight jobs to settle, for a bounded time: the
+   * launcher force-exits five seconds after SIGTERM, so the bound is short, and a job that has not settled by then
+   * is left for recovery, which owns that row on the next boot anyway (`settles`).
+   */
+  async teardown(opts: { settleMs?: number } = {}): Promise<void> {
+    const settleMs = opts.settleMs ?? TEARDOWN_SETTLE_MS
+    await this.runner.disposeAll()
+    const waiting = [...this.inflight]
+    if (waiting.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const deadline = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), settleMs) })
+      const outcome = await Promise.race([Promise.allSettled(waiting).then(() => 'settled' as const), deadline])
+      if (timer) clearTimeout(timer)
+      if (outcome === 'timeout') this.ctx.logger.info('companai: %d job(s) had not settled %d ms after the agents were disposed; the next boot decides what became of them', this.inflight.size, settleMs)
+    }
+    this.store.close()
   }
 
   /**
