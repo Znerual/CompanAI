@@ -191,6 +191,34 @@ describe('a gate blocked while the company was draining', () => {
   })
 })
 
+describe('a rework whose step had one deliverable accepted and one blocked', () => {
+  it('runs the step again for the blocked one', async () => {
+    // The step `second` declares one kind and no type, so its untyped artefacts take the key `second`. It publishes
+    // two: one the jury accepts and one, typed by the persona, that it blocks. The step is not settled by the freeze.
+    let extra = false
+    const { engine, calls, core, run } = setup(async (call, tools) => {
+      if (call.spec.label.startsWith('jury/')) return { structured: { vote: 'approve', rationale: 'fine', confidence: 0.9, missing: [] } }
+      const publish = tools.get('companai_publish_artefact') as unknown as { execute: (a: unknown, e: unknown) => Promise<unknown> }
+      await publish.execute({ kind: 'markdown', title: `Note ${call.spec.label.split('/').pop()}`, content: 'a note' }, {})
+      if (extra && call.spec.label.endsWith('/second')) await publish.execute({ kind: 'markdown', artefact_type: 'deliverable-draft', title: 'The draft', content: 'draft v1' }, {})
+      return { structured: { summary: `done ${call.spec.label}` } }
+    })
+    await engine.executeStageNow(run.id)
+    await engine.proposeGate(run.id)
+    extra = true
+    await engine.executeStageNow(run.id)
+    const p = await engine.proposeGate(run.id)
+    engine.resolveGate(run.id, p!.id, 'blocked', 'the draft is wrong', false, 'human:chair', ['fix the draft'], ['second'])
+    const frozen = engine.run(run.id).run_context.accepted_deliverables?.pair ?? {}
+    expect(Object.keys(frozen), 'the note under the step\'s own key is frozen').toEqual(['second'])
+    const before = calls.filter(c => c.spec.label.endsWith('/second')).length
+    await engine.executeStageNow(run.id)
+    expect(calls.filter(c => c.spec.label.endsWith('/second')).length, 'the step still owes the blocked draft, so it runs').toBe(before + 1)
+    const kept = core.store.audit.list({ ref_id: run.id }).filter(e => e.type === 'process/steps-kept').map(e => (e.payload as { kept: string[] }).kept)
+    expect(kept.flat()).not.toContain('second')
+  })
+})
+
 describe('a rework that changed nothing', () => {
   it('goes to the human instead of round again', async () => {
     const { engine, decisions, core, run } = setup(script(() => false))

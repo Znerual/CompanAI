@@ -583,10 +583,14 @@ export class ProcessEngine {
       // A rework after a blocked gate is the other case and re-runs everything: there the feedback is binding on the
       // stage as a whole, and a step that passed under the old reading of the work may not pass under the new one.
       // A rework skips the steps whose deliverables the jury has already accepted: their publish would be
-      // refused anyway (the type is frozen), so the turn would buy nothing.
+      // refused anyway (the type is frozen), so the turn would buy nothing. "Their deliverables" are what the step
+      // actually published (latest of each), not the one key its declaration owes: on the box a step with one kind
+      // and no type published a fact sheet the jury accepted and the deliverable it blocked, the fact sheet took the
+      // step's own id as its key, the key was frozen, and the step was skipped with its blocked work unreworked.
       const frozenKeys = new Set(Object.keys((run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}))
-      const owes = (st: Step): string[] => st.expected_artefact_types.length ? st.expected_artefact_types : st.expected_artefact_kinds.length === 1 ? [st.id] : []
-      const settled = reworking ? new Set(steps.filter(st => owes(st).length > 0 && owes(st).every(k => frozenKeys.has(k))).map(st => st.id)) : this.stepsSettled(run, stage.id, stageRun.id)
+      const published = reworking ? read.latestPerTitle(this.typeUntyped(stage, this.store.artefacts.list({ run_id: run.id, stage_id: stage.id })).filter(a => !a.meeting_id && a.step_id !== 'reflection' && !a.tags.includes('salvage') && !a.tags.includes('superseded'))) : []
+      const settledByFreeze = (st: Step): boolean => { const mine = published.filter(a => a.step_id === st.id); return mine.length > 0 && mine.every(a => frozenKeys.has(deliverableKey(a))) }
+      const settled = reworking ? new Set(steps.filter(settledByFreeze).map(st => st.id)) : this.stepsSettled(run, stage.id, stageRun.id)
       const pending = steps.filter(st => !settled.has(st.id))
       if (settled.size) this.core.record('process/steps-kept', 'system', { run_id: run.id, stage_id: stage.id, stage_run_id: stageRun.id, kept: [...settled], rerunning: pending.map(st => st.id) }, { kind: 'run', id: run.id })
       const groups = groupSteps(pending)
