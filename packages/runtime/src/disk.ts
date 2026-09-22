@@ -6,7 +6,8 @@
  * names the directories but not their size. This measures them on demand: no cache, no background walk, because a
  * number nobody is looking at is not worth a sweep of the filesystem.
  */
-import { readdirSync, statfsSync, statSync } from 'node:fs'
+import { statfsSync, statSync } from 'node:fs'
+import { readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ResolvedPaths } from './core.ts'
@@ -25,17 +26,27 @@ export interface DiskUsage {
   took_ms: number
 }
 
+/**
+ * How often the walk gives the process back to the turns it is running.
+ *
+ * The workspace is where agents work, so it holds checkouts and their dependencies — hundreds of thousands of
+ * files. Node runs one thread: a walk that never yields holds every agent turn, every timer and the whole API for
+ * as long as it takes, which is a screen nobody asked to be that expensive.
+ */
+const WALK_YIELD_EVERY = 2_000
+
 /** A directory's size and file count, following no symlink and surviving a file that is deleted mid-walk. */
-function walk(dir: string): { bytes: number; files: number; missing: boolean } {
+async function walk(dir: string, budget = { seen: 0 }): Promise<{ bytes: number; files: number; missing: boolean }> {
   let bytes = 0
   let files = 0
   let entries
-  try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return { bytes: 0, files: 0, missing: true } }
+  try { entries = await readdir(dir, { withFileTypes: true }) } catch { return { bytes: 0, files: 0, missing: true } }
   for (const e of entries) {
+    if (++budget.seen % WALK_YIELD_EVERY === 0) await new Promise(resolve => setImmediate(resolve))
     const p = join(dir, e.name)
-    if (e.isDirectory()) { const sub = walk(p); bytes += sub.bytes; files += sub.files; continue }
+    if (e.isDirectory()) { const sub = await walk(p, budget); bytes += sub.bytes; files += sub.files; continue }
     if (!e.isFile()) continue
-    try { bytes += statSync(p).size; files += 1 } catch { /* a shard rotated away under us; it is not this screen's business */ }
+    try { bytes += (await stat(p)).size; files += 1 } catch { /* a shard rotated away under us; it is not this screen's business */ }
   }
   return { bytes, files, missing: false }
 }
@@ -72,7 +83,7 @@ function tables(db: DatabaseSync): { tables: DiskTable[]; breakdown: boolean } {
   return { tables: out, breakdown }
 }
 
-export function diskUsage(paths: ResolvedPaths, db: DatabaseSync): DiskUsage {
+export async function diskUsage(paths: ResolvedPaths, db: DatabaseSync): Promise<DiskUsage> {
   const started = Date.now()
   const dirs: { id: string; label: string; path: string; hint: string }[] = [
     { id: 'traces', label: 'Traces', path: paths.tracesDir, hint: 'the compressed shards every model call is written to; prune them from the Traces tab' },
@@ -80,7 +91,9 @@ export function diskUsage(paths: ResolvedPaths, db: DatabaseSync): DiskUsage {
     { id: 'projects', label: 'Projects', path: paths.projectsDir, hint: 'each project\'s folder' },
     { id: 'workspace', label: 'Workspace', path: paths.workspaceDir, hint: 'where agents run, and everything they wrote there' },
   ]
-  const areas: DiskArea[] = dirs.map(d => { const w = walk(d.path); return { ...d, bytes: w.bytes, files: w.files, missing: w.missing } })
+  // One after another rather than at once: they are the same disk, and four parallel walks of it is not faster.
+  const areas: DiskArea[] = []
+  for (const d of dirs) { const w = await walk(d.path); areas.push({ ...d, bytes: w.bytes, files: w.files, missing: w.missing }) }
   const dbBytes = fileSize(paths.dbPath)
   const wal = fileSize(`${paths.dbPath}-wal`) + fileSize(`${paths.dbPath}-shm`)
   areas.unshift({

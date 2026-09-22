@@ -28,6 +28,16 @@ describe('ledger.sessions', () => {
     expect(rows[0]).toMatchObject({ requests: 1, cost_usd: 0.01 })
   })
 
+  it('names the newest actual entry, whatever the aggregates around it are doing', () => {
+    const rows = seeded().ledger.sessions()
+    // The row `last` comes from is chosen by its own subquery, not taken as a bare column beside MIN(ts) and
+    // MAX(ts) — with two such aggregates SQLite does not say which row a bare column is read from, so the answer
+    // would otherwise depend on the order the aggregates happen to be written in.
+    expect(rows.find(r => r.session_id === 'old')!.last.model, 'the last model this session ran on').toBe('qwen3-8b')
+    // And it is an `actual` entry: the newest row of session `new` is a reserve, which is not a response.
+    expect(rows.find(r => r.session_id === 'new')!.last).toMatchObject({ kind: 'actual', actor: 'chair:company' })
+  })
+
   it('the limit cuts sessions, not ledger rows, so the newest session is always in', () => {
     const s = seeded()
     expect(s.ledger.sessions({}, 1).map(r => r.session_id)).toEqual(['new'])

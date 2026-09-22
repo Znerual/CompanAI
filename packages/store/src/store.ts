@@ -518,9 +518,14 @@ export class CompanaiStore {
       const clauses = ["kind = 'actual'", 'agent_session_id IS NOT NULL']
       const params: string[] = []
       for (const [k, v] of Object.entries(where)) if (v !== undefined) { clauses.push(k === 'actor' ? "json_extract(data, '$.actor') = ?" : `${k} = ?`); params.push(v) }
+      // The newest entry is selected by its own subquery rather than as a bare column beside the aggregates.
+      // SQLite only promises a bare column comes from the min/max row when there is exactly one such aggregate,
+      // and this group has two — which made the row it came from a function of the order the aggregates are
+      // written in, so a harmless reordering would have handed every session its *oldest* entry instead.
       return (this.db.prepare(`SELECT agent_session_id AS session_id, MIN(ts) AS first_at, MAX(ts) AS last_at, COUNT(*) AS requests,
         COALESCE(SUM(json_extract(data, '$.input_tokens')), 0) AS input_tokens, COALESCE(SUM(json_extract(data, '$.output_tokens')), 0) AS output_tokens,
-        COALESCE(SUM(cost_usd), 0) AS cost_usd, data
+        COALESCE(SUM(cost_usd), 0) AS cost_usd,
+        (SELECT n.data FROM ledger n WHERE n.agent_session_id = ledger.agent_session_id AND n.kind = 'actual' ORDER BY n.ts DESC, n.id DESC LIMIT 1) AS data
         FROM ledger WHERE ${clauses.join(' AND ')} GROUP BY agent_session_id ORDER BY last_at DESC LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 200))}`)
         .all(...params) as { session_id: string; first_at: number; last_at: number; requests: number; input_tokens: number; output_tokens: number; cost_usd: number; data: string }[])
         .map(({ data, ...r }) => ({ ...r, last: LedgerEntry.parse(JSON.parse(data)) }))

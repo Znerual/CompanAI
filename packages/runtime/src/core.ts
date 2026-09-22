@@ -167,8 +167,12 @@ export class Companai extends Service {
   get config(): Config {
     const refs = LIVE_FIELDS.map(field => (this.live[field] as Volatile<unknown>).get())
     if (refs.every((ref, i) => ref === this.currentRefs[i])) return this.currentConfig
-    this.currentRefs = refs
+    // The references are remembered only once the new configuration was adopted. `applyConfig` resolves the tiers
+    // and throws on a configuration that has none — and it is reached from what every call site treats as reading
+    // a property. Remembering first would swallow that: the bad configuration would compare equal from then on,
+    // never be retried, and the company would go on running the old one with nothing said.
     this.applyConfig(configSnapshot(this.live))
+    this.currentRefs = refs
     return this.currentConfig
   }
 

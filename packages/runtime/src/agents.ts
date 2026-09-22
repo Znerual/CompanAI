@@ -268,6 +268,11 @@ export class AgentRunner {
 
   liveCount(): number { return this.live.size }
 
+  /** Release the session's live-text sink when its agent never came into existence to be disposed. */
+  private async created(sessionId: string, creating: Promise<AgentHandle>): Promise<AgentHandle> {
+    try { return await creating } catch (error) { this.streams?.release(sessionId); throw error }
+  }
+
   async create(spec: AgentSpec): Promise<PersonaAgent> {
     const ctx = this.ctx
     const sessionId = SessionId(randomUUID())
@@ -327,7 +332,10 @@ export class AgentRunner {
       },
     })
 
-    const handle: AgentHandle = await ctx.agents.create({
+    // A creation that throws — a route with no adapter, a tool that will not register — must not leave the live-text
+    // sink behind: nothing would ever dispose this agent, and the sink would hold the hooks closure for the life of
+    // the process and cost a map lookup on every delta of every other session.
+    const handle: AgentHandle = await this.created(sessionId, ctx.agents.create({
       sessionId,
       meta: { cwd: spec.cwd ?? this.defaults.cwd, ...(spec.parentSession ? { parentSession: SessionId(spec.parentSession) } : {}) },
       // The sampler the company chose travels with the session. `AgentOptions` carries it now, so the loop seeds
@@ -455,7 +463,7 @@ export class AgentRunner {
           }
         })
       },
-    })
+    }))
     const agent = handle.agent
     live = agent
     // Nobody sits behind a persona to click "allow": an operation the sandbox would need approval for is rejected at

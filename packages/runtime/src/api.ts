@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects } from '@companai/domain'
+import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects, channelsFor } from '@companai/domain'
 import type { ImportedSearch } from './search.ts'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
@@ -360,10 +360,17 @@ export class CompanaiApi {
     // uncut thousand were 3.1 MB.
     // `actor` keeps the messages one persona sent or received, before the limit cuts: on the box one project writes
     // 90% of the traffic, and the newest thousand held nothing of a quieter project's personas who spoke four days ago.
+    // It widens the window rather than removing it — every row of `messages` is parsed and schema-checked on this
+    // thread, uncut, and the whole table is not something a screen may ask for.
+    // A channel message has no `to`, and a persona that only listens on a group is reached by it all the same, so
+    // the actor's channels are resolved from the active topologies and counted as theirs.
     o('collab.messages_all', p => {
       const stage = opt(p.stage_id); const cut = num(p.text_chars); const who = opt(p.actor); const limit = num(p.limit) ?? 500
-      const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', ...(who ? {} : { limit: limit * 4 }) })
-        .filter(m => (!who || m.from === who || m.to === who) && (p.all === true || opt(p.project_id) || core.operators.reaches(m.project_id))).slice(0, limit).reverse()
+      const mine = who ? new Set(core.store.topologies.list({ active: 1 }).flatMap(t => channelsFor(t, who).map(c => `${t.project_id}/${c.id}`))) : undefined
+      const touches = (m: { from: string; to?: string | undefined; project_id?: string | undefined; channel_id?: string | undefined }): boolean =>
+        !who || m.from === who || m.to === who || (!m.to && mine!.has(`${m.project_id}/${m.channel_id}`))
+      const list = core.store.messages.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}) }, { orderBy: 'created_at DESC', limit: who ? Math.min(limit * 40, ACTOR_SCAN_LIMIT) : limit * 4 })
+        .filter(m => touches(m) && (p.all === true || opt(p.project_id) || core.operators.reaches(m.project_id))).slice(0, limit).reverse()
       const scoped = stage ? list.filter(m => m.stage_id === stage) : list
       return cut ? scoped.map(m => m.text.length > cut ? { ...m, text: m.text.slice(0, cut), text_cut: true } : m) : scoped
     })
@@ -805,6 +812,13 @@ export class CompanaiApi {
 function identityStatus(error: unknown): number {
   return error instanceof ProcessError && error.code === 'UNAUTHENTICATED' ? 401 : error instanceof ProcessError && error.code === 'FORBIDDEN' ? 403 : 500
 }
+
+/**
+ * How far back a search for one persona's messages reads. Wide enough that a quiet persona on a busy box is found —
+ * the newest thousand held nothing of one who last spoke four days ago — and bounded, because every row read here
+ * is parsed and validated on the request thread.
+ */
+const ACTOR_SCAN_LIMIT = 20_000
 
 type Json = Record<string, unknown>
 /**

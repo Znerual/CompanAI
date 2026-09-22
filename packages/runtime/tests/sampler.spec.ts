@@ -9,6 +9,7 @@ import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Traces } from '../src/traces.ts'
 import { Sampler, applySampler, pins } from '../src/sampler.ts'
 import { AgentRunner } from '../src/agents.ts'
+import { TextStreams } from '../src/textstream.ts'
 
 type Any = Record<string, unknown>
 
@@ -151,6 +152,15 @@ describe('the sampler an agent turn runs under', () => {
     expect(handlers).toHaveLength(1)
     return { agentOptions, request: await handlers[0]!({}, async () => ({ provider: 'ait-internal', model: 'm' })) }
   }
+
+  it('lets the live-text sink go when the agent never came into existence', async () => {
+    const ctx = new Context()
+    ;(ctx as unknown as { agents: unknown }).agents = { create: async () => { throw new Error('no adapter for that route') } }
+    const streams = new TextStreams(ctx)
+    const runner = new AgentRunner(ctx, { maxTokens: 4096, stepTimeoutMs: 1000, cwd: '/tmp' }, streams)
+    await expect(runner.create({ label: 't', persona: 'p', route: { provider: 'ait-internal', model: 'm' } } as never)).rejects.toThrow(/no adapter/)
+    expect(streams.watching, 'nothing will dispose an agent that does not exist').toBe(0)
+  })
 
   it('creates the session with every sampler field the company pinned', async () => {
     const { agentOptions } = await created({ temperature: 0.7, topP: 0.9, topK: 40, seed: 11 })
