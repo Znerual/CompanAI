@@ -349,3 +349,57 @@ describe('the autonomy loop while draining', () => {
     expect(await services.autonomy.tick()).toEqual([])
   })
 })
+
+describe('a boot that never became ready is a boot failure, not a crash of the run', () => {
+  function executing(recoveries = 2) {
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    services.core.store.runs.put({ id: 'run_b', process_id: 'p', process_version: '1', state: 'executing', completed_stages: [], participants: [], run_context: { restart_recoveries: recoveries }, stage_attempt: {}, created_at: 0, updated_at: 0 } as never)
+    services.core.store.jobs.put({ id: 'job_b', kind: 'stage-execution', title: 'mid-stage', status: 'running', requested_by: 'human', ref: { run_id: 'run_b' }, created_at: 0, updated_at: 0 } as never)
+    return services
+  }
+  const tick = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+  it('counts the first unplanned stop as a crash: nothing says the previous boot did not come up', () => {
+    const s = executing()
+    const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
+    expect(report.boot_failure).toBe(false)
+    expect(s.core.store.runs.require('run_b').run_context.restart_recoveries).toBe(3)
+  })
+
+  it('leaves the tally alone when the previous boot never reached ready', () => {
+    const s = executing()
+    recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
+    // The process died during activation: no ready mark. The run is back in `executing` as the dying boot left it.
+    s.core.store.runs.put({ ...s.core.store.runs.require('run_b'), state: 'executing' })
+    s.core.store.jobs.put({ id: 'job_c', kind: 'stage-execution', title: 'mid-stage', status: 'running', requested_by: 'human', ref: { run_id: 'run_b' }, created_at: 0, updated_at: 0 } as never)
+    const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
+    expect(report.boot_failure).toBe(true)
+    expect(report.runs_given_up).toEqual([])
+    expect(report.runs_reexecuted).toEqual(['run_b'])
+    expect(s.core.store.runs.require('run_b').run_context.restart_recoveries).toBe(3)
+    expect(s.core.store.jobs.require('job_c').error).toBe('interrupted by boot failure')
+  })
+
+  it('counts again once a boot has been ready', async () => {
+    const s = executing()
+    recoverAfterRestart(s, { recover: true, readyAfterMs: 0 })
+    await tick(5)
+    expect(s.core.boot()?.ready_at).toBeDefined()
+    s.core.store.runs.put({ ...s.core.store.runs.require('run_b'), state: 'executing' })
+    const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 60_000 })
+    expect(report.boot_failure).toBe(false)
+    expect(s.core.store.runs.require('run_b').run_context.restart_recoveries).toBe(4)
+  })
+
+  it('does not start a stage until the boot is ready, so a dying boot burns nothing', async () => {
+    const s = executing()
+    const started: string[] = []
+    s.engine.executeStage = ((runId: string) => { started.push(runId); return { job: {} as never, done: Promise.resolve({} as never) } }) as never
+    const report = recoverAfterRestart(s, { recover: true, readyAfterMs: 40 })
+    expect(report.runs_reexecuted).toEqual(['run_b'])
+    expect(started).toEqual([])
+    await tick(80)
+    expect(started).toEqual(['run_b'])
+    expect(s.core.boot()?.ready_at).toBeDefined()
+  })
+})

@@ -24,8 +24,13 @@ Environment=CI=true
 # Identity, the LAN name and the model keys. Written by deploy/provision.sh, mode 600.
 EnvironmentFile=/etc/companai/env
 ExecStart=/bin/bash /srv/companai/scripts/dsh.sh -- --port 3080 --no-open
+# A boot that cannot come up — a harness the code cannot import, client bundles not built — must not be retried
+# every five seconds forever: one such boot was restarted 47 times in ten minutes. The delay grows from 5 s to
+# 5 min over six restarts and never stops trying, so the unit is still alive when the fix lands and needs no hand.
 Restart=on-failure
 RestartSec=5
+RestartSteps=6
+RestartMaxDelaySec=300
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

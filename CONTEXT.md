@@ -318,6 +318,18 @@ _Avoid_: Override, veto, tie-breaker
 What the company does to its own runs rather than waiting: a failed run is resumed, and a run that spent its `Spend` cap or its `Usage cap` gets one raise of whichever it spent — or a plain resume, where the cap that stopped it has since been cleared and there is nothing left to raise. Both are bounded and counted on the run, so a crash loop costs a few attempts instead of a night.
 _Avoid_: Retry, heal, recover
 
+**Drain**:
+The company stops taking new work and waits, for a bounded time, for what is running to finish. It is asked for before a deploy, never in answer to a stop signal. A stop that follows a drain that finished is a planned stop and counts as a crash of nothing; a drain whose wait ran out has `Deploy park`ed what was still running.
+_Avoid_: Graceful shutdown, quiesce
+
+**Deploy park**:
+A run set aside because a `Drain` ran out of time while one of its stages was still running. It is put back to work by the boot after the deploy, without anyone deciding anything about it, and it is not a crash: nothing failed, the company chose to stop. A run a person interrupted is not a Deploy park and stays where that person left it. Not to be confused with a `Parked message`, which is a persona's message waiting for its next `Gap`.
+_Avoid_: Paused run, interrupted run, drained run
+
+**Boot failure**:
+A start of the company that never became ready: it died while its plugins were activating, before any work it had picked up could run. The stop that ends a Boot failure counts against no run, because the work in flight was already interrupted by whatever stopped the boot before, and that one was counted. Recovery starts no stage until a boot has been up long enough to be ready, so a Boot failure spends nothing.
+_Avoid_: Crash loop, restart storm, failed start
+
 ## Library
 
 **Index**:

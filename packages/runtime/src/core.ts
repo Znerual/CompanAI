@@ -51,6 +51,10 @@ declare module '@deepseek-ai/cordis' {
 
 /** Where the "this stop was asked for AND was granted" mark lives, so it survives the process that set it. */
 const PLANNED_STOP = 'system.planned_stop'
+const BOOT = 'system.boot'
+
+/** One start of the process: when it began, and when it had been up long enough to be called ready. */
+export interface BootRecord { started_at: number; ready_at?: number }
 
 /** Stands in for a promise that has not settled, so a drain can count what finished without awaiting again. */
 const UNSETTLED = Symbol('unsettled')
@@ -857,6 +861,29 @@ export class Companai extends Service {
    */
   plannedStop(): boolean { return this.store.kvGet<boolean>(PLANNED_STOP) === true }
   clearPlannedStop(): void { this.store.kvSet(PLANNED_STOP, false) }
+
+  /**
+   * The boot this process is, or was, making. Kept in `kv` for the same reason as the planned-stop mark: it is read
+   * by the *next* boot, which wants to know whether this one ever came up. A boot that died during activation —
+   * a harness the code could not import, a plugin whose bundles were not built — leaves a record without
+   * `ready_at`, and recovery then knows the stop it is cleaning up after was a Boot failure rather than a crash of
+   * the work: the work never ran. systemd restarted such a boot 47 times in ten minutes on the box, and every one
+   * of them was counted against the runs it re-entered.
+   */
+  boot(): BootRecord | undefined { return this.store.kvGet<BootRecord>(BOOT) }
+  /** Begin this boot's record and hand back the previous one, so recovery can ask whether it became ready. */
+  beginBoot(): BootRecord | undefined {
+    const previous = this.boot()
+    this.store.kvSet(BOOT, { started_at: Date.now() } satisfies BootRecord)
+    return previous
+  }
+  /** This boot has been up long enough: the next stop, if unplanned, is a crash and counts as one. */
+  markBootReady(): void {
+    const current = this.boot()
+    if (!current || current.ready_at !== undefined) return
+    this.store.kvSet(BOOT, { ...current, ready_at: Date.now() } satisfies BootRecord)
+    this.record('system/ready', 'system', { started_at: current.started_at, after_ms: Date.now() - current.started_at }, undefined)
+  }
 
   /**
    * Stop taking new work and wait for what is already running.

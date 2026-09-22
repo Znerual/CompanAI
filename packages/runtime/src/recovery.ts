@@ -34,10 +34,25 @@ export const MAX_RUN_RECOVERIES = 3
  */
 export const MAX_DEPLOY_PARKS = 3
 
+/**
+ * How long a boot has to stay up before it counts as ready, and before recovery starts any stage.
+ *
+ * The harness has no ready event to wait for: it settles its plugin tree and then audits it, and a required plugin
+ * that failed ends the process right there — after this plugin has run, and after recovery would have re-entered
+ * every interrupted stage into a process about to exit. So recovery does its bookkeeping at once and starts the
+ * work only once the boot has lived this long. A boot that dies sooner starts nothing, and the next boot sees a
+ * record without `ready_at` and knows not to count the stop against the runs.
+ */
+export const BOOT_READY_AFTER_MS = 30_000
+
 export interface RecoveryReport {
   recover: boolean
   /** True when the previous stop was a drain someone asked for, rather than a crash or a kill. */
   planned_stop: boolean
+  /** True when the previous boot never became ready: the stop was a Boot failure and counts against no run. */
+  boot_failure: boolean
+  /** Stages are started this long after recovery, once the boot is ready. */
+  ready_after_ms: number
   jobs_interrupted: number
   runs_reexecuted: string[]
   runs_given_up: string[]
@@ -53,15 +68,22 @@ export interface RecoveryReport {
   requests_rescheduled: number
 }
 
-export function recoverAfterRestart(services: CompanaiServices, opts: { recover: boolean }): RecoveryReport {
+export function recoverAfterRestart(services: CompanaiServices, opts: { recover: boolean; readyAfterMs?: number }): RecoveryReport {
   const { core, engine, meetings } = services
   // A stop that was asked for is not an interruption. The work is picked up exactly where it was left, nothing is
   // recorded as a failure, and — the part that matters — it does not count against the crash-loop cap: a company
   // deployed four times in an afternoon must not end up refusing to re-enter its own work.
   const planned = core.plannedStop()
   core.clearPlannedStop()
-  const stopped = planned ? 'paused by a planned drain' : 'interrupted by restart'
-  const report: RecoveryReport = { recover: opts.recover, planned_stop: planned, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_unparked: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
+  // Nor is a boot that never came up. The previous record without `ready_at` says the process died during
+  // activation, before any stage it had re-entered could do anything; the work was interrupted by the boot before
+  // it, and that stop was counted then. A first boot has no previous record and is nobody's failure.
+  const previous = core.beginBoot()
+  const bootFailure = !planned && previous !== undefined && previous.ready_at === undefined
+  const excused = planned || bootFailure
+  const stopped = planned ? 'paused by a planned drain' : bootFailure ? 'interrupted by boot failure' : 'interrupted by restart'
+  const readyAfterMs = opts.readyAfterMs ?? BOOT_READY_AFTER_MS
+  const report: RecoveryReport = { recover: opts.recover, planned_stop: planned, boot_failure: bootFailure, ready_after_ms: readyAfterMs, jobs_interrupted: 0, runs_reexecuted: [], runs_given_up: [], runs_unparked: [], runs_continued: 0, meetings_kept_live: [], meetings_reprepared: [], meetings_prep_resumed: [], meetings_reclosed: [], workers_respawned: [], requests_rescheduled: 0 }
   const now = Date.now()
 
   // 1. In-flight jobs are over; remember them so their work can be re-entered.
@@ -79,21 +101,21 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
 
   // 2. Runs caught mid-stage: back to `running`, and — when recovering — the stage is executed again.
   for (const run of core.store.runs.list({ state: 'executing' })) {
-    // A planned stop leaves the tally alone: it is counting crashes, and this was not one.
-    const recoveries = planned ? Number(run.run_context.restart_recoveries ?? 0) : Number(run.run_context.restart_recoveries ?? 0) + 1
+    // A planned stop or a boot failure leaves the tally alone: it is counting crashes, and this was not one.
+    const recoveries = excused ? Number(run.run_context.restart_recoveries ?? 0) : Number(run.run_context.restart_recoveries ?? 0) + 1
     if (!opts.recover) {
       core.store.runs.put({ ...run, state: 'failed', last_error: `stage execution ${stopped} — resume to retry`, updated_at: now })
       core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: stopped }, { kind: 'run', id: run.id })
       continue
     }
-    if (!planned && recoveries > MAX_RUN_RECOVERIES) {
+    if (!excused && recoveries > MAX_RUN_RECOVERIES) {
       core.store.runs.put({ ...run, state: 'failed', last_error: `interrupted by ${MAX_RUN_RECOVERIES} restarts in a row while executing a stage; not re-executed automatically — resume to retry`, run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
       core.record('process/stage-failed', 'system', { run_id: run.id, stage_id: run.current_stage_id ?? null, error: `interrupted by restart ${recoveries} times; not re-executed automatically` }, { kind: 'run', id: run.id })
       report.runs_given_up.push(run.id)
       continue
     }
     core.store.runs.put({ ...run, state: 'running', run_context: { ...run.run_context, restart_recoveries: recoveries }, updated_at: now })
-    core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: planned ? 'planned drain: the stage is picked up where it was left' : `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
+    core.record('process/resumed', 'system', { run_id: run.id, from: 'executing', reason: planned ? 'planned drain: the stage is picked up where it was left' : bootFailure ? 'boot failure: the previous boot never came up, the stage is picked up where it was left' : `restart recovery ${recoveries}/${MAX_RUN_RECOVERIES}: the stage is executed again` }, { kind: 'run', id: run.id })
     report.runs_reexecuted.push(run.id)
   }
   // 2b. Runs the deploy parked. They were stopped by the restart and nobody decided anything about them, so they go
@@ -160,10 +182,18 @@ export function recoverAfterRestart(services: CompanaiServices, opts: { recover:
     } catch { /* meeting gone or actor unknown */ }
   }
 
-  // 5. Unanswered requests, pending jury gates, autonomous runs between stages.
+  // 5. Unanswered requests now; jury gates, autonomous runs and the stages above once the boot is ready. Starting a
+  // stage is what costs model time, and a boot that is about to die must not be allowed to spend any: see
+  // `BOOT_READY_AFTER_MS`. What the timer starts is exactly what an immediate start would have.
   report.requests_rescheduled = core.scheduler.resume()
-  report.runs_continued = engine.resumeAutonomous({ recover: opts.recover, skip: new Set(toExecute) })
-  for (const runId of toExecute) { try { engine.executeStage(runId, 'system') } catch (error) { core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) } }
+  const start = () => {
+    core.markBootReady()
+    report.runs_continued = engine.resumeAutonomous({ recover: opts.recover, skip: new Set(toExecute) })
+    for (const runId of toExecute) { try { engine.executeStage(runId, 'system') } catch (error) { core.record('process/auto-execute-failed', 'system', { run_id: runId, error: error instanceof Error ? error.message : String(error) }, { kind: 'run', id: runId }) } }
+    if (toExecute.length || report.runs_continued) core.logger.info('companai: boot ready — %d stage(s) re-entered, %d run(s) continue', toExecute.length, report.runs_continued)
+  }
+  const timer = setTimeout(start, readyAfterMs)
+  timer.unref?.()
 
   core.record('system/recovered', 'system', { ...report })
   // A run in `running` with no current stage and its stages all done ran off the end of its process (an old

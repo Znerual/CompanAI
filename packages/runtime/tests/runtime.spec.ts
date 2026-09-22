@@ -1206,7 +1206,7 @@ describe('restart recovery', () => {
     // Process B: same database, fresh memory, agents that finish their work.
     const B = makeServices(lib, { json: () => ({ speakers: [] }) }, { autonomy: true, dataDir: A.dir })
     stubAgents(B.services)
-    const rec = recoverAfterRestart(B.services, { recover: true })
+    const rec = recoverAfterRestart(B.services, { recover: true, readyAfterMs: 0 })
     const { core, engine, meetings } = B.services
     expect(rec.jobs_interrupted).toBeGreaterThanOrEqual(2)
     expect(core.store.jobs.list({ status: ['queued', 'running'] }).filter(j => j.created_at < rec.jobs_interrupted)).toHaveLength(0)
@@ -1244,7 +1244,7 @@ describe('restart recovery', () => {
 
     // Recovery off: interrupted work is parked, not re-entered.
     core.store.runs.put({ ...engine.run(run.id), state: 'executing', updated_at: Date.now() })
-    const off = recoverAfterRestart(B.services, { recover: false })
+    const off = recoverAfterRestart(B.services, { recover: false, readyAfterMs: 0 })
     expect(off.runs_reexecuted).toHaveLength(0)
     expect(engine.run(run.id).state).toBe('failed')
     expect(engine.run(run.id).last_error).toMatch(/resume to retry/)

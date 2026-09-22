@@ -276,6 +276,13 @@ remote-undrain:
 ##   NO_INSTALL=1 skips `pnpm install` and `build:ui` on the box. The service runs TypeScript from source through
 ##   tsx, so a change that touches no dependency and no console asset needs neither. Leave it off whenever
 ##   package.json, the lockfile or ui/ changed.
+##   The harness ships with the same deploy whenever the local checkout's commit differs from the one recorded on
+##   the box (/srv/deepseek-harness/.code-version), and is then installed and BUILT there: CompanAI resolves the
+##   `@deepseek-ai/*` packages through their compiled lib/, so a harness copied without a build is a harness whose
+##   new exports do not exist yet. Shipped once, harness code and CompanAI code restart together — the two deployed
+##   apart booted into a crash loop (issue #21).
+##   Before the restart, deploy/import-check.sh loads the runtime's entry module on the box against the installed
+##   harness. If it does not load, the deploy stops with the old service still running. NO_CHECK=1 skips it.
 ##   The box never talks to the registry itself: its link to registry.npmjs.org times out on metadata and on
 ##   tarballs alike. Instead this machine runs scripts/registry-proxy.mjs for the length of the deploy and the ssh
 ##   session leads the box's loopback port PROXY_PORT back to it, so pnpm on the box fetches through here — TLS end
@@ -288,11 +295,18 @@ remote-undrain:
 ##   because sudo's grant is per terminal and would not carry over from one ssh to the next. Done the other way round
 ##   the prompt appeared only after the drain had waited on in-flight work, up to DRAIN_TIMEOUT, and a prompt
 ##   that appears three minutes in is one somebody has to sit and wait for.
+HARNESS_REV := $(shell git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo unknown)
 remote-deploy:
 	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh $(REMOTE) "printf %s '$(shell git -C $(ROOT) rev-parse --short HEAD)$(if $(shell git -C $(ROOT) status --porcelain),-dirty,)' > companai-stage/companai/.code-version"
+	@boxrev=$$(ssh $(REMOTE) 'cat /srv/deepseek-harness/.code-version 2>/dev/null || true'); ship=0
+	if [ "$$boxrev" != "$(HARNESS_REV)" ]; then
+	  echo ">> harness on the box is $${boxrev:-unrecorded}, here it is $(HARNESS_REV): the harness ships with this deploy and is built there"
+	  rsync -a --delete --info=progress2 --exclude node_modules --exclude .git --exclude packages/companai-bridge $(HARNESS)/ $(REMOTE):companai-stage/deepseek-harness/
+	  ssh $(REMOTE) "printf %s '$(HARNESS_REV)' > companai-stage/deepseek-harness/.code-version"; ship=1
+	fi
 	@$(WITH_PROXY)
-	@$(BOX_SSH) 'set -e; sudo -v && $(if $(NO_DRAIN),true,{ echo ">> draining (up to $(DRAIN_TIMEOUT)s)"; bash ~/companai-stage/companai/deploy/op.sh system.drain $(shell printf %s "{\"timeout_ms\": $$(expr $(DRAIN_TIMEOUT) \* 1000)}" | base64 -w0); echo; }) && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && $(if $(NO_INSTALL),echo ">> NO_INSTALL=1: leaving node_modules and ui/dist as they are",sudo -u companai $(BOX_ENV) bash -c "cd /srv/companai && $(BOX_INSTALL) && corepack pnpm build:ui") && sudo systemctl restart companai' \
+	@$(BOX_SSH) 'set -e; sudo -v && $(if $(NO_DRAIN),true,{ echo ">> draining (up to $(DRAIN_TIMEOUT)s)"; bash ~/companai-stage/companai/deploy/op.sh system.drain $(shell printf %s "{\"timeout_ms\": $$(expr $(DRAIN_TIMEOUT) \* 1000)}" | base64 -w0); echo; }) && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && { [ '"$$ship"' = 0 ] || { echo ">> installing and building the harness"; sudo rsync -a --delete $(KEEP) ~/companai-stage/deepseek-harness/ /srv/deepseek-harness/ && sudo chown -R companai:companai /srv/deepseek-harness && sudo -u companai $(BOX_ENV) DSH_CLIENT_COMMIT_HASH=$(HARNESS_REV) bash -c "cd /srv/deepseek-harness && $(BOX_INSTALL) && corepack pnpm build"; }; } && $(if $(NO_INSTALL),echo ">> NO_INSTALL=1: leaving node_modules and ui/dist as they are",sudo -u companai $(BOX_ENV) bash -c "cd /srv/companai && $(BOX_INSTALL) && corepack pnpm build:ui") && $(if $(NO_CHECK),echo ">> NO_CHECK=1: not checking that the runtime loads against the harness",sudo -u companai env HOME=/var/lib/companai bash /srv/companai/deploy/import-check.sh /srv/companai /srv/deepseek-harness) && sudo install -m 0644 /srv/companai/deploy/systemd/companai.service /etc/systemd/system/companai.service && sudo systemctl daemon-reload && sudo systemctl restart companai' \
 	  || { echo ">> deploy failed after draining; taking work again so the company is not left parked"; $(if $(NO_DRAIN),,$(MAKE) --no-print-directory remote-undrain;) exit 1; }
 	@$(MAKE) --no-print-directory remote-status
 	@$(MAKE) --no-print-directory remote-sandbox || true
