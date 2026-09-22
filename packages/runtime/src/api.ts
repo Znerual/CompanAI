@@ -922,7 +922,8 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     const where = whereOf(core, run, p.stage_id)
     const votes = p.jury?.votes ?? []
     const said = votes.filter(v => !voteCrashed(v)).map(v => `${v.role} ${v.vote === 'approve' ? 'approved' : v.vote === 'block' ? 'blocked' : v.vote === 'reject' ? 'rejected' : 'could not decide'}: ${voteFinding(v)}`).join(' ')
-    const why = (p.payload.gate as { decided_by?: string } | undefined)?.decided_by === 'human' ? 'This gate is reserved for a person.' : votes.length ? `The reviewing personas could not settle it. ${said}` : 'The reviewing personas kept failing to vote.'
+    const gaveUp = p.payload.autonomy_undecidable as { why?: string } | undefined
+    const why = `${(p.payload.gate as { decided_by?: string } | undefined)?.decided_by === 'human' ? 'This gate is reserved for a person.' : votes.length ? `The reviewing personas could not settle it. ${said}` : 'The reviewing personas kept failing to vote.'}${gaveUp ? ` The company could not decide it itself (${gaveUp.why ?? 'no decider was left'}) and will not try again until you resume the run or a new jury round runs.` : ''}`
     const fix = votes.map(v => v.fix).filter(Boolean).join(' ')
     items.push({ id: `decide:${p.id}`, kind: 'decide', title: `Decide the ${String(p.gate_type).replace('_', ' ')} gate after ${p.payload.stage_display}`, detail: `${p.process_id} · ${gateHeadline(p as never)}`, ...(run?.project_id ? { project_id: run.project_id } : {}), ref_kind: 'proposal', ref_id: p.id, created_at: p.created_at, due_at: p.deadline_at, priority: 1,
       summary: `${inWords(where) || 'A stage'} finished its work and waits at its gate. ${why} Approve to let the run go on, block to send the stage back with your feedback, reject to stop the whole run.`,

@@ -108,6 +108,28 @@ export class DecisionChain {
   private authority() { return { types: this.core.gateTypes, final_authority: this.core.specialists.rolesWith('final_authority') } }
   pending(): Proposal[] { return this.store.proposals.list({ status: 'pending' }, { orderBy: 'created_at ASC' }) }
 
+  /**
+   * Let autonomy try again on gates it had given up on.
+   *
+   * `autonomy_undecidable` is written when the chairman fallback finds no decider, so that the box does not retry a
+   * hopeless gate every tick. It is not a verdict on the gate: the rule that made it undecidable may have changed
+   * (on the box, the "initiator is the author" rule was fixed and the gate stayed skipped), a person may have put the
+   * run back to work, or a new jury round may be about to vote. Each of those is a reason to try once more, so each
+   * clears the mark — on the pending proposals of a run, or on one proposal by name. Returns what it cleared.
+   */
+  reconsiderUndecidable(scope: { run_id: string } | { proposal_id: string }, reason: string): string[] {
+    const candidates = 'proposal_id' in scope ? [this.store.proposals.get(scope.proposal_id)].filter((p): p is Proposal => !!p) : this.store.proposals.list({ run_id: scope.run_id, status: 'pending' })
+    const cleared: string[] = []
+    for (const p of candidates) {
+      if (p.status !== 'pending' || p.payload.autonomy_undecidable === undefined) continue
+      const { autonomy_undecidable: was, ...payload } = p.payload
+      this.store.proposals.put({ ...p, payload, updated_at: Date.now() })
+      this.core.record('autonomy/gate-reconsidered', 'system', { proposal_id: p.id, run_id: p.run_id, reason, was }, { kind: 'proposal', id: p.id })
+      cleared.push(p.id)
+    }
+    return cleared
+  }
+
   /** Human or management decision. Idempotent guard: only a pending proposal can be decided. */
   async decide(proposalId: string, outcome: 'approved' | 'blocked' | 'rejected' | 'amended', decidedBy: string, reason: string, amendedPayload?: Record<string, unknown>): Promise<DecisionRecord> {
     const p0 = this.proposal(proposalId)
@@ -285,6 +307,8 @@ export class DecisionChain {
     // jury vote was the one turn in the company that could not be joined to anything: 259 of the box's 302
     // unattached Traces were votes, which is to say the judging behaviour was the part we could not look at.
     const judged = this.stageRunJudged(p.run_id, p.stage_id)
+    // A new round is a new chance: whatever made the chairman give up last time is not assumed to hold now.
+    this.reconsiderUndecidable({ proposal_id: p.id }, 'a new jury round')
     this.core.record('jury/started', requestedBy, { proposal_id: p.id, actors: roster }, { kind: 'proposal', id: p.id })
     const votes = await mapLimit(roster, this.core.config.agents.maxParallel, async ref => {
       const actor = this.core.specialists.resolveActor(ref, run.project_id)

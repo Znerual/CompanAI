@@ -1776,6 +1776,8 @@ export class ProcessEngine {
     const { rework_stage: _rework, ...ctx } = ctx1
     const updated = this.save({ ...run, state: 'running', last_error: undefined as never, run_context: rejudge ? ctx : ctx1 })
     this.core.record('process/resumed', actor, { run_id: runId, from: run.state, rejudge, rework_counted_from: priorBlocks }, { kind: 'run', id: runId })
+    // A person acting on the run is a reason for autonomy to try its gates again (issue #24).
+    this.decisions.reconsiderUndecidable({ run_id: runId }, `resumed by ${actor}`)
     if (rejudge) { setTimeout(() => { void this.proposeGate(runId, { proposer: run.initiator ?? 'system' }).catch(error => this.ctx.logger.warn('companai: gate proposal on rejudge failed: %o', error)) }, 0); return updated }
     // Resuming means the stage runs again: an autonomous process picks up at once, a manual one waits for execute.
     if (proc && this.autonomous(proc) && updated.current_stage_id && !updated.waiting_proposal_id) setTimeout(() => this.autoExecute(runId), 0)
