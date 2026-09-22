@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useId, useRef, useState } from 'react'
 import { call } from './api.ts'
 import { go, projectColor, useAsync, usePersisted } from './App.tsx'
 
@@ -30,20 +30,28 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
   // Housekeeping ticks (reflections, question triage) are hidden by default: on the box they were 300 marks under 12 runs.
   const [showHk, setShowHk] = usePersisted('cal.housekeeping', false)
   const q = useAsync(() => call<Timeline>('timeline.list', { from: qwin.from, to: qwin.to, ...(scope?.project_id ? { project_id: scope.project_id } : {}), ...(scope?.run_id ? { run_id: scope.run_id } : {}), ...(all ? { all: true } : {}) }), [tick, qwin.from, qwin.to, scope?.project_id, scope?.run_id, all])
-  // Drag to pan. A pointer that moves more than a few pixels becomes a drag and swallows the click that would otherwise open a mark.
+  // How far the rows are scrolled under the fixed axis, in user units. The company calendar has more projects than fit a
+  // screen, so the rows pan vertically inside their own viewport instead of making the page grow.
+  const [scrollY, setScrollY] = useState(0)
+  // Drag to pan in both directions. A pointer that moves more than a few pixels becomes a drag and swallows the click that
+  // would otherwise open a mark. The pointer is captured only once it is a drag: capturing on pointerdown retargets the
+  // click to the <svg>, and the gates and meetings under the cursor then never see it.
   const svgRef = useRef<SVGSVGElement>(null)
-  const drag = useRef<{ x0: number; from: number; to: number; moved: boolean } | null>(null)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const drag = useRef<{ x0: number; y0: number; from: number; to: number; sy: number; moved: boolean; id: number } | null>(null)
   const [dragging, setDragging] = useState(false)
-  const onPointerDown = (e: React.PointerEvent<SVGSVGElement>) => { if (e.button !== 0) return; drag.current = { x0: e.clientX, from: win.from, to: win.to, moved: false }; e.currentTarget.setPointerCapture(e.pointerId) }
+  const onPointerDown = (e: React.PointerEvent<SVGSVGElement>) => { if (e.button !== 0) return; drag.current = { x0: e.clientX, y0: e.clientY, from: win.from, to: win.to, sy: scrollY, moved: false, id: e.pointerId } }
   const onPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     const g = drag.current; if (!g) return
-    const dx = e.clientX - g.x0
-    if (!g.moved && Math.abs(dx) < 4) return
-    if (!g.moved) { g.moved = true; setDragging(true) }
-    const r = e.currentTarget.getBoundingClientRect(); const ms = -(dx / r.width * W) / (W - LX - 10) * (g.to - g.from)
+    const dx = e.clientX - g.x0, dy = e.clientY - g.y0
+    if (!g.moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return
+    if (!g.moved) { g.moved = true; setDragging(true); e.currentTarget.setPointerCapture(e.pointerId) }
+    const r = e.currentTarget.getBoundingClientRect()
+    const ms = -(dx / r.width * W) / (W - LX - 10) * (g.to - g.from)
     setWin({ from: g.from + ms, to: g.to + ms })
+    if (r.height) setScrollY(clampY(g.sy - dy / r.height * viewH))
   }
-  const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => { const g = drag.current; drag.current = null; if (g?.moved) { setDragging(false); setTimeout(() => { suppressClick.current = false }, 0); suppressClick.current = true }; e.currentTarget.releasePointerCapture?.(e.pointerId) }
+  const onPointerUp = (e: React.PointerEvent<SVGSVGElement>) => { const g = drag.current; drag.current = null; if (g?.moved) { setDragging(false); setTimeout(() => { suppressClick.current = false }, 0); suppressClick.current = true; e.currentTarget.releasePointerCapture?.(g.id) } }
   const suppressClick = useRef(false)
   // Wheel zooms around the cursor; a horizontal wheel or shift + wheel pans. React registers wheel listeners as passive, so
   // attach natively to be able to prevent page scroll. A scoped calendar sits inside a scrolling page and takes no wheel at
@@ -51,11 +59,19 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
   useEffect(() => {
     const el = svgRef.current; if (!el || scope) return
     const onWheel = (e: WheelEvent) => {
-      e.preventDefault()
       const rect = el.getBoundingClientRect()
-      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { pan((e.deltaX || e.deltaY) / 800); return }
-      const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10)))
-      zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15, fx)
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) { e.preventDefault(); pan((e.deltaX || e.deltaY) / 800); return }
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        e.preventDefault()
+        const fx = Math.max(0, Math.min(1, ((e.clientX - rect.left) / rect.width * W - LX) / (W - LX - 10)))
+        zoom(e.deltaY > 0 ? 1.15 : 1 / 1.15, fx)
+        return
+      }
+      // A plain wheel moves the rows, which is what a wheel does everywhere else. Once the last row is on screen the
+      // event is left to the page, so the window still scrolls at the end of the list.
+      if (maxScroll.current <= 0) return
+      e.preventDefault()
+      setScrollY(y => clampYRef.current(y + e.deltaY / rect.height * viewHRef.current))
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
@@ -75,6 +91,15 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
     setWin({ from: lo - pad, to: hi + pad })
   }, [d, scope?.project_id, scope?.run_id])
   const W = 900, LX = 160, H0 = 46, LH = 44, PAD = 12
+  // The svg keeps its 900-unit coordinate width and scales to the pane; the viewport's height in those units follows the
+  // pane's aspect ratio, so a row is the same size however wide the pane is.
+  const [box, setBox] = useState<{ w: number; h: number }>({ w: 900, h: 460 })
+  useEffect(() => {
+    const el = wrapRef.current; if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0) setBox({ w: r.width, h: r.height }) })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   const lanes = d?.lanes ?? []
   const hkTotal = lanes.reduce((n, l) => n + ((l.housekeeping as Any[] | undefined)?.length ?? 0), 0)
   const meetingsByLane = new Map<string, Any[]>()
@@ -97,9 +122,40 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
     cursor += h
   }
   if (loose.length) { rows.push({ kind: 'meetings', y: cursor + LH / 2 }); cursor += LH }
-  const height = cursor + PAD
+  // With nothing to draw the calendar is still tall enough for the line that says so.
+  const contentH = rows.length ? cursor + PAD : H0 + 34
+  // Scoped, the calendar is a strip inside a scrolling page and is exactly as tall as its rows. On Home it is a viewport:
+  // as tall as the pane, with the rows panning under a fixed axis.
+  const viewH = scope ? contentH : Math.max(H0 + 2 * LH, Math.round(900 * box.h / Math.max(1, box.w)))
+  const maxScrollY = Math.max(0, contentH - viewH)
+  const clampY = (y: number) => Math.max(0, Math.min(maxScrollY, y))
+  const viewHRef = useRef(viewH); viewHRef.current = viewH
+  const clampYRef = useRef(clampY); clampYRef.current = clampY
+  const maxScroll = useRef(maxScrollY); maxScroll.current = maxScrollY
+  // A window that shrank (fewer runs, a taller pane) must not leave the rows scrolled past their end.
+  useEffect(() => { setScrollY(y => Math.max(0, Math.min(maxScrollY, y))) }, [maxScrollY])
+  const height = viewH
   const x = (t: number) => LX + ((t - from) / (to - from)) * (W - LX - 10)
   const clampX = (t: number) => Math.max(LX, Math.min(W - 10, x(t)))
+  // A run's line is clamped to the edges so a run that started before the window still reads as running through it. A point
+  // mark is not: a gate from three months ago drawn on the left edge claims a date it does not have — it is left out instead,
+  // which is also what keeps the drawing small when the window is zoomed in far.
+  const inWindow = (t: number) => t >= from - (to - from) * 0.02 && t <= to + (to - from) * 0.02
+  // Only the rows inside the viewport are drawn: the company calendar has more projects than one screen holds.
+  const visibleRows = rows.filter(r => r.y - scrollY > H0 - 40 && r.y - scrollY < viewH + 40)
+  const clipId = useId()
+  // The scrollbar: press it to jump, drag it to run through the rows.
+  const barTop = H0, barH = Math.max(1, viewH - H0 - 4)
+  const toScroll = (clientY: number, el: SVGGElement) => { const r = el.ownerSVGElement!.getBoundingClientRect(); const f = ((clientY - r.top) / r.height * viewH - barTop) / barH; return clampY(f * contentH - viewH / 2) }
+  const onBarDown = (e: React.PointerEvent<SVGGElement>) => {
+    e.stopPropagation()
+    const el = e.currentTarget
+    el.setPointerCapture(e.pointerId)
+    setScrollY(toScroll(e.clientY, el))
+    const move = (ev: PointerEvent) => setScrollY(toScroll(ev.clientY, el))
+    const up = () => { el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up) }
+    el.addEventListener('pointermove', move); el.addEventListener('pointerup', up)
+  }
   const step = days > 120 ? 30 * DAY : days > 45 ? 7 * DAY : days > 3 ? DAY : days > 0.5 ? 6 * 3600_000 : 3600_000
   const ticks: number[] = []
   for (let t = Math.ceil(from / step) * step; t <= to; t += step) ticks.push(t)
@@ -125,36 +181,49 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
           <button onClick={() => go('meeting/new', { at: String(Date.now()), ...(scope?.project_id ? { project: scope.project_id } : {}), ...(scope?.run_id ? { run: scope.run_id } : {}) })}>Schedule a meeting</button>
         </div>
       </div>
-      <div className="calwrap">
+      <div className={`calwrap${scope ? '' : ' tall'}`} ref={wrapRef}>
       <button className="iconbtn" onClick={() => pan(-0.5)} title="Earlier" aria-label="Earlier">‹</button>
-      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label="Runs and gates over time" ref={svgRef} className={dragging ? 'dragging' : undefined} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onClickCapture={e => { if (suppressClick.current) { e.stopPropagation(); e.preventDefault() } }} style={{ touchAction: 'none' }}>
+      <svg viewBox={`0 0 ${W} ${height}`} preserveAspectRatio="none" role="img" aria-label="Runs and gates over time" ref={svgRef} className={dragging ? 'dragging' : undefined} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onClickCapture={e => { if (suppressClick.current) { e.stopPropagation(); e.preventDefault() } }} style={{ touchAction: 'none' }}>
+        <defs><clipPath id={clipId}><rect x={0} y={H0 - 6} width={W} height={Math.max(0, height - H0 + 6)} /></clipPath></defs>
         <g className="grid axis">
-          {axis.map(a => <g key={a.t}><line x1={x(a.t)} y1={H0 - 6} x2={x(a.t)} y2={height - PAD} />{a.ctx ? <text className="ctx" x={x(a.t) + 3} y={13}>{a.ctx}</text> : null}<text className="val" x={x(a.t) + 3} y={H0 - 10}>{a.val}</text></g>)}
-          {d ? <line className="today" x1={x(d.now)} y1={H0 - 6} x2={x(d.now)} y2={height - PAD} /> : null}
+          {axis.map(a => <g key={a.t}><line x1={x(a.t)} y1={H0 - 6} x2={x(a.t)} y2={height} />{a.ctx ? <text className="ctx" x={x(a.t) + 3} y={13}>{a.ctx}</text> : null}<text className="val" x={x(a.t) + 3} y={H0 - 10}>{a.val}</text></g>)}
+          {d ? <line className="today" x1={x(d.now)} y1={H0 - 6} x2={x(d.now)} y2={height} /> : null}
         </g>
-        {rows.map(r => {
+        <g clipPath={`url(#${clipId})`}><g transform={`translate(0 ${-scrollY})`}>
+        {visibleRows.map(r => {
           const y = r.y
-          if (r.kind === 'meetings') return <g key="loose"><text className="lanelabel" x={8} y={y + 4}>meetings</text>{loose.map(m => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={projectColor(m.project_id)} />)}</g>
+          if (r.kind === 'meetings') return <g key="loose"><text className="lanelabel" x={8} y={y + 4}>meetings</text>{loose.filter(m => inWindow(m.at)).map(m => <MeetingMark key={m.meeting_id} m={m} cx={x(m.at)} cy={y} color={projectColor(m.project_id)} />)}</g>
           const l = r.lane
           const color = projectColor(l.project_id)
           const end = l.end ?? d!.now
           const groupTop = r.y - SUB / 2 - (r.group.lanes.length > 1 ? 0 : (LH - SUB) / 2)
+          // Three states a reader acts on, told in colour: waiting for you (red halo), still working (full colour),
+          // finished (the same colour, faded). The run's own colour stays its project's, so the grouping still reads.
+          const done = l.end !== null && l.end !== undefined
+          const live = l.state === 'running' || l.state === 'executing'
           return (
             <g key={l.run_id}>
               {r.first ? <GroupLabel name={projectName(l.project_id)} runs={r.group.lanes.length} color={color} y={groupTop} height={Math.max(LH, r.group.lanes.length * SUB + 8)} width={LX - 16} /> : null}
               <text className="lanelabel p" x={Math.min(clampX(l.start) + 2, W - 120)} y={y - 7} style={{ fontSize: 10, pointerEvents: 'none' }}>{l.process_id}{showHk && l.housekeeping?.length ? ` · ${l.housekeeping.length} housekeeping` : ''}</text>
-              <line className="run" x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={l.end ? undefined : l.state === 'running' || l.state === 'executing' ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state} · {l.current_stage_id ?? 'completed'}</title></line>
-              {l.gates.map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={clampX(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}</title></g>)}
-              {(showHk ? (l.housekeeping ?? []) : []).map((h: Any) => <g key={h.run_id} className={`housekeeping ${h.state}`} onClick={() => go(`run/${h.run_id}`)} style={{ cursor: 'pointer' }}><line x1={clampX(h.at)} y1={y + 5} x2={clampX(h.at)} y2={y + 10} stroke={color} strokeWidth={h.state === 'failed' ? 2.5 : 1.5} opacity={h.state === 'completed' ? 0.45 : 0.9} /><title>{h.process_id} · {h.state} (housekeeping of {l.process_id})</title></g>)}
-              {(meetingsByLane.get(l.run_id) ?? []).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={clampX(m.at)} cy={y} color={color} />)}
+              {l.needs_you ? <line className="needshalo" x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} /> : null}
+              <line className={`run ${l.needs_you ? 'needs' : done ? 'done' : 'active'}`} x1={clampX(l.start)} y1={y} x2={clampX(end)} y2={y} stroke={color} strokeDasharray={done || live ? undefined : '2 3'} onClick={() => go(`run/${l.run_id}`)} style={{ cursor: 'pointer' }}><title>{l.process_id} · {l.state}{l.needs_you ? ' · waits for you (see the inbox)' : ''} · {l.current_stage_id ?? 'completed'}</title></line>
+              {live ? <circle className="livedot" cx={clampX(end)} cy={y} r={3.5} fill={color} /> : null}
+              {l.gates.filter((g: Any) => inWindow(g.decided_at ?? g.at)).map((g: Any) => <g key={g.proposal_id} className={`gate ${g.status === 'pending' ? 'pending' : ['approved', 'amended', 'auto_approved'].includes(g.status) ? 'approved' : g.status === 'withdrawn' ? 'withdrawn' : 'rejected'}${g.needs_you ? ' needs' : ''}`} onClick={() => go(`proposal/${g.proposal_id}`)}><rect x={x(g.decided_at ?? g.at) - 7} y={y - 7} width={14} height={14} rx={2} /><title>{g.stage_id} · {g.gate_type} · {g.status}{g.needs_you ? ' · waits for your decision' : ''}</title></g>)}
+              {(showHk ? (l.housekeeping ?? []) : []).filter((h: Any) => inWindow(h.at)).map((h: Any) => <g key={h.run_id} className={`housekeeping ${h.state}${h.needs_you ? ' needs' : ''}`} onClick={() => go(`run/${h.run_id}`)} style={{ cursor: 'pointer' }}><line x1={x(h.at)} y1={y + 5} x2={x(h.at)} y2={y + 10} stroke={h.needs_you ? 'var(--bad)' : color} strokeWidth={h.needs_you || h.state === 'failed' ? 2.5 : 1.5} opacity={h.state === 'completed' ? 0.45 : 0.9} /><title>{h.process_id} · {h.state}{h.needs_you ? ' · waits for you' : ''} (housekeeping of {l.process_id})</title></g>)}
+              {(meetingsByLane.get(l.run_id) ?? []).filter((m: Any) => inWindow(m.at)).map((m: Any) => <MeetingMark key={m.meeting_id} m={m} cx={x(m.at)} cy={y} color={color} />)}
             </g>
           )
         })}
+        </g></g>
         {rows.length === 0 ? <text x={LX} y={H0 + 16} className="lanelabel" style={{ fill: 'var(--ink-3)', pointerEvents: 'none' }}>{scope ? 'Nothing here yet.' : 'No runs in this window. Start one from Projects, or schedule a meeting with the button above.'}</text> : null}
+        {maxScrollY > 0 ? <g className="vbar" onPointerDown={onBarDown}>
+          <rect className="track" x={W - 7} y={H0} width={5} height={height - H0 - 4} rx={2.5} />
+          <rect className="thumb" x={W - 7} y={H0 + (height - H0 - 4) * (scrollY / contentH)} width={5} height={Math.max(14, (height - H0 - 4) * (viewH / contentH))} rx={2.5} />
+        </g> : null}
       </svg>
       <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
       </div>
-      <div className="legend"><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span>{showHk ? <span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping</span> : null}<span>click a line to open it · drag to move{scope ? '' : ' · wheel to zoom'}</span></div>
+      <div className="legend"><span><i className="sw needs" />waits for you</span><span><i className="sw active" />working</span><span><i className="sw done" />finished</span><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span>{showHk ? <span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping</span> : null}<span>click a mark to open it · drag to move in time and through the rows{scope ? '' : ' · ctrl + wheel zooms'}</span></div>
     </div>
   )
 }

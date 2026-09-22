@@ -15,7 +15,9 @@ const reasonPrompt = (o: Option) => o.op === 'runs.answer_question' ? 'Your answ
 /** A `runs.answer_question` option needs the question id; the entry carries the run, the run page carries the questions. */
 const needsPage = (o: Option) => o.op === 'runs.answer_question'
 
-export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
+/** `onChanged` fires when this pane acted on something: the calendar beside it redraws from the same fact, rather than
+ * keeping the old colours until the next event from the server. */
+export function Inbox({ tick, onEvent, onChanged }: { tick: number; onEvent: EventSink; onChanged?: () => void }) {
   const me = useMe().data
   // Which projects this Operator follows. Per-Operator, so it is the server's, not this browser's; the toggle below
   // is the opposite — a view preference that belongs to the device (ADR 0019).
@@ -63,10 +65,10 @@ export function Inbox({ tick, onEvent }: { tick: number; onEvent: EventSink }) {
         <div className="small muted">You are not watching any project yet, so this list holds only what belongs to the whole company. Follow one, or act in it and it follows you.</div>
         {(projects.data ?? []).map(p => <div key={p.id} className="row between">
           <a onClick={() => go(`project/${p.id}`)}>{p.display_name}</a>
-          <button className="quiet small" disabled={act.busy} onClick={() => act.run(() => call('operators.watch', { project_id: p.id }), () => watching.reload())}>Watch</button>
+          <button className="quiet small" disabled={act.busy} onClick={() => act.run(() => call('operators.watch', { project_id: p.id }), () => { watching.reload(); onChanged?.() })}>Watch</button>
         </div>)}
       </div> : null}
-      <NeedsYou items={items} onDone={() => q.reload()} title={null} where={t => <>{name(t.project_id)}{t.where?.process ? ` · ${t.where.process.name}` : ''}</>} />
+      <NeedsYou items={items} onDone={() => { q.reload(); onChanged?.() }} title={null} where={t => <>{name(t.project_id)}{t.where?.process ? ` · ${t.where.process.name}` : ''}</>} />
 
       <div className="sect">
         <div className="sect-h"><h2>Company now</h2></div>

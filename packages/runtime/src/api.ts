@@ -1042,27 +1042,45 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
   const proposals = scoped ? runs.flatMap(r => core.store.proposals.list({ run_id: r.id }, { orderBy: 'created_at ASC' })) : core.store.proposals.list({}, { orderBy: 'created_at ASC', limit: 2000 })
   const ended = (r: ProcessRun) => r.state === 'completed' || r.state === 'aborted' ? r.updated_at : null
   // Housekeeping (reflection, question triage, process/guideline changes) hangs off the run it was spawned by.
-  const housekeeping = new Map<string, { run_id: string; process_id: string; state: string; at: number; end: number | null }[]>()
+  const housekeeping = new Map<string, { run_id: string; process_id: string; state: string; at: number; needs_you: boolean }[]>()
   const primary: ProcessRun[] = []
   // The parent must be one of the runs drawn here, not merely one that exists: a reflection whose parent fell outside the
   // window or the scope gets its own lane, rather than being hung on a lane that is not there and drawn nowhere.
+  // A run state that stops the run until a person acts. The calendar paints these, so the reader sees what waits for them
+  // without opening anything; the inbox says the same thing in words — and must say the same thing: a lane painted red
+  // with an empty inbox is a lie the reader cannot check.
+  const STUCK = new Set(['failed', 'blocked_budget', 'blocked_usage', 'interrupted', 'waiting_requirements'])
+  // The two runs the inbox makes no row for, and which the calendar must not paint red either: a failed piece of
+  // housekeeping, which is audited inside its parent, and a blocked write claim, which has its own entry about the write.
+  const noRow = (r: ProcessRun) => (read.parentRunId(r) && (r.state === 'failed' || r.state === 'interrupted')) || (r.process_id === 'write-claim' && r.state === 'interrupted')
+  const gatesOf = (runId: string) => proposals.filter(p => p.run_id === runId).map(p => ({ proposal_id: p.id, stage_id: p.stage_id, gate_type: p.gate_type, at: p.created_at, deadline_at: p.deadline_at, status: p.status, decided_at: p.status === 'pending' ? null : p.updated_at, needs_you: p.status === 'pending' && gateNeedsPerson(p) }))
+  // The same three reasons the inbox has a row for: a gate reserved for the human, a question escalated to them, a run stopped.
+  const needsPerson = (r: ProcessRun, gates: { needs_you: boolean }[]) => !noRow(r) && (gates.some(g => g.needs_you) || STUCK.has(r.state) || runctx.questions(r).some(read.waitsForHuman))
   const drawn = new Set(runs.map(r => r.id))
+  const parentOf = new Map(runs.map(r => [r.id, read.parentRunId(r)]))
+  // Housekeeping nests: a reflection spawns a question triage, so the triage's parent is itself housekeeping and has no
+  // lane. Walking up to the last drawn ancestor puts the triage on the lane its work belongs to. Hanging it on its direct
+  // parent instead lost it: the ticks of a run that is not a lane are never read, and 7 of 57 runs were drawn nowhere.
+  const anchorOf = (r: ProcessRun): string | null => {
+    let cur = r.id
+    const seen = new Set([cur])
+    for (let p = parentOf.get(cur); p && drawn.has(p) && !seen.has(p); p = parentOf.get(cur)) { cur = p; seen.add(p) }
+    return cur === r.id ? null : cur
+  }
   for (const r of runs) {
-    const parent = read.parentRunId(r)
-    if (parent && drawn.has(parent)) { const list = housekeeping.get(parent) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at }); housekeeping.set(parent, list) }
+    const anchor = anchorOf(r)
+    if (anchor) { const list = housekeeping.get(anchor) ?? []; list.push({ run_id: r.id, process_id: r.process_id, state: r.state, at: r.created_at, needs_you: needsPerson(r, gatesOf(r.id)) }); housekeeping.set(anchor, list) }
     else primary.push(r)
   }
-  // A run state that stops the run until a person acts. The calendar paints these, so the reader sees what waits for them
-  // without opening anything; the inbox says the same thing in words.
-  const STUCK = new Set(['failed', 'blocked_budget', 'blocked_usage', 'interrupted', 'waiting_requirements'])
   const lanes = primary.map(r => {
-    const gates = proposals.filter(p => p.run_id === r.id).map(p => ({ proposal_id: p.id, stage_id: p.stage_id, gate_type: p.gate_type, at: p.created_at, deadline_at: p.deadline_at, status: p.status, decided_at: p.status === 'pending' ? null : p.updated_at, needs_you: p.status === 'pending' && gateNeedsPerson(p) }))
-    // The same three reasons the inbox has a row for: a gate reserved for the human, a question escalated to them, a run stopped.
-    const needsYou = gates.some(g => g.needs_you) || STUCK.has(r.state) || runctx.questions(r).some(read.waitsForHuman)
+    const gates = gatesOf(r.id)
+    const hk = housekeeping.get(r.id) ?? []
+    // A reflection out of tokens is an inbox row of its own, and it is drawn as a tick on this lane — which is hidden
+    // unless housekeeping is shown. So the lane carries it: the reader sees one red line per thing that waits for them.
+    const needsYou = needsPerson(r, gates) || hk.some(h => h.needs_you)
     return {
       run_id: r.id, process_id: r.process_id, project_id: r.project_id ?? null, state: r.state, start: r.created_at, end: ended(r), current_stage_id: r.current_stage_id ?? null,
-      needs_you: needsYou, gates,
-      housekeeping: housekeeping.get(r.id) ?? [],
+      needs_you: needsYou, gates, housekeeping: hk,
     }
   })
   // Which lane a meeting sits on is decided here, not in the calendar: its linked run's lane, else any lane of its

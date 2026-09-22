@@ -19,15 +19,15 @@ export function Operators({ tick }: { tick: number }) {
   const rows = q.data ?? []
   const admins = rows.filter(r => r.level === 'admin' && !r.disabled)
 
-  if (meq.error) return <div><h3>Operators</h3><div className="error">{meq.error}</div></div>
-  if (!me) return <div><h3>Operators</h3><div className="muted">Loading…</div></div>
+  if (meq.error) return <div><h2>Operators</h2><div className="error">{meq.error}</div></div>
+  if (!me) return <div><h2>Operators</h2><div className="muted">Loading…</div></div>
   if (!me.identity_enabled) return <div>
-    <h3>Operators</h3>
+    <h2>Operators</h2>
     <p className="small muted">Identity is off, so the console is one unnamed seat: everything is done by <code>human</code>, nobody is an admin and there is no roster to manage. Turn it on by putting the authenticating proxy in front and applying <code>deploy/companai.lan.patch.yml</code> — see <code>deploy/README.md</code>.</p>
   </div>
 
   return <div>
-    <h3>Operators <span className="faint">{rows.length} on the roster</span></h3>
+    <h2>Operators <span className="faint">{rows.length} on the roster</span></h2>
     <p className="small muted">Everyone the company has seen. A person joins this list the first time they sign in — adding them to the user file is not enough on its own. Deactivating stops an Operator acting here; it does not stop them signing in, which is set where the accounts are.</p>
     {act.error ? <div className="error">{act.error}</div> : null}
     <div className="rows">

@@ -232,6 +232,17 @@ table.kv tr + tr th, table.kv tr + tr td { border-top: 1px solid var(--rule-2); 
 .cal text.lanelabel { fill: var(--ink); font-size: 14px; }
 .cal .run { stroke-width: 5; stroke-linecap: round; opacity: .9; }
 .cal .run.dim { opacity: .35; }
+/* Three states, told in colour: finished fades back, working stays full, waiting for you wears a red halo. */
+.cal .run.done { opacity: .34; stroke-width: 3.5; }
+.cal .run.active { opacity: .95; }
+.cal .run.needs { opacity: 1; }
+.cal .needshalo { stroke: var(--bad); stroke-width: 11; stroke-linecap: round; opacity: .3; pointer-events: none; }
+.cal .livedot { opacity: .95; }
+.cal .gate.needs rect { stroke: var(--bad); stroke-width: 2.5; }
+.cal .vbar .track { fill: var(--rule-2); }
+.cal .vbar .thumb { fill: var(--ink-3); opacity: .55; }
+.cal .vbar:hover .thumb { opacity: .85; }
+.cal .vbar { cursor: pointer; }
 .cal .gate { cursor: pointer; }
 .cal .gate rect { stroke: #fff; stroke-width: 1.5; }
 .cal .gate.approved rect { fill: var(--ok); } .cal .gate.pending rect { fill: var(--warn); } .cal .gate.rejected rect { fill: var(--bad); } .cal .gate.withdrawn rect { fill: var(--ink-3); }
@@ -241,6 +252,10 @@ table.kv tr + tr th, table.kv tr + tr td { border-top: 1px solid var(--rule-2); 
 .cal .hit:hover { fill: rgba(44,82,130,.05); }
 .legend { display: flex; gap: 16px; font-size: 12px; color: var(--ink-2); margin: 8px 0 0; flex-wrap: wrap; align-items: center; }
 .legend i { display: inline-block; width: 10px; height: 10px; margin-right: 5px; vertical-align: -1px; }
+.legend i.sw { width: 14px; height: 4px; border-radius: 2px; background: var(--ink-2); }
+.legend i.sw.needs { background: var(--bad); }
+.legend i.sw.active { background: var(--ink-2); }
+.legend i.sw.done { background: var(--ink-2); opacity: .34; }
 .form { display: grid; gap: 8px; max-width: 640px; }
 .form label { font-size: 12.5px; color: var(--ink-2); display: grid; gap: 3px; }
 .row.end { justify-content: flex-end; }
@@ -265,6 +280,9 @@ table.kv tr + tr th, table.kv tr + tr td { border-top: 1px solid var(--rule-2); 
 .iconbtn { width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center; font-size: 16px; line-height: 1; }
 .pane-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .calwrap { display: grid; grid-template-columns: 28px 1fr 28px; gap: 6px; align-items: stretch; }
+/* On Home the calendar is a viewport: it fills the pane and the rows pan inside it, rather than growing the page. */
+.calwrap.tall { height: calc(100vh - 190px); min-height: 300px; }
+.calwrap.tall > svg { height: 100%; }
 /* A calendar inside a page keeps the width its viewBox was drawn for: stretched to a full page, every label scales up with it. */
 .cal.scoped .calwrap { max-width: 980px; }
 .cal.scoped .legend { max-width: 980px; }
