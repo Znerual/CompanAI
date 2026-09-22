@@ -96,6 +96,29 @@ describe('the Usage cap', () => {
     expect(engine.runDetail(run.id).usage).toMatchObject({ cap_tokens: PER_TURN })
   })
 
+  it('burns no attempt when a run still over its cap is put back to work', async () => {
+    const { services } = makeServices(writes)
+    const { engine, core } = services
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human' })
+    engine.setUsageCap(run.id, PER_TURN, 'human')
+    await engine.executeStageNow(run.id)
+    expect(engine.run(run.id).state).toBe('blocked_usage')
+    const stage = engine.run(run.id).current_stage_id!
+    const attempts = engine.run(run.id).stage_attempt[stage]
+    const stageRuns = core.store.stageRuns.list({ run_id: run.id, stage_id: stage }).length
+    const blocks = core.store.audit.list({ type: 'process/blocked-usage' }).length
+
+    // Put back to work without raising the cap: the operator resumed, the bound is still there.
+    engine.resume(run.id, 'human')
+    await expect(engine.executeStageNow(run.id)).rejects.toThrow(/Usage cap/)
+
+    expect(engine.run(run.id).stage_attempt[stage], 'an attempt that ran nothing is not an attempt').toBe(attempts)
+    expect(core.store.stageRuns.list({ run_id: run.id, stage_id: stage }), 'no cancelled StageRun with no work behind it').toHaveLength(stageRuns)
+    expect(engine.run(run.id).state, 'the run is blocked again, and says which bound').toBe('blocked_usage')
+    expect(engine.run(run.id).run_context.usage_block).toMatchObject({ scope: 'run', cap_tokens: PER_TURN })
+    expect(core.store.audit.list({ type: 'process/blocked-usage' }).length, 'the block is recorded once for the refused execution').toBe(blocks + 1)
+  })
+
   it('is not the Spend cap: a run out of tokens is blocked_usage, never blocked_budget', async () => {
     const { services } = makeServices(writes)
     const { engine } = services

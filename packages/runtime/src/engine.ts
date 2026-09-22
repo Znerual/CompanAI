@@ -533,6 +533,18 @@ export class ProcessEngine {
       if (!canExecute(run)) throw new ProcessError(`Run ${runId} cannot execute (state=${run.state})`, 'NOT_RUNNABLE')
       const proc = this.process(run.process_id, run.process_version)
       const stage = getStage(proc, run.current_stage_id!)
+      // The tokens are read before the attempt counter moves. The check inside the try below is for a cap reached
+      // while the stage runs; reaching here already over the cap — which is what resuming a `blocked_usage` run
+      // without raising it does — used to bump `stage_attempt`, write a `StageRun` that never ran a step, cancel it
+      // and write another `process/blocked-usage` record, every time. `stage_attempt` is load-bearing for the
+      // training data: an Attempt is one `stage_run_id`, so an attempt with execution facts and no work behind it
+      // is a lie in the export. The run keeps the block it already had and says so instead.
+      const overCap = this.usageBlock(run, stage.id)
+      if (overCap) {
+        this.save({ ...run, state: 'blocked_usage', last_error: overCap.message, run_context: { ...run.run_context, usage_block: overCap.details } as never })
+        this.core.record('process/blocked-usage', 'system', { run_id: run.id, stage_id: stage.id, ...overCap.details, before_attempt: true }, { kind: 'run', id: run.id })
+        throw overCap
+      }
       const attempt = (run.stage_attempt[stage.id] ?? 0) + 1
       const stageRun: StageRun = { id: newId('stg'), run_id: run.id, stage_id: stage.id, attempt, state: 'running', artefact_ids: [], cost_usd: 0, started_at: Date.now() }
       this.store.stageRuns.put(stageRun)
