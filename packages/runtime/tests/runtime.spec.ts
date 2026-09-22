@@ -750,6 +750,8 @@ describe('company processes: project start, messaging, topology change, reflecti
     const m = collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering:collab-p:default', kind: 'finding', text: 'p95 is 4.1s on the 27B model', run_id: run.id })
     expect(m.channel_id).toBe('working-group')
     expect(() => collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'research:collab-p:default', text: 'hi' })).toThrow(/no shared channel/)
+    // a bare role name addresses the member of that role the sender can reach
+    expect(collab.send({ project_id: 'collab-p', from: 'scientific:collab-p:default', to: 'engineering', kind: 'info', text: 'by role', run_id: run.id }).to).toBe('engineering:collab-p:default')
     expect(events).toContain('message/blocked')
     const digest = collab.inboxDigest('collab-p', 'engineering:collab-p:default', { run_id: run.id })
     expect(digest).toContain('p95 is 4.1s')

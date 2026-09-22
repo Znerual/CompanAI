@@ -191,6 +191,15 @@ export class Collaboration {
   send(input: { project_id: string; from: string; to?: string; channel_id?: string; kind?: MessageKind; text: string; artefact_ids?: string[]; in_reply_to?: string; run_id?: string; stage_id?: string; step_run_id?: string }): Message {
     const t = this.topology(input.project_id)
     if (!t) throw new ProcessError(`project ${input.project_id} has no message topology yet (project-start has not passed its gate)`, 'BAD_STATE')
+    // Personas write `to: "engineering"` for `engineering:<project>:default` often enough (11 of 136 sends on one
+    // box night) that the bare role is taken as an address: the one member of the topology with that role, the one
+    // the sender can reach first. Two members of one role, or none, leave the name as written and the send fails as before.
+    if (input.to && !input.to.includes(':') && input.to !== 'human') {
+      const role = input.to.replace(/^@/, '')
+      const members = [...new Set(t.channels.flatMap(c => c.members))].filter(m => m.split(':')[0] === role)
+      const pick = members.find(m => routeBetween(t, input.from, m)) ?? (members.length === 1 ? members[0] : undefined)
+      if (pick) input = { ...input, to: pick }
+    }
     let channel: Channel | undefined
     if (input.channel_id) channel = t.channels.find(c => c.id === input.channel_id || c.name === input.channel_id)
     else if (input.to) channel = routeBetween(t, input.from, input.to)
