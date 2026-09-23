@@ -241,6 +241,11 @@
           # Multilingual (the library holds German and English): 384 dims, ~120 MB, no query/passage prefixes.
           model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
           cacheDir: !!js dshHomePath('models')
+        # How often a stage may be sent back by its gate. 0 is no bound: a jury and an author work a deliverable
+        # until they agree, however many rounds that takes, rather than the run stopping for a person at three.
+        # The stall guard is deliberately left in place — it stops the other loop, where a rework comes back
+        # byte-identical and the same verdict is guaranteed, which no number of further rounds can resolve.
+        maxReworks: !!js Number(process.env.COMPANAI_MAX_REWORKS ?? 0)
         agents:
           # The `Sampler` the company chooses, carried on every agent session and put on every other call that names
           # none of its own (see packages/runtime/src/sampler.ts and docs/adr/0040-...).
