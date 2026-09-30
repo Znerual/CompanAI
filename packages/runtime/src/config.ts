@@ -97,6 +97,8 @@ export interface Config {
     gateGraceMs: number
     /** How often one run may be resumed after it failed before it is left alone. */
     maxRunResumes: number
+    /** A run its Endpoint failed waits this long before its first resume, doubling with each resume after. */
+    endpointResumeBackoffMs: number
     /** How often one run's cap may be raised, and by how much each time. */
     maxCapRaises: number
     capStepUsd: number
@@ -300,6 +302,7 @@ export const Config: z<Config, LiveConfig> = z.object({
     tickSeconds: z.number().default(120),
     gateGraceMs: z.number().default(1_800_000),
     maxRunResumes: z.number().default(3),
+    endpointResumeBackoffMs: z.number().min(0).default(600_000),
     maxCapRaises: z.number().default(2),
     capStepUsd: z.number().default(5),
     maxRunsPerDay: z.number().default(8),

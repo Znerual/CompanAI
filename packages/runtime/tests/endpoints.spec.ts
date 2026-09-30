@@ -39,6 +39,9 @@ describe('classifyFailure', () => {
     expect(classifyFailure('Model is unloaded')).toBe('counts')
     // LM Studio could not bring the model up: the Endpoint cannot serve this turn, whatever the HTTP status says.
     expect(classifyFailure('INVALID_REQUEST: 400: {"message":"Failed to load model \\"qwen3.8-27b@q4_k_s\\". Error: Engine protocol startup was aborted."}')).toBe('counts')
+    // A vLLM engine that died, and the bare 400 its gateway answers every request with afterwards.
+    expect(classifyFailure('PI_AI_ERROR: EngineCore encountered an issue. See stack trace (above) for the root cause.')).toBe('counts')
+    expect(classifyFailure('SERVER: 400 status code (no body)')).toBe('counts')
   })
 
   it('marks a credential problem immediately', () => {

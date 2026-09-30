@@ -14,7 +14,8 @@
  *   person can hand over: that waits for the grace and is then interrupted with a reason, never parked forever.
  * - **A run that fell over.** `failed` is resumed; `blocked_budget` gets one cap raise and `blocked_usage` one
  *   doubling of the bound that stopped it, all bounded and
- *   both recorded, so a crash loop costs a few attempts rather than a night of tokens.
+ *   both recorded, so a crash loop costs a few attempts rather than a night of tokens. A run that fell over because
+ *   its Endpoint did waits before each resume, longer each time: a dead model server is not back two minutes later.
  * - **A question waiting for a human who is not coming.** Triage marks what it cannot answer inside the company and
  *   escalates it; with nobody there it sits open while the work goes on around it, on stated assumptions nobody ever
  *   confirms. After the grace, management answers it in the human's place, and the asker is told the answer came
@@ -34,6 +35,8 @@ import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { juryInflightWindowMs, type DecisionChain } from './decisions.ts'
 import * as runctx from './runcontext.ts'
+import { classifyFailure } from './endpoints.ts'
+import { transientError } from './steppolicy.ts'
 
 /** Company work that says nothing about whether the project itself is making progress. */
 const HOUSEKEEPING: CompanyRole[] = ['reflection', 'memory_review']
@@ -160,7 +163,7 @@ export class Autonomy {
       // Gates first: a decided gate frees a run, and a freed run may make the project busy again.
       acted.push(...await this.decideStaleGates(now))
       for (const project of this.goalProjects()) {
-        acted.push(...this.unstickRuns(project))
+        acted.push(...this.unstickRuns(project, now))
         acted.push(...await this.answerEscalatedQuestions(project, now))
         if (this.liveRuns(project.id).length || !this.idle()) continue
         if ((this.askAgainAt.get(project.id) ?? 0) > now) continue
@@ -287,7 +290,7 @@ export class Autonomy {
   // -- stuck runs ----------------------------------------------------------------------------
 
   /** A run that fell over is put back to work, and one that ran out of budget gets one raise — both bounded. */
-  private unstickRuns(project: Project): AutonomyAction[] {
+  private unstickRuns(project: Project, now: number): AutonomyAction[] {
     const out: AutonomyAction[] = []
     for (const run of this.store.runs.list({ project_id: project.id })) {
       // A run the company has already given up on is left alone: it carries its reason and a task for the human.
@@ -305,6 +308,9 @@ export class Autonomy {
         // room, not another attempt. One doubling, bounded, then the ordinary resume path.
         const tries = Number(run.run_context.autonomy_resumes ?? 0)
         if (tries >= this.cfg.maxRunResumes) continue
+        // A run the Endpoint failed is resumed once the Endpoint has had time to come back. Resumed on the next tick,
+        // a dead vLLM engine used up three resumes in four minutes on 2026-09-28.
+        if (run.state === 'failed' && endpointSide(run.last_error) && now - run.updated_at < this.cfg.endpointResumeBackoffMs * 2 ** tries) continue
         runctx.patch(this.store, run.id, { autonomy_resumes: tries + 1 })
         try {
           this.engine.resume(run.id, 'policy:autonomy')
@@ -549,6 +555,11 @@ export class Autonomy {
     this.askAgainAt.delete(project.id)
     return { project_id: project.id, run_id: run.id, action: 'run-started', detail: `${run.process_id} (cap $${cap.toFixed(2)}): ${s.reason ?? ''}`.slice(0, 200) }
   }
+}
+
+/** A failure that says the Endpoint was down or broken, not that the work was wrong. */
+function endpointSide(error: string | undefined): boolean {
+  return !!error && (classifyFailure(error) !== 'ignored' || transientError(error))
 }
 
 function monthStart(): number {

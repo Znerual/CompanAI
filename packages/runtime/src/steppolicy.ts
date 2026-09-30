@@ -17,8 +17,8 @@ export const STEP_TRANSIENT_RETRIES = 2
 const STEP_RETRY_DELAY_MS = 3_000
 
 /**
- * Provider-side failures worth one more try: 5xx, dropped or idle streams, connection resets, malformed-output
- * rejections, and a request the Endpoint did not answer in time.
+ * Provider-side failures worth one more try: 5xx, a vLLM engine that died, dropped or idle streams, connection resets,
+ * malformed-output rejections, and a request the Endpoint did not answer in time.
  *
  * The request timeout belongs here for the same reason the idle timeout does: both say the Endpoint was too slow
  * for this one request, not that the work is wrong. It used to be absent, and the difference was not a policy —
@@ -31,7 +31,7 @@ const STEP_RETRY_DELAY_MS = 3_000
  * the time it was given must not silently take it three times over.
  */
 export function transientError(message: string): boolean {
-  return /SERVER:|server_error|"code":5\d\d|HTTP 5\d\d|\b50[0234]\b|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|fetch failed|socket hang up|\bTIMEOUT:|request timed out|idle timeout|stream (returned an error|ended|closed)|peg-native|overloaded|rate.?limit|model is unloaded|model (is )?not loaded|no models? loaded/i.test(message)
+  return /SERVER:|server_error|"code":5\d\d|HTTP 5\d\d|\b50[0234]\b|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|fetch failed|socket hang up|\bTIMEOUT:|request timed out|idle timeout|stream (returned an error|ended|closed)|peg-native|overloaded|rate.?limit|model is unloaded|model (is )?not loaded|no models? loaded|EngineCore encountered an issue|EngineDeadError|400 status code \(no body\)/i.test(message)
 }
 
 /** What one run of one step produced, as far as the policy is concerned. Not an `Attempt`: that is a whole stage. */

@@ -1819,6 +1819,8 @@ describe('transient provider errors', () => {
     const { transientError } = await import('../src/engine.ts')
     expect(transientError('SERVER: Engine protocol predict stream returned an error: {"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}')).toBe(true)
     expect(transientError('PI_AI_ERROR: Model is unloaded.')).toBe(true) // LM Studio swapped the model out between two personas' turns
+    expect(transientError('PI_AI_ERROR: EngineCore encountered an issue. See stack trace (above) for the root cause.')).toBe(true) // vLLM's engine died
+    expect(transientError('SERVER: 400 status code (no body)')).toBe(true)
     expect(transientError('aborted ({"kind":"hook","reason":"companai timeout after 600000ms"})')).toBe(false)
     expect(transientError('step produced no artefact (findings must be published with companai_publish_artefact)')).toBe(false)
     let failures = 0

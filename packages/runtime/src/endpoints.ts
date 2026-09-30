@@ -47,10 +47,12 @@ export interface EndpointHost {
 
 /**
  * Failures that say something about the Endpoint rather than about one request: a refused or unresolvable host,
- * a gateway error, a missing credential, an evicted model. A stream idle timeout is deliberately absent — a local
+ * a gateway error, a missing credential, an evicted model, a vLLM engine that died (`EngineCore encountered an
+ * issue`, after which its gateway answers every request with a bare `400 status code (no body)` — on 2026-09-28 that
+ * failed four stages while the Endpoint stayed in selection). A stream idle timeout is deliberately absent — a local
  * 27B model thinks for minutes before its first token, and parking the only local Endpoint over that would be wrong.
  */
-const ENDPOINT_FAILURE = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|connect(ion)? (refused|error)|\b(429|500|502|503|504)\b|bad gateway|service unavailable|gateway timeout|model is unloaded|no models loaded|failed to load model|engine protocol startup/i
+const ENDPOINT_FAILURE = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EAI_AGAIN|fetch failed|socket hang up|connect(ion)? (refused|error)|\b(429|500|502|503|504)\b|bad gateway|service unavailable|gateway timeout|model is unloaded|no models loaded|failed to load model|engine protocol startup|EngineCore encountered an issue|EngineDeadError|400 status code \(no body\)/i
 const MISSING_CREDENTIAL = /MISSING_CREDENTIAL|missing credential|invalid api key|unauthorized|\b401\b|\b403\b/i
 /**
  * Failures a server reports with a 5xx that are about this one request, not about the Endpoint: a local server

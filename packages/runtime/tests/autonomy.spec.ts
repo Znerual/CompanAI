@@ -131,6 +131,28 @@ describe('runs that fell over', () => {
     expect((await autonomy.tick()).filter(a => a.action === 'run-resumed')).toHaveLength(0)
   })
 
+  it('waits for the Endpoint before resuming a run the Endpoint failed, longer each time', async () => {
+    const { services } = autonomous(async () => ({ text: 'I thought about it and published nothing.' }), { autonomyPolicy: { maxRunResumes: 3, gateGraceMs: 0, endpointResumeBackoffMs: 600_000 } })
+    const { engine, autonomy, core } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: { topic: 'go' } })
+    await until(() => engine.run(run.id).state === 'failed', 'the run to fail on its own')
+    const failAt = (at: number, resumes: number) => core.store.runs.put({ ...engine.run(run.id), state: 'failed', updated_at: at, last_error: 'draft: SERVER: EngineCore encountered an issue. See stack trace (above) for the root cause.', run_context: { ...engine.run(run.id).run_context, autonomy_resumes: resumes } })
+    const resumed = async (now: number) => (await autonomy.tick(now)).some(a => a.action === 'run-resumed' && a.run_id === run.id)
+
+    const t0 = Date.now()
+    failAt(t0, 0)
+    expect(await resumed(t0 + 120_000), 'the next tick is too soon for a dead model server').toBe(false)
+    expect(engine.run(run.id).run_context.autonomy_resumes, 'a skipped tick spends no resume').toBe(0)
+    expect(await resumed(t0 + 600_000)).toBe(true)
+    await until(() => engine.run(run.id).state === 'failed', 'the resumed run to fail again')
+
+    const t1 = Date.now()
+    failAt(t1, 1)
+    expect(await resumed(t1 + 600_000), 'the second wait is twice the first').toBe(false)
+    expect(await resumed(t1 + 1_200_000)).toBe(true)
+  })
+
   it('raises the cap of a run that ran out of budget, within the project month', async () => {
     const { services } = autonomous(works, { autonomyPolicy: { capStepUsd: 7, maxCapRaises: 1, gateGraceMs: 0 } })
     const { engine, autonomy, core } = services
