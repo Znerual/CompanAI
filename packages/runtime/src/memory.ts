@@ -240,7 +240,7 @@ export class MemoryEngine {
       const s = stats.get(p.id)
       if (!s) continue
       const reasons: string[] = []
-      if (s.total > cfg.reviewThreshold) reasons.push(`${p.id} holds ${s.total} memories (> ${cfg.reviewThreshold})`)
+      if (s.total > cfg.reviewThreshold) reasons.push(`${p.id} holds ${s.total} memories (> ${cfg.reviewThreshold}); bring it to ${cfg.reviewTarget} or fewer`)
       if (s.stale) reasons.push(`${p.id} has ${s.stale} memories not reviewed for ${cfg.staleDays} days`)
       if (reasons.length) out.set(p.project_id, [...(out.get(p.project_id) ?? []), ...reasons])
     }
@@ -270,7 +270,7 @@ export class MemoryEngine {
     if (deferred.length) return deferred[0]
     if (project || live || housekeeping) return undefined
     for (const d of this.due()) {
-      if (this.reviewActive(d.project_id) || this.reviewFailedRecently(d.project_id)) continue
+      if (this.reviewActive(d.project_id) || this.reviewFailedRecently(d.project_id) || this.reviewedRecently(d.project_id)) continue
       return this.startReview(d.project_id, 'scheduler', d.reasons)
     }
     return undefined
@@ -279,8 +279,10 @@ export class MemoryEngine {
   startReview(projectId: string, requestedBy: string, reasons: string[] = ['requested']): ProcessRun {
     if (this.reviewActive(projectId)) throw new ProcessError(`a memory review for ${projectId} is already running`, 'BAD_STATE')
     const items = this.cohortMemories(projectId)
-    const brief = [`# Memory review for project ${projectId}`, '', `**Why now:** ${reasons.join('; ')}`, '', `${items.length} active memories in the cohort (personal, role, project). Use companai_list_memories to see them with age and significance, decide with companai_memory_action, nominate global candidates with companai_nominate_global_memory.`].join('\n')
-    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('memory_review'), initiator: requestedBy, project_id: projectId, run_context: { topic: brief, reasons } })
+    const targets = this.reviewTargets(projectId)
+    const targetLines = Object.entries(targets).map(([owner, t]) => `- \`${owner}\` holds ${t.from} memories: bring it to ${t.to} or fewer (merge or retire at least ${t.from - t.to}).`)
+    const brief = [`# Memory review for project ${projectId}`, '', `**Why now:** ${reasons.join('; ')}`, '', `${items.length} active memories in the cohort (personal, role, project). Use companai_list_memories to see them with age and significance, decide with companai_memory_action, nominate global candidates with companai_nominate_global_memory.`, ...(targetLines.length ? ['', '**Targets.** A persona over the review threshold is brought well below it, not just under: one left at the threshold is due again after its next reflection.', ...targetLines] : [])].join('\n')
+    const run = this.engine.createRun({ process_id: this.engine.companyProcessId('memory_review'), initiator: requestedBy, project_id: projectId, run_context: { topic: brief, reasons, review_targets: targets } })
     this.core.record('memory/review-started', requestedBy, { run_id: run.id, project_id: projectId, reasons, memories: items.length }, { kind: 'project', id: projectId })
     return run
   }
@@ -290,11 +292,38 @@ export class MemoryEngine {
     return cohort.filter(m => (m.last_reviewed_at ?? 0) < run.created_at)
   }
 
-  /** The curate step's continuation check: what is left to decide, or nothing when the review is through. */
+  /**
+   * The personas of a project over `reviewThreshold`, each with the count a review must bring it to. Reviews that
+   * only had to get under the threshold kept one persona at 41–42 for a week: each retired one memory, the next
+   * reflection added one, and the next review started the moment the last one ended.
+   */
+  reviewTargets(projectId: string): Record<string, { from: number; to: number }> {
+    const cfg = this.core.config.memory
+    const personas = new Set(this.core.specialists.listInstances({ project_id: projectId }).map(p => p.id))
+    const out: Record<string, { from: number; to: number }> = {}
+    for (const s of this.store.knowledge.ownerStats(0)) if (personas.has(s.owner) && s.total > cfg.reviewThreshold) out[s.owner] = { from: s.total, to: Math.min(cfg.reviewTarget, cfg.reviewThreshold) }
+    return out
+  }
+
+  /** The curate step's continuation check: what is left to decide, then any persona still above its target, or nothing when the review is through. */
   reviewCheck(run: ProcessRun): string | undefined {
     if (!run.project_id) return undefined
     const left = this.undecidedIn(run).length
-    return left > 0 ? `${left} memories of the cohort not yet decided in this review` : undefined
+    if (left > 0) return `${left} memories of the cohort not yet decided in this review`
+    const targets = (run.run_context.review_targets ?? {}) as Record<string, { from: number; to: number }>
+    const totals = new Map(this.store.knowledge.ownerStats(0).map(s => [s.owner, s.total]))
+    const over = Object.entries(targets).map(([owner, t]) => ({ owner, to: t.to, now: totals.get(owner) ?? 0 })).filter(o => o.now > o.to)
+    return over.length ? over.map(o => `\`${o.owner}\` still holds ${o.now} memories, target ${o.to}: list them with companai_list_memories { owner: "${o.owner}", all: true } and merge or retire at least ${o.now - o.to}`).join('; ') : undefined
+  }
+
+  /**
+   * A review that ended recently is not followed by another at once. If the project is due again this soon, the last
+   * review left its reason standing, and the same cohort a few minutes later would be reviewed the same way. Only the
+   * scheduler waits; a person can start a review any time.
+   */
+  private reviewedRecently(projectId: string): boolean {
+    const since = Date.now() - this.core.config.memory.reviewCooldownMs
+    return this.store.runs.list({ process_id: this.engine.companyProcessId('memory_review'), project_id: projectId }).some(r => ['completed', 'aborted'].includes(r.state) && r.updated_at > since)
   }
 
   /** A review that failed recently is not started again at once: the same cohort would fail the same way. */

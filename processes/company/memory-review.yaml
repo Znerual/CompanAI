@@ -1,5 +1,5 @@
 id: memory-review
-version: 1.0.4
+version: 1.0.5
 display_name: Memory review with the psychiatrist
 kind: company
 company_role: memory_review
@@ -23,6 +23,7 @@ stages:
       checklist:
         - every memory older than the stale threshold was looked at
         - duplicates merged, obsolete retired, scopes corrected
+        - every persona the brief names a target for is at or below it
     steps:
       - id: review
         name: Review memories
@@ -30,10 +31,13 @@ stages:
           Call companai_list_memories: it shows one batch of the memories this review has not decided yet (personal,
           role, project) with age and use. Decide each with companai_memory_action, then publish a short report for
           the batch — one line per memory: id, decision, reason in ten words — and submit. You are continued with the
-          next batch until none is left. Nominate at most three global candidates in the whole review with
-          companai_nominate_global_memory. Never list or describe memories you did not decide this turn.
+          next batch until none is left. When the brief names targets, bring each named persona to its target once
+          every batch is decided: list its memories with companai_list_memories { owner, all: true } and merge
+          overlapping ones or retire the least significant until it is there. Nominate at most three global
+          candidates in the whole review with companai_nominate_global_memory. Never list or describe memories you
+          did not decide this turn.
         expected_artefact_kinds: [markdown]
-        max_continuations: 12
+        max_continuations: 16
         timeout_seconds: 900
     gate:
       type: none

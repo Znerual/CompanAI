@@ -45,7 +45,13 @@ topology change) can therefore still lead to a process change - that chain is in
 
 `MemoryEngine.due()` finds project cohorts where a persona holds more than `memory.reviewThreshold` memories or has
 memories not reviewed for `memory.staleDays`. `scheduleIfIdle` (timer) starts one review at a time, only while no
-stage executes and no meeting is live, so throughput is not touched. The human can start one any time.
+stage executes and no meeting is live, so throughput is not touched, and not within `memory.reviewCooldownMs` of the
+last review of the same project ending. The human can start one any time.
+
+A persona over the threshold gets a target: the review brings it to `memory.reviewTarget` or fewer, not just under
+the threshold. The brief names each persona with its count and target (`run_context.review_targets`), and the curate
+step is continued (`reviewCheck`) until every batch is decided and every named persona is at its target. Reviews that
+only had to get under the threshold held one persona at 41–42 for a week, one review after another.
 
 - Stage `curate` (owner **psychiatrist**): `companai_list_memories` shows the whole cohort's memories together
   (personal of every persona, role pools, project scope, plus the globals in force) with age, significance and review
@@ -64,4 +70,5 @@ global, show retired); a project page lists the cohort and the company-wide memo
 and starts one. API: `memory.list`, `memory.cohort`, `memory.act`, `memory.promote`, `memory.review`, `memory.due`,
 `processes.request_change`.
 
-Config (`memory`): `reflect` (default true), `reviewThreshold` 40, `staleDays` 60, `maxPerScope` 5, `promptChars` 3000.
+Config (`memory`): `reflect` (default true), `reviewThreshold` 40, `reviewTarget` 30, `reviewCooldownMs` 12 h,
+`staleDays` 60, `maxPerScope` 5, `promptChars` 3000.
