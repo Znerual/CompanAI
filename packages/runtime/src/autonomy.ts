@@ -18,8 +18,8 @@
  *   its Endpoint did waits before each resume, longer each time: a dead model server is not back two minutes later.
  * - **A question waiting for a human who is not coming.** Triage marks what it cannot answer inside the company and
  *   escalates it; with nobody there it sits open while the work goes on around it, on stated assumptions nobody ever
- *   confirms. After the grace, management answers it in the human's place, and the asker is told the answer came
- *   from the company rather than from a person.
+ *   confirms. After `questionGraceMs` (days), management answers it in the human's place, and the asker is told the
+ *   answer came from the company rather than from a person.
  * - **An idle company with work left to do.** A project with a `goal` and nothing running is the whole point of the
  *   machine standing still: management is asked which process comes next, with what brief and what cap, and that run
  *   is started. This is what "idle time is spent on the project" means in practice.
@@ -444,7 +444,7 @@ export class Autonomy {
     for (const run of this.store.runs.list({ project_id: project.id })) {
       if (['completed', 'aborted'].includes(run.state)) continue
       for (const q of runctx.questions(run)) {
-        if (q.answer || !q.escalated_at || now - q.escalated_at < this.cfg.gateGraceMs) continue
+        if (q.answer || q.dismissed_at || !q.escalated_at || now - q.escalated_at < this.cfg.questionGraceMs) continue
         const manager = this.core.specialists.resolveActor(this.core.config.roles.defaultAddressee, project.id)
         if (manager.actor === q.actor) continue
         const proc = this.store.processes.get(run.process_id, run.process_version)
@@ -458,14 +458,14 @@ export class Autonomy {
         ], '- Answer it. There is nobody else to ask, and an unanswered question is worked around on an assumption.')
         const r = await this.core.runAgent(
           { label: `question/${run.id}/${q.id}`, persona, route: this.core.specialists.routeFor(manager, this.core.route()), ...(this.core.specialists.tierNameFor(manager) ? { tier: this.core.specialists.tierNameFor(manager)! } : {}), allowTools: [], outputSchema: ANSWER_SCHEMA, priority: this.core.priorityOf(run) },
-          [`\`${q.actor}\` asked this while working on ${q.stage_id}/${q.step_id} and it was escalated to the human ${Math.round((now - q.escalated_at) / 60_000)} minutes ago:`, '', q.text, '', 'Answer it on the company\'s behalf. Finish with companai_submit.'].join('\n'),
+          [`\`${q.actor}\` asked this while working on ${q.stage_id}/${q.step_id} and it was escalated to the human ${graceText(now - q.escalated_at)} ago:`, '', q.text, '', 'Answer it on the company\'s behalf. Finish with companai_submit.'].join('\n'),
           { run_id: run.id, stage_id: q.stage_id, actor: manager.actor }, { timeoutMs: this.core.config.agents.askTimeoutMs },
         )
         const s = (r.structured ?? {}) as { answer?: string; assumption?: string }
         if (r.error) { this.ctx.logger.warn('companai autonomy: answering %s failed: %s', q.id, r.error); continue }
         const answer = s.answer?.trim()
         if (!answer) continue
-        this.engine.answerQuestion(run.id, q.id, `${answer}${s.assumption ? `\n\nAssumed: ${s.assumption}` : ''}\n\n(Answered by the company: no human answered within ${Math.round(this.cfg.gateGraceMs / 60_000)} minutes.)`, manager.actor)
+        this.engine.answerQuestion(run.id, q.id, `${answer}${s.assumption ? `\n\nAssumed: ${s.assumption}` : ''}\n\n(Answered by the company: no human answered within ${graceText(this.cfg.questionGraceMs)}.)`, manager.actor)
         out.push({ project_id: project.id, run_id: run.id, action: 'question-answered', detail: `${q.text.slice(0, 100)} → ${answer.slice(0, 100)}` })
       }
     }
@@ -565,4 +565,10 @@ function endpointSide(error: string | undefined): boolean {
 function monthStart(): number {
   const d = new Date()
   return new Date(d.getFullYear(), d.getMonth(), 1).getTime()
+}
+
+/** A wait as a person says it: minutes under two hours, hours under two days, days after that. */
+function graceText(ms: number): string {
+  const min = Math.round(ms / 60_000)
+  return min < 120 ? `${min} minutes` : min < 2 * 1440 ? `${Math.round(min / 60)} hours` : `${Math.round(min / 1440)} days`
 }

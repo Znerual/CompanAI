@@ -1274,7 +1274,7 @@ export class ProcessEngine {
       }),
       defineTool({
         name: 'companai_needs_human',
-        description: 'Mark a question as one only the human can answer (a fact or decision nobody in the company has). It reaches the human if the gate approves.',
+        description: 'Mark a question as one only the human can answer (a fact or decision nobody in the company has). It reaches the human if the gate approves. A mark wins over an answer: if a seat also answered it, that answer reaches the human as the company\'s view, and the question is still the human\'s. So mark only what really needs the human.',
         parameters: { question_id: { type: 'string', required: true }, why: { type: 'string', required: true } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
@@ -1286,16 +1286,44 @@ export class ProcessEngine {
     ]
   }
 
-  /** Gate effect of human-question: the marked, still unanswered questions become visible to the human. */
-  escalateQuestionsEffect = (triage: ProcessRun, decidedBy: string): void => {
+  /** Gate effect of human-question: the marked questions become visible to the human, answered in company or not (see `escalateMarked`). */
+  escalateQuestionsEffect = (triage: ProcessRun, decidedBy: string, backfill = false): string[] => {
     const sourceId = triage.run_context.source_run_id as string
     const marked = (triage.run_context.needs_human as Record<string, string> | undefined) ?? {}
     const source = this.run(sourceId)
-    const now = Date.now()
-    let n = 0
-    const qs = runctx.questions(source).map(q => { if (marked[q.id] && !q.answer) { n++; return { ...q, escalated_at: now, escalation_reason: marked[q.id] } } return q })
-    this.save({ ...source, run_context: { ...source.run_context, open_questions: qs } })
-    this.core.record('process/questions-escalated', decidedBy, { run_id: sourceId, triage_run_id: triage.id, count: n, question_ids: Object.keys(marked) }, { kind: 'run', id: sourceId })
+    const { questions, escalated } = runctx.escalateMarked(runctx.questions(source), marked, Date.now())
+    if (backfill && !escalated.length) return escalated
+    this.save({ ...source, run_context: { ...source.run_context, open_questions: questions } })
+    this.core.record('process/questions-escalated', decidedBy, { run_id: sourceId, triage_run_id: triage.id, count: escalated.length, question_ids: Object.keys(marked), escalated_ids: escalated, ...(backfill ? { backfill: true } : {}) }, { kind: 'run', id: sourceId })
+    return escalated
+  }
+
+  /**
+   * Repair for the marks the escalation used to drop (a seat's answer settled a question another seat had marked):
+   * apply the escalation again to every completed triage since `since`. `dry` lists what would reach the human.
+   */
+  reescalateMarked(since: number, dry: boolean, actor = 'human'): { run_id: string; triage_run_id: string; question_id: string; text: string; why: string }[] {
+    const out: { run_id: string; triage_run_id: string; question_id: string; text: string; why: string }[] = []
+    const triages = this.store.runs.list({ process_id: this.companyProcessId('human_question') }).filter(t => t.state === 'completed' && t.created_at >= since).sort((a, b) => a.created_at - b.created_at)
+    for (const t of triages) {
+      const marked = (t.run_context.needs_human as Record<string, string> | undefined) ?? {}
+      const sourceId = t.run_context.source_run_id as string | undefined
+      if (!sourceId || !Object.keys(marked).length || !this.store.runs.get(sourceId)) continue
+      const ids = dry ? runctx.escalateMarked(runctx.questions(this.run(sourceId)), marked, Date.now()).escalated : this.escalateQuestionsEffect(t, actor, true)
+      const qs = runctx.questions(this.run(sourceId))
+      for (const id of ids) out.push({ run_id: sourceId, triage_run_id: t.id, question_id: id, text: qs.find(q => q.id === id)?.text ?? '', why: marked[id]! })
+    }
+    return out
+  }
+
+  /** The human sets a question aside without answering it: stale, or a duplicate of another. Nothing is sent to the asker. */
+  dismissQuestion(runId: string, questionId: string, reason: string, actor = 'human'): ProcessRun {
+    const run = this.run(runId)
+    const qs = runctx.questions(run)
+    if (!qs.some(x => x.id === questionId)) throw new ProcessError(`question ${questionId} not found on run ${runId}`, 'NOT_FOUND')
+    const next = this.save({ ...run, run_context: { ...run.run_context, open_questions: qs.map(x => x.id === questionId ? { ...x, dismissed_at: Date.now(), dismissed_by: actor, ...(reason ? { dismiss_reason: reason } : {}) } : x) } })
+    this.core.record('process/question-dismissed', actor, { run_id: runId, question_id: questionId, reason }, { kind: 'run', id: runId })
+    return next
   }
 
   /** The human (or a triaging persona) answers a question an agent asked; the answer is binding for later steps and is messaged to the asker. */

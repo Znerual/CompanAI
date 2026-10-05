@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as read from '../src/readmodels.ts'
+import { escalateMarked } from '../src/runcontext.ts'
 import type { OpenQuestion } from '../src/runcontext.ts'
 import type { ProcessRun } from '@companai/domain'
 
@@ -65,6 +66,31 @@ describe('read models', () => {
       expect(b.done).toHaveLength(0)
       expect(b.open).toHaveLength(1)
       expect(read.questionBuckets([q({ escalated_at: 5, answer: 'the enterprise segment' })]).done).toHaveLength(1)
+    })
+
+    it('settles a dismissed question without an answer', () => {
+      const b = read.questionBuckets([q({ escalated_at: 5, dismissed_at: 9 }), q({ id: 'q_2', dismissed_at: 9 })])
+      expect(b.done).toHaveLength(2)
+      expect([b.open, b.forwarded, b.triage].map(x => x.length)).toEqual([0, 0, 0])
+    })
+  })
+
+  describe('escalating marked questions', () => {
+    it('lets a mark win over an answer a triage seat gave, keeping that answer as the company view', () => {
+      const answered = q({ answer: 'the half the company owns', answered_by: 'management:p:default', answered_at: 3 })
+      const { questions, escalated } = escalateMarked([answered, q({ id: 'q_2' })], { q_1: 'scientific: only the human can fund this' }, 10)
+      expect(escalated).toEqual(['q_1'])
+      expect(questions[0]).toMatchObject({ escalated_at: 10, escalation_reason: 'scientific: only the human can fund this', company_answer: 'the half the company owns', company_answered_by: 'management:p:default', company_answered_at: 3 })
+      expect(questions[0]!.answer).toBeUndefined()
+      expect(read.waitsForHuman(questions[0]!)).toBe(true)
+      expect(questions[1]).toEqual(q({ id: 'q_2' }))
+    })
+
+    it('leaves alone what the human answered or dismissed and what was escalated before', () => {
+      const qs = [q({ answer: 'yes', answered_by: 'human:ruzickal' }), q({ id: 'q_2', dismissed_at: 4 }), q({ id: 'q_3', escalated_at: 2, escalation_reason: 'first' })]
+      const { questions, escalated } = escalateMarked(qs, { q_1: 'x', q_2: 'x', q_3: 'again' }, 10)
+      expect(escalated).toEqual([])
+      expect(questions).toEqual(qs)
     })
   })
 

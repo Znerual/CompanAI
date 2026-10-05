@@ -48,6 +48,31 @@ export function questions(run: ProcessRun | RunContext): OpenQuestion[] {
   })
 }
 
+/**
+ * Put the questions a triage marked for the human in front of the human. A mark wins over an answer a triage seat
+ * gave in company: the seats routinely answer "the half the company owns" and mark the rest, and letting the answer
+ * settle the question dropped 58 of 84 marks on the box between 2026-09-12 and 2026-10-05, a funding request among
+ * them. That answer moves to `company_answer`. A question the human already answered, dismissed, or saw escalated
+ * is left as it is.
+ */
+export function escalateMarked(qs: readonly OpenQuestion[], marked: Record<string, string>, now: number): { questions: OpenQuestion[]; escalated: string[] } {
+  const escalated: string[] = []
+  const next = qs.map(q => {
+    const why = marked[q.id]
+    if (!why || q.escalated_at || q.dismissed_at || (q.answer && byHuman(q.answered_by))) return q
+    escalated.push(q.id)
+    const { answer, answered_by, answered_at, ...rest } = q
+    return {
+      ...rest,
+      ...(answer ? { company_answer: answer, ...(answered_by ? { company_answered_by: answered_by } : {}), ...(answered_at ? { company_answered_at: answered_at } : {}) } : {}),
+      escalated_at: now, escalation_reason: why,
+    }
+  })
+  return { questions: next, escalated }
+}
+
+function byHuman(actor: string | undefined): boolean { return actor === 'human' || Boolean(actor?.startsWith('human:')) }
+
 /** Keys the engine keeps to itself: internal bookkeeping the console has no business reading. */
 const INTERNAL: readonly string[] = ['pending_effect', 'restart_recoveries']
 

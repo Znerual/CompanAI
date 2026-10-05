@@ -37,6 +37,17 @@ export interface OpenQuestion {
   forward_message_id?: string
   forward_note?: string
   forward_declined?: string
+  /**
+   * What a triage seat answered before a seat marked the question for the human anyway. The mark wins: the
+   * question goes to the human, and this stays with it as the company's view rather than as the answer.
+   */
+  company_answer?: string
+  company_answered_by?: string
+  company_answered_at?: number
+  /** The human set the question aside without answering it (stale, or a duplicate of another). */
+  dismissed_at?: number
+  dismissed_by?: string
+  dismiss_reason?: string
 }
 
 /** A steer the human gave mid-run, waiting to reach the next step's prompt. */

@@ -95,6 +95,12 @@ export interface Config {
     tickSeconds: number
     /** How long a gate may stay open before the chairman decides it. */
     gateGraceMs: number
+    /**
+     * How long a question escalated to the human waits before management answers it in the human's place. Days, not
+     * the gate's half hour: a question reaches the human because only a person can settle it (a funding act, a fact
+     * nobody here has), and at 30 minutes 24 of the 26 that reached the inbox were answered before anyone looked.
+     */
+    questionGraceMs: number
     /** How often one run may be resumed after it failed before it is left alone. */
     maxRunResumes: number
     /** A run its Endpoint failed waits this long before its first resume, doubling with each resume after. */
@@ -301,6 +307,7 @@ export const Config: z<Config, LiveConfig> = z.object({
   autonomyPolicy: z.object({
     tickSeconds: z.number().default(120),
     gateGraceMs: z.number().default(1_800_000),
+    questionGraceMs: z.number().min(0).default(3 * 24 * 3600_000),
     maxRunResumes: z.number().default(3),
     endpointResumeBackoffMs: z.number().min(0).default(600_000),
     maxCapRaises: z.number().default(2),

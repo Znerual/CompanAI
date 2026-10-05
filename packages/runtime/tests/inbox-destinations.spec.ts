@@ -128,3 +128,36 @@ describe('a timeline scoped to one entity', () => {
     expect(timeline(core, undefined, undefined, { run_id: 'run_old' }).lanes.map(l => l.run_id)).toEqual(['run_old'])
   })
 })
+
+describe('a question a triage marked for the human', () => {
+  const asked = (id: string) => ({ id, text: 'Extend the funding to the next leg?', stage_id: 'analysis', step_id: 'analyse', actor: 'scientific:p:default', asked_at: Date.now() - 1000 })
+  const triage = (core: ReturnType<typeof setup>['core'], id: string, source: string, marked: Record<string, string>) =>
+    putRun(core, { id, process_id: 'human-question', state: 'completed', run_context: { source_run_id: source, needs_human: marked } })
+
+  it('reaches the inbox although a seat answered it in company, and stays after its run finished', () => {
+    const { core, engine, items } = setup()
+    putRun(core, { id: 'run_src', state: 'completed', run_context: { open_questions: [asked('q_fund')] } })
+    engine.answerQuestion('run_src', 'q_fund', 'ANSWERED IN COMPANY for the half the company owns', 'management:p:default')
+    engine.escalateQuestionsEffect(triage(core, 'run_tri', 'run_src', { q_fund: 'scientific: only the human can fund this' }), 'system')
+    const item = items().find(i => i.id === 'questions:run_src')
+    expect(item?.summary).toContain('answered in company: ANSWERED IN COMPANY')
+    expect(item?.summary).toContain('The run has finished')
+    expect(core.store.audit.list({ type: 'process/questions-escalated' })[0]!.payload).toMatchObject({ count: 1, escalated_ids: ['q_fund'] })
+
+    engine.dismissQuestion('run_src', 'q_fund', 'duplicate', 'human')
+    expect(items().some(i => i.id === 'questions:run_src')).toBe(false)
+  })
+
+  it('is escalated again by the repair, once, and a dry run changes nothing', () => {
+    const { core, engine, items } = setup()
+    // the shape the box holds: answered by a seat, marked by another, never escalated
+    putRun(core, { id: 'run_old', state: 'failed', run_context: { open_questions: [{ ...asked('q_lost'), answer: 'carried, not re-marked', answered_by: 'management:p:default', answered_at: 5 }] } })
+    triage(core, 'run_tri_old', 'run_old', { q_lost: 'scientific: a chairman act' })
+    expect(engine.reescalateMarked(0, true)).toMatchObject([{ run_id: 'run_old', question_id: 'q_lost', why: 'scientific: a chairman act' }])
+    expect(items().some(i => i.id === 'questions:run_old')).toBe(false)
+    expect(engine.reescalateMarked(0, false)).toHaveLength(1)
+    expect(items().some(i => i.id === 'questions:run_old')).toBe(true)
+    expect(engine.reescalateMarked(0, false)).toEqual([])
+    expect(engine.reescalateMarked(Date.now() + 60_000, true)).toEqual([])
+  })
+})

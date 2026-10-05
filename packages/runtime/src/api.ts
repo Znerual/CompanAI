@@ -117,6 +117,9 @@ export class CompanaiApi {
     o('runs.execute', p => { const { job } = engine.executeStage(s(p.id, 'id'), opt(p.actor) ?? actor()); return { job } })
     o('runs.propose', async p => ({ proposal: await engine.proposeGate(s(p.id, 'id'), { ...(num(p.confidence) !== undefined ? { confidence: num(p.confidence)! } : {}), ...(opt(p.notes) ? { notes: opt(p.notes)! } : {}) }), run: engine.run(s(p.id, 'id')) }))
     o('runs.answer_question', p => engine.answerQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.answer, 'answer'), opt(p.actor) ?? actor()))
+    o('runs.dismiss_question', p => engine.dismissQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), opt(p.reason) ?? '', opt(p.actor) ?? actor()))
+    // Repair: escalate again what completed triages marked for the human since `since` (ms); `dry_run` lists it only.
+    o('questions.reescalate', p => engine.reescalateMarked(num(p.since) ?? 0, p.dry_run === true, actor()))
     o('runs.forward_question', p => engine.forwardQuestion(s(p.id, 'id'), s(p.question_id, 'question_id'), s(p.to, 'to'), opt(p.note) ?? '', opt(p.actor) ?? actor()))
     o('runs.steer', p => engine.steer(s(p.id, 'id'), s(p.instruction, 'instruction'), opt(p.actor) ?? actor()))
     // Parking is not interrupting: the next boot puts a parked run back to work, and leaves an interrupted one alone.
@@ -977,10 +980,13 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     const waiting = runctx.questions(r).filter(read.waitsForHuman)
     const steps = waiting.some(q => q.actor === 'unknown') ? core.store.stepRuns.list({ run_id: r.id }) : []
     const oq = waiting.map(q => q.actor === 'unknown' ? { ...q, actor: steps.find(sr => sr.step_id === q.step_id)?.actor ?? 'unknown' } : q)
-    if (oq.length && r.state !== 'completed') {
+    // A finished run keeps its questions in the inbox: the run is over, the question often is not (a funding
+    // request outlives the series that asked it). Answering or dismissing it takes it out.
+    if (oq.length) {
       const where = whereOf(core, r, r.current_stage_id)
+      const done = r.state === 'completed' || r.state === 'aborted'
       items.push({ id: `questions:${r.id}`, kind: 'question', title: `${oq.length} question${oq.length > 1 ? 's' : ''} for you from ${r.process_id}`, detail: `${oq[oq.length - 1]!.actor.split(':')[0]} asks: ${oq[oq.length - 1]!.text.slice(0, 160)}`, ref_kind: 'run', ref_id: r.id, created_at: Math.max(r.updated_at, ...oq.map(q => q.asked_at)), priority: 3, ...(r.project_id ? { project_id: r.project_id } : {}),
-        summary: `${oq.length === 1 ? 'A persona' : `${oq.length} personas`} working on ${where?.process?.name ?? r.process_id}${where?.project ? ` in ${where.project.name}` : ''} asked something the company could not answer itself. ${oq.map(q => `${q.actor.split(':')[0]} asks: ${q.text}`).join(' ')} The run goes on with its own assumptions until you answer.`,
+        summary: `${oq.length === 1 ? 'A persona' : `${oq.length} personas`} working on ${where?.process?.name ?? r.process_id}${where?.project ? ` in ${where.project.name}` : ''} asked something the company could not answer itself. ${oq.map(q => `${q.actor.split(':')[0]} asks: ${q.text}${q.company_answer ? ` (${q.company_answered_by?.split(':')[0] ?? 'the company'} answered in company: ${q.company_answer.slice(0, 300)})` : ''}`).join(' ')} ${done ? 'The run has finished; your answer still reaches the persona that asked.' : 'The run goes on with its own assumptions until you answer.'}`,
         where,
         options: [{ id: 'answer', label: 'Answer', consequence: 'Your answer is binding for the run\'s later steps and is messaged to the persona that asked.', op: 'runs.answer_question', args: { id: r.id }, needs_reason: true }] })
     }

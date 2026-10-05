@@ -100,7 +100,7 @@ export function runListRow(run: ProcessRun): RunListRow {
 
 /**
  * Where each question stands. `open` is the only bucket that is the human's turn; `triage` is still with
- * management and the scientific lead, `forwarded` with the colleague who took it on, `done` answered.
+ * management and the scientific lead, `forwarded` with the colleague who took it on, `done` answered or dismissed.
  *
  * A question written before triage existed (`legacy_…`, no `escalated_at`) counts as escalated: nobody is going
  * to triage it now, so it belongs to the human.
@@ -116,16 +116,18 @@ function escalated(q: OpenQuestion): boolean { return Boolean(q.escalated_at) ||
 
 /** Whether this question is waiting for the human — the predicate the inbox and the run view share. */
 export function waitsForHuman(q: OpenQuestion): boolean {
-  return !q.answer && escalated(q) && (!q.forwarded_to || Boolean(q.forward_declined))
+  return !settled(q) && escalated(q) && (!q.forwarded_to || Boolean(q.forward_declined))
 }
+
+/** Answered, or dismissed by the human. An empty answer is not an answer: the question stays the human's rather than counting as settled. */
+function settled(q: OpenQuestion): boolean { return Boolean(q.answer) || Boolean(q.dismissed_at) }
 
 export function questionBuckets(questions: readonly OpenQuestion[]): QuestionBuckets {
   return {
     open: questions.filter(waitsForHuman),
-    forwarded: questions.filter(q => !q.answer && escalated(q) && q.forwarded_to && !q.forward_declined),
-    triage: questions.filter(q => !q.answer && !escalated(q)),
-    // An empty answer is not an answer: the question stays the human's rather than counting as settled.
-    done: questions.filter(q => Boolean(q.answer)),
+    forwarded: questions.filter(q => !settled(q) && escalated(q) && q.forwarded_to && !q.forward_declined),
+    triage: questions.filter(q => !settled(q) && !escalated(q)),
+    done: questions.filter(settled),
   }
 }
 

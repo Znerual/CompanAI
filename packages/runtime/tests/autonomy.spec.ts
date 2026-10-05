@@ -286,7 +286,7 @@ describe('questions nobody is coming to answer', () => {
     withGoal(services, 'auto-p', 'Beat the baseline.')
     const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: {
       topic: 'go',
-      open_questions: [{ id: 'q1', text: 'Which test split counts as the baseline?', stage_id: 'ideation', step_id: 'frame', actor: 'engineering:auto-p:default', asked_at: Date.now() - 7_200_000, escalated_at: Date.now() - 3_600_000, escalation_reason: 'engineering: nobody in the company knows which split was agreed' }],
+      open_questions: [{ id: 'q1', text: 'Which test split counts as the baseline?', stage_id: 'ideation', step_id: 'frame', actor: 'engineering:auto-p:default', asked_at: Date.now() - 5 * 86_400_000, escalated_at: Date.now() - 4 * 86_400_000, escalation_reason: 'engineering: nobody in the company knows which split was agreed' }],
     } })
 
     const acted = await autonomy.tick()
@@ -299,6 +299,21 @@ describe('questions nobody is coming to answer', () => {
     // The asker hears about it through the ordinary message path.
     const msgs = core.store.messages.list({ project_id: 'auto-p' })
     expect(msgs.some(m => m.kind === 'answer' && m.to === 'engineering:auto-p:default')).toBe(true)
+  })
+
+  it('gives the human days, not the gate grace, before answering in their place', async () => {
+    const { services } = autonomous(async () => ({ structured: { answer: 'no' } }))
+    const { engine, autonomy } = services
+    withGoal(services, 'auto-p', 'Beat the baseline.')
+    const run = engine.createRun({ process_id: 'research-to-product', initiator: 'human', project_id: 'auto-p', run_context: {
+      topic: 'go',
+      open_questions: [
+        { id: 'q_day', text: 'Fund the next leg?', stage_id: 'ideation', step_id: 'frame', actor: 'engineering:auto-p:default', asked_at: Date.now() - 86_400_000, escalated_at: Date.now() - 86_400_000, escalation_reason: 'scientific: only the human can fund it' },
+        { id: 'q_old', text: 'Which split?', stage_id: 'ideation', step_id: 'frame', actor: 'engineering:auto-p:default', asked_at: Date.now() - 5 * 86_400_000, escalated_at: Date.now() - 4 * 86_400_000, dismissed_at: Date.now(), dismissed_by: 'human' },
+      ],
+    } })
+    expect((await autonomy.tick()).filter(a => a.action === 'question-answered')).toHaveLength(0)
+    expect((engine.run(run.id).run_context.open_questions as Any[]).every(q => !q.answer)).toBe(true)
   })
 
   it('leaves a question that was never escalated to the run itself', async () => {
