@@ -387,7 +387,7 @@ remote-ip:
 	@ssh $(REMOTE) 'ip -4 route get 1.1.1.1 2>/dev/null | sed -n "s/.* src \\([0-9.]*\\).*/\\1/p" | head -1'
 
 remote-status:
-	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps'
+	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps; echo "clock synchronised: $$(timedatectl show -p NTPSynchronized --value)"; echo "front door: $$(curl -sk -o /dev/null -w %{http_code} --resolve $(HOSTNAME):443:127.0.0.1 https://$(HOSTNAME)/companai/) (302 or 200 is up; 502 means Authelia is down)"'
 
 # No `sudo`: the deploying account is in `adm`, which already grants journal read, and asking for a password over a
 # non-interactive ssh hangs with nowhere to prompt. `--no-pager` because a pager on the far end waits for a keypress

@@ -181,6 +181,31 @@ case "$sandbox_rc" in
   *) echo "SANDBOX BREACH: a probe reached something it must not. Do not run code policies here." ;;
 esac
 
+say "the clock"
+# Authelia refuses to start when the clock is more than 3 s off (its NTP startup check), and Caddy then answers 502 for
+# everything. Ubuntu's chrony ships NTS-only pools (NTS-KE on port 4460), and while those are configured it does not
+# select the plain NTP servers DHCP hands out. A network that blocks 4460 leaves chrony with no source it will use: the
+# box ran free, drifted 16.5 s, and after the reboot on 2026-10-05 Authelia crash-looped until this was set.
+# `authselectmode ignore` lets the LAN's own servers count. It gives up authenticated time, which matters little on a
+# box whose DHCP already names the servers it should trust.
+if [ -d /etc/chrony/conf.d ]; then
+  CHRONY_CONF=/etc/chrony/conf.d/companai.conf
+  if [ "$(cat "$CHRONY_CONF" 2>/dev/null)" != "authselectmode ignore" ]; then
+    echo "authselectmode ignore" > "$CHRONY_CONF"
+    systemctl restart chrony
+  fi
+  for i in $(seq 1 30); do
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && break
+    sleep 1
+  done
+  chronyc -a makestep >/dev/null 2>&1 || true
+  if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ]; then
+    echo "clock synchronised ($(chronyc -n tracking | awk -F': ' '/^Reference ID/ {print $2}'))"
+  else
+    echo "WARNING: the clock is not synchronised; Authelia will not start once it drifts past 3 s. See: chronyc sources"
+  fi
+fi
+
 say "services"
 install -m 0644 "$SRV/deploy/systemd/companai.service" /etc/systemd/system/companai.service
 systemctl daemon-reload
