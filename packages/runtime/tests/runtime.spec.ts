@@ -757,6 +757,9 @@ describe('company processes: project start, messaging, topology change, reflecti
     // and never the sender: a persona writing to its own role means the others, and resolving it to itself would
     // deliver to nobody while reporting success. Unresolved, it fails loudly and the persona can correct itself.
     expect(() => collab.send({ project_id: 'collab-p', from: 'engineering:collab-p:default', to: 'engineering', kind: 'info', text: 'to my own role' })).toThrow(/cannot reach engineering/)
+    // an operator acts as `human:<name>` but sits in the topology as `human`: their answer reaches the persona, and the reply comes back
+    expect(collab.send({ project_id: 'collab-p', from: 'human:alice', to: 'engineering:collab-p:default', kind: 'answer', text: 'yes, funded' }).from).toBe('human:alice')
+    expect(collab.send({ project_id: 'collab-p', from: 'engineering:collab-p:default', to: 'human:alice', kind: 'answer', text: 'thanks' }).to).toBe('human:alice')
     expect(events).toContain('message/blocked')
     const digest = collab.inboxDigest('collab-p', 'engineering:collab-p:default', { run_id: run.id })
     expect(digest).toContain('p95 is 4.1s')

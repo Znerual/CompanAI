@@ -13,7 +13,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
-  Channel, channelsFor, fallbackTopology, newId, reachable, renderTopology, routeBetween, shortName,
+  Channel, channelsFor, fallbackTopology, isHumanActor, newId, reachable, renderTopology, routeBetween, shortName,
   type Message, type MessageKind, type Process, type ProcessRun, type Topology,
 } from '@companai/domain'
 import type { Job } from '@companai/store'
@@ -202,13 +202,19 @@ export class Collaboration {
     if (input.to && !input.to.includes(':') && input.to !== 'human') {
       const role = input.to.replace(/^@/, '')
       const members = [...new Set(t.channels.flatMap(c => c.members))].filter(m => m.split(':')[0] === role && m !== input.from)
-      const pick = members.find(m => routeBetween(t, input.from, m)) ?? (members.length === 1 ? members[0] : undefined)
+      const pick = members.find(m => routeBetween(t, isHumanActor(input.from) ? 'human' : input.from, m)) ?? (members.length === 1 ? members[0] : undefined)
       if (pick) input = { ...input, to: pick }
     }
+    // A topology has one seat for people, `human`, while an operator acts as `human:<name>`. Routed by the full name,
+    // every answer an operator gave a persona was blocked as "no shared channel" and only logged at debug level: on
+    // the box, all ten answers of 2026-10-06 reached nobody. The message still carries the operator who wrote it.
+    const seat = (a: string) => isHumanActor(a) ? 'human' : a
+    const from = seat(input.from)
+    const to = input.to ? seat(input.to) : undefined
     let channel: Channel | undefined
     if (input.channel_id) channel = t.channels.find(c => c.id === input.channel_id || c.name === input.channel_id)
-    else if (input.to) channel = routeBetween(t, input.from, input.to)
-    const allowed = channel && channel.members.includes(input.from) && (!input.to || channel.members.includes(input.to))
+    else if (to) channel = routeBetween(t, from, to)
+    const allowed = channel && channel.members.includes(from) && (!to || channel.members.includes(to))
     if (!channel || !allowed) {
       this.core.record('message/blocked', input.from, { project_id: input.project_id, to: input.to ?? null, channel_id: input.channel_id ?? null, kind: input.kind ?? 'info', text: input.text.slice(0, 300), reason: channel ? 'sender or addressee not in channel' : 'no shared channel', run_id: input.run_id ?? null }, { kind: 'project', id: input.project_id })
       const hint = this.contacts(input.project_id, input.from).map(c => `${c.actor} via "${c.via}"`).join(', ')
