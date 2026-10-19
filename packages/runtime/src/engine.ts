@@ -607,7 +607,11 @@ export class ProcessEngine {
       const blockedBefore = this.usageBlock(run, stage.id)
       if (blockedBefore) throw blockedBefore
 
-      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 600, max_continuations: 0, allowed_tools: [], tool_sets: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
+      // A stage with no steps of its own runs as one step, `work`, and gets what a declared step gets by default: no
+      // clock. It kept the first rewrite's ten minutes long after steps lost theirs (see `timeout_seconds` in the
+      // domain), and an experiment-series full-run stage written without steps was cut off at 600 s mid-training on
+      // the box, publishing nothing. A stage that needs a deadline declares a step and sets one.
+      const declared = stage.steps.length ? stage.steps : [{ id: 'work', name: stage.display_name, description: stage.metadata.description, inputs: [], outputs: [], timeout_seconds: 0, max_continuations: 0, allowed_tools: [], tool_sets: [], expected_artefact_kinds: [], expected_artefact_types: [], agent_role: stage.owner } as Step]
       // `for_each: participants` fans a step out to every actor named in run_context.participants (parallel).
       const participants = (run.run_context.participants as string[] | undefined) ?? []
       // Which fanned-out step came from which declared step: what makes the branches of one fan-out siblings below.

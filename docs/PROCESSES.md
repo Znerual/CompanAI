@@ -102,8 +102,10 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
       expected_artefact_kinds: [markdown, table]   # formats: the step fails unless it publishes these
       expected_artefact_types: [evidence-spec]     # what it publishes, so a gate can require it by name
       parallel_group: research     # steps sharing a group run concurrently; others run in order
-      timeout_seconds: 600
+      timeout_seconds: 600         # wall clock for this step; 0 (the default) = no clock, the step takes as long as the work does
 ```
+
+A step's clock is the process's to set, per step. Leave it out unless the step genuinely has a deadline: a step that is cut off publishes nothing. A stage without `steps` runs as one implicit step, `work`, with no clock; a stage that needs a deadline declares its step and sets `timeout_seconds` there.
 
 ### Gate types
 
