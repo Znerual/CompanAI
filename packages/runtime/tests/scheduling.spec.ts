@@ -67,6 +67,20 @@ describe('the drain cap', () => {
   })
 })
 
+describe('a request to a person', () => {
+  it('starts no reply job: the person answers in the console', () => {
+    const { services } = makeServices(script)
+    const { core } = services
+    wire(core as never)
+    for (const to of ['human', 'human:ruzickal']) {
+      const m = core.store.messages.put(request(`h-${to}`, to))
+      expect(core.scheduler.needsReply(m)).toBe(false)
+      expect(core.scheduler.onMessage(m)).toBeUndefined()
+    }
+    expect(core.store.jobs.list({ kind: 'message-reply' })).toHaveLength(0)
+  })
+})
+
 describe('measuring a step', () => {
   it('writes the Turn wait and the Endpoint queue on every step run, and a run may be given a Priority override', async () => {
     const { services } = makeServices(async () => ({ text: 'nothing published' }))

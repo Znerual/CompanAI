@@ -14,7 +14,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { shortName, type Message } from '@companai/domain'
+import { isHumanActor, shortName, type Message } from '@companai/domain'
 import type { Job } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { TurnResult } from './agents.ts'
@@ -107,9 +107,13 @@ export class Scheduler {
     return (this.drained.get(actor) ?? 0) >= this.core.config.agents.replyDrainPerGap
   }
 
-  /** Does this message need the addressee to act? */
+  /**
+   * Does this message need a persona to act? A person answers in the console, not in a reply job: a request to
+   * `human:<operator>` used to start a job for an actor that is no role, which failed with "Unknown role human" and
+   * sat in the inbox as an error, once per re-raise.
+   */
   needsReply(m: Message): boolean {
-    if (!m.to || m.to === 'human' || !m.to.includes(':')) return false
+    if (!m.to || isHumanActor(m.to) || !m.to.includes(':')) return false
     return m.kind === 'request' || m.kind === 'handoff'
   }
 
