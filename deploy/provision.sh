@@ -206,6 +206,27 @@ if [ -d /etc/chrony/conf.d ]; then
   fi
 fi
 
+say "the GPU stack"
+# The NVIDIA userland and the kernel module it talks to must be the same version, and the module only changes at a
+# reboot. On 2026-10-09 the desktop's Software Updater moved the userland from 595.91 to 595.99 while 595.91 stayed
+# loaded: NVML refused every client ("Driver/library version mismatch") and no experiment trained for a week, until
+# the box was rebooted on 2026-10-16. Holding the packages stops every updater (unattended-upgrades, update-manager,
+# a plain `apt upgrade`) from moving them on its own. The kernel meta packages are held too: Ubuntu builds each new
+# kernel's NVIDIA module against one exact driver version, so a new kernel without its driver boots with no GPU at all.
+# This gives up automatic kernel updates. To move the stack on purpose: drain, `apt-mark unhold` the packages that
+# `apt-mark showhold` lists, `apt full-upgrade`, reboot, and run this again to hold the new versions.
+if command -v nvidia-smi >/dev/null 2>&1; then
+  GPU_PKGS=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package}\n' 'nvidia-*' 'libnvidia-*' 'xserver-xorg-video-nvidia-*' 'linux-modules-nvidia-*' 'linux-*generic-hwe-*' 2>/dev/null | awk '$1 == "ii" {print $2}')
+  # shellcheck disable=SC2086
+  [ -n "$GPU_PKGS" ] && apt-mark hold $GPU_PKGS >/dev/null
+  echo "held $(echo "$GPU_PKGS" | wc -w) NVIDIA and kernel packages"
+  if nvidia-smi >/dev/null 2>&1; then
+    echo "GPU answers ($(nvidia-smi --query-gpu=driver_version --format=csv,noheader))"
+  else
+    echo "WARNING: nvidia-smi fails: $(nvidia-smi 2>&1 | head -1). A version mismatch clears with a reboot."
+  fi
+fi
+
 say "services"
 install -m 0644 "$SRV/deploy/systemd/companai.service" /etc/systemd/system/companai.service
 systemctl daemon-reload
