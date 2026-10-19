@@ -312,3 +312,23 @@ describe('Closing a stopped run', () => {
     await expect(call('runs.close', { id: run.id })).rejects.toThrow(/only a stopped run/)
   })
 })
+
+describe('Dismissing a failed job', () => {
+  it('takes its row out of the Inbox and keeps the job failed, with its error', async () => {
+    const { call, core } = api()
+    const now = Date.now()
+    const job = core.store.jobs.put({ id: 'job_reply1', kind: 'message-reply', title: 'human answers management', status: 'failed', requested_by: 'scheduler', ref: { message_id: 'msg_1', project_id: 'p' }, error: 'Unknown role human', created_at: now, updated_at: now })
+    const rows = async () => ((await call('inbox.list')) as { id: string; options?: { id: string; op: string }[] }[]).filter(i => i.id === `job:${job.id}`)
+    expect((await rows())[0]?.options?.find(o => o.id === 'dismiss')?.op).toBe('jobs.dismiss')
+
+    const out = await call('jobs.dismiss', { id: job.id, reason: 'fixed in the scheduler' }) as { status: string; dismissed?: { reason: string } }
+    expect(out.status).toBe('failed')
+    expect(out.dismissed?.reason).toBe('fixed in the scheduler')
+    expect(await rows()).toEqual([])
+    expect(core.store.jobs.get(job.id)?.error).toBe('Unknown role human')
+    expect(core.store.audit.list({ type: 'job/dismissed' }).at(-1)?.payload.job_id).toBe(job.id)
+
+    const done = core.store.jobs.put({ ...job, id: 'job_done1', status: 'done', error: undefined })
+    await expect(call('jobs.dismiss', { id: done.id })).rejects.toThrow(/only a failed job/)
+  })
+})

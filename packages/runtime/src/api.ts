@@ -559,6 +559,16 @@ export class CompanaiApi {
     o('deltas.list', p => core.store.deltas.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: 200 }))
     o('jobs.list', p => core.store.jobs.list({ ...(opt(p.status) ? { status: opt(p.status)! } : {}) }, { orderBy: 'created_at DESC', limit: num(p.limit) ?? 100 }))
     o('jobs.get', p => core.store.jobs.require(s(p.id, 'id')))
+    // A failed job's Inbox row has no other way out: a reply that failed for a reason now fixed would sit there for
+    // good, since nothing later succeeds in its place. Dismissing keeps the job, its error and its trace.
+    o('jobs.dismiss', p => {
+      const job = core.store.jobs.require(s(p.id, 'id'))
+      if (job.status !== 'failed') throw new ProcessError(`job ${job.id} is ${job.status}; only a failed job can be dismissed`, 'BAD_STATE')
+      const by = actor(), reason = opt(p.reason) ?? ''
+      const updated = core.store.jobs.put({ ...job, dismissed: { by, at: Date.now(), reason } })
+      core.record('job/dismissed', by, { job_id: job.id, kind: job.kind, title: job.title, error: job.error ?? null, reason }, { kind: 'job', id: job.id })
+      return updated
+    })
     o('audit.list', p => core.store.audit.list({ ...(num(p.since_seq) !== undefined ? { since_seq: num(p.since_seq)! } : {}), ...(num(p.before_seq) !== undefined ? { before_seq: num(p.before_seq)! } : {}), ...(opt(p.type) ? { type: opt(p.type)! } : {}), ...(opt(p.ref_id) ? { ref_id: opt(p.ref_id)! } : {}), limit: num(p.limit) ?? 500, ...(p.desc ? { desc: true } : {}) }))
     o('audit.verify', () => core.store.audit.verify())
     o('processes.tool_sets', () => engine.listToolSets())
@@ -833,7 +843,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(search\.(list|get)|state|system\.inflight|settings\.(describe|disk)|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
+export const READ_OPS = /^(search\.(list|get)|state|system\.inflight|settings\.(describe|disk)|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.(list|get|trace)|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -1011,7 +1021,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   // A reply the company owed is judged on its own message, not on the run the message was sent from: that run moving on
   // says nothing about whether the colleague was ever answered.
-  const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => j.error !== 'interrupted by restart' && !(j.ref.run_id && !j.ref.message_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)
+  const failedJobs = core.store.jobs.list({ status: 'failed' }, { orderBy: 'created_at DESC', limit: 50 }).filter(j => !j.dismissed && j.error !== 'interrupted by restart' && !(j.ref.run_id && !j.ref.message_id && ['completed', 'aborted', 'executing', 'waiting_gate'].includes(core.store.runs.get(String(j.ref.run_id))?.state ?? ''))).slice(0, 10)
   // Where a failure sends the human: the message when a reply to it was never written, the run at the step that failed when
   // a step worker died, at its stage when a whole stage execution did, the meeting when the job was a meeting's, the project
   // when the job had none of those, and only house machinery with no project of its own (a reindex) is left to the audit log.
@@ -1025,6 +1035,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
       ref_kind: messageId ? 'message' : runId ? 'run' : meetingId ? 'meeting' : projectId ? 'project' : 'job',
       ref_id: messageId ?? runId ?? meetingId ?? projectId ?? j.id,
       created_at: j.updated_at, priority: 4,
+      options: [{ id: 'dismiss', label: 'Dismiss', consequence: 'The row leaves the Inbox. The job stays failed, with its error and trace on record.', op: 'jobs.dismiss', args: { id: j.id } }],
       ...(projectId ? { project_id: projectId } : {}), ...(messageId ? {} : { ...(stageId ? { stage_id: stageId } : {}), ...(stepId ? { step_id: stepId } : {}) }),
     })
   }

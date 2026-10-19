@@ -72,6 +72,8 @@ export const Job = z.object({
   result: z.record(z.string(), z.unknown()).optional(),
   error: z.string().optional(),
   agent_session_id: z.string().optional(),
+  /** A person has seen this failure and taken it out of the Inbox. The job stays failed; the error stays on record. */
+  dismissed: z.object({ by: z.string(), at: z.number(), reason: z.string() }).optional(),
   created_at: z.number(),
   updated_at: z.number(),
 })
