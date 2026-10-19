@@ -10,7 +10,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
   ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
-  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, sameDeliverable, artefactTitleKey, sha256 } from '@companai/domain'
+  renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, sameDeliverable, artefactTitleKey, sha256, compareSemver } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
 import type { DecisionChain } from './decisions.ts'
@@ -108,9 +108,15 @@ export class ProcessEngine {
         const existing = this.store.processes.get(proc.id, proc.version)
         const unknownSets = this.unknownToolSets(proc)
         if (unknownSets.length) this.core.record('process/definition-warning', 'system', { process_id: proc.id, version: proc.version, path, warning: `unknown tool set(s): ${unknownSets.join(', ')}` }, { kind: 'process', id: proc.id })
+        // The folder seeds a process; it does not roll back what the company approved since. A version registered later
+        // (a process change, processes.register) outranks an older file, which every boot used to re-promote: on
+        // 2026-10-19 a deploy put experiment-series back from 1.41.0 to the 1.2.1 seed. The file's version is kept as an
+        // older row; a newer file still becomes current, which is how a deployed seed update takes effect.
+        const current = this.store.processes.get(proc.id)
+        const outranked = current !== undefined && compareSemver(current.version, proc.version) > 0
         if (!existing || JSON.stringify(existing) !== JSON.stringify(proc)) {
-          this.store.processes.put(proc, path, yaml)
-          this.core.record('process/definition-loaded', 'system', { process_id: proc.id, version: proc.version, path, stages: proc.stages.length }, { kind: 'process', id: proc.id })
+          this.store.processes.put(proc, path, yaml, { current: !outranked })
+          this.core.record('process/definition-loaded', 'system', { process_id: proc.id, version: proc.version, path, stages: proc.stages.length, ...(outranked ? { current: current.version } : {}) }, { kind: 'process', id: proc.id })
         }
         loaded.push(`${proc.id}@${proc.version}`)
       } catch (error) {

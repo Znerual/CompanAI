@@ -231,9 +231,11 @@ export class CompanaiStore {
 
   // -- process definitions (versioned) -----------------------------------------
   readonly processes = {
-    put: (proc: Process, sourcePath?: string, yaml?: string): ProcessRecord => this.transaction(() => {
-      for (const prev of this.processRecords.list({ process_id: proc.id, current: 1 })) this.processRecords.put({ ...prev, current: false })
-      const rec: ProcessRecord = { id: `${proc.id}@${proc.version}`, process_id: proc.id, version: proc.version, current: true, yaml: yaml ?? serializeProcessYaml(proc), definition: proc, loaded_at: Date.now(), ...(sourcePath ? { source_path: sourcePath } : {}) }
+    /** Stores a version and makes it current, unless `current: false` keeps it as an older row beside the current one. */
+    put: (proc: Process, sourcePath?: string, yaml?: string, opts: { current?: boolean } = {}): ProcessRecord => this.transaction(() => {
+      const current = opts.current ?? true
+      if (current) for (const prev of this.processRecords.list({ process_id: proc.id, current: 1 })) this.processRecords.put({ ...prev, current: false })
+      const rec: ProcessRecord = { id: `${proc.id}@${proc.version}`, process_id: proc.id, version: proc.version, current, yaml: yaml ?? serializeProcessYaml(proc), definition: proc, loaded_at: Date.now(), ...(sourcePath ? { source_path: sourcePath } : {}) }
       return this.processRecords.put(rec)
     }),
     get: (processId: string, version?: string): Process | undefined => {

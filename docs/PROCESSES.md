@@ -1,6 +1,6 @@
 # Processes — How to Author a Company Process
 
-Every company procedure is a YAML file in `processes/`. The engine is strict: it validates with zod (`@companai/domain`) and fails loud on missing metadata (see `D-003`). Files are loaded at start-up and on `processes.reload`; every `(id, version)` is kept, the latest is current.
+Every company procedure is a YAML file in `processes/`. The engine is strict: it validates with zod (`@companai/domain`) and fails loud on missing metadata (see `D-003`). Files are loaded at start-up and on `processes.reload`; every `(id, version)` is kept. A file becomes current only when its version is newer than the current one: the folder seeds a process, and a version approved later through a process change or `processes.register` stays current across restarts. An older file is stored beside it as a non-current row.
 
 ## Library folders
 
