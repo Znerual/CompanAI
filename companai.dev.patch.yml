@@ -86,6 +86,12 @@
   disabled: false
 - id: tool-bash
   disabled: false
+# One shell command may run up to 12 h. The executor's default ceiling is 10 min, and persona seats have no background
+# jobs, so a training leg or an eval sweep longer than that was killed mid-run: the Drone Detection series needs ~12 h
+# doses on the single card and drove them one ~6 min leg per tool call. The model still names each call's timeout
+# (default 60 s); the bound on the whole step is the process's `timeout_seconds`, not this ceiling.
+- id: bash-sandbox
+  config: { timeoutMs: 60000, maxTimeoutMs: 43200000 }
 - id: tool-web
   disabled: false
   config:
