@@ -290,3 +290,25 @@ describe('projects.list', () => {
     expect(overview.runs.every(x => x.run_context === undefined)).toBe(true)
   })
 })
+
+describe('Closing a stopped run', () => {
+  it('ends it as aborted, keeps its artefacts and takes it out of the Inbox', async () => {
+    const { call, core, engine } = api()
+    const run = await call('runs.create', { process_id: 'research-to-product' }) as { id: string }
+    const stored = core.store.runs.get(run.id)!
+    const art = core.publishArtefact({ run_id: run.id, process_id: stored.process_id, stage_id: stored.current_stage_id!, kind: 'markdown', title: 'evidence a later run cites', content: 'x', created_by: 'scientific' } as never)
+    core.store.runs.put({ ...core.store.runs.get(run.id)!, state: 'failed', last_error: 'step produced no artefact' })
+
+    const row = ((await call('inbox.list')) as { ref_id?: string; options?: { id: string; op: string }[] }[]).find(i => i.ref_id === run.id)
+    expect(row?.options?.find(o => o.id === 'close')?.op).toBe('runs.close')
+
+    expect(() => engine.closeRun(run.id, 'chairman')).toThrow(/only the human/)
+    const closed = await call('runs.close', { id: run.id, reason: 'superseded' }) as { state: string; last_error: string }
+    expect(closed.state).toBe('aborted')
+    expect(closed.last_error).toMatch(/superseded \(was failed: step produced no artefact\)/)
+    expect(core.store.artefacts.get(art.id)).toBeTruthy()
+    expect(core.store.audit.list({ type: 'run/closed' }).at(-1)?.payload.run_id).toBe(run.id)
+    expect(((await call('inbox.list')) as { ref_id?: string }[]).some(i => i.ref_id === run.id)).toBe(false)
+    await expect(call('runs.close', { id: run.id })).rejects.toThrow(/only a stopped run/)
+  })
+})

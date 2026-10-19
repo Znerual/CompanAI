@@ -130,6 +130,8 @@ export class CompanaiApi {
     // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
     // back as `confirm`, as with a project: the rows go for good, and only the audit, the decisions and the ledger stay.
     o('runs.remove', p => { const id = s(p.id, 'id'); if (p.confirm !== id) throw new ProcessError(`type the run id "${id}" as confirm to remove it`, 'BAD_REQUEST'); return engine.removeRun(id, actor(), opt(p.reason) ?? '') })
+    // Closing is the keep-everything way out of the inbox: the run ends as aborted, its artefacts stay citable.
+    o('runs.close', p => engine.closeRun(s(p.id, 'id'), actor(), opt(p.reason) ?? ''))
     o('runs.set_priority', p => {
       const raw = opt(p.priority)
       const v = raw === undefined ? undefined : Priority.safeParse(raw)
@@ -967,6 +969,7 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
           // a stage's split where the block names one, the run's own cap otherwise. A run whose cap was cleared while
           // it waited has nothing to double and is continued instead, so it gets no option here.
           ...(r.state === 'blocked_usage' ? usageRaiseOption(core, r) : []),
+          { id: 'close', label: 'Close the run', consequence: 'The run ends here as aborted. Its stages and artefacts stay, so later runs can still cite them.', op: 'runs.close', args: { id: r.id } },
           { id: 'remove', label: 'Remove the run', consequence: 'The run, its stages and its artefacts are deleted. What it cost and decided stays on record.', op: 'runs.remove', args: { id: r.id, confirm: r.id }, confirm: `Remove the run ${r.id} for good?` },
         ],
         recommended: 'resume' })

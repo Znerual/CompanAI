@@ -315,6 +315,21 @@ export class ProcessEngine {
   }
 
   /**
+   * Stop a run for good and keep everything it made. A failed run otherwise has two ways out of the inbox, retry or
+   * remove, and remove deletes artefacts that later runs still cite: on the box 35 superseded experiment runs waited
+   * a week because neither fitted. Closing ends the run as `aborted`, the state a rejected gate leaves, so nothing
+   * picks it up again. Only the human may close one, and only a run that is not working.
+   */
+  closeRun(id: string, actor = 'human', reason = ''): ProcessRun {
+    if (actor !== 'human' && !actor.startsWith('human:')) throw new ProcessError(`only the human may close a run (asked by ${actor})`, 'NOT_AUTHORIZED')
+    const run = this.run(id)
+    if (!['failed', 'interrupted', 'blocked_budget', 'blocked_usage', 'waiting_requirements'].includes(run.state)) throw new ProcessError(`run ${id} is ${run.state}; only a stopped run can be closed`, 'BAD_STATE')
+    const updated = this.save({ ...run, state: 'aborted', last_error: `closed by ${actor}${reason ? `: ${reason}` : ''} (was ${run.state}: ${run.last_error ?? 'no error recorded'})` })
+    this.core.record('run/closed', actor, { run_id: id, process_id: run.process_id, from: run.state, reason, project_id: run.project_id ?? null }, { kind: 'run', id })
+    return updated
+  }
+
+  /**
    * Delete one meeting with its turns, its guideline deltas, its artefacts (rows and files) and its jobs. Refuses
    * while the meeting is live, preparing or closing — cancel or close it first. Only the human may do this.
    */
