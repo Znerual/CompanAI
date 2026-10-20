@@ -38,8 +38,19 @@ export interface TickReport { started: string[]; skipped: OccurrenceSkip[] }
 /** One moment a person sees on a calendar: an entry or a booking, and when it is due. */
 export interface UpcomingOccurrence { process_id: string; display_name: string; project_id?: string; entry_id?: string; booking_id?: string; due: number; what: string }
 
+/** How recently a project must have run anything to count as active for a `for_each: project` entry. */
+const ACTIVE_PROJECT_MS = 30 * 24 * 3600_000
+
+/** What a `Due check` found: what the run is for, and what to forget once a run has taken it on. Null: nothing is due. */
+export interface DueAnswer { brief?: string; run_context?: Record<string, unknown>; consume?: () => void }
+export type DueCheck = (q: { project_id?: string; now: number; last_run?: ProcessRun }) => DueAnswer | null
+
 export class Timetables {
   engine!: ProcessEngine
+  private readonly checks = new Map<string, DueCheck>()
+
+  /** A `Due check` a timetable entry may name with `when:`. One name, one check; registering twice replaces it. */
+  registerDueCheck(name: string, check: DueCheck): void { this.checks.set(name, check) }
 
   constructor(private readonly ctx: Context, private readonly core: Companai) {}
 
@@ -208,20 +219,51 @@ export class Timetables {
       missed++
     }
     const number = st.count + missed + 1
-    const next: EntryState = { ...st, count: number, next_due: nextOccurrence(rule, due, { zone, anchor: st.anchor }) }
+    const next: EntryState = { ...st, count: number, next_due: nextOccurrence(rule, due, { zone, anchor: st.anchor }), per_project: { ...st.per_project } }
     const skips: OccurrenceSkip[] = []
     if (missed) skips.push({ entry_id: entry.id, due: firstMissed, reason: 'missed', at: now, ...(missed > 1 ? { also_missed: missed - 1 } : {}) })
-    const skip = (s: Omit<OccurrenceSkip, 'entry_id' | 'due' | 'at'>) => {
-      skips.push({ entry_id: entry.id, due, at: now, ...s })
-      next.consecutive_skips = st.consecutive_skips + 1
-      return this.recordSkips(row, proc, { ...row.entries, [entry.id]: next }, skips, report)
+    const late = now - due > catchUpGrace(rule, due, zone)
+    // One slot per place the entry starts runs in: the arming's own, or one per active project for `for_each`.
+    const places = entry.for_each === 'project' ? this.activeProjects(now) : [row.project_id]
+    for (const place of places) {
+      const fan = entry.for_each === 'project'
+      const slot = fan ? next.per_project[place!] ?? { consecutive_skips: 0 } : { last_run_id: next.last_run_id, consecutive_skips: next.consecutive_skips }
+      const put = (v: { last_run_id?: string | undefined; consecutive_skips: number }) => {
+        if (fan) next.per_project[place!] = { consecutive_skips: v.consecutive_skips, ...(v.last_run_id ? { last_run_id: v.last_run_id } : {}) }
+        else { next.consecutive_skips = v.consecutive_skips; if (v.last_run_id) next.last_run_id = v.last_run_id }
+      }
+      const at = { entry_id: entry.id, due, at: now, ...(fan ? { project_id: place! } : {}) }
+      if (late) { skips.push({ ...at, reason: 'missed' }); put({ ...slot, consecutive_skips: slot.consecutive_skips + 1 }); continue }
+      const previous = slot.last_run_id ? this.store.runs.get(slot.last_run_id) : undefined
+      if (previous && !CLOSED.has(previous.state)) {
+        // A run that waited for an idle company all period long was never started: it is given up for the new one
+        // rather than blocking it, because what it would do is what the new one does.
+        if (previous.run_context.deferred === true && previous.run_context.occurrence) {
+          this.engine.withdrawDeferred(previous.id, 'the company was never idle before the next occurrence came due')
+          skips.push({ ...at, due: previous.run_context.occurrence.due, reason: 'not_idle', run_id: previous.id })
+        } else { skips.push({ ...at, reason: 'overlap', run_id: previous.id }); put({ ...slot, consecutive_skips: slot.consecutive_skips + 1 }); continue }
+      }
+      let answer: DueAnswer | null = {}
+      if (entry.when) {
+        const check = this.checks.get(entry.when)
+        if (!check) { this.core.record('timetable/start-failed', 'system', { process_id: proc.id, project_id: place ?? null, entry_id: entry.id, due, error: `due check ${entry.when} is not registered (known: ${[...this.checks.keys()].join(', ') || 'none'})` }, this.ref(proc.id, place)); continue }
+        answer = check({ ...(place ? { project_id: place } : {}), now, ...(previous ? { last_run: previous } : {}) })
+        if (!answer) { skips.push({ ...at, reason: 'nothing_due' }); continue }
+      }
+      const brief = answer.brief ?? entry.brief
+      const run = this.start(proc, place, { entry_id: entry.id, due, number, ...(slot.last_run_id ? { previous_run_id: slot.last_run_id } : {}) }, brief, { usage_cap_tokens: entry.usage_cap_tokens, budget_cap_usd: entry.budget_cap_usd }, { ...(answer.run_context ?? {}), ...(entry.when_idle ? { deferred: true } : {}) })
+      if (!run) continue
+      answer.consume?.()
+      put({ last_run_id: run.id, consecutive_skips: 0 })
+      report.started.push(run.id)
     }
-    if (now - due > catchUpGrace(rule, due, zone)) return skip({ reason: 'missed' })
-    const previous = st.last_run_id ? this.store.runs.get(st.last_run_id) : undefined
-    if (previous && !CLOSED.has(previous.state)) return skip({ reason: 'overlap', run_id: previous.id })
-    const run = this.start(proc, row.project_id, { entry_id: entry.id, due, number, ...(st.last_run_id ? { previous_run_id: st.last_run_id } : {}) }, entry.brief, { usage_cap_tokens: entry.usage_cap_tokens, budget_cap_usd: entry.budget_cap_usd })
-    if (run) { next.last_run_id = run.id; next.consecutive_skips = 0; report.started.push(run.id) }
     return this.recordSkips(row, proc, { ...row.entries, [entry.id]: next }, skips, report)
+  }
+
+  /** Projects a `for_each: project` entry starts runs in: one with a Goal, or one that ran anything in the last 30 days. */
+  activeProjects(now = Date.now()): string[] {
+    const since = now - ACTIVE_PROJECT_MS
+    return this.store.projects.list().filter(p => (p as { goal?: string }).goal?.trim() || this.store.runs.list({ project_id: p.id }).some(r => r.created_at >= since || r.updated_at >= since)).map(p => p.id)
   }
 
   private fireBookings(row: TimetableArming, proc: Process, now: number, report: TickReport): TimetableArming {
@@ -248,14 +290,16 @@ export class Timetables {
   }
 
   /** One Occurrence's run. A run that cannot be created is recorded and leaves the moment to the next tick's rules. */
-  private start(proc: Process, projectId: string | undefined, occurrence: NonNullable<ProcessRun['run_context']['occurrence']>, brief: string | undefined, caps: { usage_cap_tokens?: number | undefined; budget_cap_usd?: number | undefined }): ProcessRun | undefined {
+  private start(proc: Process, projectId: string | undefined, occurrence: NonNullable<ProcessRun['run_context']['occurrence']>, brief: string | undefined, caps: { usage_cap_tokens?: number | undefined; budget_cap_usd?: number | undefined }, extra: Record<string, unknown> = {}): ProcessRun | undefined {
     const when = new Date(occurrence.due).toLocaleString('en-GB', { timeZone: this.core.config.companyTimeZone, dateStyle: 'medium', timeStyle: 'short' })
     const topic = brief?.trim() || `${proc.display_name}, as scheduled`
+    const { deferred, ...rest } = extra
     try {
       const run = this.engine.createRun({
         process_id: proc.id, initiator: occurrence.entry_id ? `timetable:${occurrence.entry_id}` : `booking:${occurrence.booking_id}`,
         ...(projectId ? { project_id: projectId } : {}),
-        run_context: { topic, occurrence, priority: proc.kind === 'company' ? 'background' : 'foreground', ...(projectId ? { project_id: projectId } : {}) },
+        run_context: { ...rest, topic, occurrence, priority: proc.kind === 'company' ? 'background' : 'foreground', ...(projectId ? { project_id: projectId } : {}) },
+        ...(deferred ? { deferred: true } : {}),
         ...(caps.usage_cap_tokens !== undefined ? { usage_cap_tokens: caps.usage_cap_tokens } : {}),
         ...(caps.budget_cap_usd !== undefined ? { budget_cap_usd: caps.budget_cap_usd } : {}),
       })

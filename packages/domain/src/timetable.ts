@@ -38,6 +38,15 @@ export const TimetableEntry = z.object({
   usage_cap_tokens: z.number().int().min(0).optional(),
   /** Spend cap of each Occurrence's run, in USD. */
   budget_cap_usd: z.number().min(0).optional(),
+  /**
+   * A `Due check`, by name: asked when the entry comes due whether there is anything for the run to do. A false
+   * answer is a Skipped occurrence, never a failure. Checks are registered in code, like tool sets.
+   */
+  when: kebab.optional(),
+  /** The run waits for an idle company (a housekeeping lane) instead of starting at once; not idle by the next moment is a skip. */
+  when_idle: z.boolean().default(false),
+  /** `project`: one Occurrence per active project — one with a Goal or a run in the last 30 days. Company processes only. */
+  for_each: z.enum(['project']).optional(),
 }).superRefine((e, ctx) => {
   const forms = [e.every, e.at, e.cron].filter(v => v !== undefined).length
   if (forms !== 1) { ctx.addIssue({ code: 'custom', message: `timetable entry ${e.id} needs exactly one of every, at, cron` }); return }
@@ -358,6 +367,8 @@ export type SkipReason = z.infer<typeof SkipReason>
 export const OccurrenceSkip = z.object({
   /** The Timetable entry, or `booking:<id>` for a one-off. */
   entry_id: z.string(),
+  /** The project of a `for_each: project` entry's Occurrence. */
+  project_id: z.string().optional(),
   due: z.number(),
   reason: SkipReason,
   at: z.number(),
@@ -382,6 +393,8 @@ export const EntryState = z.object({
   last_run_id: z.string().optional(),
   /** Skips in a row whose reason was something other than nothing being due. */
   consecutive_skips: z.number().int().min(0).default(0),
+  /** A `for_each: project` entry: the last run and the skips in a row, per project. */
+  per_project: z.record(z.string(), z.object({ last_run_id: z.string().optional(), consecutive_skips: z.number().int().min(0).default(0) })).default({}),
 })
 export type EntryState = z.infer<typeof EntryState>
 

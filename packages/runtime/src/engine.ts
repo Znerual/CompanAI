@@ -555,6 +555,19 @@ export class ProcessEngine {
   deferredRuns(): ProcessRun[] {
     return this.store.runs.list({ state: 'running' }).filter(r => r.run_context.deferred === true && !r.waiting_proposal_id)
   }
+  /**
+   * Give up a deferred run nobody started: the moment it waited for an idle company has passed, and a newer run has
+   * taken its place. It never ran, so nothing of it is lost.
+   */
+  withdrawDeferred(runId: string, reason: string): ProcessRun {
+    const run = this.run(runId)
+    if (run.run_context.deferred !== true || run.state !== 'running') throw new ProcessError(`run ${runId} is not a deferred run waiting to start`, 'BAD_STATE')
+    const { deferred: _d, ...ctx } = run.run_context
+    const withdrawn = this.save({ ...run, state: 'aborted', run_context: ctx, last_error: `withdrawn before it started: ${reason}` })
+    this.core.record('process/deferred-withdrawn', 'system', { run_id: runId, reason }, { kind: 'run', id: runId })
+    return withdrawn
+  }
+
   /** Start a deferred run now (idle scheduler). */
   startDeferred(runId: string, reason: string): void {
     const run = this.run(runId)

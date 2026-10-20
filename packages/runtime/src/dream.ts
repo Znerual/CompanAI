@@ -46,6 +46,12 @@ interface PolicyDraft {
   by: string
 }
 
+/** Where the stages that recorded a replayable search wait for the night's dream. */
+const DREAM_DUE = 'dream.due'
+
+/** One stage that recorded a replayable search: what the next dream cycle will read. */
+export interface DreamDue { at: number; searches: string[]; settled: number; source: { run_id: string; process_id: string; stage_id: string; stage_run_id: string; decision_id: string } }
+
 export class DreamEngine {
   engine!: ProcessEngine
   constructor(readonly ctx: Context, private readonly core: Companai) {}
@@ -145,7 +151,9 @@ export class DreamEngine {
   // -- when a cycle starts -------------------------------------------------------------------------
 
   /**
-   * A stage closed. Start a dream cycle if — and only if — that stage actually recorded a search.
+   * A stage closed. Mark a dream as due if — and only if — that stage actually recorded a search. The dream itself
+   * is the `dream-cycle` process's nightly Occurrence (ADR 0042), whose Due check `searches-settled` reads these
+   * marks: one cycle a night over everything settled since the last one, rather than one cycle per stage.
    *
    * The trigger is evidence rather than configuration, which is the whole design of it. Wiring this to every gate
    * would start a cycle after a feasibility memo, whose stage has nothing to replay and whose harvest would say
@@ -153,13 +161,13 @@ export class DreamEngine {
    * new process that searches. What makes a stage worth dreaming about is that it left settled `Search node`s
    * behind, and that is a question the store can answer.
    *
-   * Three refusals on top. A process may opt out (`dream: false`), which is how the dream cycle avoids dreaming
-   * about its own shadow round. A cycle already open means this one has nothing new to say — the trees it would
-   * harvest are the trees that one is harvesting. And a tree that cannot be replayed at all does not justify a
-   * run: `only_child` everywhere ranks every policy the same, so the finding is about how searches are recorded,
-   * and it belongs in the next `harvest` rather than in a run of its own.
+   * Two refusals on top. A process may opt out (`dream: false`), which is how the dream cycle avoids dreaming
+   * about its own shadow round. And a tree that cannot be replayed at all does not justify a dream: `only_child`
+   * everywhere ranks every policy the same, so the finding is about how searches are recorded, and it belongs in
+   * the next `harvest` rather than in a run of its own. A cycle already open is the timetable's overlap rule: the
+   * mark waits for the night after.
    */
-  onStageClosed(p: Proposal, rec: DecisionRecord): ProcessRun | undefined {
+  onStageClosed(p: Proposal, rec: DecisionRecord): DreamDue | undefined {
     if (!this.core.config.dream.auto) return undefined
     const run = this.store.runs.get(p.run_id)
     if (!run) return undefined
@@ -181,25 +189,35 @@ export class DreamEngine {
       return undefined
     }
 
-    const open = this.store.runs.list({ process_id: this.engine.companyProcessId('dream_cycle') })
-      .filter(r => r.state !== 'completed' && r.state !== 'failed' && r.state !== 'aborted')
-    if (open.length) {
-      this.core.record('policy/cycle-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, reason: `dream cycle ${open[0]!.id} is already open` }, { kind: 'run', id: run.id })
-      return undefined
-    }
+    const due: DreamDue = { at: Date.now(), searches: replayable, settled: settled.length, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, stage_run_id: stageRun.id, decision_id: rec.id } }
+    this.core.store.kvSet(DREAM_DUE, [...this.pending(), due])
+    this.core.record('policy/cycle-due', 'system', { source_run_id: run.id, stage_id: p.stage_id, searches: replayable, settled: settled.length }, { kind: 'run', id: run.id })
+    return due
+  }
 
-    // Deferred for the same reason a reflection is: this is housekeeping, and it must not take a persona's lock
-    // ahead of the project work that just produced the tree it wants to read.
-    const cycle = this.engine.createRun({
-      process_id: this.engine.companyProcessId('dream_cycle'), initiator: 'system', deferred: true,
-      run_context: {
-        topic: `The ${p.stage_id} stage of ${p.process_id} recorded ${settled.length} settled candidate(s) across ${trees.length} search(es). Read what the budget bought.`,
-        searches: replayable,
-        source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, stage_run_id: stageRun.id, decision_id: rec.id },
+  /** Stages that recorded a replayable search since the last dream started. */
+  pending(): DreamDue[] { return this.core.store.kvGet<DreamDue[]>(DREAM_DUE) ?? [] }
+
+  /**
+   * The `searches-settled` Due check: a dream is due when a stage recorded a replayable search since the last one.
+   * The cycle hangs off the latest of those stages, as a single-stage cycle always did, and lists all of them.
+   */
+  dueCheck(): { brief: string; run_context: Record<string, unknown>; consume: () => void } | null {
+    const due = this.pending()
+    if (!due.length) return null
+    const searches = [...new Set(due.flatMap(d => d.searches))]
+    const settled = due.reduce((n, d) => n + d.settled, 0)
+    const stages = due.map(d => `${d.source.process_id}/${d.source.stage_id}`)
+    return {
+      brief: `${due.length === 1 ? `The ${due[0]!.source.stage_id} stage of ${due[0]!.source.process_id}` : `${due.length} stages (${[...new Set(stages)].join(', ')})`} recorded ${settled} settled candidate(s) across ${searches.length} search(es). Read what the budget bought.`,
+      run_context: { searches, source: due[due.length - 1]!.source, sources: due.map(d => d.source) },
+      // Only the marks this cycle took on: a stage that closes while the run is being created waits for the next night.
+      consume: () => {
+        const taken = new Set(due.map(d => `${d.source.stage_run_id}:${d.at}`))
+        this.core.store.kvSet(DREAM_DUE, this.pending().filter(d => !taken.has(`${d.source.stage_run_id}:${d.at}`)))
+        this.core.record('policy/cycle-started', 'system', { searches, settled, sources: due.map(d => d.source.run_id) }, undefined)
       },
-    })
-    this.core.record('policy/cycle-started', 'system', { cycle_run_id: cycle.id, source_run_id: run.id, stage_id: p.stage_id, searches: replayable, settled: settled.length }, { kind: 'run', id: run.id })
-    return cycle
+    }
   }
 
   // -- step tools ----------------------------------------------------------------------------------

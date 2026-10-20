@@ -310,3 +310,87 @@ describe('management of a project', () => {
     expect(await callTool(tools, 'companai_timetable', { action: 'book', process_id: 'weekly-report', in: '4h' })).toMatch(/already has 3/)
   })
 })
+
+describe('an entry with a due check', () => {
+  const checked = (extra = '') => yaml({ timetable: `  - id: morning
+    every: day at 09:00
+    when: something-new${extra}` })
+
+  it('starts a run with what the check found, and skips quietly when nothing is due', () => {
+    const s = setup([checked()])
+    let pending: string[] = []
+    let consumed = 0
+    s.core.timetables.registerDueCheck('something-new', () => pending.length ? { brief: `New: ${pending.join(', ')}`, run_context: { items: pending }, consume: () => { consumed++; pending = [] } } : null)
+    s.core.timetables.tick(at('2026-10-20T06:00:00Z'))
+    for (const day of ['20', '21', '22', '23']) s.core.timetables.tick(at(`2026-10-${day}T07:00:00Z`))
+    expect(occurrences(s.core)).toHaveLength(0)
+    expect(s.core.timetables.arming('morning-scan')!.skips.at(-1)).toMatchObject({ reason: 'nothing_due' })
+    expect(inbox(s.core, s.engine, s.decisions, s.meetings).filter(i => i.kind === 'timetable'), 'nothing due is the timetable working').toHaveLength(0)
+
+    pending = ['paper A', 'paper B']
+    s.core.timetables.tick(at('2026-10-24T07:00:00Z'))
+    const [run] = occurrences(s.core)
+    expect(run!.run_context.topic).toBe('New: paper A, paper B')
+    expect(run!.run_context.items).toEqual(['paper A', 'paper B'])
+    expect(consumed).toBe(1)
+  })
+
+  it('starts nothing and says so when the check is not registered', () => {
+    const s = setup([checked()])
+    s.core.timetables.tick(at('2026-10-20T06:00:00Z'))
+    s.core.timetables.tick(at('2026-10-20T07:00:00Z'))
+    expect(occurrences(s.core)).toHaveLength(0)
+    expect(s.core.store.audit.list({ ref_id: 'morning-scan' }).some(e => e.type === 'timetable/start-failed' && String(e.payload.error).includes('something-new'))).toBe(true)
+  })
+})
+
+describe('an entry that waits for an idle company', () => {
+  const idle = yaml({ timetable: `  - id: morning
+    every: day at 09:00
+    when_idle: true` })
+
+  it('creates a run that waits for a housekeeping lane, and gives it up at the next moment', () => {
+    const s = setup([idle])
+    s.core.timetables.tick(at('2026-10-20T06:00:00Z'))
+    s.core.timetables.tick(at('2026-10-20T07:00:00Z'))
+    const [first] = occurrences(s.core)
+    expect(first!.run_context.deferred, 'it waits for an idle moment').toBe(true)
+    s.core.timetables.tick(at('2026-10-21T07:00:00Z'))
+    const runs = occurrences(s.core)
+    expect(runs).toHaveLength(2)
+    expect(s.core.store.runs.require(first!.id).state, 'never idle: given up, not overlapped').toBe('aborted')
+    expect(s.core.timetables.arming('morning-scan')!.skips.at(-1)).toMatchObject({ reason: 'not_idle', due: at('2026-10-20T07:00:00Z') })
+  })
+})
+
+describe('an entry for each project', () => {
+  const fan = yaml({ timetable: `  - id: nightly
+    every: day at 03:00
+    for_each: project` })
+
+  it('starts one occurrence per active project and keeps the overlap rule per project', () => {
+    const s = setup([fan])
+    s.core.specialists.createProject({ id: 'goal-p', display_name: 'Goal' })
+    s.core.store.projects.put({ ...s.core.store.projects.require('goal-p'), goal: 'ship it' } as never)
+    s.core.specialists.createProject({ id: 'busy-p', display_name: 'Busy' })
+    s.core.store.runs.put({ id: 'run_busy', process_id: 'reflection', process_version: '1.0.0', project_id: 'busy-p', state: 'completed', completed_stages: [], participants: [], run_context: {}, stage_attempt: {}, created_at: Date.now(), updated_at: Date.now() })
+    s.core.specialists.createProject({ id: 'dormant-p', display_name: 'Dormant' })
+    s.core.timetables.tick(at('2026-10-20T00:00:00Z'))
+    s.core.timetables.tick(at('2026-10-20T01:00:00Z'))
+    const runs = occurrences(s.core)
+    expect(runs.map(r => r.project_id).sort()).toEqual(['busy-p', 'goal-p'])
+
+    finish(s.core, runs.find(r => r.project_id === 'goal-p')!)
+    s.core.timetables.tick(at('2026-10-21T01:00:00Z'))
+    expect(occurrences(s.core).filter(r => r.project_id === 'goal-p')).toHaveLength(2)
+    expect(occurrences(s.core).filter(r => r.project_id === 'busy-p'), 'still open there').toHaveLength(1)
+    expect(s.core.timetables.arming('morning-scan')!.skips.at(-1)).toMatchObject({ reason: 'overlap', project_id: 'busy-p' })
+  })
+
+  it('cannot be declared on a project process', () => {
+    const s = setup([])
+    expect(() => s.engine.registerProcess(yaml({ id: 'per-proj', kind: 'project', timetable: `  - id: nightly
+    every: day at 03:00
+    for_each: project` }), 'test', 'human')).toThrow(/for_each/)
+  })
+})

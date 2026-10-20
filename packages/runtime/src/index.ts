@@ -73,6 +73,8 @@ export function createCompanai(ctx: Context, config: LiveConfig): CompanaiServic
   core.guidelines.engine = engine
   core.dream.engine = engine
   core.timetables.engine = engine
+  core.timetables.registerDueCheck('memories-due', q => core.memory.dueCheck(q))
+  core.timetables.registerDueCheck('searches-settled', () => core.dream.dueCheck())
   engine.registerEffect('apply_exploration_policy', core.dream.applyPolicyEffect)
   engine.registerEffect('apply_guideline', core.guidelines.applyGuidelineEffect)
   engine.registerEffect('retire_guideline', core.guidelines.retireGuidelineEffect)
@@ -127,7 +129,7 @@ export function apply(ctx: Context, config: LiveConfig): void {
       core.endpoints.probeDown().catch(e => ctx.logger.warn('companai endpoint probe failed: %o', e))
     }, 5_000)
     timerCtx.interval(() => { decisions.tick().catch(e => ctx.logger.warn('companai sla tick failed: %o', e)) }, Math.max(10, config.slaTickSeconds) * 1000)
-    // Memory reviews run only when the company is idle (no stage executing, no live meeting).
+    // Deferred housekeeping (reflections, idle-only timetable occurrences) starts in the lanes the company has free.
     timerCtx.interval(() => { core.memory.scheduleIfIdle().catch(e => ctx.logger.warn('companai memory review tick failed: %o', e)) }, Math.max(30, config.slaTickSeconds) * 1000)
     // The company looks at itself: gates nobody decided, runs that fell over, and a project with a goal and free hands.
     // The tick interval is read once, like every other timer here; the policy behind it is live, and each tick

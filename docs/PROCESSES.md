@@ -145,6 +145,21 @@ Rules the engine applies on its own:
 - **What the run knows:** its step prompts say which occurrence it is, when it was due, and what the previous
   occurrence published, so the work can report what changed since.
 
+Three more fields, for housekeeping that should run on a clock but only when there is something to do:
+
+```yaml
+timetable:
+  - id: nightly
+    every: day at 03:00
+    when: memories-due      # a Due check registered in code (`timetables.registerDueCheck`); nothing due = a quiet skip
+    when_idle: true         # the run waits for a free housekeeping lane; not started by the next moment = a skip
+    for_each: project       # company processes only: one occurrence per active project (a Goal, or a run in 30 days)
+```
+
+A Due check answers with the run's brief and context, or with nothing; a skip because nothing was due never reaches
+the Inbox. Registered checks: `memories-due` (memory review), `searches-settled` (dream cycle: a stage closed with a
+replayable search since the last dream).
+
 A one-off occurrence of any `auto_execute` process can be booked without touching its timetable (`timetables.book`
 with `in: 4h` or `due: 2026-10-24T09:00`; the project page; management may keep at most three pending per project).
 

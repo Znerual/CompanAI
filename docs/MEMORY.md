@@ -44,9 +44,11 @@ topology change) can therefore still lead to a process change - that chain is in
 ## 3. Memory review (process `memory-review`)
 
 `MemoryEngine.due()` finds project cohorts where a persona holds more than `memory.reviewThreshold` memories or has
-memories not reviewed for `memory.staleDays`. `scheduleIfIdle` (timer) starts one review at a time, only while no
-stage executes and no meeting is live, so throughput is not touched, and not within `memory.reviewCooldownMs` of the
-last review of the same project ending. The human can start one any time.
+memories not reviewed for `memory.staleDays`. The process's Timetable (ADR 0042) looks every night at 03:00, once per
+active project (a Goal, or a run in the last 30 days); its Due check `memories-due` skips a lean cohort, one with a
+review open or failed within the day, and one whose last review ended within `memory.reviewCooldownMs`. The run waits
+for an idle housekeeping lane like a reflection, so project throughput is not touched. The human can start one any
+time.
 
 A persona over the threshold gets a target: the review brings it to `memory.reviewTarget` or fewer, not just under
 the threshold. The brief names each persona with its count and target (`run_context.review_targets`), and the curate

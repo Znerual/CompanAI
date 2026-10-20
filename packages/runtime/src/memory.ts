@@ -5,10 +5,11 @@
  * - After a gate decision (`DecisionChain.settle`) `reflectOnGate` starts a `reflection` run for the stage's
  *   participants and the decider — except for gates of `reflection` and `memory-review` themselves (cycle guard).
  *   Reflection steps use `companai_remember`, `companai_nominate_global_memory`, `companai_propose_process_change`.
- * - `scheduleIfIdle` (timer) starts a `memory-review` run for a project cohort whose personas hold many or stale
- *   memories, only while no stage executes and no meeting is live. The psychiatrist curates with
- *   `companai_list_memories` / `companai_memory_action`; the `promote_memories` effect promotes the candidates the
- *   jury (psychiatrist) approved to global scope.
+ * - The `memory-review` process's Timetable starts a review per active project (ADR 0042); its Due check
+ *   `memories-due` (`dueCheck`) says whether a cohort holds many or stale memories, and the run waits for an idle
+ *   company like any housekeeping; `scheduleIfIdle` (timer) starts deferred housekeeping in the free lanes. The
+ *   psychiatrist curates with `companai_list_memories` / `companai_memory_action`; the `promote_memories` effect
+ *   promotes the candidates the jury (psychiatrist) approved to global scope.
  * - Retired memories are archived (status `retired`), never deleted; every change is an audit event.
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -252,7 +253,8 @@ export class MemoryEngine {
   }
 
   /**
-   * Called on the timer: start deferred housekeeping while the company has room for it, then at most one review.
+   * Called on the timer: start deferred housekeeping while the company has room for it — reflections, and the
+   * Occurrences of timetables that wait for an idle company (memory review, the dream cycle).
    * "Idle" used to mean no stage-execution job anywhere — and every reflection is itself one, so with two project
    * runs looping day and night the box grew 89 reflections that never started. Project work is what makes the
    * company busy; housekeeping runs beside it, a few at a time.
@@ -267,23 +269,38 @@ export class MemoryEngine {
     const room = live ? 0 : Math.max(0, (project ? Math.min(lanes, 1) : lanes) - housekeeping)
     const deferred = this.engine.deferredRuns().sort((a, b) => a.created_at - b.created_at).slice(0, room)
     for (const d of deferred) this.engine.startDeferred(d.id, project ? 'housekeeping lane beside project work' : 'company idle')
-    if (deferred.length) return deferred[0]
-    if (project || live || housekeeping) return undefined
-    for (const d of this.due()) {
-      if (this.reviewActive(d.project_id) || this.reviewFailedRecently(d.project_id) || this.reviewedRecently(d.project_id)) continue
-      return this.startReview(d.project_id, 'scheduler', d.reasons)
-    }
-    return undefined
+    return deferred[0]
   }
 
-  startReview(projectId: string, requestedBy: string, reasons: string[] = ['requested']): ProcessRun {
-    if (this.reviewActive(projectId)) throw new ProcessError(`a memory review for ${projectId} is already running`, 'BAD_STATE')
+  /**
+   * The `memories-due` Due check: whether this project's cohort needs a review now, and the brief that says why.
+   * Null when its personas are lean, when a review is already open or failed within the day (the same cohort would
+   * fail the same way), or when one ended within the cooldown — a review that left its reason standing would be
+   * repeated the same way a few minutes later.
+   */
+  dueCheck(q: { project_id?: string }): { brief: string; run_context: Record<string, unknown>; consume?: () => void } | null {
+    const projectId = q.project_id
+    if (!projectId) return null
+    const due = this.due().find(d => d.project_id === projectId)
+    if (!due || this.reviewActive(projectId) || this.reviewFailedRecently(projectId) || this.reviewedRecently(projectId)) return null
+    const { brief, targets, memories } = this.reviewBrief(projectId, due.reasons)
+    return { brief, run_context: { reasons: due.reasons, review_targets: targets }, consume: () => this.core.record('memory/review-started', 'timetable', { project_id: projectId, reasons: due.reasons, memories }, { kind: 'project', id: projectId }) }
+  }
+
+  private reviewBrief(projectId: string, reasons: string[]): { brief: string; targets: Record<string, { from: number; to: number }>; memories: number } {
     const items = this.cohortMemories(projectId)
     const targets = this.reviewTargets(projectId)
     const targetLines = Object.entries(targets).map(([owner, t]) => `- \`${owner}\` holds ${t.from} memories: bring it to ${t.to} or fewer (merge or retire at least ${t.from - t.to}).`)
     const brief = [`# Memory review for project ${projectId}`, '', `**Why now:** ${reasons.join('; ')}`, '', `${items.length} active memories in the cohort (personal, role, project). Use companai_list_memories to see them with age and significance, decide with companai_memory_action, nominate global candidates with companai_nominate_global_memory.`, ...(targetLines.length ? ['', '**Targets.** A persona over the review threshold is brought well below it, not just under: one left at the threshold is due again after its next reflection.', ...targetLines] : [])].join('\n')
+    return { brief, targets, memories: items.length }
+  }
+
+  /** A review a person asked for, now, outside the timetable. */
+  startReview(projectId: string, requestedBy: string, reasons: string[] = ['requested']): ProcessRun {
+    if (this.reviewActive(projectId)) throw new ProcessError(`a memory review for ${projectId} is already running`, 'BAD_STATE')
+    const { brief, targets, memories } = this.reviewBrief(projectId, reasons)
     const run = this.engine.createRun({ process_id: this.engine.companyProcessId('memory_review'), initiator: requestedBy, project_id: projectId, run_context: { topic: brief, reasons, review_targets: targets } })
-    this.core.record('memory/review-started', requestedBy, { run_id: run.id, project_id: projectId, reasons, memories: items.length }, { kind: 'project', id: projectId })
+    this.core.record('memory/review-started', requestedBy, { run_id: run.id, project_id: projectId, reasons, memories }, { kind: 'project', id: projectId })
     return run
   }
 

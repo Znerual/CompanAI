@@ -1,15 +1,22 @@
 id: memory-review
-version: 1.0.5
+version: 1.1.0
 display_name: Memory review with the psychiatrist
 kind: company
 company_role: memory_review
-trigger: when the company is idle and a cohort has many or stale memories
+trigger: every night at 03:00, for each active project whose cohort has many or stale memories, once the company is idle
 reflect: false
 human_start: false
 auto_execute: true
 mission: Keep every persona's memory lean, current and prioritised; promote the rare company-wide lesson.
+timetable:
+  # One occurrence per active project; `memories-due` skips a lean cohort quietly, and the run waits for an idle lane.
+  - id: nightly
+    every: day at 03:00
+    when: memories-due
+    when_idle: true
+    for_each: project
 description: >
-  Scheduled when the company is idle and a project cohort has personas with many or old memories. The psychiatrist
+  Scheduled every night for each active project whose cohort has personas with many or old memories. The psychiatrist
   reviews the cohort's memories together (keep, update, re-scope, merge, retire) and collects global candidates;
   management then proposes the promotions and the psychiatrist gates them as juror.
 stages:

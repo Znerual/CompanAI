@@ -1,10 +1,16 @@
 id: dream-cycle
-version: 1.0.1
+version: 1.1.0
 display_name: Rewrite how the company spends a search budget
 kind: company
 company_role: dream_cycle
-trigger: after a project stage that recorded a search closes, or on request
+trigger: every night at 02:00 when a stage recorded a replayable search since the last dream, once the company is idle
 tool_sets: [dream]
+timetable:
+  # A closed stage that recorded a replayable search marks a dream as due; one cycle a night reads them all.
+  - id: nightly
+    every: day at 02:00
+    when: searches-settled
+    when_idle: true
 auto_execute: true
 # The shadow round records a search of its own. Dreaming about it would be the cycle reading its own homework.
 dream: false

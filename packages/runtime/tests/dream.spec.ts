@@ -314,36 +314,68 @@ describe('starting a cycle when a stage closes', () => {
 
   const cycles = (c: Companai) => c.store.runs.list({ process_id: 'dream-cycle' })
 
-  it('starts one for a stage that recorded a replayable search', () => {
+  const nightly = (c: Companai) => {
+    c.timetables.tick(Date.now())
+    const arming = c.timetables.arming('dream-cycle')!
+    return arming.entries[Object.keys(arming.entries)[0]!]!.next_due!
+  }
+
+  it('marks a dream due for a stage that recorded a replayable search, and dreams about it at night', () => {
     const c = core()
     const { proposal, decision } = closed(c, { stageRecords: true })
-    const started = c.dream.onStageClosed(proposal, decision)
-    expect(started).toBeDefined()
-    expect(cycles(c)).toHaveLength(1)
-    expect(started!.run_context.searches).toHaveLength(1)
+    const due = nightly(c)
+    expect(c.dream.onStageClosed(proposal, decision)).toBeDefined()
+    expect(cycles(c), 'the stage only marks the dream as due').toHaveLength(0)
+    c.timetables.tick(due)
+    const [cycle] = cycles(c)
+    expect(cycle!.run_context.searches).toHaveLength(1)
+    expect(cycle!.run_context.deferred, 'housekeeping waits for an idle company').toBe(true)
+    expect(c.dream.pending()).toHaveLength(0)
   })
 
-  it('starts none for a stage that recorded no search at all', () => {
+  it('dreams once about every stage that closed since the last dream', () => {
     const c = core()
+    const due = nightly(c)
+    const first = closed(c, { stageRecords: true })
+    const second = closed(c, { stageRecords: true })
+    c.dream.onStageClosed(first.proposal, first.decision)
+    c.dream.onStageClosed(second.proposal, second.decision)
+    c.timetables.tick(due)
+    expect(cycles(c)).toHaveLength(1)
+    expect(cycles(c)[0]!.run_context.searches).toHaveLength(2)
+  })
+
+  it('marks nothing for a stage that recorded no search at all, and dreams nothing that night', () => {
+    const c = core()
+    const due = nightly(c)
     const { proposal, decision } = closed(c, { stageRecords: false })
     expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
+    c.timetables.tick(due)
     expect(cycles(c)).toHaveLength(0)
   })
 
-  it('starts none for a search whose record cannot be replayed', () => {
+  it('marks nothing for a search whose record cannot be replayed', () => {
     const c = core()
     const { proposal, decision } = closed(c, { stageRecords: true, replayable: false })
     expect(c.dream.onStageClosed(proposal, decision)).toBeUndefined()
-    expect(cycles(c)).toHaveLength(0)
+    expect(c.dream.pending()).toHaveLength(0)
   })
 
-  it('starts none while a cycle is already open', () => {
+  it('keeps what is due while a cycle is still open, for the night after', () => {
     const c = core()
+    const due = nightly(c)
     const first = closed(c, { stageRecords: true })
-    expect(c.dream.onStageClosed(first.proposal, first.decision)).toBeDefined()
+    c.dream.onStageClosed(first.proposal, first.decision)
+    c.timetables.tick(due)
+    const [open] = cycles(c)
+    // Started in an idle moment and still working when the next night comes.
+    const { deferred: _d, ...ctx } = c.store.runs.require(open!.id).run_context
+    c.store.runs.put({ ...c.store.runs.require(open!.id), state: 'executing', run_context: ctx })
     const second = closed(c, { stageRecords: true })
-    expect(c.dream.onStageClosed(second.proposal, second.decision)).toBeUndefined()
+    c.dream.onStageClosed(second.proposal, second.decision)
+    c.timetables.tick(due + 24 * 3600_000)
     expect(cycles(c)).toHaveLength(1)
+    expect(c.dream.pending()).toHaveLength(1)
   })
 
   it('starts none for a process that opted out', () => {

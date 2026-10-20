@@ -1045,15 +1045,18 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     const place = row.project_id ? `in ${project?.display_name ?? row.project_id}` : 'for the company'
     const where = { ...(row.project_id ? { project: { id: row.project_id, name: project?.display_name ?? row.project_id } } : {}), process: { id: proc.id, name: proc.display_name } }
     const pause = { id: 'pause', label: 'Pause the timetable', consequence: `${proc.display_name} stops starting itself ${place}. What is running now is left alone.`, op: 'timetables.pause', args: { process_id: proc.id, ...(row.project_id ? { project_id: row.project_id } : {}) } }
-    if (row.armed) for (const [entryId, st] of Object.entries(row.entries)) {
-      if (st.consecutive_skips < SKIPS_BEFORE_INBOX) continue
-      const last = [...row.skips].reverse().find(s => s.entry_id === entryId)
+    // A `for_each: project` entry keeps its skips in a row per project; each of those slots counts on its own.
+    const slots = Object.entries(row.entries).flatMap(([entryId, st]) => [{ entryId, project: undefined as string | undefined, n: st.consecutive_skips }, ...Object.entries(st.per_project).map(([project, v]) => ({ entryId, project: project as string | undefined, n: v.consecutive_skips }))])
+    if (row.armed) for (const { entryId, project: slotProject, n } of slots) {
+      if (n < SKIPS_BEFORE_INBOX) continue
+      const st = { consecutive_skips: n }
+      const last = [...row.skips].reverse().find(s => s.entry_id === entryId && s.project_id === slotProject)
       const why = last?.reason === 'overlap' ? `the previous occurrence, run ${last.run_id}, is still open` : last?.reason === 'missed' ? 'the company was down when it came due' : last?.reason === 'not_idle' ? 'the company was never idle before the next one came due' : 'it could not start'
       items.push({
-        id: `timetable:${row.id}:${entryId}`, kind: 'timetable', title: `${proc.display_name} skipped its last ${st.consecutive_skips} occurrences`, detail: `entry ${entryId} · ${why}`,
+        id: `timetable:${row.id}:${entryId}${slotProject ? `:${slotProject}` : ''}`, kind: 'timetable', title: `${proc.display_name} skipped its last ${st.consecutive_skips} occurrences`, detail: `entry ${entryId} · ${why}`,
         summary: `${proc.display_name} is scheduled ${place}, but its entry "${entryId}" has started nothing ${st.consecutive_skips} times in a row: ${why}. Until that changes it will keep skipping.`,
         where, ref_kind: last?.reason === 'overlap' && last.run_id ? 'run' : row.project_id ? 'project' : 'process', ref_id: last?.reason === 'overlap' && last.run_id ? last.run_id : row.project_id ?? proc.id,
-        created_at: last?.at ?? row.updated_at, priority: 2, ...(row.project_id ? { project_id: row.project_id } : {}), options: [pause],
+        created_at: last?.at ?? row.updated_at, priority: 2, ...(row.project_id ?? slotProject ? { project_id: (row.project_id ?? slotProject)! } : {}), options: [pause],
       })
     }
     const missedOnce = new Set([...row.bookings.filter(b => b.state === 'skipped').map(b => `booking:${b.id}`), ...proc.timetable.filter(e => e.at !== undefined).map(e => e.id)])

@@ -48,18 +48,33 @@ describe('a memory review started by a persona over the threshold', () => {
   })
 })
 
-describe('the scheduler after a review ended', () => {
-  it('waits the cooldown before starting the next review of the same project', async () => {
+describe('the memory review timetable', () => {
+  it('finds a review due for a cohort over its threshold, with the targets in its brief', async () => {
     const core = await setup(5)
-    const started: string[] = []
-    core.memory.startReview = ((projectId: string) => { started.push(projectId); return {} as ProcessRun }) as never
+    reviewRun(core, { state: 'completed', updated_at: Date.now() - 3601_000, created_at: Date.now() - 7200_000 })
+    const answer = core.memory.dueCheck({ project_id: 'mem-p', now: Date.now() })
+    expect(answer?.brief).toContain('bring it to 1 or fewer')
+    expect(answer?.run_context?.review_targets).toEqual({ [PERSONA]: { from: 5, to: 1 } })
+  })
 
-    const last = reviewRun(core, { state: 'completed', updated_at: Date.now() - 60_000 })
-    await core.memory.scheduleIfIdle()
-    expect(started, 'a review a minute ago left the persona over the threshold: the same review now would do the same').toEqual([])
+  it('finds nothing due within the cooldown after a review ended, or for a lean cohort', async () => {
+    const core = await setup(5)
+    reviewRun(core, { state: 'completed', updated_at: Date.now() - 60_000 })
+    expect(core.memory.dueCheck({ project_id: 'mem-p', now: Date.now() }), 'a review a minute ago left the persona over the threshold: the same review now would do the same').toBeNull()
+    const lean = await setup(1)
+    expect(lean.memory.dueCheck({ project_id: 'mem-p', now: Date.now() })).toBeNull()
+  })
 
-    core.store.runs.put({ ...core.store.runs.get(last.id)!, updated_at: Date.now() - 3601_000 })
-    await core.memory.scheduleIfIdle()
-    expect(started).toEqual(['mem-p'])
+  it('starts the review as an occurrence of the memory review process, waiting for an idle company', async () => {
+    const core = await setup(5)
+    reviewRun(core, { state: 'completed', updated_at: Date.now() - 3601_000, created_at: Date.now() - 7200_000 })
+    const proc = core.store.processes.require('memory-review')
+    expect(proc.timetable[0]).toMatchObject({ when: 'memories-due', when_idle: true, for_each: 'project' })
+    const arming = core.timetables.arming('memory-review') ?? (core.timetables.tick(Date.now()), core.timetables.arming('memory-review')!)
+    const due = arming.entries[proc.timetable[0]!.id]!.next_due!
+    core.timetables.tick(due)
+    const started = core.store.runs.list({ process_id: 'memory-review', project_id: 'mem-p' }).find(r => r.run_context.occurrence)
+    expect(started?.run_context.deferred).toBe(true)
+    expect(started?.run_context.topic).toContain('Memory review for project mem-p')
   })
 })
