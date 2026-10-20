@@ -19,6 +19,7 @@ import type { KnowledgeItem } from '@companai/store'
 import type { Companai } from './core.ts'
 import type { ProcessEngine } from './engine.ts'
 import { ProcessError } from './engine.ts'
+import type { DueAnswer } from './timetables.ts'
 import * as runctx from './runcontext.ts'
 import * as read from './readmodels.ts'
 
@@ -278,13 +279,13 @@ export class MemoryEngine {
    * fail the same way), or when one ended within the cooldown — a review that left its reason standing would be
    * repeated the same way a few minutes later.
    */
-  dueCheck(q: { project_id?: string }): { brief: string; run_context: Record<string, unknown>; consume?: () => void } | null {
+  dueCheck(q: { project_id?: string }): DueAnswer | null {
     const projectId = q.project_id
     if (!projectId) return null
     const due = this.due().find(d => d.project_id === projectId)
     if (!due || this.reviewActive(projectId) || this.reviewFailedRecently(projectId) || this.reviewedRecently(projectId)) return null
     const { brief, targets, memories } = this.reviewBrief(projectId, due.reasons)
-    return { brief, run_context: { reasons: due.reasons, review_targets: targets }, consume: () => this.core.record('memory/review-started', 'timetable', { project_id: projectId, reasons: due.reasons, memories }, { kind: 'project', id: projectId }) }
+    return { brief, run_context: { reasons: due.reasons, review_targets: targets }, consume: run => this.core.record('memory/review-started', 'timetable', { run_id: run.id, project_id: projectId, reasons: due.reasons, memories }, { kind: 'project', id: projectId }) }
   }
 
   private reviewBrief(projectId: string, reasons: string[]): { brief: string; targets: Record<string, { from: number; to: number }>; memories: number } {

@@ -141,7 +141,8 @@ const range = (from: number, to: number) => Array.from({ length: to - from + 1 }
  * Several times after `at` all apply on every matching day.
  */
 export function parseCalendarPhrase(text: string): CronFields {
-  const m = /^(.+?)\s+at\s+(.+)$/i.exec(text.trim())
+  // "at" is optional before the times: `mon at 09:00` and `mon 09:00` say the same thing.
+  const m = /^(.+?)\s+(?:at\s+)?(\d{1,2}:\d{2}(?:\s*,\s*\d{1,2}:\d{2})*)$/i.exec(text.trim())
   if (!m) throw new Error(`cannot read "${text}" (write day at 09:00, mon,thu at 08:30, month on 1 at 07:00, or an interval such as 4h)`)
   const when = m[1]!.trim().toLowerCase()
   const clocks = m[2]!.split(',').map(parseClock)
@@ -228,6 +229,12 @@ export function parseLocalDateTime(text: string): LocalDateTime {
   return v
 }
 
+/** The instant a written date-time names: its own offset when it carries one, the zone's wall clock otherwise. */
+export function resolveLocalDateTime(text: string, zone: string): number {
+  const v = parseLocalDateTime(text)
+  return 'instant' in v ? v.instant : zonedInstant(v, zone)
+}
+
 // ---------------------------------------------------------------------------
 // Zones
 // ---------------------------------------------------------------------------
@@ -305,7 +312,7 @@ export function nextOccurrence(rule: TimetableRule, after: number, opts: { zone:
     return anchor + (Math.floor((after - anchor) / rule.ms) + 1) * rule.ms
   }
   if (rule.kind === 'once') {
-    const due = 'instant' in rule.at ? rule.at.instant : zonedInstant(rule.at, opts.zone)
+    const due = onceInstant(rule, opts.zone)
     return due > after ? due : undefined
   }
   const f = rule.fields
@@ -323,6 +330,11 @@ export function nextOccurrence(rule: TimetableRule, after: number, opts: { zone:
   return undefined
 }
 
+/** The moment a one-off rule names. */
+export function onceInstant(rule: Extract<TimetableRule, { kind: 'once' }>, zone: string): number {
+  return 'instant' in rule.at ? rule.at.instant : zonedInstant(rule.at, zone)
+}
+
 /**
  * How late an Occurrence missed while the company was down may still start: half its period, at most twelve hours,
  * and a day for a one-off, which never comes again.
@@ -337,10 +349,7 @@ export function catchUpGrace(rule: TimetableRule, due: number, zone: string): nu
 /** The instant a `Hold` releases its stage, counted from `from` (the previous gate's approval, or the run's creation). */
 export function holdUntil(hold: StageHold, from: number, zone: string): number {
   if (hold.after !== undefined) return from + parseDuration(hold.after)
-  if (hold.not_before !== undefined) {
-    const v = parseLocalDateTime(hold.not_before)
-    return 'instant' in v ? v.instant : zonedInstant(v, zone)
-  }
+  if (hold.not_before !== undefined) return resolveLocalDateTime(hold.not_before, zone)
   return nextOccurrence({ kind: 'calendar', fields: parseCalendarPhrase(hold.at!) }, from, { zone }) ?? from
 }
 
@@ -361,7 +370,7 @@ export function describeHold(h: StageHold): string {
 // ---------------------------------------------------------------------------
 
 /** Why an `Occurrence` started no run. */
-export const SkipReason = z.enum(['overlap', 'missed', 'nothing_due', 'not_idle'])
+export const SkipReason = z.enum(['overlap', 'missed', 'nothing_due', 'not_idle', 'start_failed'])
 export type SkipReason = z.infer<typeof SkipReason>
 
 export const OccurrenceSkip = z.object({

@@ -83,6 +83,17 @@ describe('a stage with a hold', () => {
     expect(released?.actor).toBe('human:alice')
   })
 
+  it('releases a run that waits for an idle company to the housekeeping lanes, not straight to work', () => {
+    const s = setup(yaml({ firstHold: '{ after: 1h }' }))
+    const run = s.engine.createRun({ process_id: 'follow-up', initiator: 'system', deferred: true })
+    expect(s.engine.run(run.id).state).toBe('held')
+    s.core.timetables.tick(Date.now() + 2 * H)
+    const released = s.engine.run(run.id)
+    expect(released.state).toBe('running')
+    expect(released.run_context.deferred).toBe(true)
+    expect(s.calls).toHaveLength(0)
+  })
+
   it('does not hold a rework of the stage', async () => {
     const s = setup(yaml({ secondHold: '{ after: 4h }', secondGate: '{ type: management, decided_by: human, require_artefact: false }' }))
     const run = s.engine.createRun({ process_id: 'follow-up', initiator: 'human' })

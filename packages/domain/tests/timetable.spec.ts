@@ -114,4 +114,7 @@ describe('a hold', () => {
     expect(holdUntil({ not_before: '2026-10-24T09:00' }, from, VIENNA)).toBe(at('2026-10-24T07:00:00Z'))
     expect(holdUntil({ at: 'mon at 09:00' }, from, VIENNA)).toBe(at('2026-10-26T08:00:00Z'))
   })
+  it('reads a calendar time without the word "at"', () => {
+    expect(holdUntil({ at: 'mon 09:00' }, from, VIENNA)).toBe(at('2026-10-26T08:00:00Z'))
+  })
 })

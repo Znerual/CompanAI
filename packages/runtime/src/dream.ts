@@ -17,6 +17,7 @@ import { PolicyRefused, run as runInSandbox, sandboxStatus } from './sandbox.ts'
 import type { Companai } from './core.ts'
 import { ProcessError, type ProcessEngine } from './engine.ts'
 import * as runctx from './runcontext.ts'
+import type { DueAnswer } from './timetables.ts'
 
 /** The policy every search runs under until the company has written itself a better one. */
 export const BASELINE_POLICY = {
@@ -50,7 +51,11 @@ interface PolicyDraft {
 const DREAM_DUE = 'dream.due'
 
 /** One stage that recorded a replayable search: what the next dream cycle will read. */
-export interface DreamDue { at: number; searches: string[]; settled: number; source: { run_id: string; process_id: string; stage_id: string; stage_run_id: string; decision_id: string } }
+export interface DreamDue {
+  at: number; searches: string[]; settled: number; source: { run_id: string; process_id: string; stage_id: string; stage_run_id: string; decision_id: string }
+  /** The cycle that took this mark on. A cycle that ended without running (withdrawn, closed) gives its marks back. */
+  taken_by?: string
+}
 
 export class DreamEngine {
   engine!: ProcessEngine
@@ -190,19 +195,32 @@ export class DreamEngine {
     }
 
     const due: DreamDue = { at: Date.now(), searches: replayable, settled: settled.length, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, stage_run_id: stageRun.id, decision_id: rec.id } }
-    this.core.store.kvSet(DREAM_DUE, [...this.pending(), due])
+    this.core.store.kvSet(DREAM_DUE, [...this.marks(), due])
     this.core.record('policy/cycle-due', 'system', { source_run_id: run.id, stage_id: p.stage_id, searches: replayable, settled: settled.length }, { kind: 'run', id: run.id })
     return due
   }
 
-  /** Stages that recorded a replayable search since the last dream started. */
-  pending(): DreamDue[] { return this.core.store.kvGet<DreamDue[]>(DREAM_DUE) ?? [] }
+  /**
+   * Every mark still kept: the ones no cycle has taken on, and the ones a cycle took on and has not finished. A mark
+   * whose cycle completed is dropped here, so the list holds only what may still matter.
+   */
+  private marks(): DreamDue[] {
+    return (this.core.store.kvGet<DreamDue[]>(DREAM_DUE) ?? []).filter(d => !d.taken_by || this.store.runs.get(d.taken_by)?.state !== 'completed')
+  }
+
+  /**
+   * Stages that recorded a replayable search and that no living cycle has taken on: never taken, or taken by a cycle
+   * that ended without running — withdrawn because the company was never idle, or closed by a person.
+   */
+  pending(): DreamDue[] {
+    return this.marks().filter(d => !d.taken_by || ['aborted', undefined].includes(this.store.runs.get(d.taken_by)?.state))
+  }
 
   /**
    * The `searches-settled` Due check: a dream is due when a stage recorded a replayable search since the last one.
    * The cycle hangs off the latest of those stages, as a single-stage cycle always did, and lists all of them.
    */
-  dueCheck(): { brief: string; run_context: Record<string, unknown>; consume: () => void } | null {
+  dueCheck(): DueAnswer | null {
     const due = this.pending()
     if (!due.length) return null
     const searches = [...new Set(due.flatMap(d => d.searches))]
@@ -212,10 +230,11 @@ export class DreamEngine {
       brief: `${due.length === 1 ? `The ${due[0]!.source.stage_id} stage of ${due[0]!.source.process_id}` : `${due.length} stages (${[...new Set(stages)].join(', ')})`} recorded ${settled} settled candidate(s) across ${searches.length} search(es). Read what the budget bought.`,
       run_context: { searches, source: due[due.length - 1]!.source, sources: due.map(d => d.source) },
       // Only the marks this cycle took on: a stage that closes while the run is being created waits for the next night.
-      consume: () => {
+      // They are taken, not deleted, so a cycle that never runs gives them back to the next night's check.
+      consume: run => {
         const taken = new Set(due.map(d => `${d.source.stage_run_id}:${d.at}`))
-        this.core.store.kvSet(DREAM_DUE, this.pending().filter(d => !taken.has(`${d.source.stage_run_id}:${d.at}`)))
-        this.core.record('policy/cycle-started', 'system', { searches, settled, sources: due.map(d => d.source.run_id) }, undefined)
+        this.core.store.kvSet(DREAM_DUE, this.marks().map(d => taken.has(`${d.source.stage_run_id}:${d.at}`) ? { ...d, taken_by: run.id } : d))
+        this.core.record('policy/cycle-started', 'system', { cycle_run_id: run.id, searches, settled, sources: due.map(d => d.source.run_id) }, { kind: 'run', id: run.id })
       },
     }
   }

@@ -140,7 +140,10 @@ Rules the engine applies on its own:
   is skipped and recorded, never started beside it. Three skips in a row put an entry in the Inbox.
 - **Outages:** after a restart the latest missed occurrence still starts if it is at most half its period late (12 h at
   most; a day for a one-off). Earlier ones are one skip between them; a backlog is never replayed. A missed one-off is
-  an Inbox entry, because it never comes again.
+  an Inbox entry, because it never comes again. A definition whose `at:` passed more than a day ago loads with a
+  warning, since that entry will never fire.
+- **A run that cannot be created** (an unregistered Due check, an unknown tool set) counts as a skip, so it reaches
+  the Inbox after three in a row rather than failing quietly every day.
 - **Priority:** an occurrence of a project process is foreground, of a company process background.
 - **What the run knows:** its step prompts say which occurrence it is, when it was due, and what the previous
   occurrence published, so the work can report what changed since.

@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, describeTimetableEntry, parseDuration, parseLocalDateTime, zonedInstant, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects, channelsFor } from '@companai/domain'
+import { artefactTitleKey, compareSemver, describeTimetableEntry, parseDuration, resolveLocalDateTime, STEERABLE_STATES, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects, channelsFor } from '@companai/domain'
 import type { ImportedSearch } from './search.ts'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
@@ -603,7 +603,7 @@ export class CompanaiApi {
     o('timetables.book', p => {
       // `in` (a duration such as 4h) or `due` (epoch ms or a date-time in the Company time zone).
       const now = Date.now()
-      const due = opt(p.in) ? now + parseDuration(opt(p.in)!) : num(p.due) ?? (opt(p.due) ? (v => 'instant' in v ? v.instant : zonedInstant(v, core.config.companyTimeZone))(parseLocalDateTime(opt(p.due)!)) : undefined)
+      const due = opt(p.in) ? now + parseDuration(opt(p.in)!) : num(p.due) ?? (opt(p.due) ? resolveLocalDateTime(opt(p.due)!, core.config.companyTimeZone) : undefined)
       if (due === undefined) throw new ProcessError('in or due required', 'BAD_REQUEST')
       return core.timetables.book(s(p.process_id, 'process_id'), opt(p.project_id), due, opt(p.actor) ?? actor(), { ...(opt(p.brief) ? { brief: opt(p.brief)! } : {}) }, now)
     })
@@ -900,6 +900,11 @@ function usageRaiseOption(core: Companai, r: ProcessRun): InboxOption[] {
   return [{ id: 'double_tokens', label: 'Double the tokens', consequence: `The Usage cap doubles to ${(cap * 2).toLocaleString()} tokens and the run continues.`, op: 'runs.set_usage_cap', args: { id: r.id, cap_tokens: cap * 2 } }]
 }
 
+/** A moment as the company reads it: in the Company time zone, never in the clock of the machine serving the page. */
+function inCompanyZone(core: Companai, at: number): string {
+  return new Date(at).toLocaleString('en-GB', { timeZone: core.config.companyTimeZone, dateStyle: 'medium', timeStyle: 'short' })
+}
+
 /** One thing a person can do about an inbox entry, in the words the button shows and the console op it calls. */
 export type InboxOption = { id: string; label: string; consequence: string; op: string; args: Record<string, unknown>; needs_reason?: boolean; confirm?: string }
 export type InboxItem = {
@@ -1051,20 +1056,26 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
       if (n < SKIPS_BEFORE_INBOX) continue
       const st = { consecutive_skips: n }
       const last = [...row.skips].reverse().find(s => s.entry_id === entryId && s.project_id === slotProject)
-      const why = last?.reason === 'overlap' ? `the previous occurrence, run ${last.run_id}, is still open` : last?.reason === 'missed' ? 'the company was down when it came due' : last?.reason === 'not_idle' ? 'the company was never idle before the next one came due' : 'it could not start'
+      const why = last?.reason === 'overlap' ? `the previous occurrence, run ${last.run_id}, is still open` : last?.reason === 'missed' ? 'the company was down when it came due' : last?.reason === 'not_idle' ? 'the company was never idle before the next one came due' : 'its run could not be created'
+      // The open run in the way, when it is stopped: continuing it or closing it is what lets the timetable fire again.
+      const blocker = last?.reason === 'overlap' && last.run_id ? core.store.runs.get(last.run_id) : undefined
+      const unblock = blocker && STEERABLE_STATES.has(blocker.state) ? [
+        { id: 'resume', label: 'Continue the open run', consequence: `Run ${blocker.id} continues where it stopped; the next occurrence starts once it is done.`, op: 'runs.resume', args: { id: blocker.id } },
+        ...(['failed', 'interrupted', 'blocked_budget', 'blocked_usage', 'waiting_requirements'].includes(blocker.state) ? [{ id: 'close', label: 'Close the open run', consequence: `Run ${blocker.id} ends as aborted and keeps its artefacts; the next occurrence starts on time.`, op: 'runs.close', args: { id: blocker.id } }] : []),
+      ] : []
       items.push({
         id: `timetable:${row.id}:${entryId}${slotProject ? `:${slotProject}` : ''}`, kind: 'timetable', title: `${proc.display_name} skipped its last ${st.consecutive_skips} occurrences`, detail: `entry ${entryId} · ${why}`,
         summary: `${proc.display_name} is scheduled ${place}, but its entry "${entryId}" has started nothing ${st.consecutive_skips} times in a row: ${why}. Until that changes it will keep skipping.`,
         where, ref_kind: last?.reason === 'overlap' && last.run_id ? 'run' : row.project_id ? 'project' : 'process', ref_id: last?.reason === 'overlap' && last.run_id ? last.run_id : row.project_id ?? proc.id,
-        created_at: last?.at ?? row.updated_at, priority: 2, ...(row.project_id ?? slotProject ? { project_id: (row.project_id ?? slotProject)! } : {}), options: [pause],
+        created_at: last?.at ?? row.updated_at, priority: 2, ...(row.project_id ?? slotProject ? { project_id: (row.project_id ?? slotProject)! } : {}), options: [...unblock, pause],
       })
     }
     const missedOnce = new Set([...row.bookings.filter(b => b.state === 'skipped').map(b => `booking:${b.id}`), ...proc.timetable.filter(e => e.at !== undefined).map(e => e.id)])
     for (const s of row.skips) {
       if (s.reason !== 'missed' || s.acknowledged || !missedOnce.has(s.entry_id)) continue
       items.push({
-        id: `timetable-missed:${row.id}:${s.entry_id}`, kind: 'timetable', title: `A one-off ${proc.display_name} was missed`, detail: `due ${new Date(s.due).toLocaleString()} · the company was down for more than a day after it`,
-        summary: `${proc.display_name} was due once ${place} at ${new Date(s.due).toISOString()}, and the company was not running within a day of it. It will not start on its own; start or book it again if it is still wanted.`,
+        id: `timetable-missed:${row.id}:${s.entry_id}`, kind: 'timetable', title: `A one-off ${proc.display_name} was missed`, detail: `due ${inCompanyZone(core, s.due)} · the company was down for more than a day after it`,
+        summary: `${proc.display_name} was due once ${place} at ${inCompanyZone(core, s.due)}, and the company was not running within a day of it. It will not start on its own; start or book it again if it is still wanted.`,
         where, ref_kind: row.project_id ? 'project' : 'process', ref_id: row.project_id ?? proc.id, created_at: s.at, priority: 3, ...(row.project_id ? { project_id: row.project_id } : {}),
         options: [{ id: 'acknowledge', label: 'Seen', consequence: 'The row leaves the Inbox. The skip stays on record.', op: 'timetables.acknowledge', args: { process_id: proc.id, entry_id: s.entry_id, ...(row.project_id ? { project_id: row.project_id } : {}) } }],
       })

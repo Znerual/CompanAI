@@ -18,8 +18,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import {
-  ONCE_GRACE_MS, armingId, parseDuration, catchUpGrace, describeTimetableEntry, newId, nextOccurrence, parseLocalDateTime, parseTimetableRule, ruleKey, zonedInstant,
-  type EntryState, type OccurrenceBooking, type OccurrenceSkip, type Process, type ProcessRun, type TimetableArming, type TimetableEntry, type TimetableRule,
+  ONCE_GRACE_MS, armingId, onceInstant, parseDuration, resolveLocalDateTime, catchUpGrace, describeTimetableEntry, newId, nextOccurrence, parseTimetableRule, ruleKey,
+  type EntryState, type OccurrenceBooking, type OccurrenceSkip, type Process, type ProcessRun, type TimetableArming, type TimetableEntry,
 } from '@companai/domain'
 import type { Companai } from './core.ts'
 import { ProcessError, type ProcessEngine } from './engine.ts'
@@ -42,7 +42,7 @@ export interface UpcomingOccurrence { process_id: string; display_name: string; 
 const ACTIVE_PROJECT_MS = 30 * 24 * 3600_000
 
 /** What a `Due check` found: what the run is for, and what to forget once a run has taken it on. Null: nothing is due. */
-export interface DueAnswer { brief?: string; run_context?: Record<string, unknown>; consume?: () => void }
+export interface DueAnswer { brief?: string; run_context?: Record<string, unknown>; consume?: (run: ProcessRun) => void }
 export type DueCheck = (q: { project_id?: string; now: number; last_run?: ProcessRun }) => DueAnswer | null
 
 export class Timetables {
@@ -194,8 +194,10 @@ export class Timetables {
       if (old && old.rule_key === key) { entries[entry.id] = old; continue }
       const rule = parseTimetableRule(entry)
       const anchor = old?.anchor ?? row.armed_at ?? now
-      const next = nextOccurrence(rule, now, { zone: this.zone(entry), anchor })
-      if (next === undefined && rule.kind === 'once') this.core.record('timetable/entry-past', 'system', { process_id: proc.id, version: proc.version, entry_id: entry.id, at: entry.at, warning: `timetable entry ${entry.id} is due once at ${entry.at}, which has already passed: it will never fire` }, { kind: 'process', id: proc.id })
+      // A one-off that passed a moment ago is still owed, within the grace a missed one-off gets; the definition load
+      // already warned about one that never will be (`ProcessEngine.pastOneOffs`).
+      const once = rule.kind === 'once' ? onceInstant(rule, this.zone(entry)) : undefined
+      const next = once !== undefined && once <= now && now - once <= ONCE_GRACE_MS ? once : nextOccurrence(rule, now, { zone: this.zone(entry), anchor })
       entries[entry.id] = { ...(old ?? { count: 0, consecutive_skips: 0 }), rule_key: key, anchor, ...(next !== undefined ? { next_due: next } : { next_due: undefined }) } as EntryState
       changed = true
     }
@@ -246,14 +248,19 @@ export class Timetables {
       let answer: DueAnswer | null = {}
       if (entry.when) {
         const check = this.checks.get(entry.when)
-        if (!check) { this.core.record('timetable/start-failed', 'system', { process_id: proc.id, project_id: place ?? null, entry_id: entry.id, due, error: `due check ${entry.when} is not registered (known: ${[...this.checks.keys()].join(', ') || 'none'})` }, this.ref(proc.id, place)); continue }
+        if (!check) {
+          this.core.record('timetable/start-failed', 'system', { process_id: proc.id, project_id: place ?? null, entry_id: entry.id, due, error: `due check ${entry.when} is not registered (known: ${[...this.checks.keys()].join(', ') || 'none'})` }, this.ref(proc.id, place))
+          skips.push({ ...at, reason: 'start_failed' }); put({ ...slot, consecutive_skips: slot.consecutive_skips + 1 }); continue
+        }
         answer = check({ ...(place ? { project_id: place } : {}), now, ...(previous ? { last_run: previous } : {}) })
         if (!answer) { skips.push({ ...at, reason: 'nothing_due' }); continue }
       }
       const brief = answer.brief ?? entry.brief
       const run = this.start(proc, place, { entry_id: entry.id, due, number, ...(slot.last_run_id ? { previous_run_id: slot.last_run_id } : {}) }, brief, { usage_cap_tokens: entry.usage_cap_tokens, budget_cap_usd: entry.budget_cap_usd }, { ...(answer.run_context ?? {}), ...(entry.when_idle ? { deferred: true } : {}) })
-      if (!run) continue
-      answer.consume?.()
+      // A moment whose run could not be created is gone like any other: it counts as a skip, so a timetable that
+      // never manages to start reaches a person instead of failing quietly every day.
+      if (!run) { skips.push({ ...at, reason: 'start_failed' }); put({ ...slot, consecutive_skips: slot.consecutive_skips + 1 }); continue }
+      answer.consume?.(run)
       put({ last_run_id: run.id, consecutive_skips: 0 })
       report.started.push(run.id)
     }
@@ -286,10 +293,13 @@ export class Timetables {
       this.core.record('timetable/skipped', 'system', { process_id: proc.id, project_id: row.project_id ?? null, ...s }, this.ref(proc.id, row.project_id))
       report.skipped.push(s)
     }
-    return this.save({ ...row, entries, skips: [...row.skips, ...skips].slice(-KEPT_SKIPS) })
+    // A quiet night is in the audit log, not in the ledger: a `for_each` entry would otherwise fill the kept skips with
+    // "nothing due" and push out the overlap or outage a person needs to read.
+    const kept = skips.filter(s => s.reason !== 'nothing_due')
+    return this.save({ ...row, entries, skips: kept.length ? [...row.skips, ...kept].slice(-KEPT_SKIPS) : row.skips })
   }
 
-  /** One Occurrence's run. A run that cannot be created is recorded and leaves the moment to the next tick's rules. */
+  /** One Occurrence's run. A run that cannot be created is recorded; the caller counts it as a skip. */
   private start(proc: Process, projectId: string | undefined, occurrence: NonNullable<ProcessRun['run_context']['occurrence']>, brief: string | undefined, caps: { usage_cap_tokens?: number | undefined; budget_cap_usd?: number | undefined }, extra: Record<string, unknown> = {}): ProcessRun | undefined {
     const when = new Date(occurrence.due).toLocaleString('en-GB', { timeZone: this.core.config.companyTimeZone, dateStyle: 'medium', timeStyle: 'short' })
     const topic = brief?.trim() || `${proc.display_name}, as scheduled`
@@ -350,7 +360,7 @@ export class Timetables {
               const pending = self.list({ project_id: projectId }).flatMap(r => r.bookings).filter(b => b.state === 'pending').length
               if (pending >= MAX_PENDING_BOOKINGS) return `this project already has ${pending} one-off occurrences pending; cancel one first`
               const now = Date.now()
-              const due = args.in ? now + parseDuration(args.in) : args.due ? (v => 'instant' in v ? v.instant : zonedInstant(v, self.zone()))(parseLocalDateTime(args.due)) : undefined
+              const due = args.in ? now + parseDuration(args.in) : args.due ? resolveLocalDateTime(args.due, self.zone()) : undefined
               if (due === undefined) return 'book needs in or due'
               const b = self.book(need(), projectId, due, actor, { ...(args.brief ? { brief: args.brief } : {}) }, now)
               return `booked ${b.id}: ${need()} once at ${new Date(b.due).toISOString()}`
@@ -405,11 +415,5 @@ export class Timetables {
       for (const b of row.bookings) if (b.state === 'pending' && b.due >= lo && b.due <= to) out.push({ ...base, booking_id: b.id, due: b.due, what: b.brief ?? 'one-off' })
     }
     return out.sort((a, b) => a.due - b.due)
-  }
-
-  /** The rule a person reads, for an entry of a process's current version. */
-  rule(processId: string, entryId: string): TimetableRule | undefined {
-    const entry = this.store.processes.get(processId)?.timetable.find(e => e.id === entryId)
-    return entry ? parseTimetableRule(entry) : undefined
   }
 }

@@ -76,11 +76,6 @@ export interface PendingEffect { effect: string; stage_id: string; decided_by: s
 /** Where a housekeeping run came from: the run, gate and decision that triggered it. */
 export interface RunSource { run_id?: string; process_id?: string; stage_id?: string; proposal_id?: string; decision_id?: string }
 
-/**
- * A run's own scratch space. The column is JSON and stays open — a company process carries its own inputs there
- * — but every key a second module reads is named here, so a shape change is a type error rather than a crash at
- * the far end. Read and write it through `runcontext.ts` in the runtime: `read`, `patch`, `questions`, `view`.
- */
 /** What an `Occurrence` run knows about itself. */
 export interface OccurrenceContext {
   /** The Timetable entry it answers; absent for a one-off. */
@@ -95,6 +90,11 @@ export interface OccurrenceContext {
   previous_run_id?: string
 }
 
+/**
+ * A run's own scratch space. The column is JSON and stays open — a company process carries its own inputs there
+ * — but every key a second module reads is named here, so a shape change is a type error rather than a crash at
+ * the far end. Read and write it through `runcontext.ts` in the runtime: `read`, `patch`, `questions`, `view`.
+ */
 export interface RunContext {
   // -- what the run was started for ------------------------------------------------------------
   /** One-line brief; the console titles the run with it. */

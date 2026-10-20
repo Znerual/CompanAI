@@ -19,7 +19,7 @@ import { Usage } from './Usage.tsx'
 import { Scheduling } from './Scheduling.tsx'
 import { AutonomyBar, GoalPanel } from './Autonomy.tsx'
 import { Calendar } from './Calendar.tsx'
-import { ProcessTimetable, ProjectSchedule, SkippedFold } from './Timetables.tsx'
+import { ProcessTimetable, ProjectTimetables, SkippedFold } from './Timetables.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -183,7 +183,7 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
       {!active.length && !failed.length ? <div className="muted small">No process is running here.</div> : null}
     </div>
 
-    {isOrphans ? null : <ProjectSchedule projectId={id} processes={processes.data ?? []} tick={tick} />}
+    {isOrphans ? null : <ProjectTimetables projectId={id} processes={processes.data ?? []} tick={tick} />}
 
     <div className="ledger">
       <Fold label="Finished" count={past.length} hint={past.length ? <>{finishedWords(past, proc)} · last {rel(past[0]!.updated_at)}</> : none}>{past.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}</Fold>
@@ -1009,6 +1009,7 @@ function ProcessDefinition({ id, tick, stage, version, runId }: { id: string; ti
       {s.metadata.abstract_for_next_level ? <details className="disclosure"><summary>Abstract passed to the next stage (template)</summary><div className="small mono wrap">{s.metadata.abstract_for_next_level}</div></details> : null}
     </>}
     {diff.data && diff.data.from ? <details className="disclosure"><summary>Changes from version {diff.data.from} to {diff.data.to} ({(diff.data.lines as [string, string][]).filter(l => l[0] !== ' ').length} lines)</summary><div className="diff">{(diff.data.lines as [string, string][]).map((l, i) => l[0] === ' ' ? null : <div key={i} className={l[0] === '+' ? 'add' : 'del'}>{l[0]} {l[1]}</div>)}</div></details> : diff.data ? <p className="small faint">First version — nothing to compare.</p> : null}
+    {p.timetable?.length ? <SkippedFold processId={p.id} tick={tick} /> : null}
     <details className="disclosure" onToggle={e => setShowYaml((e.target as HTMLDetailsElement).open)}><summary>Definition source (YAML)</summary><div>{showYaml ? <YamlSource id={p.id} version={p.version} /> : null}</div></details>
   </div>
 }

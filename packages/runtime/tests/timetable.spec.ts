@@ -210,13 +210,34 @@ describe('a one-off occurrence', () => {
 })
 
 describe('a one-off entry already past when it loads', () => {
-  it('is reported and never fires', () => {
+  it('is reported when it loads and never fires', () => {
     const { core } = setup([yaml({ timetable: `  - id: launch
     at: 2020-01-01T09:00` })])
+    const warnings = core.store.audit.list({ ref_id: 'morning-scan' }).filter(e => e.type === 'process/definition-warning' && String(e.payload.warning).includes('launch'))
+    expect(warnings).toHaveLength(1)
     core.timetables.tick(Date.now())
     expect(occurrences(core)).toHaveLength(0)
-    const warnings = core.store.audit.list({ ref_id: 'morning-scan' }).filter(e => e.type === 'timetable/entry-past')
-    expect(warnings).toHaveLength(1)
+  })
+
+  it('still fires when it passed less than a day ago', () => {
+    const recent = new Date(Date.now() - 2 * H)
+    const local = recent.toISOString().slice(0, 16) + 'Z'
+    const { core } = setup([yaml({ timetable: `  - id: launch
+    at: ${local}` })])
+    core.timetables.tick(Date.now())
+    expect(occurrences(core)).toHaveLength(1)
+  })
+})
+
+describe('an occurrence that cannot start', () => {
+  it('counts as a skip, so a timetable that never starts reaches a person', () => {
+    const s = setup([yaml({ timetable: `  - id: morning
+    every: day at 09:00
+    when: nobody-registered-this` })])
+    s.core.timetables.tick(at('2026-10-20T06:00:00Z'))
+    for (const day of ['20', '21', '22']) s.core.timetables.tick(at(`2026-10-${day}T07:00:00Z`))
+    expect(s.core.timetables.arming('morning-scan')!.skips.at(-1)).toMatchObject({ reason: 'start_failed' })
+    expect(inbox(s.core, s.engine, s.decisions, s.meetings).filter(i => i.kind === 'timetable')).toHaveLength(1)
   })
 })
 
@@ -265,6 +286,9 @@ describe('what reaches a person', () => {
     expect(item!.title).toContain('Morning scan')
     expect(item!.summary).toContain(open!.id)
     expect(item!.options?.map(o => o.op)).toContain('timetables.pause')
+    s.core.store.runs.put({ ...s.core.store.runs.require(open!.id), state: 'failed' })
+    const stopped = items(s)[0]!
+    expect(stopped.options?.map(o => o.op), 'a stopped run in the way can be resumed or closed from the entry').toEqual(expect.arrayContaining(['runs.resume', 'runs.close', 'timetables.pause']))
 
     finish(s.core, open!)
     s.core.timetables.tick(at('2026-10-24T07:00:00Z'))
@@ -324,7 +348,8 @@ describe('an entry with a due check', () => {
     s.core.timetables.tick(at('2026-10-20T06:00:00Z'))
     for (const day of ['20', '21', '22', '23']) s.core.timetables.tick(at(`2026-10-${day}T07:00:00Z`))
     expect(occurrences(s.core)).toHaveLength(0)
-    expect(s.core.timetables.arming('morning-scan')!.skips.at(-1)).toMatchObject({ reason: 'nothing_due' })
+    expect(s.core.store.audit.list({ ref_id: 'morning-scan' }).filter(e => e.type === 'timetable/skipped').at(-1)?.payload).toMatchObject({ reason: 'nothing_due' })
+    expect(s.core.timetables.arming('morning-scan')!.skips, 'a quiet night is in the log, not in the ledger').toHaveLength(0)
     expect(inbox(s.core, s.engine, s.decisions, s.meetings).filter(i => i.kind === 'timetable'), 'nothing due is the timetable working').toHaveLength(0)
 
     pending = ['paper A', 'paper B']
@@ -360,6 +385,26 @@ describe('an entry that waits for an idle company', () => {
     expect(runs).toHaveLength(2)
     expect(s.core.store.runs.require(first!.id).state, 'never idle: given up, not overlapped').toBe('aborted')
     expect(s.core.timetables.arming('morning-scan')!.skips.at(-1)).toMatchObject({ reason: 'not_idle', due: at('2026-10-20T07:00:00Z') })
+  })
+})
+
+describe('an idle entry with a due check', () => {
+  it('keeps what the check found when the run that took it on never started', () => {
+    const s = setup([yaml({ timetable: `  - id: morning
+    every: day at 09:00
+    when: marks
+    when_idle: true` })])
+    const marks = [{ id: 'a', taken_by: undefined as string | undefined }]
+    s.core.timetables.registerDueCheck('marks', q => {
+      const open = marks.filter(m => !m.taken_by || s.core.store.runs.get(m.taken_by)?.state === 'aborted')
+      return open.length ? { brief: `marks ${open.map(m => m.id).join(',')}`, consume: run => { for (const m of open) m.taken_by = run.id } } : null
+    })
+    s.core.timetables.tick(at('2026-10-20T06:00:00Z'))
+    s.core.timetables.tick(at('2026-10-20T07:00:00Z'))
+    s.core.timetables.tick(at('2026-10-21T07:00:00Z'))
+    const runs = occurrences(s.core)
+    expect(runs).toHaveLength(2)
+    expect(runs[1]!.run_context.topic, 'the withdrawn run gave its marks back').toBe('marks a')
   })
 })
 

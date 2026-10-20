@@ -232,8 +232,8 @@ export const Process = z.object({
   if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', message: `duplicate stage ids: ${ids.join(', ')}` })
   const entryIds = proc.timetable.map(e => e.id)
   if (new Set(entryIds).size !== entryIds.length) ctx.addIssue({ code: 'custom', message: `duplicate timetable entry ids: ${entryIds.join(', ')}` })
-  // Scheduled work that waits for somebody to press start is not scheduled.
   for (const e of proc.timetable) if (e.for_each && proc.kind !== 'company') ctx.addIssue({ code: 'custom', message: `timetable entry ${e.id}: for_each: project fans a company process out over projects; process ${proc.id} is a project process and is armed per project instead` })
+  // Scheduled work that waits for somebody to press start is not scheduled.
   if (proc.timetable.length && !proc.auto_execute) ctx.addIssue({ code: 'custom', message: `process ${proc.id} has a timetable, so it must set auto_execute: true — an occurrence nobody executes is not scheduled` })
   // A requirement that names an artefact type nothing produces can never be satisfied. Catching it here costs a failed
   // load; catching it at runtime costs a stage that reworks against a condition no rework can meet.

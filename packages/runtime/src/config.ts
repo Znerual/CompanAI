@@ -178,9 +178,9 @@ export interface Config {
   identity: { enabled: boolean; userHeader: string; displayHeader: string; groupsHeader: string; adminGroup: string; logoutUrl: string }
   /** Legacy list of free provider names; migrated into `endpoints.<route>.free` on read. */
   freeProviders: string[]
-  /** Seconds between SLA scans. */
   /** The `Company time zone`, an IANA zone. */
   companyTimeZone: string
+  /** Seconds between SLA scans. */
   slaTickSeconds: number
   /** Directory the step agents use as cwd (sandbox for bash/edit tools). */
   workspaceDir: string

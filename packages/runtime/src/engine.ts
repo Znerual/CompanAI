@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
-  ArtefactKind, STEERABLE_STATES, canExecute, getStage, holdUntil, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
+  ArtefactKind, STEERABLE_STATES, canExecute, getStage, holdUntil, resolveLocalDateTime, ONCE_GRACE_MS, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
   renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, sameDeliverable, artefactTitleKey, sha256, compareSemver } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
@@ -102,6 +102,7 @@ export class ProcessEngine {
         const proc = parseProcessYaml(yaml, { onWarning: w => warnings.push(w) })
         // A definition written before ADR 0007 loads, minus the requirements that waited for a person. Saying so once
         // per load is how the author learns their gate changed shape; silence would look like the file was accepted as written.
+        warnings.push(...this.pastOneOffs(proc))
         for (const w of warnings) this.core.record('process/definition-warning', 'system', { process_id: proc.id, version: proc.version, path, warning: w }, { kind: 'process', id: proc.id })
         // Folder on disk doubles as the library folder unless the YAML names one.
         if (!proc.category) { const folder = relative(dir, dirname(path)).split('\\').join('/'); if (folder && folder !== '.') proc.category = folder }
@@ -127,9 +128,19 @@ export class ProcessEngine {
     return { loaded, errors }
   }
 
+  /** One-off timetable entries already past the day a missed one-off may still start: they will never fire. */
+  private pastOneOffs(proc: Process, now = Date.now()): string[] {
+    return proc.timetable.flatMap(e => {
+      if (e.at === undefined) return []
+      const due = resolveLocalDateTime(e.at, e.time_zone ?? this.core.config.companyTimeZone)
+      return now - due > ONCE_GRACE_MS ? [`timetable entry ${e.id} is due once at ${e.at}, which has already passed: it will never fire`] : []
+    })
+  }
+
   registerProcess(yaml: string, source: string, actor: string): Process {
     const warnings: string[] = []
     const proc = parseProcessYaml(yaml, { onWarning: w => warnings.push(w) })
+    warnings.push(...this.pastOneOffs(proc))
     const current = this.store.processes.get(proc.id)
     if (current && current.version === proc.version && JSON.stringify(current) !== JSON.stringify(proc)) throw new ProcessError(`Process ${proc.id} v${proc.version} already exists with different content — bump the version`, 'VERSION_CONFLICT')
     this.store.processes.put(proc, source, yaml)
@@ -233,7 +244,7 @@ export class ProcessEngine {
     const { hold, ...ctx } = run.run_context
     const released = this.save({ ...run, state: 'running', run_context: ctx })
     this.core.record('process/hold-released', actor, { run_id: run.id, stage_id: hold?.stage_id ?? run.current_stage_id, until: hold?.until ?? null, reason }, { kind: 'run', id: run.id })
-    if (this.autonomous(this.process(run.process_id, run.process_version))) setTimeout(() => this.autoExecute(run.id), 0)
+    if (ctx.deferred !== true && this.autonomous(this.process(run.process_id, run.process_version))) setTimeout(() => this.autoExecute(run.id), 0)
     return released
   }
 
@@ -537,7 +548,9 @@ export class ProcessEngine {
       this.ctx.logger.warn('companai: the start process for %s is not defined; %s runs without a topology', projectId, run.id)
     }
     if (firstHold) {
-      const held = this.save({ ...run, state: 'held' })
+      // A run that also waits for an idle company keeps saying so: when the hold runs out it goes to a housekeeping
+      // lane, not straight to work.
+      const held = this.save({ ...run, state: 'held', ...(input.deferred ? { run_context: { ...run.run_context, deferred: true } } : {}) })
       this.core.record('process/held', 'system', { run_id: run.id, stage_id: firstHold.stage_id, until: firstHold.until }, { kind: 'run', id: run.id })
       return held
     }
