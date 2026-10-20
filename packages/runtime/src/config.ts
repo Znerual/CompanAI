@@ -179,6 +179,8 @@ export interface Config {
   /** Legacy list of free provider names; migrated into `endpoints.<route>.free` on read. */
   freeProviders: string[]
   /** Seconds between SLA scans. */
+  /** The `Company time zone`, an IANA zone. */
+  companyTimeZone: string
   slaTickSeconds: number
   /** Directory the step agents use as cwd (sandbox for bash/edit tools). */
   workspaceDir: string
@@ -389,12 +391,17 @@ export const Config: z<Config, LiveConfig> = z.object({
   defaultJury: z.array(z.string()).default(['budget', 'scientific', 'engineering', 'business']).volatile(),
   roles: z.object({ humanDecidesAs: z.string().default('chairman'), defaultAddressee: z.string().default('management'), staffer: z.string().default('budget') }).default({} as never).volatile(),
   freeProviders: z.array(z.string()).default(['lmstudio']).volatile(),
+  /**
+   * The `Company time zone`: the IANA zone every Timetable and Hold reads its dates and times in, unless an entry
+   * names its own. Never the machine's clock — the box and a laptop may disagree, and "09:00" must survive DST.
+   */
+  companyTimeZone: z.string().default('Europe/Vienna').volatile(),
   slaTickSeconds: z.number().default(60),
   workspaceDir: z.string().default(''),
   projectsDir: z.string().default(''),
 })
 /** Config fields that change while the company runs, held as references the Loader keeps current. */
-export const LIVE_FIELDS = ['models', 'endpoints', 'health', 'budget', 'meeting', 'memory', 'dream', 'collaboration', 'autonomy', 'autonomyPolicy', 'secretaryReviews', 'maxReworks', 'artefactDigest', 'agents', 'identity', 'gates', 'defaultJury', 'roles', 'freeProviders'] as const
+export const LIVE_FIELDS = ['models', 'endpoints', 'health', 'budget', 'meeting', 'memory', 'dream', 'collaboration', 'autonomy', 'autonomyPolicy', 'secretaryReviews', 'maxReworks', 'artefactDigest', 'agents', 'identity', 'gates', 'defaultJury', 'roles', 'freeProviders', 'companyTimeZone'] as const
 
 /** The Loader's own view: the plain fields, plus one stable reference per live field. */
 export type LiveConfig = Omit<Config, typeof LIVE_FIELDS[number]> & { [K in typeof LIVE_FIELDS[number]]: Volatile<Config[K]> }

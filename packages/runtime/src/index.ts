@@ -72,6 +72,7 @@ export function createCompanai(ctx: Context, config: LiveConfig): CompanaiServic
   engine.registerEffect('apply_process_version', core.memory.applyProcessVersionEffect)
   core.guidelines.engine = engine
   core.dream.engine = engine
+  core.timetables.engine = engine
   engine.registerEffect('apply_exploration_policy', core.dream.applyPolicyEffect)
   engine.registerEffect('apply_guideline', core.guidelines.applyGuidelineEffect)
   engine.registerEffect('retire_guideline', core.guidelines.retireGuidelineEffect)
@@ -132,6 +133,9 @@ export function apply(ctx: Context, config: LiveConfig): void {
     // The tick interval is read once, like every other timer here; the policy behind it is live, and each tick
     // reads the rest of it fresh through `core.config`.
     timerCtx.interval(() => { autonomy.tick().catch(e => ctx.logger.warn('companai autonomy tick failed: %o', e)) }, Math.max(30, core.config.autonomyPolicy.tickSeconds) * 1000)
+    // Processes that start themselves (ADR 0042). The next due moments live in the store, so this tick is the whole
+    // clock: a restart loses nothing, and a moment that came due while the company was down is caught up here.
+    timerCtx.interval(() => { try { core.timetables.tick() } catch (e) { ctx.logger.warn('companai timetable tick failed: %o', e) } }, 30_000)
   })
   // Whatever was in flight when the process died is put back to work (or, with recovery off, parked for a human); every step is audited.
   const envResume = process.env.COMPANAI_RESUME_ON_RESTART

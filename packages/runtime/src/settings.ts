@@ -11,6 +11,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
+import { validZone } from '@companai/domain'
 import { configSnapshot, endpointPolicy, resolveModels, type Config, type LiveConfig } from './config.ts'
 
 /** The profile entry this plugin is addressed by, which is what the settings service keys a form on. */
@@ -37,6 +38,7 @@ export function validateConfig(value: Config): void {
   if (value.models.utilityTier && !names.has(value.models.utilityTier)) throw new Error(`models.utilityTier "${value.models.utilityTier}" is not a tier (have ${[...names].join(', ')})`)
   if (value.health.failureThreshold < 1) throw new Error('health.failureThreshold must be at least 1')
   if (value.health.successThreshold < 1) throw new Error('health.successThreshold must be at least 1')
+  if (!validZone(value.companyTimeZone)) throw new Error(`companyTimeZone "${value.companyTimeZone}" is not an IANA time zone (for example Europe/Vienna)`)
 }
 
 /**

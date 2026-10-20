@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NotFoundError } from '@companai/store'
-import { artefactTitleKey, compareSemver, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects, channelsFor } from '@companai/domain'
+import { artefactTitleKey, compareSemver, describeTimetableEntry, parseDuration, parseLocalDateTime, zonedInstant, gateHeadline, Priority, voteCrashed, voteFinding, type Artefact, type Project, type Proposal, type ProcessRun, replayDefects, channelsFor } from '@companai/domain'
 import type { ImportedSearch } from './search.ts'
 import { Companai } from './core.ts'
 import { embeddingMode } from './config.ts'
@@ -24,6 +24,7 @@ import { LLM_KINDS, sessions as llmSessions, session as llmSession, transcript a
 import { MAX_JURY_RETRIES, type DecisionChain } from './decisions.ts'
 import { LIST_RUNS_LIMIT, ProcessError, type ProcessEngine, type RequirementEvaluation } from './engine.ts'
 import * as read from './readmodels.ts'
+import { SKIPS_BEFORE_INBOX } from './timetables.ts'
 import * as runctx from './runcontext.ts'
 import type { MeetingEngine } from './meetings.ts'
 import type { Autonomy } from './autonomy.ts'
@@ -590,6 +591,23 @@ export class CompanaiApi {
     o('operators.rebind', p => core.operators.rebind(s(p.id, 'id'), s(p.external_name, 'external_name')))
     o('operators.set_disabled', p => core.operators.setDisabled(s(p.id, 'id'), Boolean(p.disabled)))
     o('inbox.list', p => inbox(core, engine, decisions, meetings).filter(i => p.all === true || core.operators.reaches(i.project_id)))
+    // -- timetables (ADR 0042): where a process starts itself, and the one-offs somebody booked --------------------
+    o('timetables.list', p => {
+      const rows = core.timetables.list({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.process_id) ? { process_id: opt(p.process_id)! } : {}) })
+      return rows.map(row => { const proc = core.store.processes.get(row.process_id); return { ...row, display_name: proc?.display_name ?? row.process_id, kind: proc?.kind ?? 'project', timetable: (proc?.timetable ?? []).map(e => ({ ...e, what: describeTimetableEntry(e), next_due: row.entries[e.id]?.next_due ?? null })) } })
+    })
+    o('timetables.upcoming', p => core.timetables.upcoming({ ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(num(p.until) !== undefined ? { until: num(p.until)! } : {}) }))
+    o('timetables.arm', p => core.timetables.arm(s(p.process_id, 'process_id'), opt(p.project_id), opt(p.actor) ?? actor()))
+    o('timetables.pause', p => core.timetables.pause(s(p.process_id, 'process_id'), opt(p.project_id), opt(p.actor) ?? actor()))
+    o('timetables.book', p => {
+      // `in` (a duration such as 4h) or `due` (epoch ms or a date-time in the Company time zone).
+      const now = Date.now()
+      const due = opt(p.in) ? now + parseDuration(opt(p.in)!) : num(p.due) ?? (opt(p.due) ? (v => 'instant' in v ? v.instant : zonedInstant(v, core.config.companyTimeZone))(parseLocalDateTime(opt(p.due)!)) : undefined)
+      if (due === undefined) throw new ProcessError('in or due required', 'BAD_REQUEST')
+      return core.timetables.book(s(p.process_id, 'process_id'), opt(p.project_id), due, opt(p.actor) ?? actor(), { ...(opt(p.brief) ? { brief: opt(p.brief)! } : {}) }, now)
+    })
+    o('timetables.cancel', p => core.timetables.cancelBooking(s(p.process_id, 'process_id'), opt(p.project_id), s(p.booking_id, 'booking_id'), opt(p.actor) ?? actor()))
+    o('timetables.acknowledge', p => core.timetables.acknowledge(s(p.process_id, 'process_id'), opt(p.project_id), s(p.entry_id, 'entry_id'), opt(p.actor) ?? actor()))
     o('timeline.list', p => timeline(core, num(p.from), num(p.to), { ...(opt(p.project_id) ? { project_id: opt(p.project_id)! } : {}), ...(opt(p.run_id) ? { run_id: opt(p.run_id)! } : {}), ...(p.all === true || opt(p.project_id) || opt(p.run_id) ? {} : { watched: (id?: string) => core.operators.reaches(id) }) }))
     o('projects.overview', p => {
       const id = s(p.id, 'id')
@@ -843,7 +861,7 @@ type Json = Record<string, unknown>
  * event wakes the console and the console polls again — `usage.series` fed itself 2.5 times a second that way.
  * Exported so a test can hold the polled ops against it.
  */
-export const READ_OPS = /^(search\.(list|get)|state|system\.inflight|settings\.(describe|disk)|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.(list|get|trace)|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
+export const READ_OPS = /^(search\.(list|get)|state|system\.inflight|settings\.(describe|disk)|store\.doctor|schedule\.load|autonomy\.state|tools\.available|inbox\.list|timetables\.(list|upcoming)|operators\.(me|list)|projects\.watching|timeline\.list|audit\.|llm\.|sessions\.transcript|runs\.stage_timeline|artefacts\.diff|budget\.(summary|ledger)|usage\.series|decisions\.(list|verify|metrics)|jobs\.(list|get|trace)|knowledge\.(list|search)|artefacts\.(list|get|ratings)|traces\.(list|get|health)|roles\.(list|get)|guidelines\.get|personas\.prompt|projects\.(list|overview)|personas\.(list|get|peers|recall|activity)|projects\.activity|models\.(tiers|requests)|collab\.(topology|message|messages|messages_all|topologies_all|workers)|memory\.(list|cohort|due)|guidelines\.(list|get|diff)|templates\.(list|get|diff)|workspace\.(check|request|protected_dirs|claim)|meetings\.(list|get|turns|people|purposes)|proposals\.(pending|get|list)|processes\.(list|get|versions|yaml|diff|tool_sets|company_roles)|gates\.types|roles\.capabilities|runs\.(list|get|stage|decisions|questions)|deltas\.list)/
 
 function truncateParams(p: Params): Params {
   return Object.fromEntries(Object.entries(p).map(([k, v]) => [k, typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 2000)}… (${v.length} chars)` : v]))
@@ -1017,6 +1035,37 @@ export function inbox(core: Companai, engine: ProcessEngine, decisions: Decision
     if (r.process_id !== 'write-claim' || !r.project_id) continue
     items.push({ id: `claim:${r.id}`, kind: 'claim', title: `A write claim in ${r.project_id} was blocked with nobody deciding it`, detail: `${r.run_context.claim_actor ?? 'a persona'} asked to write in ${r.run_context.claim_dir ?? 'a protected folder'}/ and the jury did not settle it. Only a person can open that folder now.`, ref_kind: 'run', ref_id: r.id, created_at: r.updated_at, priority: 2, project_id: r.project_id, focus_id: r.id })
   }
+  // A Timetable that keeps skipping is one nobody knows has stopped; a one-off that was missed never comes again.
+  // A skip because nothing was due is the Timetable working as written and never counts.
+  for (const row of core.timetables.list()) {
+    const proc = core.store.processes.get(row.process_id)
+    if (!proc) continue
+    const project = row.project_id ? core.store.projects.get(row.project_id) : undefined
+    const place = row.project_id ? `in ${project?.display_name ?? row.project_id}` : 'for the company'
+    const where = { ...(row.project_id ? { project: { id: row.project_id, name: project?.display_name ?? row.project_id } } : {}), process: { id: proc.id, name: proc.display_name } }
+    const pause = { id: 'pause', label: 'Pause the timetable', consequence: `${proc.display_name} stops starting itself ${place}. What is running now is left alone.`, op: 'timetables.pause', args: { process_id: proc.id, ...(row.project_id ? { project_id: row.project_id } : {}) } }
+    if (row.armed) for (const [entryId, st] of Object.entries(row.entries)) {
+      if (st.consecutive_skips < SKIPS_BEFORE_INBOX) continue
+      const last = [...row.skips].reverse().find(s => s.entry_id === entryId)
+      const why = last?.reason === 'overlap' ? `the previous occurrence, run ${last.run_id}, is still open` : last?.reason === 'missed' ? 'the company was down when it came due' : last?.reason === 'not_idle' ? 'the company was never idle before the next one came due' : 'it could not start'
+      items.push({
+        id: `timetable:${row.id}:${entryId}`, kind: 'timetable', title: `${proc.display_name} skipped its last ${st.consecutive_skips} occurrences`, detail: `entry ${entryId} · ${why}`,
+        summary: `${proc.display_name} is scheduled ${place}, but its entry "${entryId}" has started nothing ${st.consecutive_skips} times in a row: ${why}. Until that changes it will keep skipping.`,
+        where, ref_kind: last?.reason === 'overlap' && last.run_id ? 'run' : row.project_id ? 'project' : 'process', ref_id: last?.reason === 'overlap' && last.run_id ? last.run_id : row.project_id ?? proc.id,
+        created_at: last?.at ?? row.updated_at, priority: 2, ...(row.project_id ? { project_id: row.project_id } : {}), options: [pause],
+      })
+    }
+    const missedOnce = new Set([...row.bookings.filter(b => b.state === 'skipped').map(b => `booking:${b.id}`), ...proc.timetable.filter(e => e.at !== undefined).map(e => e.id)])
+    for (const s of row.skips) {
+      if (s.reason !== 'missed' || s.acknowledged || !missedOnce.has(s.entry_id)) continue
+      items.push({
+        id: `timetable-missed:${row.id}:${s.entry_id}`, kind: 'timetable', title: `A one-off ${proc.display_name} was missed`, detail: `due ${new Date(s.due).toLocaleString()} · the company was down for more than a day after it`,
+        summary: `${proc.display_name} was due once ${place} at ${new Date(s.due).toISOString()}, and the company was not running within a day of it. It will not start on its own; start or book it again if it is still wanted.`,
+        where, ref_kind: row.project_id ? 'project' : 'process', ref_id: row.project_id ?? proc.id, created_at: s.at, priority: 3, ...(row.project_id ? { project_id: row.project_id } : {}),
+        options: [{ id: 'acknowledge', label: 'Seen', consequence: 'The row leaves the Inbox. The skip stays on record.', op: 'timetables.acknowledge', args: { process_id: proc.id, entry_id: s.entry_id, ...(row.project_id ? { project_id: row.project_id } : {}) } }],
+      })
+    }
+  }
   for (const r of core.staffing.pending()) items.push({ id: `model:${r.id}`, kind: 'model', title: `Approve or reject a model promotion for ${r.instance_id}`, detail: `${r.from_tier} → ${r.to_tier}: ${r.reason.slice(0, 120)}`, project_id: r.project_id, ref_kind: 'persona', ref_id: r.instance_id, created_at: r.created_at, priority: 2 })
   // Failed jobs the human should look at: not the ones a restart closed (recovery re-entered them) and not those of runs that moved on.
   // A reply the company owed is judged on its own message, not on the run the message was sent from: that run moving on
@@ -1133,7 +1182,9 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
     .filter(m => !scope?.watched || scope.watched(m.project_id ?? (m.linked_run_id ? runOf(m.linked_run_id)?.project_id : undefined)))
     .filter(m => !scopeRoot || (m.linked_run_id ? (run => run ? rootOf(run) === scopeRoot : m.linked_run_id === scopeRoot)(runOf(m.linked_run_id)) : false))
     .map(m => ({ meeting_id: m.id, title: m.title, purpose: m.purpose, status: m.status, at: m.scheduled_at ?? m.created_at, project_id: m.project_id ?? null, linked_run_id: m.linked_run_id ?? null, lane_run_id: laneOf(m) }))
-  return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList }
+  // What is due ahead of today: a run-scoped calendar has none, because a run is not scheduled — its process is.
+  const scheduled = scope?.run_id ? [] : core.timetables.scheduledBetween(lo, hi, { ...(scope?.project_id ? { project_id: scope.project_id } : {}), ...(scope?.watched ? { watched: scope.watched } : {}) })
+  return { from: lo, to: hi, now: Date.now(), projects: core.store.projects.list(), lanes, meetings: meetingsList, scheduled }
 }
 
 /**

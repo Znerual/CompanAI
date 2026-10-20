@@ -3,7 +3,7 @@ import { call } from './api.ts'
 import { go, projectColor, useAsync, usePersisted } from './App.tsx'
 
 type Any = Record<string, any>
-interface Timeline { from: number; to: number; now: number; projects: Any[]; lanes: Any[]; meetings: Any[] }
+interface Timeline { from: number; to: number; now: number; projects: Any[]; lanes: Any[]; meetings: Any[]; scheduled?: Any[] }
 const DAY = 86400_000
 
 export interface CalendarScope { project_id?: string; run_id?: string }
@@ -113,7 +113,7 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
   const groups: { project_id: string | null; lanes: Any[] }[] = []
   for (const l of lanes) { const g = groups.find(x => x.project_id === (l.project_id ?? null)); if (g) g.lanes.push(l); else groups.push({ project_id: l.project_id ?? null, lanes: [l] }) }
   const SUB = 30
-  type Row = { kind: 'run'; lane: Any; y: number; first: boolean; group: { project_id: string | null; lanes: Any[] } } | { kind: 'meetings'; y: number }
+  type Row = { kind: 'run'; lane: Any; y: number; first: boolean; group: { project_id: string | null; lanes: Any[] } } | { kind: 'meetings'; y: number } | { kind: 'scheduled'; y: number }
   const rows: Row[] = []
   let cursor = H0
   for (const g of groups) {
@@ -122,6 +122,9 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
     cursor += h
   }
   if (loose.length) { rows.push({ kind: 'meetings', y: cursor + LH / 2 }); cursor += LH }
+  // What a Timetable will start, ahead of today: one row, so the future is never mistaken for a run that exists.
+  const scheduled = d?.scheduled ?? []
+  if (scheduled.length) { rows.push({ kind: 'scheduled', y: cursor + LH / 2 }); cursor += LH }
   // With nothing to draw the calendar is still tall enough for the line that says so.
   const contentH = rows.length ? cursor + PAD : H0 + 34
   // Scoped, the calendar is a strip inside a scrolling page and is exactly as tall as its rows. On Home it is a viewport:
@@ -192,6 +195,7 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
         <g clipPath={`url(#${clipId})`}><g transform={`translate(0 ${-scrollY})`}>
         {visibleRows.map(r => {
           const y = r.y
+          if (r.kind === 'scheduled') return <g key="scheduled"><text className="lanelabel" x={8} y={y + 4}>scheduled</text>{scheduled.filter(o => inWindow(o.due)).map(o => <OccurrenceMark key={`${o.process_id}:${o.project_id ?? ''}:${o.entry_id ?? o.booking_id}:${o.due}`} o={o} cx={x(o.due)} cy={y} color={projectColor(o.project_id)} />)}</g>
           if (r.kind === 'meetings') return <g key="loose"><text className="lanelabel" x={8} y={y + 4}>meetings</text>{loose.filter(m => inWindow(m.at)).map(m => <MeetingMark key={m.meeting_id} m={m} cx={x(m.at)} cy={y} color={projectColor(m.project_id)} />)}</g>
           const l = r.lane
           const color = projectColor(l.project_id)
@@ -223,11 +227,15 @@ export function Calendar({ tick, scope, heading = 'Calendar' }: { tick: number; 
       </svg>
       <button className="iconbtn" onClick={() => pan(0.5)} title="Later" aria-label="Later">›</button>
       </div>
-      <div className="legend"><span><i className="sw needs" />waits for you</span><span><i className="sw active" />working</span><span><i className="sw done" />finished</span><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span>{showHk ? <span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping</span> : null}<span>click a mark to open it · drag to move in time and through the rows{scope ? '' : ' · ctrl + wheel zooms'}</span></div>
+      <div className="legend"><span><i className="sw needs" />waits for you</span><span><i className="sw active" />working</span><span><i className="sw done" />finished</span><span><i style={{ background: 'var(--ok)' }} />gate approved</span><span><i style={{ background: 'var(--warn)' }} />gate waiting</span><span><i style={{ background: 'var(--bad)' }} />gate rejected</span><span><i style={{ borderRadius: '50%', border: '2px solid var(--ink-2)', width: 8, height: 8 }} />meeting</span>{scheduled.length ? <span><i style={{ transform: 'rotate(45deg)', border: '2px solid var(--ink-2)', width: 7, height: 7, background: 'none' }} />scheduled</span> : null}{showHk ? <span><i style={{ width: 2, height: 8, background: 'var(--ink-2)', borderRadius: 0 }} />housekeeping</span> : null}<span>click a mark to open it · drag to move in time and through the rows{scope ? '' : ' · ctrl + wheel zooms'}</span></div>
     </div>
   )
 }
 
+/** A moment a Timetable or a booking will start a run: a hollow diamond, because nothing exists there yet. */
+function OccurrenceMark({ o, cx, cy, color }: { o: Any; cx: number; cy: number; color: string }) {
+  return <g className="occurrence" onClick={() => go(`process/${o.process_id}`)} style={{ cursor: 'pointer' }}><rect x={cx - 5} y={cy - 5} width={10} height={10} transform={`rotate(45 ${cx} ${cy})`} fill="var(--paper)" stroke={color} strokeWidth={2} /><title>{o.display_name} · {o.what} · {new Date(o.due).toLocaleString()}</title></g>
+}
 function MeetingMark({ m, cx, cy, color }: { m: Any; cx: number; cy: number; color: string }) {
   return <g className={`meeting ${m.status}`} onClick={() => go(`meeting/${m.meeting_id}`)}><circle cx={cx} cy={cy - 14} r={7} stroke={color} /><title>{m.title} · {m.purpose} · {m.status}</title></g>
 }

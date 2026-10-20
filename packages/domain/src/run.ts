@@ -81,6 +81,20 @@ export interface RunSource { run_id?: string; process_id?: string; stage_id?: st
  * — but every key a second module reads is named here, so a shape change is a type error rather than a crash at
  * the far end. Read and write it through `runcontext.ts` in the runtime: `read`, `patch`, `questions`, `view`.
  */
+/** What an `Occurrence` run knows about itself. */
+export interface OccurrenceContext {
+  /** The Timetable entry it answers; absent for a one-off. */
+  entry_id?: string
+  /** The one-off booking it answers; absent for a Timetable entry. */
+  booking_id?: string
+  /** The moment it was due, which is not when it started if the company caught it up after an outage. */
+  due: number
+  /** How many moments this entry has had, this one included — skipped ones count. */
+  number: number
+  /** The run the previous Occurrence of the same entry started. */
+  previous_run_id?: string
+}
+
 export interface RunContext {
   // -- what the run was started for ------------------------------------------------------------
   /** One-line brief; the console titles the run with it. */
@@ -107,6 +121,8 @@ export interface RunContext {
   stage_usage_caps?: Record<string, number> | undefined
   /** Which bound stopped the run at `blocked_usage`: the run's own cap, or the `Stage split` of the stage named here. */
   usage_block?: { scope: 'run' | 'stage'; stage_id?: string; used_tokens: number; cap_tokens: number } | undefined
+  /** Set on a run a `Timetable` started: which Occurrence it is, so its work can say what changed since the last one. */
+  occurrence?: OccurrenceContext | undefined
   /** Human override of the Priority this run's process implies (a company process that must run now); `undefined` clears it. */
   priority?: Priority | undefined
 

@@ -39,6 +39,7 @@ import { MemoryEngine } from './memory.ts'
 import { GuidelineEngine } from './guidelines.ts'
 import { SearchEngine } from './search.ts'
 import { DreamEngine } from './dream.ts'
+import { Timetables } from './timetables.ts'
 import { Workspace } from './workspace.ts'
 import { Scheduler } from './scheduler.ts'
 import { TemplateEngine } from './templates.ts'
@@ -142,6 +143,7 @@ export class Companai extends Service {
   readonly catalogue: Catalogue
   readonly search: SearchEngine
   readonly dream: DreamEngine
+  readonly timetables: Timetables
   readonly documents: Documents
   pricing: PricingTable
   models: ResolvedModels
@@ -266,6 +268,7 @@ export class Companai extends Service {
     this.catalogue = new Catalogue(this)
     this.search = new SearchEngine(ctx, this)
     this.dream = new DreamEngine(ctx, this)
+    this.timetables = new Timetables(ctx, this)
     this.documents = new Documents(ctx)
     this.scheduler = new Scheduler(ctx, this)
     this.templates = new TemplateEngine(ctx, this)
@@ -878,6 +881,11 @@ export class Companai extends Service {
 
   /** Whether the company has stopped taking new work. */
   get draining(): boolean { return this.drainingAt !== undefined }
+  /**
+   * Whether this boot has lived long enough to start work (ADR 0041). A company that never began a boot — a test,
+   * a tool that builds the graph without recovery — is ready from the start.
+   */
+  get bootReady(): boolean { const b = this.boot(); return b === undefined || b.ready_at !== undefined }
 
   /**
    * Whether the last stop was asked for rather than suffered. Kept in `kv` because it has to outlive the process:

@@ -459,7 +459,15 @@ export class ProcessEngine {
     } catch { return undefined }
   }
 
-  createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number; deferred?: boolean }): ProcessRun {
+  /** What the previous Occurrence of a scheduled run published, newest version of each title, bounded. */
+  private previousOccurrenceArtefacts(run: ProcessRun): Artefact[] | undefined {
+    const prev = run.run_context.occurrence?.previous_run_id
+    if (!prev) return undefined
+    const seen = new Set<string>()
+    return this.store.artefacts.list({ run_id: prev }, { orderBy: 'created_at DESC' }).filter(a => !a.meeting_id && a.step_id !== 'reflection' && !seen.has(a.title) && seen.add(a.title)).slice(0, 20)
+  }
+
+  createRun(input: { process_id: string; initiator?: string; project_id?: string; run_context?: Record<string, unknown>; budget_cap_usd?: number; usage_cap_tokens?: number; deferred?: boolean }): ProcessRun {
     const proc = this.process(input.process_id)
     const unknownSets = this.unknownToolSets(proc)
     if (unknownSets.length) throw new ProcessError(`process ${proc.id}@${proc.version} asks for unknown tool set(s) ${unknownSets.join(', ')}; registered: ${[...this.toolSets.keys()].join(', ')}`, 'BAD_STATE')
@@ -471,6 +479,7 @@ export class ProcessEngine {
       completed_stages: [], participants: input.initiator && input.initiator.includes(':') ? [input.initiator] : [], run_context: input.run_context ?? {}, stage_attempt: {},
       created_at: now, updated_at: now, ...(projectId ? { project_id: projectId } : {}), ...(input.initiator ? { initiator: input.initiator } : {}),
       ...(input.budget_cap_usd !== undefined ? { budget_cap_usd: input.budget_cap_usd } : {}),
+      ...(input.usage_cap_tokens !== undefined ? { usage_cap_tokens: input.usage_cap_tokens } : {}),
     }
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
@@ -889,7 +898,7 @@ export class ProcessEngine {
     const readOnlyRoots = run.project_id ? this.core.workspace.readOnlyRootsFor(run.project_id, run.id) : []
     if (run.project_id) this.core.collaboration.ensureTopology(run.project_id)
     const inbox = run.project_id ? this.core.collaboration.inboxDigest(run.project_id, actor.actor, { run_id: run.id, stage_id: stage.id, step_id: step.id, step_run_id: stepRun.id }) : ''
-    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined, continuation ? undefined : this.lastRefusedAttempt(run.id, stage, step.id, stepRun.id))
+    const prompt = buildStepPrompt(run, stage, step, priorArtefacts, priorInStage, inbox, continuation, run.project_id ? this.assignerFor(run, stage, actor.actor) : undefined, continuation ? undefined : this.lastRefusedAttempt(run.id, stage, step.id, stepRun.id), this.previousOccurrenceArtefacts(run))
     const route = this.core.specialists.routeFor(actor, this.core.route())
     // What the model behind this route can write in one answer. Nobody staffs it (ADR 0016).
     const maxTokens = this.core.maxTokensFor(route)
@@ -1006,6 +1015,7 @@ export class ProcessEngine {
     const tools: ToolDefinition[] = [
       ...companyTools,
       ...this.core.workspace.escalationTools(run, actor, stepRunId),
+      ...this.core.timetables.tools(run, actor),
       this.core.guidelines.readTool(),
       ...this.core.templates.readTools(projectId),
       ...(companyTools.some(t => t.name === 'companai_catalogue_search') ? [] : [this.core.catalogue.searchTool(), this.core.catalogue.indexTool()]),
@@ -2026,7 +2036,7 @@ export function stepArtefacts(all: Artefact[], stageId: string): { shown: Artefa
 /** What an earlier attempt at this step delivered and why the engine refused it: the binding correction for the next one. */
 export type LastAttempt = { error: string; attempt: number; artefacts: { id: string; title: string; artefact_type?: string | undefined; kind: string }[] }
 
-function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }, lastAttempt?: LastAttempt): string {
+function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artefact[], priorInStage: string[], inbox = '', continuation?: { n: number; reason: string }, assigner?: { actor: string; why: string }, lastAttempt?: LastAttempt, previousOccurrence?: Artefact[]): string {
   const lines: string[] = [`# Task: ${step.name} (step \`${step.id}\` of stage \`${stage.id}\`)`, '']
   if (assigner) lines.push(`## Assigned by`, `\`${assigner.actor}\` (${assigner.why}). Questions about scope, priorities and decisions go there: \`companai_send_message\` (kind request, numbered questions with your recommended answer each), then \`companai_await_reply\`. Facts you look up yourself. No answer (they declined, or nobody was scheduled): take your recommended answer and record the assumption in your artefact.`, '')
   // A step that failed on its deliverable contract used to be run again with the same prompt, and on the box the
@@ -2039,6 +2049,13 @@ function buildStepPrompt(run: ProcessRun, stage: Stage, step: Step, prior: Artef
   if (step.uses) lines.push(`Suggested approach/tool: \`${step.uses}\`.`, '')
   const topic = run.run_context.topic ?? run.run_context.prompt ?? run.run_context.goal
   if (topic) lines.push(`## Run brief`, String(topic), '')
+  const occ = run.run_context.occurrence
+  if (occ) {
+    // A scheduled run is one of a series: what it is worth is mostly what changed since the last one.
+    const which = occ.entry_id ? `Occurrence ${occ.number} of timetable entry \`${occ.entry_id}\`` : 'A one-off occurrence somebody booked'
+    lines.push('## This run is scheduled', `${which}, due ${new Date(occ.due).toISOString()}.`,
+      ...(occ.previous_run_id ? [`The previous occurrence was run \`${occ.previous_run_id}\`.${previousOccurrence?.length ? ' It published (read what you need with `companai_read_artefact`, then report what changed since):' : ' It published nothing.'}`, ...(previousOccurrence ?? []).map(a => `- \`${a.id}\` ${a.title}`)] : ['There was no earlier occurrence to compare with.']), '')
+  }
   const steers = (run.run_context.steers as { text: string; by: string }[] | undefined) ?? []
   if (steers.length) lines.push('## Human steering (binding, latest last)', ...steers.map(s => `- (${s.by}) ${s.text}`), '')
   const fb = ((run.run_context.gate_feedback as Record<string, { at: number; by: string; reason: string; feedback: string[]; attempt: number }[]> | undefined) ?? {})[stage.id] ?? []

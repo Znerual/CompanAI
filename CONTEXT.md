@@ -330,6 +330,32 @@ _Avoid_: Paused run, interrupted run, drained run
 A start of the company that never became ready: it died while its plugins were activating, before any work it had picked up could run. The stop that ends a Boot failure counts against no run, because the work in flight was already interrupted by whatever stopped the boot before, and that one was counted. Recovery starts no stage until a boot has been up long enough to be ready, so a Boot failure spends nothing.
 _Avoid_: Crash loop, restart storm, failed start
 
+## Timetables
+
+**Timetable**:
+When a process starts itself: one or more entries, each repeating on the calendar, repeating at a fixed interval, or due once at a date. A Timetable is written into the process definition and changes only with a new version of it; what changes at runtime is where it is armed. A company process's Timetable is armed for the company as soon as it loads; a project process's Timetable fires only for the projects it has been armed for, and pausing it there stops nothing already running. A process with a Timetable executes without a click, because scheduled work that waits for somebody to press start is not scheduled.
+_Avoid_: Schedule, cron job, trigger, recurrence
+
+**Occurrence**:
+One moment a `Timetable` says a run is due, and the run it started. Every Occurrence is a run of its own, with its own `Attempt`s, `Gate`s and `Usage cap`, and it ends like any run — a process never loops inside one run to repeat itself. An Occurrence knows when it was due, how many came before it and which run was the last one, so its work can say what changed since then. A one-off Occurrence — this process, in four hours — can be booked without touching any Timetable.
+_Avoid_: Firing, tick, instance, execution
+
+**Skipped occurrence**:
+An `Occurrence` that started no run, recorded with its reason: the previous Occurrence of the same Timetable was still open, the company was down past the moment it could still catch up, its `Due check` found nothing to do, or it waited for an idle company until the next one was due. A company that comes back after a week starts at most one missed Occurrence, never the week, and a one-off Occurrence missed by more than a day reaches a person, because it never comes again. Several skipped in a row reach a person, because a Timetable that skips silently every day is one nobody knows has stopped — except when the reason is that nothing was due, which is a Timetable working as written.
+_Avoid_: Missed run, dropped job
+
+**Due check**:
+What a `Timetable` entry asks before its `Occurrence` starts a run: whether there is anything for the run to do — memories grown many or stale, `Search tree`s settled since the last `Dream cycle`. It is a fact the company checks for itself, like a `Requirement`, and a false answer is a `Skipped occurrence`, never a failure. The clock says when the company looks; the Due check says whether it works. Some entries also wait for an idle company and run one Occurrence per project.
+_Avoid_: Condition, guard, filter, precondition
+
+**Hold**:
+The earliest moment a stage may start inside a run: some time after the previous stage's gate approved, not before a date, or at the next matching calendar time. The run is held before the stage, which needs nobody, so a Hold is never an `Inbox` entry; a person may release it early. A Hold applies to a stage's first `Attempt` only — a rework is not held again.
+_Avoid_: Park, wait, delay, sleep
+
+**Company time zone**:
+The zone every `Timetable` and `Hold` reads its dates and times in, unless an entry names a zone of its own. "09:00" means nine in the morning where the company is, through every change of daylight saving time, whatever clock the machine running it keeps.
+_Avoid_: Server time, local time, UTC
+
 ## Library
 
 **Index**:

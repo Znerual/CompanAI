@@ -5,6 +5,7 @@
 import { z } from 'zod'
 import YAML from 'yaml'
 import { KEBAB_RE } from './ids.ts'
+import { StageHold, TimetableEntry, describeHold, describeTimetableEntry } from './timetable.ts'
 
 export const GateType = z.enum(['none', 'peer_review', 'budget_check', 'management', 'chairman'])
 export type GateType = z.infer<typeof GateType>
@@ -156,6 +157,12 @@ export const Stage = z.object({
    * what comes next is how work disappears.
    */
   ends_line: z.boolean().default(false),
+  /**
+   * The earliest moment this stage may start: some time after the previous stage's gate approved, not before a date,
+   * or at the next matching calendar time. It holds the stage's first Attempt only — a rework is not held again,
+   * because what a Hold waits for is the world, not the author.
+   */
+  hold: StageHold.optional(),
 }).superRefine((stage, ctx) => {
   const ids = stage.steps.map(s => s.id)
   if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', message: `duplicate step ids in stage ${stage.id}: ${ids.join(', ')}` })
@@ -213,10 +220,20 @@ export const Process = z.object({
   guidelines: z.array(z.string()).default([]),
   /** Named tool sets every step of this process gets (registered in code, listed by `processes.tool_sets`; e.g. `topology`, `guidelines`). */
   tool_sets: z.array(kebab).default([]),
+  /**
+   * When this process starts itself. Every entry that comes due starts a new run — an `Occurrence` — and a process
+   * never loops inside one run to repeat itself (ADR 0042). Where it fires is runtime state: a company process is armed
+   * for the company when it loads, a project process only for the projects it was armed for.
+   */
+  timetable: z.array(TimetableEntry).default([]),
   stages: z.array(Stage).min(1, 'Process must have at least one stage'),
 }).superRefine((proc, ctx) => {
   const ids = proc.stages.map(s => s.id)
   if (new Set(ids).size !== ids.length) ctx.addIssue({ code: 'custom', message: `duplicate stage ids: ${ids.join(', ')}` })
+  const entryIds = proc.timetable.map(e => e.id)
+  if (new Set(entryIds).size !== entryIds.length) ctx.addIssue({ code: 'custom', message: `duplicate timetable entry ids: ${entryIds.join(', ')}` })
+  // Scheduled work that waits for somebody to press start is not scheduled.
+  if (proc.timetable.length && !proc.auto_execute) ctx.addIssue({ code: 'custom', message: `process ${proc.id} has a timetable, so it must set auto_execute: true — an occurrence nobody executes is not scheduled` })
   // A requirement that names an artefact type nothing produces can never be satisfied. Catching it here costs a failed
   // load; catching it at runtime costs a stage that reworks against a condition no rework can meet.
   const produced = new Set(proc.stages.flatMap(st => st.steps.flatMap(step => step.expected_artefact_types)))
@@ -367,6 +384,7 @@ export function renderManagementCard(stage: Stage): string {
     `**Owner:** \`${stage.owner}\`  |  **Gate:** \`${g.type}\`  |  **SLA:** ${g.sla_seconds}s → \`${g.escalation}\``,
     `**Reviewers:** ${g.reviewers.length ? g.reviewers.join(', ') : '— (auto/jury)'}  |  **Jury:** ${g.jury.length ? g.jury.join(', ') : '—'}`,
     ...(g.decided_by === 'human' ? ['', '**This decision cannot be undone, so only a person may take it.** With nobody there when the grace passes, the gate is blocked rather than approved.'] : []),
+    ...(stage.hold ? ['', `**Hold:** this stage does not start before ${describeHold(stage.hold)}.`] : []),
     ...(g.decided_by === 'jury_only' ? ['', '**This gate is the named jury\'s alone.** No policy, clock or final authority may open it; a jury that does not settle it within the grace leaves it blocked.'] : []),
     '',
     `**Description:** ${md.description}`,
@@ -407,6 +425,11 @@ export function renderProcessOverview(proc: Process): string {
   if (proc.mission) lines.push(`**Mission:** ${proc.mission}`, '')
   if (proc.description) lines.push(proc.description.trim(), '')
   if (proc.global_context) lines.push(`> **Global strategy (propagated to every stage):** ${proc.global_context.trim()}`, '')
+  if (proc.timetable.length) {
+    lines.push('## Timetable', '')
+    proc.timetable.forEach(e => lines.push(`- \`${e.id}\` ${describeTimetableEntry(e)}${e.brief ? ` — ${e.brief.trim()}` : ''}`))
+    lines.push('')
+  }
   lines.push('## Stages', '')
   proc.stages.forEach((s, i) => lines.push(`${i + 1}. **${s.display_name}** \`${s.id}\` — owner \`${s.owner}\` — gate \`${s.gate.type}\` — ${s.metadata.description}`))
   return lines.join('\n')

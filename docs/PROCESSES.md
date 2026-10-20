@@ -107,6 +107,47 @@ Order matters — engine walks sequentially. A stage is **tightly coupled intern
 
 A step's clock is the process's to set, per step. Leave it out unless the step genuinely has a deadline: a step that is cut off publishes nothing. A stage without `steps` runs as one implicit step, `work`, with no clock; a stage that needs a deadline declares its step and sets `timeout_seconds` there.
 
+### Timetable (`timetable[]`) — a process that starts itself
+
+A process may declare when it starts itself. Every entry that comes due starts a **new run** — an *Occurrence* — with
+its own Attempts, gates and Usage cap; a process never loops inside one run to repeat itself (ADR 0042).
+
+```yaml
+auto_execute: true            # required: an occurrence nobody executes is not scheduled
+timetable:
+  - id: morning               # names the entry; the overlap rule and the console use it
+    every: day at 09:00       # or: weekday at 09:00 · mon,thu at 08:30 · mon-fri at 07:00, 13:30 · month on 1 at 07:00 · 4h (interval, at least 5m)
+    brief: "What appeared overnight?"   # the run's topic
+    usage_cap_tokens: 200000  # optional Usage cap per occurrence (none unless asked for)
+    budget_cap_usd: 2         # optional Spend cap per occurrence
+    time_zone: Europe/Vienna  # optional; the Company time zone (Settings → Company) otherwise
+  - id: launch
+    at: 2026-10-24T09:00      # once
+  - id: odd-one
+    cron: "0 9 13 * fri"      # five fields, for what the phrases cannot say
+```
+
+Where it fires is runtime state, not part of the definition: a **company** process is armed for the company as soon as
+it loads; a **project** process fires only for projects it was armed for (the project page, `timetables.arm`, or
+management's `companai_timetable` tool) — or for the `project_id` the definition names. Pausing stops the next
+occurrences and leaves a running one alone. A new version keeps where it is armed; changed times take effect from the
+next occurrence, and a version without a timetable disarms it everywhere.
+
+Rules the engine applies on its own:
+
+- **Arming does not fire what was due before it.** The next moment is counted from the arming.
+- **Overlap:** an occurrence whose previous run of the same entry is still open (any state but completed or aborted)
+  is skipped and recorded, never started beside it. Three skips in a row put an entry in the Inbox.
+- **Outages:** after a restart the latest missed occurrence still starts if it is at most half its period late (12 h at
+  most; a day for a one-off). Earlier ones are one skip between them; a backlog is never replayed. A missed one-off is
+  an Inbox entry, because it never comes again.
+- **Priority:** an occurrence of a project process is foreground, of a company process background.
+- **What the run knows:** its step prompts say which occurrence it is, when it was due, and what the previous
+  occurrence published, so the work can report what changed since.
+
+A one-off occurrence of any `auto_execute` process can be booked without touching its timetable (`timetables.book`
+with `in: 4h` or `due: 2026-10-24T09:00`; the project page; management may keep at most three pending per project).
+
 ### Gate types
 
 | type | when to use | SLA default | jury typical |

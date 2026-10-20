@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import {
-  Artefact, DecisionRecord, ExplorationPolicy, Operator, Guideline, Rating, GuidelineDelta, SearchNode, SearchTree, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
+  Artefact, DecisionRecord, ExplorationPolicy, TimetableArming, Operator, Guideline, Rating, GuidelineDelta, SearchNode, SearchTree, Template, Meeting, MeetingTurn, Message, PersonaInstance, ProcessRun, Project, Proposal, StageRun, StepRun, Topology,
   canonicalJson, computeAuditHash, computeDecisionHash, cosine, newId, parseProcess, serializeProcessYaml, verifyAuditChain,
   type AuditEvent, type AuditEventInput, type Process,
 } from '@companai/domain'
@@ -99,6 +99,8 @@ export class CompanaiStore {
   readonly searchTrees: JsonRepo<SearchTree>
   readonly searchNodes: JsonRepo<SearchNode>
   readonly processRecords: JsonRepo<ProcessRecord>
+  /** Where each process's `Timetable` is armed, what its entries did there, and the one-off Occurrences booked. */
+  readonly timetables: JsonRepo<TimetableArming>
   private readonly decisionRepo: JsonRepo<DecisionRecord>
   /** Undefined when no `tracesDir` was configured: a company that keeps no Traces is a company that cannot learn, not a broken one. */
   readonly traces: TraceStore | undefined
@@ -109,6 +111,7 @@ export class CompanaiStore {
     this.db = new DatabaseSync(options.path)
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
     this.processRecords = new JsonRepo(this.db, { table: 'process_defs', schema: ProcessRecord, indexes: { process_id: r => r.process_id, version: r => r.version, current: r => r.current ? 1 : 0 } })
+    this.timetables = new JsonRepo(this.db, { table: 'timetables', schema: TimetableArming, indexes: { process_id: r => r.process_id, project_id: r => r.project_id ?? null, armed: r => r.armed ? 1 : 0 } })
     this.projects = new JsonRepo(this.db, { table: 'projects', schema: Project, indexes: {} })
     this.personas = new JsonRepo(this.db, { table: 'personas', schema: PersonaInstance, indexes: { role: r => r.role, project_id: r => r.project_id } })
     this.runs = new JsonRepo(this.db, { table: 'runs', schema: ProcessRun, indexes: { process_id: r => r.process_id, project_id: r => r.project_id ?? null, state: r => r.state, waiting_proposal_id: r => r.waiting_proposal_id ?? null, created_at: r => r.created_at } })

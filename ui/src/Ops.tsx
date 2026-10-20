@@ -19,6 +19,7 @@ import { Usage } from './Usage.tsx'
 import { Scheduling } from './Scheduling.tsx'
 import { AutonomyBar, GoalPanel } from './Autonomy.tsx'
 import { Calendar } from './Calendar.tsx'
+import { ProcessTimetable, ProjectSchedule, SkippedFold } from './Timetables.tsx'
 
 type Any = Record<string, any>
 interface P { route: Route; tick: number; onEvent: EventSink }
@@ -182,11 +183,14 @@ function Project({ id, tick, focusWrite }: { id: string; tick: number; focusWrit
       {!active.length && !failed.length ? <div className="muted small">No process is running here.</div> : null}
     </div>
 
+    {isOrphans ? null : <ProjectSchedule projectId={id} processes={processes.data ?? []} tick={tick} />}
+
     <div className="ledger">
       <Fold label="Finished" count={past.length} hint={past.length ? <>{finishedWords(past, proc)} · last {rel(past[0]!.updated_at)}</> : none}>{past.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />)}</Fold>
       <Fold label="Housekeeping" count={hk.total} hint={hk.total ? <>{housekeepingWords(hk.by_process)}{hk.active ? ` · ${hk.active} running now` : ''}{hk.failed ? ` · ${hk.failed} failed` : ''}</> : none}>
         {hkActive.length ? hkActive.map(r => <RunLine key={r.id} r={r} process={proc(r.process_id)} />) : <div className="muted small">None running now. Finished housekeeping is on each run's page, under "This run over time".</div>}
       </Fold>
+      {isOrphans ? null : <SkippedFold projectId={id} tick={tick} />}
       <LazyFold label="What happened here" hint="who did what, newest first" tick={tick} load={() => call<{ rows: Any[] }>('projects.activity', { id })}>{x => <ActivityRows rows={x.rows} />}</LazyFold>
       <Fold label="This project over time" hint="runs, gates and meetings on one axis" lazy><Calendar tick={tick} scope={{ project_id: id }} heading={null} /></Fold>
       {d.meetings.length ? <Fold label="Meetings" count={d.meetings.length} hint={<>last: <Clip text={d.meetings[d.meetings.length - 1].title} /></>}><div className="rows">{d.meetings.map((m: Any) => <div key={m.id} className="rowitem" onClick={() => go(`meeting/${m.id}`)}><div><div className="t">{m.title}</div><div className="d">{m.purpose.replace('_', ' ')} · {m.participants.map((p: Any) => p.display_name).join(', ')}</div></div><State v={m.status} /></div>)}</div></Fold> : null}
@@ -976,6 +980,7 @@ function ProcessDefinition({ id, tick, stage, version, runId }: { id: string; ti
     <div className="crumbs"><span><a href="#/library/processes">Processes</a></span>{(p.category ?? '').split('/').filter(Boolean).map((c: string) => <span key={c}>{label(c)}</span>)}<span>{p.display_name}</span></div>
     <div className="header" style={{ marginBottom: 6 }}><div><div className="title">{p.display_name}</div><div className="meta">{p.mission}</div></div><div className="toolbar">{p.human_start === false ? <span className="small muted" title="This process is started by the company itself">runs automatically — {companyTrigger(p.id, p.trigger)}</span> : <button className="primary" onClick={() => go('projects', {})} title="Start this process from Projects → Start a process">Start a process</button>}<button onClick={() => go('meeting/new', { purpose: 'process_change', process: p.id })}>Discuss changes</button></div></div>
     <div className="row" style={{ marginBottom: 6 }}><span className="small muted">Owners {p.owners.join(', ') || '—'} · {active.length} active run{active.length === 1 ? '' : 's'}{p.depends_on?.length ? ` · depends on ${p.depends_on.join(', ')}` : ''}{(p.tool_sets?.length || p.stages.some((st: Any) => st.tool_sets?.length)) ? ` · tool sets ${[...new Set([...(p.tool_sets ?? []), ...p.stages.flatMap((st: Any) => st.tool_sets ?? [])])].join(', ')}` : ''}</span></div>
+    <ProcessTimetable process={p} tick={tick} />
     <div className="versions" style={{ marginBottom: 8 }}><span className="small muted">Versions</span>{(versions.data ?? []).slice().sort((a, b) => cmpVer(a.version, b.version)).map(v => <a key={v.version} href={`#/process/${p.id}?v=${v.version}${runId ? `&run=${runId}` : ''}`} className={`${v.version === p.version ? 'cur' : ''} ${v.current ? 'latest' : ''}`} title={`loaded ${fmtDate(v.loaded_at)}${v.source_path ? ` from ${v.source_path}` : ''}`}>{v.version}</a>)}{versions.data && !versions.data.find(v => v.version === p.version)?.current ? <span className="state pending">not the latest version</span> : null}</div>
     {runq.data ? <div className="small" style={{ margin: '4px 0 6px' }}><span className="state">{runq.data.run.state.replace(/_/g, ' ')}</span> Showing the progress of <a href={`#/run/${runId}`}>run {runq.data.run.topic ? `“${String(runq.data.run.topic).slice(0, 60)}”` : runId}</a> on this definition{runq.data.run.process_version !== p.version ? <span className="muted"> · the run uses v{runq.data.run.process_version}, you are looking at v{p.version}</span> : null}</div> : null}
     <StageGraph process={p} {...(runq.data ? { run: runq.data.run, proposals: runq.data.proposals } : {})} selected={selection} onSelect={x => { setSel(x); go(`process/${p.id}/${x.kind}/${x.id}`, { ...(version ? { v: version } : {}), ...(runId ? { run: runId } : {}) }) }} />
