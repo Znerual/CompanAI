@@ -9,7 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { defineTool, type ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import {
-  ArtefactKind, STEERABLE_STATES, canExecute, getStage, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
+  ArtefactKind, STEERABLE_STATES, canExecute, getStage, holdUntil, inferRisk, stageFingerprint, isHumanActor, newId, nextStageId, parseProcessYaml, renderAbstract, renderArtefactPack,
   renderManagementCard, renderProcessOverview, type Artefact, type GateRequirement, type Priority, type Process, type ProcessRun, type Stage, type StageRun, type Step, type StepRun, shortName, CompanyRole, hasCompanyRole, legacyCompanyProcessId , type Project, deliverableKey, sameDeliverable, artefactTitleKey, sha256, compareSemver } from '@companai/domain'
 import type { Job } from '@companai/store'
 import { BudgetExceededError, UsageExceededError, type Companai } from './core.ts'
@@ -201,10 +201,47 @@ export class ProcessEngine {
   /** Company processes always run on their own; project processes do unless `autonomy` is switched off. */
   private autonomous(proc: Process): boolean { return proc.auto_execute || this.core.config.autonomy }
 
+  /**
+   * The `Hold` a stage asks for, if the run is about to make its first Attempt at it and the moment has not come.
+   * A rework is never held: what a Hold waits for is the world, not the author.
+   */
+  private holdFor(run: ProcessRun, stage: Stage, from: number): { stage_id: string; until: number } | undefined {
+    if (!stage.hold || (run.stage_attempt[stage.id] ?? 0) > 0) return undefined
+    const until = holdUntil(stage.hold, from, this.core.config.companyTimeZone)
+    return until > from ? { stage_id: stage.id, until } : undefined
+  }
+
+  /** Held runs whose moment has come go back to work. Called by the timetable tick, with the same boot and drain guards. */
+  releaseDueHolds(now = Date.now()): string[] {
+    const out: string[] = []
+    for (const r of this.store.runs.list({ state: 'held' })) {
+      if ((r.run_context.hold?.until ?? 0) > now) continue
+      this.releaseHeld(r, 'system', 'the hold ran out')
+      out.push(r.id)
+    }
+    return out
+  }
+
+  /** A person starts a held stage now rather than at the moment its hold names. */
+  releaseHold(runId: string, actor: string): ProcessRun {
+    const run = this.run(runId)
+    if (run.state !== 'held') throw new ProcessError(`run ${runId} is not held (state ${run.state})`, 'BAD_STATE')
+    return this.releaseHeld(run, actor, 'released early')
+  }
+
+  private releaseHeld(run: ProcessRun, actor: string, reason: string): ProcessRun {
+    const { hold, ...ctx } = run.run_context
+    const released = this.save({ ...run, state: 'running', run_context: ctx })
+    this.core.record('process/hold-released', actor, { run_id: run.id, stage_id: hold?.stage_id ?? run.current_stage_id, until: hold?.until ?? null, reason }, { kind: 'run', id: run.id })
+    if (this.autonomous(this.process(run.process_id, run.process_version))) setTimeout(() => this.autoExecute(run.id), 0)
+    return released
+  }
+
   /** Called when a project's first topology becomes active: waiting runs start. */
   releaseWaitingRuns(projectId: string, reason: string): ProcessRun[] {
     const out: ProcessRun[] = []
     for (const r of this.store.runs.list({ project_id: projectId, state: 'waiting_project_start' })) {
+      if (r.run_context.hold && r.run_context.hold.until > Date.now()) { out.push(this.save({ ...r, state: 'held' })); continue }
       out.push(this.save({ ...r, state: 'running' }))
       this.core.record('process/released', 'system', { run_id: r.id, project_id: projectId, reason }, { kind: 'run', id: r.id })
       if (this.autonomous(this.process(r.process_id, r.process_version))) setTimeout(() => this.autoExecute(r.id), 0)
@@ -481,6 +518,10 @@ export class ProcessEngine {
       ...(input.budget_cap_usd !== undefined ? { budget_cap_usd: input.budget_cap_usd } : {}),
       ...(input.usage_cap_tokens !== undefined ? { usage_cap_tokens: input.usage_cap_tokens } : {}),
     }
+    // A first stage that holds counts from the run's creation; the hold travels with the run through a wait for the
+    // project's start, so `releaseWaitingRuns` can put it back.
+    const firstHold = this.holdFor(run, proc.stages[0]!, now)
+    if (firstHold) run.run_context = { ...run.run_context, hold: firstHold }
     this.store.runs.put(run)
     this.core.record('process/run-created', input.initiator ?? 'human', { run_id: run.id, process_id: proc.id, version: proc.version, project_id: projectId, stage: run.current_stage_id, run_context: run.run_context }, { kind: 'run', id: run.id })
     // Project processes wait until the project has a decided message topology, which the start process produces
@@ -494,6 +535,11 @@ export class ProcessEngine {
         return waiting
       }
       this.ctx.logger.warn('companai: the start process for %s is not defined; %s runs without a topology', projectId, run.id)
+    }
+    if (firstHold) {
+      const held = this.save({ ...run, state: 'held' })
+      this.core.record('process/held', 'system', { run_id: run.id, stage_id: firstHold.stage_id, until: firstHold.until }, { kind: 'run', id: run.id })
+      return held
     }
     if (input.deferred) {
       // Runs the idle scheduler picks up later (reflection): created now, executed when no stage or meeting is live.
@@ -1732,11 +1778,13 @@ export class ProcessEngine {
     // finish it would strand it — but the gap is recorded and put in front of a person, because a line of work that
     // stops without saying what comes next is how a project quietly ends.
     const gap = !next && !stage.ends_line
+    const hold = next ? this.holdFor(run, getStage(proc, next), Date.now()) : undefined
     const updated = this.save({
-      ...run, completed_stages: [...run.completed_stages, stage.id], current_stage_id: next as never, state: next ? 'running' : 'completed', waiting_proposal_id: undefined as never,
-      run_context: { ...run.run_context, abstracts: { ...((run.run_context.abstracts as Record<string, string> | undefined) ?? {}), [stage.id]: abstract }, ...(gap ? { continuation_gap: stage.id } : {}) },
+      ...run, completed_stages: [...run.completed_stages, stage.id], current_stage_id: next as never, state: next ? (hold ? 'held' : 'running') : 'completed', waiting_proposal_id: undefined as never,
+      run_context: { ...run.run_context, abstracts: { ...((run.run_context.abstracts as Record<string, string> | undefined) ?? {}), [stage.id]: abstract }, ...(gap ? { continuation_gap: stage.id } : {}), ...(hold ? { hold } : {}) },
     })
     this.core.record(next ? 'process/advanced' : 'process/completed', decidedBy, { run_id: run.id, from_stage: stage.id, to_stage: next ?? null, reason, abstract, artefact_ids: artefacts.map(a => a.id) }, { kind: 'run', id: run.id })
+    if (hold) this.core.record('process/held', 'system', { run_id: run.id, stage_id: hold.stage_id, until: hold.until }, { kind: 'run', id: run.id })
     if (gap) this.core.record('process/continuation-missing', decidedBy, { run_id: run.id, stage_id: stage.id, process_id: proc.id, reason: `stage ${stage.id} is the last of ${proc.id} and does not declare ends_line: the run stopped without saying what follows` }, { kind: 'run', id: run.id })
     // A finished run means free hands: whoever drives the company decides what comes next now, not at the next tick.
     if (!next) try { this.onRunFinished?.(updated) } catch (error) { this.ctx.logger.warn('companai: run-finished hook failed: %o', error) }

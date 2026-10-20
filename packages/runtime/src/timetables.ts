@@ -157,6 +157,8 @@ export class Timetables {
   tick(now = Date.now()): TickReport {
     const report: TickReport = { started: [], skipped: [] }
     if (this.core.draining || !this.core.bootReady) return report
+    // A held stage's moment is a clock like any other: released here, under the same boot and drain guards.
+    this.engine.releaseDueHolds(now)
     this.sync(now)
     for (const row0 of this.store.timetables.list()) {
       const proc = this.store.processes.get(row0.process_id)

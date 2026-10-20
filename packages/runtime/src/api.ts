@@ -126,6 +126,7 @@ export class CompanaiApi {
     // Parking is not interrupting: the next boot puts a parked run back to work, and leaves an interrupted one alone.
     o('runs.park_for_deploy', p => engine.parkForDeploy(s(p.id, 'id'), opt(p.note) ?? ''))
     o('runs.interrupt', p => engine.interrupt(s(p.id, 'id'), opt(p.reason) ?? 'human interrupt', opt(p.actor) ?? actor()))
+    o('runs.release_hold', p => engine.releaseHold(s(p.id, 'id'), opt(p.actor) ?? actor()))
     o('runs.resume', p => engine.resume(s(p.id, 'id'), opt(p.actor) ?? actor(), { ...(p.rejudge === true ? { rejudge: true } : {}) }))
     o('runs.supply_artefact', p => engine.supplyArtefact(s(p.id, 'id'), { artefact_type: s(p.artefact_type, 'artefact_type'), title: s(p.title, 'title'), content: s(p.content, 'content'), ...(opt(p.kind) ? { kind: opt(p.kind)! as never } : {}), ...(opt(p.actor) ? { actor: opt(p.actor)! } : {}) }))
     // Removing a run or a meeting takes the debugging leftovers out of the inbox and the calendar. The id is typed
@@ -670,7 +671,7 @@ export class CompanaiApi {
       projects: autonomy.goalProjects().map((p: Project) => ({
         id: p.id, display_name: p.display_name, goal: p.goal ?? '', monthly_cap_usd: p.monthly_cap_usd ?? null,
         month_spent_usd: core.projectSpend(p.id, Companai.monthStart()),
-        live_runs: core.store.runs.list({ project_id: p.id }).filter(r => ['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)).map(r => ({ id: r.id, process_id: r.process_id, state: r.state, stage_id: r.current_stage_id ?? null })),
+        live_runs: core.store.runs.list({ project_id: p.id }).filter(r => ['held', 'running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)).map(r => ({ id: r.id, process_id: r.process_id, state: r.state, stage_id: r.current_stage_id ?? null })),
       })),
       recent: core.store.audit.list({ type: 'autonomy/acted', desc: true, limit: 30 }).map(e => ({ ts: e.ts, ...(e.payload as Record<string, unknown>) })),
     }))
@@ -1169,7 +1170,7 @@ export function timeline(core: Companai, from?: number, to?: number, scope?: { p
     const needsYou = needsPerson(r, gates) || hk.some(h => h.needs_you)
     return {
       run_id: r.id, process_id: r.process_id, project_id: r.project_id ?? null, state: r.state, start: r.created_at, end: ended(r), current_stage_id: r.current_stage_id ?? null,
-      needs_you: needsYou, gates, housekeeping: hk,
+      needs_you: needsYou, gates, housekeeping: hk, hold_until: r.state === 'held' ? r.run_context.hold?.until ?? null : null,
     }
   })
   // Which lane a meeting sits on is decided here, not in the calendar: its linked run's lane, else any lane of its

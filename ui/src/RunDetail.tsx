@@ -72,7 +72,7 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
   const decisionsAll: Any[] = [...(d.data.decisions as Any[])].sort((a, b) => b.created_at - a.created_at)
   const lastLive = live[live.length - 1]
   const state = activeJob ? { text: 'agents working', cls: 'running' } : runStateWords(run, { gate: selStage?.gate?.type })
-  const canStop = ['running', 'executing'].includes(run.state)
+  const canStop = ['held', 'running', 'executing'].includes(run.state)
   const canContinue = ['interrupted', 'failed', 'blocked_budget', 'blocked_usage'].includes(run.state)
   // A run stopped on its tokens is stopped in the header, so the way past it belongs in the header too: the same
   // raise the Bookkeeping fold offers, where nobody blocked looks for it.
@@ -88,6 +88,7 @@ export function RunDetail({ id, onEvent, gateStage, proposalId, focusStage, focu
         meta={run.topic ? <><span title={plain(run.topic)}>{firstSentence(run.topic)}</span> {plain(run.topic).length > firstSentence(run.topic).length + 10 ? <a onClick={() => setBrief(b => !b)} className="small">{brief ? 'less' : 'full brief'}</a> : null}</> : undefined}
         meta2={<><a href={`#/process/${process.id}?v=${run.process_version}&run=${run.id}`} title="Open this process definition with this run's progress on it">process v{run.process_version}</a>{d.data.latest_version && d.data.latest_version !== run.process_version ? <span title="This run keeps the definition it started with"> (now {d.data.latest_version})</span> : null} · started {rel(run.created_at)} by {who(run.initiator)} · {others.length ? `${ordinal(nth)} of ${others.length + 1} runs of this process here` : 'the only run of this process here'} · {money(budget.spent_usd)} of {money(budget.cap_usd)} · {tokens(usage?.used_tokens ?? 0)} tokens{run.project_id ? <> · <a href={`#/project/${run.project_id}`}>{run.project_id}</a></> : null}</>}
         actions={<>
+          {run.state === 'held' ? <button className="primary" disabled={act.busy} title={`The stage waits until ${new Date(run.run_context?.hold?.until).toLocaleString()}; start it now instead`} onClick={() => act.run(() => call('runs.release_hold', { id }), refresh)}>Start the stage now</button> : null}
           {canStop ? <button disabled={act.busy} onClick={() => act.run(() => call('runs.interrupt', { id }), refresh)}>Interrupt</button> : null}
           {canContinue ? <button className="primary" disabled={act.busy} title={run.state === 'failed' ? 'Runs the current stage again; the gate feedback stays in the prompt' : run.state === 'blocked_budget' ? 'Continues with the budget as set now' : run.state === 'blocked_usage' ? 'Continues with the tokens as set now' : 'Continues where it was interrupted'} onClick={() => act.run(() => call('runs.resume', { id }), refresh)}>{run.state === 'failed' ? 'Retry the stage' : 'Continue'}</button> : null}
           {run.state === 'blocked_budget' ? <button onClick={() => act.run(() => call('runs.set_budget', { id, cap_usd: (budget.cap_usd || 10) * 2 }), refresh)}>Double budget</button> : null}

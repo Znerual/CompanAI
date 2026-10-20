@@ -148,6 +148,18 @@ Rules the engine applies on its own:
 A one-off occurrence of any `auto_execute` process can be booked without touching its timetable (`timetables.book`
 with `in: 4h` or `due: 2026-10-24T09:00`; the project page; management may keep at most three pending per project).
 
+### Hold (`stage.hold`) — a stage that waits for the clock
+
+```yaml
+  - id: follow-up
+    hold: { after: 4h }                   # 4 h after the previous stage's gate approved (after run creation on a first stage)
+    # hold: { not_before: 2026-10-24T09:00 }   # an absolute date-time, Company time zone
+    # hold: { at: mon at 09:00 }               # the next matching calendar time after the previous gate approved
+```
+
+The run waits before the stage until the moment comes; it needs nobody, so it is never an Inbox entry, and a person
+may release it early from the run page. A Hold delays a stage's first Attempt only — a rework starts at once.
+
 ### Gate types
 
 | type | when to use | SLA default | jury typical |

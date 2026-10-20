@@ -192,6 +192,7 @@ export function runStateWords(run: Any, opts: { needsYou?: boolean; gate?: strin
     case 'waiting_gate': return { text: opts.gate ? `at the ${opts.gate.replace('_', ' ')} gate` : 'at a gate', cls: 'pending' }
     case 'waiting_requirements': return { text: 'waits for evidence', cls: 'pending' }
     case 'waiting_project_start': return { text: 'waits for project start', cls: 'pending' }
+    case 'held': return { text: run.run_context?.hold?.until ? `held ${until(run.run_context.hold.until)}` : 'held', cls: 'pending' }
     case 'completed': return { text: 'completed', cls: 'completed' }
     case 'aborted': return { text: 'stopped', cls: 'rejected' }
     case 'failed': return { text: 'failed', cls: 'failed' }

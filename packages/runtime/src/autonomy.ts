@@ -124,7 +124,7 @@ export class Autonomy {
    */
   private liveRuns(projectId: string): ProcessRun[] {
     return this.store.runs.list({ project_id: projectId }).filter(r => {
-      if (!['running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)) return false
+      if (!['held', 'running', 'executing', 'waiting_gate', 'waiting_project_start'].includes(r.state)) return false
       if (r.run_context.deferred) return false
       if (this.isHousekeeping(r)) return false
       // A gate the company could not close waits for a person; the project is not busy with it. On the box three

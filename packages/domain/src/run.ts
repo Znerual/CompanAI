@@ -16,7 +16,7 @@ export type Priority = z.infer<typeof Priority>
  * (it is asked for, and the wait is bounded). It is not `failed`: nothing broke, and the run continues the moment the
  * requirement is met.
  */
-export const RunState = z.enum(['waiting_project_start', 'running', 'executing', 'waiting_gate', 'waiting_requirements', 'blocked_budget', 'blocked_usage', 'failed', 'completed', 'interrupted', 'aborted'])
+export const RunState = z.enum(['waiting_project_start', 'held', 'running', 'executing', 'waiting_gate', 'waiting_requirements', 'blocked_budget', 'blocked_usage', 'failed', 'completed', 'interrupted', 'aborted'])
 export type RunState = z.infer<typeof RunState>
 
 /** One question a persona could not answer for itself, carried in the run context until someone answers it. */
@@ -121,6 +121,8 @@ export interface RunContext {
   stage_usage_caps?: Record<string, number> | undefined
   /** Which bound stopped the run at `blocked_usage`: the run's own cap, or the `Stage split` of the stage named here. */
   usage_block?: { scope: 'run' | 'stage'; stage_id?: string; used_tokens: number; cap_tokens: number } | undefined
+  /** A `Hold`: the run waits before this stage until this moment; set while the run is `held`. */
+  hold?: { stage_id: string; until: number } | undefined
   /** Set on a run a `Timetable` started: which Occurrence it is, so its work can say what changed since the last one. */
   occurrence?: OccurrenceContext | undefined
   /** Human override of the Priority this run's process implies (a company process that must run now); `undefined` clears it. */
