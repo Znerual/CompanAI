@@ -261,6 +261,9 @@ export class MemoryEngine {
    * company busy; housekeeping runs beside it, a few at a time.
    */
   async scheduleIfIdle(): Promise<ProcessRun | undefined> {
+    // A draining company is not idle. Starting a deferred run takes its mark off before the engine refuses to
+    // execute it, and a run with no mark and no job is one the lanes no longer count.
+    if (this.core.draining) return undefined
     const running = this.store.jobs.list({ status: 'running', kind: 'stage-execution' })
     const isHousekeeping = (j: { ref: Record<string, unknown> }) => { const id = j.ref.run_id; const r = typeof id === 'string' ? this.store.runs.get(id) : undefined; return !!r && read.parentRunId(r) !== undefined }
     const project = running.filter(j => !isHousekeeping(j)).length

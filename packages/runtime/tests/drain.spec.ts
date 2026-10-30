@@ -374,6 +374,21 @@ describe('the autonomy loop while draining', () => {
   })
 })
 
+describe('the idle scheduler while draining', () => {
+  it('leaves a deferred run waiting, so the undrain does not start every one of them at once', async () => {
+    // It used to take the deferred mark off and then find it could not execute: the run sat `running` with no job,
+    // no longer counted as deferred, and the next tick took the mark off the next one. A 44 h drain on the box
+    // would have stripped them all, and the undrain re-drives every running run, past the housekeeping lanes.
+    const { services } = makeServices(async () => ({ text: 'ok' }))
+    const c = services.core
+    c.store.runs.put({ id: 'run_later', process_id: 'reflection', process_version: '1', state: 'running', completed_stages: [], participants: [], run_context: { deferred: true }, stage_attempt: {}, current_stage_id: 'reflect', created_at: 0, updated_at: 0 } as never)
+    await c.drain({ timeoutMs: 1000 })
+    expect(await c.memory.scheduleIfIdle()).toBeUndefined()
+    expect(c.store.runs.require('run_later').run_context.deferred).toBe(true)
+    expect(c.store.audit.list({ type: 'process/deferred-started' })).toEqual([])
+  })
+})
+
 describe('a boot that never became ready is a boot failure, not a crash of the run', () => {
   function executing(recoveries = 2) {
     const { services } = makeServices(async () => ({ text: 'ok' }))
