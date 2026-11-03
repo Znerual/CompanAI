@@ -370,9 +370,9 @@ export class MemoryEngine {
           const cohort = self.cohortMemories(projectId).filter(m => !args.owner || m.owner === args.owner || m.created_by === args.owner)
           const undecided = self.undecidedIn(run, cohort)
           const items = args.all ? cohort : undecided.slice(0, REVIEW_BATCH)
-          const globals = self.store.knowledge.list({ scopes: [{ scope: 'global' }] }, 50)
+          const globals = self.store.knowledge.list({ scopes: [{ scope: 'global' }] }, 50, 'significance')
           const head = args.all ? `${cohort.length} memories (${undecided.length} not yet decided in this review):` : `${undecided.length} memories not yet decided in this review; this batch is the first ${items.length}. Decide each with companai_memory_action, then publish this batch's report and submit — you are continued with the next batch.`
-          return [head, ...items.map(fmt), '', `${globals.length} global memories already in force:`, ...globals.map(m => fmt(m).slice(0, 220))].join('\n')
+          return [head, ...items.map(fmt), '', `The ${globals.length} most significant global memories in force:`, ...globals.map(m => fmt(m).slice(0, 220))].join('\n')
         },
       }),
       defineTool({

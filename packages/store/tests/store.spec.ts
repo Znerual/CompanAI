@@ -65,6 +65,19 @@ describe('CompanaiStore', () => {
     s.close()
   })
 
+  it('lists knowledge by significance, so an old important lesson is not lost behind newer ones', () => {
+    const s = CompanaiStore.memory()
+    const t0 = Date.now()
+    const put = (id: string, significance: number, age: number) =>
+      s.knowledge.put({ id, title: id, content: id, kind: 'finding', scope: 'global', significance, created_by: 'test', tags: [], created_at: t0 - age }, lexicalEmbedding(id))
+    put('old-important', 0.95, 1000)
+    for (let i = 0; i < 5; i++) put(`new-${i}`, 0.4, i)
+    put('old-tie', 0.4, 2000)
+    expect(s.knowledge.list({ scopes: [{ scope: 'global' }] }, 3).map(k => k.id)).toEqual(['new-0', 'new-1', 'new-2'])
+    expect(s.knowledge.list({ scopes: [{ scope: 'global' }] }, 3, 'significance').map(k => k.id)).toEqual(['old-important', 'new-0', 'new-1'])
+    s.close()
+  })
+
   it('ledger sums per run', () => {
     const s = CompanaiStore.memory()
     s.ledger.add({ kind: 'actual', run_id: 'r1', provider: 'p', model: 'm', input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.01 })

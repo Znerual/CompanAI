@@ -415,9 +415,11 @@ export class CompanaiStore {
     /** Per persona: active instance memories, and how many were last reviewed (or created) before `staleBefore`. One query instead of a list per persona. */
     ownerStats: (staleBefore: number): { owner: string; total: number; stale: number }[] =>
       this.db.prepare(`SELECT owner, COUNT(*) AS total, SUM(CASE WHEN COALESCE(json_extract(data, '$.last_reviewed_at'), created_at) < ? THEN 1 ELSE 0 END) AS stale FROM knowledge WHERE scope = 'instance' AND owner IS NOT NULL AND COALESCE(json_extract(data, '$.status'), 'active') = 'active' GROUP BY owner`).all(staleBefore) as { owner: string; total: number; stale: number }[],
-    list: (filter: KnowledgeFilter = {}, limit = 200): KnowledgeItem[] => {
+    /** Newest first, or most significant first (newest breaking ties) when `order` is `'significance'`. */
+    list: (filter: KnowledgeFilter = {}, limit = 200, order: 'recent' | 'significance' = 'recent'): KnowledgeItem[] => {
       const { sql, params } = knowledgeWhere(filter)
-      return (this.db.prepare(`SELECT data FROM knowledge ${sql} ORDER BY created_at DESC LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 200))}`).all(...params) as { data: string }[]).map(r => KnowledgeItem.parse(JSON.parse(r.data)))
+      const by = order === 'significance' ? "COALESCE(json_extract(data, '$.significance'), 0) DESC, created_at DESC" : 'created_at DESC'
+      return (this.db.prepare(`SELECT data FROM knowledge ${sql} ORDER BY ${by} LIMIT ${Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 200))}`).all(...params) as { data: string }[]).map(r => KnowledgeItem.parse(JSON.parse(r.data)))
     },
     /** Cosine search over the filtered subset. Scopes are OR-ed: e.g. instance memory of X + project P + shared pool of role R. */
     search: (query: Float32Array, filter: KnowledgeFilter = {}, topK = 8): KnowledgeHit[] => {

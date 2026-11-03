@@ -360,7 +360,9 @@ export class Specialists {
     const instance = rank(this.store.knowledge.search(q, { scopes: [{ scope: 'instance', owner: instanceId }] }, wide))
     const project = rank(this.store.knowledge.search(q, { scopes: [{ scope: 'project' }], project_id: inst.project_id }, wide))
     const shared = rank(this.store.knowledge.search(q, { scopes: [{ scope: 'shared', owner: inst.role }] }, wide))
-    const global = this.store.knowledge.list({ scopes: [{ scope: 'global' }] }, 50).filter(it => fits({ item: it, score: 1 })).sort((a, b) => b.significance - a.significance).slice(0, 8).map(item => ({ item, score: 1 }))
+    // Most significant first across every active global, not the 50 newest: with hundreds of globals the newest 50
+    // hid the rest, and the 8 shown were whatever was recent rather than what matters most.
+    const global = this.store.knowledge.list({ scopes: [{ scope: 'global' }] }, 200, 'significance').filter(it => fits({ item: it, score: 1 })).sort((a, b) => b.significance - a.significance).slice(0, 8).map(item => ({ item, score: 1 }))
     return { instance, project, shared, global }
   }
 
@@ -381,6 +383,9 @@ export class Specialists {
     const push = (label: string, hits: KnowledgeHit[]) => { for (const h of hits) if (h.score > 0.05) lines.push(`- [${label}${h.item.significance >= 0.8 ? ', important' : ''}] **${h.item.title}**: ${h.item.content.slice(0, 300).replace(/\s+/g, ' ')}`) }
     push('mine', r.instance); push('project', r.project); push('role', r.shared)
     if (!lines.length) return ''
-    return lines.join('\n').slice(0, maxChars)
+    // Whole lines only: a lesson cut mid-sentence reads as a complete (and wrong) instruction.
+    let out = ''
+    for (const line of lines) { if (out.length + line.length + 1 > maxChars) break; out += (out ? '\n' : '') + line }
+    return out
   }
 }

@@ -267,6 +267,10 @@
         budget:
           defaultRunCapUsd: 10
         slaTickSeconds: 60
+        # The patch owns this row's config, so the console cannot change `memory` at runtime (settings.mutate refuses
+        # an overridden namespace). 6000 because 3000 cut the eight global lessons to six and a half (2026-11-03).
+        memory:
+          promptChars: 6000
         # Who is at the console. A patch replaces a row's whole config, so this cannot live in an overlay of its own
         # without restating every field above it; it is switched by environment instead. `make stack` sets both.
         identity:
