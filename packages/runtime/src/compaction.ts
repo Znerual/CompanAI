@@ -63,7 +63,24 @@ export interface RouteCalibration {
   ratio: number
   /** Tokens a request carries before any history does: the system prompt and the tool-schema block. */
   overhead: number
+  /** Which way of measuring produced these numbers ({@link CALIBRATION_BASIS}). A row from another basis is not read back. */
+  basis?: number
 }
+
+/**
+ * The way of measuring a calibration row stands on. Raised whenever a change makes the numbers already stored wrong
+ * rather than merely stale, because both are held at their most pessimistic and a wrong one never washes out.
+ *
+ * 2: a request is measured once the provider has answered it, from the history the request actually carried. Before
+ * that it was measured when the compaction pass ran, and the harness appends a turn's opening message and its
+ * system-prompt updates after that point. The whole brief was then counted as fixed overhead — 100 623 tokens on the
+ * box's remote route — and rows stored before the floor of two characters per token still held 1.17. Priced from
+ * those, a reflection's first request read as 4.9 times its real size and closed its tools before one read ran.
+ */
+export const CALIBRATION_BASIS = 2
+
+/** Below this a delta measured a schema or a cache, not a tokenizer. */
+const MIN_CHARS_PER_TOKEN = 2
 
 /**
  * What a model's tokenizer really does with this company's text, learned from the provider's own count.
@@ -90,9 +107,11 @@ export class CharsPerToken {
   private readonly routes = new Map<string, RouteCalibration>()
   constructor(private readonly load?: () => Record<string, number | RouteCalibration> | undefined, private readonly save?: (all: Record<string, RouteCalibration>) => void) {
     for (const [key, value] of Object.entries(this.load?.() ?? {})) {
-      // A bare number is what the first version of this stored: a ratio, and no overhead yet.
-      const held = typeof value === 'number' ? { ratio: value, overhead: 0 } : value
-      if (Number.isFinite(held?.ratio) && held.ratio > 0) this.routes.set(key, { ratio: held.ratio, overhead: Math.max(0, held.overhead ?? 0) })
+      // A row from another basis is dropped whole, not repaired: its overhead was measured against its ratio, and
+      // both only ever move the pessimistic way, so a wrong pair would never be replaced. The route learns again
+      // from its next two answers. A bare number is what the first version stored, and is from another basis too.
+      if (typeof value !== 'object' || value?.basis !== CALIBRATION_BASIS) continue
+      if (Number.isFinite(value.ratio) && value.ratio > 0) this.routes.set(key, { ratio: Math.max(MIN_CHARS_PER_TOKEN, value.ratio), overhead: Math.max(0, value.overhead ?? 0), basis: CALIBRATION_BASIS })
     }
   }
 
@@ -110,10 +129,10 @@ export class CharsPerToken {
     if (ratio < 1) return
     // And below two is a delta that carried more than text — a tool schema that appeared, a cached prefix — not
     // what a tokenizer does to prose or code. Kept, it would double every later estimate.
-    const floored = Math.max(2, ratio)
+    const floored = Math.max(MIN_CHARS_PER_TOKEN, ratio)
     const held = this.routes.get(key)
     if (held !== undefined && held.ratio <= floored) return
-    this.routes.set(key, { ratio: floored, overhead: held?.overhead ?? 0 })
+    this.routes.set(key, { ratio: floored, overhead: held?.overhead ?? 0, basis: CALIBRATION_BASIS })
     this.persist()
   }
 
@@ -128,7 +147,7 @@ export class CharsPerToken {
     const overhead = Math.round(inputTokens - chars / ratio)
     // A negative number says the ratio is still too low for this route, not that the request had no system prompt.
     if (overhead <= (held?.overhead ?? 0)) return
-    this.routes.set(key, { ratio, overhead })
+    this.routes.set(key, { ratio, overhead, basis: CALIBRATION_BASIS })
     this.persist()
   }
 
@@ -402,6 +421,18 @@ export function historyChars(session: SessionLike): number {
 }
 
 /**
+ * What the request just answered carried: the history as it stands when its answer arrives, less that answer. A
+ * pass cannot measure this itself, because the harness appends a turn's opening message and any system-prompt
+ * update after the pass and before it builds the request.
+ */
+export function answeredRequestChars(session: SessionLike): number {
+  const messages = session.deriveMessages()
+  let end = messages.length
+  while (end > 0 && (messages[end - 1] as { role?: string } | undefined)?.role === 'assistant') end--
+  return JSON.stringify(messages.slice(0, end)).length
+}
+
+/**
  * Run one pass. Returns what it did, or `undefined` when the history is not under pressure yet.
  *
  * Never throws. A company that loses a turn because it could not shorten the turn's history has made the problem
@@ -554,7 +585,7 @@ export class TurnCompaction {
   private readonly pinned = new Set<string>()
   private recalls = 0
   private recallRegistered = false
-  /** How many characters of history the last request carried, measured when the pass ran. */
+  /** The history after the last pass, measured when it ran. Only a fallback: it misses what the harness appends after a pass. */
   private lastRequestChars = 0
   /** What the request before it carried and what the provider counted for it, for the delta below. */
   private lastSample: { chars: number; tokens: number } | undefined
@@ -592,7 +623,7 @@ export class TurnCompaction {
    * identical and cancel: what is left is the history that grew, against the tokens it cost.
    */
   observeUsage(inputTokens: number): void {
-    const chars = this.lastRequestChars
+    const chars = this.answeredChars()
     const previous = this.lastSample
     this.lastSample = { chars, tokens: inputTokens }
     const spec = this.deps.spec()
@@ -603,6 +634,13 @@ export class TurnCompaction {
     // Too small a step is noise — a cached prefix, a rounding difference — not a measurement of a tokenizer.
     if (deltaTokens < MIN_CALIBRATION_TOKENS) return
     spec?.observe?.(chars - previous.chars, deltaTokens)
+  }
+
+  /** {@link answeredRequestChars}, or what the pass measured when the session cannot be read. */
+  private answeredChars(): number {
+    const session = this.deps.session()
+    if (!session) return this.lastRequestChars
+    try { return answeredRequestChars(session) } catch { return this.lastRequestChars }
   }
 
   /** Run one pass, if this turn is under pressure. Never throws: a failed pass leaves the wrap-up to catch the turn. */
@@ -628,8 +666,8 @@ export class TurnCompaction {
         ...(spec.summarize ? { summarize: spec.summarize } : {}),
         onRefused: (elision, error) => this.deps.onError(new Error(`the session refused to elide ${elision.tool} result ${elision.ref}: ${String(error)}`)),
       })
-      // What the request about to be built really carries: the history after this pass, not before it. The next
-      // usage is folded in against this number, so the anchor and the ratio both measure the same request.
+      // The history after this pass, which is what the request about to be built is derived from. It is not all of
+      // it — the harness may still append the turn's opening message — so the usage reads the session itself.
       this.lastRequestChars = historyChars(session)
       if (!pass) return
       spec.onPass?.(pass)

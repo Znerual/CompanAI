@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { deriveEventMessage, foldSurface, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import {
-  CharsPerToken, COMPACTION_DEFAULTS, DEFAULT_CHARS_PER_TOKEN, compact, isStub, planElisions, pressure,
+  CALIBRATION_BASIS, CharsPerToken, COMPACTION_DEFAULTS, DEFAULT_CHARS_PER_TOKEN, compact, isStub, planElisions, pressure,
   refFor, resultBody, sliceBody, stubText, surfaceResults, bodyForRef, TurnCompaction, PIN_TOOL, RECALL_TOOL,
-  type SessionLike, type SurfaceResult,
+  type RouteCalibration, type SessionLike, type SurfaceResult,
 } from '../src/compaction.ts'
 
 const settings = { ...COMPACTION_DEFAULTS, protectRecent: 1, minBodyChars: 100, summarizeMinChars: 500 }
@@ -163,6 +163,14 @@ class FakeSession {
   toolResult(callId: string, text: string): number {
     const seq = this.log.length
     this.log.push({ type: 'tool/result', seq, data: { turn: 1, step: 1, message: { content: [{ type: 'tool-result', toolCallId: callId, content: [{ type: 'text', text }] }], source: { kind: 'tool', callId } } } })
+    this.nodes.push(seq)
+    return seq
+  }
+
+  /** A user message, as the harness appends a turn's opening one. */
+  user(text: string): number {
+    const seq = this.log.length
+    this.log.push({ type: 'user/message', seq, data: { message: { role: 'user', content: [{ type: 'text', text }] } } })
     this.nodes.push(seq)
     return seq
   }
@@ -449,6 +457,21 @@ describe('the tools a compacted turn gains', () => {
     expect(state.observed[0]![0]).toBeLessThan(9_000)
   })
 
+  it('counts the opening message the harness appends after the pass as history, not as fixed overhead', async () => {
+    // The harness runs the pass, then appends the turn's brief, then builds the request. Measured when the pass ran,
+    // the 60,000-character brief was missing from the history and its tokens were booked as overhead.
+    const fake = new FakeSession()
+    const state = turn(fake, { contextWindow: 1_000_000 })
+    await state.compaction.run()
+    fake.user(body(60_000))
+    fake.assistant('thinking', 'answer')
+    state.compaction.observeUsage(17_000)
+    expect(state.prompts).toHaveLength(1)
+    expect(state.prompts[0]![0]).toBeGreaterThan(60_000)
+    // And the answer that reported the count is not part of the request it was counted for.
+    expect(state.prompts[0]![0]).toBeLessThan(60_200)
+  })
+
   it('tells the calibration what a whole request cost, not only what grew', async () => {
     const fake = session([{ tool: 'read', text: body(40_000) }])
     const state = turn(fake, { contextWindow: 1_000_000 })
@@ -500,7 +523,15 @@ describe('what the real session accepts', () => {
       })
     }
 
-    /** An answer with reasoning, as the harness logs it. */
+    /** A user message, as the harness appends a turn's opening one. */
+  user(text: string): number {
+    const seq = this.log.length
+    this.log.push({ type: 'user/message', seq, data: { message: { role: 'user', content: [{ type: 'text', text }] } } })
+    this.nodes.push(seq)
+    return seq
+  }
+
+  /** An answer with reasoning, as the harness logs it. */
   assistant(reasoning: string, text = 'ok'): number {
     const seq = this.log.length
     this.log.push({ type: 'assistant/message', seq, data: { turn: 1, step: 1, message: { id: `m${seq}`, role: 'assistant', content: [{ type: 'reasoning', text: reasoning }, { type: 'text', text }], source: { kind: 'model' } } } })
@@ -584,11 +615,24 @@ describe('the fixed cost of a request', () => {
     expect(calibration.overhead('a/b')).toBe(2_000)
   })
 
-  it('reads back what an earlier version stored as a bare ratio', () => {
-    const disk = { 'a/b': 3 } as Record<string, number>
+  it('drops what an earlier way of measuring stored, so the route learns again', () => {
+    // The box's remote route as it was stored: a ratio from before the floor, and the brief counted as overhead.
+    const disk = {
+      'a/b': 3,
+      'ait-internal/qwen': { ratio: 1.1668663870581186, overhead: 100_623 },
+    } as Record<string, number | RouteCalibration>
     const calibration = new CharsPerToken(() => disk)
-    expect(calibration.get('a/b')).toBe(3)
-    expect(calibration.overhead('a/b')).toBe(0)
+    for (const key of ['a/b', 'ait-internal/qwen']) {
+      expect(calibration.get(key)).toBe(DEFAULT_CHARS_PER_TOKEN)
+      expect(calibration.overhead(key)).toBe(0)
+    }
+  })
+
+  it('reads back a row of the current basis, held at the floor', () => {
+    const disk = { 'a/b': { ratio: 1.5, overhead: 3_000, basis: CALIBRATION_BASIS } } as Record<string, RouteCalibration>
+    const calibration = new CharsPerToken(() => disk)
+    expect(calibration.get('a/b')).toBe(2)
+    expect(calibration.overhead('a/b')).toBe(3_000)
   })
 
   it('counts the overhead against the window, so a pass still runs before the wrap-up on a small model', () => {
