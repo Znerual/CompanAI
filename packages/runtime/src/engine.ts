@@ -16,7 +16,7 @@ import { BudgetExceededError, UsageExceededError, type Companai } from './core.t
 import type { DecisionChain } from './decisions.ts'
 import { KeyedMutex, mapLimit } from './mutex.ts'
 import * as read from './readmodels.ts'
-import { digestTool } from './worker.ts'
+import { digestTool, publishTags, stepPublishRefusal, TYPED_PUBLISH_PARAMETERS } from './worker.ts'
 import * as runctx from './runcontext.ts'
 import * as policy from './steppolicy.ts'
 import type { OpenQuestion } from './runcontext.ts'
@@ -1097,39 +1097,21 @@ export class ProcessEngine {
         description: 'Publish an artefact for this stage. The ONLY way your findings enter the company. Returns the artefact id.',
         parameters: {
           kind: { type: 'string', enum: ['markdown', 'table', 'mermaid', 'json', 'text', 'html'], required: true, description: 'Format it is written in.' },
-          artefact_type: { type: 'string', description: 'What it is, e.g. "feasibility-memo" — the type your step was asked for.' },
           title: { type: 'string', required: true, description: 'Short human title, e.g. "Problem canvas".' },
           content: { type: 'string', required: true, description: 'Full content, in the format named by kind.' },
           lineage: { type: 'array', items: { type: 'string' }, description: 'Ids of artefacts this one builds on.' },
-          template_id: { type: 'string', description: 'The template it follows (see Templates), or "none" with a reason in the content.' },
-          deviation: { type: 'string', description: 'Deviated from the template? What and why, one line.' },
-          confirm_new_type: { type: 'boolean', description: 'Set true to publish under an artefact_type your step was not asked for. It will be judged as a new deliverable.' },
+          ...TYPED_PUBLISH_PARAMETERS,
         },
         output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, hash: { type: 'string' }, refused: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: v.refused ? `Not published: ${v.refused}` : `Published artefact ${v.artefact_id} (hash ${v.hash}).` }] },
         async execute(args, exec) {
-          const tpl = args.template_id && args.template_id !== 'none' ? core.templates.current(args.template_id, run.project_id) : undefined
-          const tags = [...(tpl ? [`template:${tpl.template_id}@${tpl.version}${tpl.scope === 'project' ? `@${tpl.project_id}` : ''}`] : args.template_id === 'none' ? ['template:none'] : []), ...(args.deviation ? [`deviation:${String(args.deviation).slice(0, 200)}`] : [])]
+          const tags = publishTags(core, args, run.project_id)
           // A step that owes exactly one type gets it for free on its first publish: the declaration is in its prompt,
           // and a forgotten field should not fail the step. Only the first — a step that owes one memo and also
           // publishes its working tables must not have three artefacts claiming to be the memo.
           const claimed = step.expected_artefact_types.length === 1 && !published.some(id => core.store.artefacts.get(id)?.artefact_type === step.expected_artefact_types[0])
           const artefactType = args.artefact_type ?? (claimed ? step.expected_artefact_types[0] : undefined)
-          // A frozen deliverable is frozen. Refusing here rather than warning is the point: the jury will not be
-          // shown it again, so a rework that rewrote it would put unreviewed work behind an approval.
-          const frozen = (run.run_context.accepted_deliverables ?? {})[stage.id] ?? {}
-          const key = deliverableKey({ ...(artefactType ? { artefact_type: artefactType } : {}), title: args.title })
-          // Matched by family, not by string: `implementation-note-rework` is the frozen `implementation-note` with a
-          // suffix, and on the box that suffix was how a second copy of an accepted deliverable reached the jury.
-          const frozenKey = Object.keys(frozen).find(k => sameDeliverable(k, key))
-          if (frozenKey) return { refused: `\`${key}\` is \`${frozenKey}\`, which was accepted by the jury (${frozen[frozenKey]!.artefact_id}) and is frozen; the accepted version stands${frozenKey === key ? '' : ', and a renamed copy does not replace it'}. Publish only what the gate sent back; if it genuinely has to change, say so in your result and the gate decides.` }
-          // A type this step was not asked for, and that nothing in the stage has published yet, is a new deliverable
-          // the jury will judge as such. It is asked about once, because the usual reason for one is a persona
-          // reaching for a new name when the one it wanted was refused. A step that declares no types asked for
-          // nothing in particular, so nothing it publishes is a surprise.
-          if (artefactType && args.confirm_new_type !== true && step.expected_artefact_types.length && !step.expected_artefact_types.some(t => sameDeliverable(t, artefactType))) {
-            const seen = core.store.artefacts.list({ run_id: run.id, stage_id: stage.id }).some(a => !a.meeting_id && a.artefact_type && sameDeliverable(a.artefact_type, artefactType))
-            if (!seen) return { refused: `\`${artefactType}\` is not a type this step was asked for (${step.expected_artefact_types.map(t => `\`${t}\``).join(', ')}) and nothing in this stage has published one. The jury would judge it as a new deliverable. If that is what you mean, publish again with confirm_new_type: true; if you meant a deliverable that was refused as frozen, the accepted version stands and there is nothing to publish.` }
-          }
+          const refused = stepPublishRefusal(core, run, stage.id, step, artefactType, args.title, args.confirm_new_type === true)
+          if (refused) return { refused }
           const art = core.publishArtefact({ tags, process_id: proc.id, process_version: proc.version, stage_id: stage.id, step_id: step.id, run_id: run.id, kind: args.kind as ArtefactKind, title: args.title, content: args.content, created_by: actor, participants, lineage: args.lineage ?? [], ...(artefactType ? { artefact_type: artefactType } : {}), ...(run.project_id ? { project_id: run.project_id } : {}), ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}) })
           published.push(art.id)
           return { artefact_id: art.id, hash: art.content_hash }

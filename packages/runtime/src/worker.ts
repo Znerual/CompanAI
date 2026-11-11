@@ -11,7 +11,7 @@
  * (a run's stage, or a meeting) and reads anything by id.
  */
 import { defineTool, type ObjectJsonSchema, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { sha256, type ArtefactKind, type Priority } from '@companai/domain'
+import { deliverableKey, sameDeliverable, sha256, type ArtefactKind, type Priority, type ProcessRun, type Step } from '@companai/domain'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { TurnHooks } from './agents.ts'
@@ -102,24 +102,79 @@ export type ArtefactTarget =
   | { kind: 'run'; process_id: string; process_version?: string; stage_id: string; step_id?: string; run_id: string; project_id?: string }
   | { kind: 'meeting'; process_id: string; stage_id: string; meeting_id: string; project_id?: string }
 
-const ARTEFACT_KINDS = ['markdown', 'table', 'mermaid', 'json', 'text', 'html']
+export const ARTEFACT_KINDS = ['markdown', 'table', 'mermaid', 'json', 'text', 'html']
+
+/** The typing fields of `companai_publish_artefact`, the same for a step and for a worker it spawns. */
+export const TYPED_PUBLISH_PARAMETERS = {
+  artefact_type: { type: 'string', description: 'What it is, e.g. "feasibility-memo" — the type your step was asked for.' },
+  template_id: { type: 'string', description: 'The template it follows (see Templates), or "none" with a reason in the content.' },
+  deviation: { type: 'string', description: 'Deviated from the template? What and why, one line.' },
+  confirm_new_type: { type: 'boolean', description: 'Set true to publish under an artefact_type your step was not asked for. It will be judged as a new deliverable.' },
+} as const
+
+/** The template and deviation tags a publish carries. */
+export function publishTags(core: Companai, args: { template_id?: string | undefined; deviation?: string | undefined }, projectId: string | undefined): string[] {
+  const tpl = args.template_id && args.template_id !== 'none' ? core.templates.current(args.template_id, projectId) : undefined
+  return [
+    ...(tpl ? [`template:${tpl.template_id}@${tpl.version}${tpl.scope === 'project' ? `@${tpl.project_id}` : ''}`] : args.template_id === 'none' ? ['template:none'] : []),
+    ...(args.deviation ? [`deviation:${String(args.deviation).slice(0, 200)}`] : []),
+  ]
+}
+
+/**
+ * Why a publish into a step must be refused, or undefined when it may go ahead. One rule for the step and for the
+ * workers it spawns: a delegate that could publish a frozen deliverable or an undeclared type would be a way around
+ * both checks.
+ */
+export function stepPublishRefusal(core: Companai, run: ProcessRun, stageId: string, step: Step, artefactType: string | undefined, title: string, confirmNewType: boolean): string | undefined {
+  // A frozen deliverable is frozen. Refusing here rather than warning is the point: the jury will not be
+  // shown it again, so a rework that rewrote it would put unreviewed work behind an approval.
+  const frozen = (run.run_context.accepted_deliverables ?? {})[stageId] ?? {}
+  const key = deliverableKey({ ...(artefactType ? { artefact_type: artefactType } : {}), title })
+  // Matched by family, not by string: `implementation-note-rework` is the frozen `implementation-note` with a
+  // suffix, and on the box that suffix was how a second copy of an accepted deliverable reached the jury.
+  const frozenKey = Object.keys(frozen).find(k => sameDeliverable(k, key))
+  if (frozenKey) return `\`${key}\` is \`${frozenKey}\`, which was accepted by the jury (${frozen[frozenKey]!.artefact_id}) and is frozen; the accepted version stands${frozenKey === key ? '' : ', and a renamed copy does not replace it'}. Publish only what the gate sent back; if it genuinely has to change, say so in your result and the gate decides.`
+  // A type this step was not asked for, and that nothing in the stage has published yet, is a new deliverable
+  // the jury will judge as such. It is asked about once, because the usual reason for one is a persona
+  // reaching for a new name when the one it wanted was refused. A step that declares no types asked for
+  // nothing in particular, so nothing it publishes is a surprise.
+  if (artefactType && !confirmNewType && step.expected_artefact_types.length && !step.expected_artefact_types.some(t => sameDeliverable(t, artefactType))) {
+    const seen = core.store.artefacts.list({ run_id: run.id, stage_id: stageId }).some(a => !a.meeting_id && a.artefact_type && sameDeliverable(a.artefact_type, artefactType))
+    if (!seen) return `\`${artefactType}\` is not a type this step was asked for (${step.expected_artefact_types.map(t => `\`${t}\``).join(', ')}) and nothing in this stage has published one. The jury would judge it as a new deliverable. If that is what you mean, publish again with confirm_new_type: true; if you meant a deliverable that was refused as frozen, the accepted version stands and there is nothing to publish.`
+  }
+  return undefined
+}
 
 /**
  * `companai_publish_artefact` for a worker: one definition, one set of kinds, whether the worker was spawned
  * from a step or from a meeting.
+ *
+ * A step worker can type what it publishes, under the step's own rules. Without the type a delegate's deliverable
+ * could never satisfy the step's expected types, and on the box 103 step runs failed `missing expected artefact
+ * types` that way (Znerual/CompanAI#27). The worker gets no type by default, unlike its step: a worker
+ * publishing its working tables must not have one of them claim to be the step's deliverable.
  */
 export function publishArtefactTool(core: Companai, actor: string, target: ArtefactTarget, published: string[]): ToolDefinition {
   return defineTool({
     name: 'companai_publish_artefact',
-    description: 'Publish a human-readable artefact (markdown report, table, mermaid diagram, json). Returns the artefact id; your owner will link it.',
+    description: 'Publish a human-readable artefact (markdown report, table, mermaid diagram, json). Returns the artefact id; your owner will link it. Set artefact_type when it is the deliverable your owner\'s step was asked for.',
     parameters: {
       kind: { type: 'string', enum: ARTEFACT_KINDS, required: true },
       title: { type: 'string', required: true },
       content: { type: 'string', required: true },
       lineage: { type: 'array', items: { type: 'string' }, description: 'Artefact ids this one builds on.' },
+      ...TYPED_PUBLISH_PARAMETERS,
     },
-    output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: `Published artefact ${v.artefact_id}.` }] },
+    output: { schema: { type: 'object', additionalProperties: false, properties: { artefact_id: { type: 'string' }, artefact_type: { type: 'string' }, refused: { type: 'string' } } }, render: (_a, v) => [{ type: 'text', text: v.refused ? `Not published: ${v.refused}` : `Published artefact ${v.artefact_id}${v.artefact_type ? ` as ${v.artefact_type}` : ''}.` }] },
     async execute(args, exec) {
+      const artefactType = typeof args.artefact_type === 'string' && args.artefact_type.trim() ? args.artefact_type.trim() : undefined
+      if (target.kind === 'run' && target.step_id) {
+        const run = core.store.runs.get(target.run_id)
+        const step = run && target.process_version ? core.store.processes.get(target.process_id, target.process_version)?.stages.find(s => s.id === target.stage_id)?.steps.find(s => s.id === target.step_id) : undefined
+        const refused = run && step ? stepPublishRefusal(core, run, target.stage_id, step, artefactType, args.title, args.confirm_new_type === true) : undefined
+        if (refused) return { refused }
+      }
       const where = target.kind === 'run'
         ? { process_id: target.process_id, ...(target.process_version ? { process_version: target.process_version } : {}), stage_id: target.stage_id, ...(target.step_id ? { step_id: target.step_id } : {}), run_id: target.run_id }
         : { process_id: target.process_id, stage_id: target.stage_id, meeting_id: target.meeting_id }
@@ -131,11 +186,13 @@ export function publishArtefactTool(core: Companai, actor: string, target: Artef
         created_by: actor,
         participants: [],
         lineage: args.lineage ?? [],
+        tags: publishTags(core, args, target.project_id),
+        ...(artefactType ? { artefact_type: artefactType } : {}),
         ...(target.project_id ? { project_id: target.project_id } : {}),
         ...(exec.agent ? { agent_session_id: String(exec.agent.id) } : {}),
       })
       published.push(art.id)
-      return { artefact_id: art.id }
+      return { artefact_id: art.id, ...(art.artefact_type ? { artefact_type: art.artefact_type } : {}) }
     },
   })
 }
