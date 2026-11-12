@@ -23,6 +23,12 @@ import type { DueAnswer } from './timetables.ts'
 import * as runctx from './runcontext.ts'
 import * as read from './readmodels.ts'
 
+type ReflectionSource = { run_id?: string; stage_id?: string; proposal_id?: string; decision_id?: string; outcome?: string; decided_by?: string }
+/** The gate decision a reflection run is about. */
+const sourceOf = (r: ProcessRun): ReflectionSource | undefined => (r.run_context as { source?: ReflectionSource }).source
+/** Decisions a reflection took over from the queued reflections it replaced. */
+const earlierOf = (r: ProcessRun): string[] => { const e = (r.run_context as { earlier_decisions?: unknown }).earlier_decisions; return Array.isArray(e) ? e.map(String) : [] }
+
 /** How many memories one curate turn is shown and asked to decide. */
 const REVIEW_BATCH = 25
 
@@ -60,7 +66,16 @@ export class MemoryEngine {
       this.core.record('memory/reflection-skipped', 'system', { source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, reason: `trivial stage: ${steps.length} step, $${cost.toFixed(3)}, ${minutes.toFixed(1)} min, approved without errors`, participants }, { kind: 'run', id: run.id })
       return undefined
     }
-    const mode: 'short' | 'full' = clean && cost < cfg.reflectShortCostUsd && steps.length <= 2 ? 'short' : 'full'
+    // One reflection per stage. A stage that is blocked, reworked and decided again queued a reflection at every
+    // decision, and the idle scheduler starts the oldest first: on the box 21 of 97 reflections in a week reflected on
+    // a decision a newer one had already replaced, with a brief written before the newer artefacts existed. A
+    // reflection still waiting for its lane is withdrawn here, and what it would have reflected on moves into this one.
+    const reflectionProcessId = this.engine.companyProcessId('reflection')
+    const superseded = this.engine.deferredRuns()
+      .filter(r => r.process_id === reflectionProcessId && sourceOf(r)?.run_id === run.id && sourceOf(r)?.stage_id === p.stage_id)
+      .sort((a, b) => a.created_at - b.created_at)
+    const earlier = superseded.flatMap(r => [...earlierOf(r), this.decisionLine(r)])
+    const mode: 'short' | 'full' = !earlier.length && clean && cost < cfg.reflectShortCostUsd && steps.length <= 2 ? 'short' : 'full'
     const jury = p.jury ? p.jury.votes.map(v => `- ${v.role}: ${v.vote} — ${v.rationale.slice(0, 200)}`).join('\n') : '(no jury)'
     const brief = [
       mode === 'short' ? '**Short reflection:** this stage was small and went through cleanly. Three sentences at most, zero or one memory, publish one short note.' : '',
@@ -70,16 +85,27 @@ export class MemoryEngine {
       ...steps.map(s => `- step \`${s.step_id}\` by ${s.actor}: ${s.state}${s.error ? ` (${s.error})` : ''} — ${s.summary?.slice(0, 300) ?? 'no summary'} · $${s.cost_usd.toFixed(3)}`),
       '', '## Artefacts', ...(artefacts.length ? artefacts.map(a => `- \`${a.id}\` ${a.title} [${a.kind}] by ${a.created_by}`) : ['- none']),
       '', '## Jury', jury,
+      ...(earlier.length ? ['', '## Earlier decisions on this stage', 'The reflections queued for these decisions were withdrawn before they started; this one covers them too.', ...earlier] : []),
       '', ...this.searchSection(run.id, p.stage_id),
       '', Array.isArray(p.payload.open_questions) && (p.payload.open_questions as unknown[]).length ? `## Open questions to the human\n${(p.payload.open_questions as unknown[]).map(q => `- ${typeof q === 'string' ? q : JSON.stringify(q)}`).join('\n')}` : '',
     ].join('\n')
     // Created at the gate, executed when the company is idle: reflection must not take a persona's lock ahead of real work.
     const reflection = this.engine.createRun({
       process_id: this.engine.companyProcessId('reflection'), initiator: 'system', deferred: true, ...(run.project_id ? { project_id: run.project_id } : {}),
-      run_context: { topic: brief, participants, mode, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, proposal_id: p.id, decision_id: rec.id, outcome: rec.outcome, decided_by: rec.decided_by } },
+      run_context: { topic: brief, participants, mode, source: { run_id: run.id, process_id: p.process_id, stage_id: p.stage_id, proposal_id: p.id, decision_id: rec.id, outcome: rec.outcome, decided_by: rec.decided_by }, ...(earlier.length ? { earlier_decisions: earlier } : {}) },
     })
+    for (const r of superseded) this.engine.withdrawDeferred(r.id, `superseded by ${reflection.id}, the reflection on a newer decision at stage ${p.stage_id} of ${run.id}`)
     this.core.record('memory/reflection-started', 'system', { reflection_run_id: reflection.id, source_run_id: run.id, stage_id: p.stage_id, proposal_id: p.id, participants, mode, stage_cost_usd: cost }, { kind: 'run', id: run.id })
     return reflection
+  }
+
+  /** One line for the decision a queued reflection was about: outcome, who decided, why, and how the jury voted. */
+  private decisionLine(r: ProcessRun): string {
+    const src = sourceOf(r) ?? {}
+    const rec = src.decision_id ? this.store.decisions.list({ run_id: String(src.run_id) }).find(d => d.id === src.decision_id) : undefined
+    const prop = src.proposal_id ? this.store.proposals.get(String(src.proposal_id)) : undefined
+    const votes = prop?.jury ? prop.jury.votes.map(v => `${v.role}: ${v.vote} — ${v.rationale.slice(0, 200)}`).join('; ') : ''
+    return `- ${src.outcome ?? 'decided'} by ${src.decided_by ?? 'unknown'}${rec?.reason ? ` — ${rec.reason.slice(0, 300)}` : ''}${votes ? ` (jury: ${votes})` : ''}`
   }
 
   /**
