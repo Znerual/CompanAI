@@ -1,5 +1,5 @@
 id: experiment-series
-version: 1.2.1
+version: 3.0.0
 display_name: Run an experiment series
 mission: Answer one research question with pre-registered success criteria, a pilot before the full run, and an honest write-up.
 owners: [scientific]

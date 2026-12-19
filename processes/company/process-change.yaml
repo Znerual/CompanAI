@@ -1,5 +1,5 @@
 id: process-change
-version: 1.0.4
+version: 3.0.0
 display_name: Change a process definition
 kind: company
 company_role: process_change

@@ -1,5 +1,5 @@
 id: template-change
-version: 1.0.3
+version: 3.0.0
 display_name: Create, update or retire a company template
 kind: company
 company_role: template_change

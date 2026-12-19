@@ -1,5 +1,5 @@
 id: topology-change
-version: 1.0.3
+version: 3.0.0
 display_name: Change the message topology
 kind: company
 company_role: topology_change

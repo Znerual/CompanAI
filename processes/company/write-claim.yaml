@@ -1,5 +1,5 @@
 id: write-claim
-version: 1.0.1
+version: 3.0.0
 display_name: Claim a write into a protected folder
 kind: company
 company_role: write_claim

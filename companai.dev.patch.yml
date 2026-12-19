@@ -217,7 +217,8 @@
         # Per-Endpoint policy: `free` replaces the old company-wide `freeProviders` list, so a second local box is
         # one row rather than a list nobody remembers to extend.
         endpoints:
-          lmstudio: { free: true, displayName: LM Studio (LAN) }
+          # Disabled 2026-12-19: the LM Studio GPU is needed for other work. Tiers fall back to ait-internal, then mistral.
+          lmstudio: { enabled: false, free: true, displayName: LM Studio (LAN) }
           mistral: { free: false, displayName: Mistral (La Plateforme) }
           # AIT's hosting is shared with the rest of the institute, so it is paced during office hours and left alone
           # outside them. One Window is the whole schedule: `windowInForce` returns nothing when no Window matches and
@@ -271,6 +272,17 @@
         # an overridden namespace). 6000 because 3000 cut the eight global lessons to six and a half (2026-11-03).
         memory:
           promptChars: 6000
+          # No reflection after every gate (2026-12-19): Drone Detection ran 1319 reflections and 194 process changes
+          # beside 125 experiment series, and the changes grew experiment-series seventeen-fold. One housekeeping lane.
+          reflect: false
+          housekeepingLanes: 1
+        # The dream cycle replays searches to rewrite the search policy: housekeeping, not experiments. Off.
+        dream:
+          auto: false
+        # Process definitions change only when a person asks, and never grow past 24k characters (the largest seed serialises to 17.4k).
+        processChanges:
+          fromPersonas: false
+          maxDefinitionChars: 24000
         # Who is at the console. A patch replaces a row's whole config, so this cannot live in an overlay of its own
         # without restating every field above it; it is switched by environment instead. `make stack` sets both.
         identity:

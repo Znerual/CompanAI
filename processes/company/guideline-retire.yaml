@@ -1,5 +1,5 @@
 id: guideline-retire
-version: 1.0.3
+version: 3.0.0
 display_name: Retire a guideline
 kind: company
 company_role: guideline_retire
