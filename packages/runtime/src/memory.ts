@@ -167,7 +167,7 @@ export class MemoryEngine {
   /** Tools for reflection steps (in addition to the regular step tools). */
   reflectionTools(run: ProcessRun, actor: string): ToolDefinition[] {
     const self = this
-    return [
+    const tools: ToolDefinition[] = [
       defineTool({
         name: 'companai_nominate_global_memory',
         description: 'Flag one of your memories as a candidate for a company-wide (global) lesson. The psychiatrist decides on promotion in the next memory review.',
@@ -194,6 +194,15 @@ export class MemoryEngine {
         },
       }),
     ]
+    // A process change costs a run of its own and lengthens every later turn that reads the definition. Unless the
+    // company is configured to let personas start one, the tool is not offered: a person asks for changes.
+    return this.core.config.processChanges.fromPersonas ? tools : tools.filter(t => t.name !== 'companai_propose_process_change')
+  }
+
+  /** Why a proposed definition is too large to install, or undefined when it fits `processChanges.maxDefinitionChars`. */
+  private definitionTooLarge(yaml: string): string | undefined {
+    const max = this.core.config.processChanges.maxDefinitionChars
+    return max > 0 && yaml.length > max ? `the definition is ${yaml.length} characters, above the limit of ${max}: shorten it (remove clauses rather than add them) and submit again` : undefined
   }
 
   /** Start the `process-change` company process. */
@@ -222,6 +231,8 @@ export class MemoryEngine {
         parameters: { yaml: { type: 'string', required: true }, summary: { type: 'string', required: true, description: 'One paragraph: what changed.' } },
         output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
         async execute(args) {
+          const tooLarge = self.definitionTooLarge(args.yaml)
+          if (tooLarge) return `not accepted: ${tooLarge}`
           let proc
           try { proc = parseProcessYaml(args.yaml) } catch (error) { return `not accepted: ${error instanceof Error ? error.message : String(error)}` }
           const target = run.run_context.target_process_id as string | undefined
@@ -240,6 +251,8 @@ export class MemoryEngine {
   applyProcessVersionEffect = (run: ProcessRun, decidedBy: string): void => {
     const proposed = run.run_context.proposed_process as { yaml: string; summary: string; process_id: string; version: string } | undefined
     if (!proposed) throw new ProcessError(`run ${run.id} approved without a proposed process version`, 'BAD_STATE')
+    const tooLarge = this.definitionTooLarge(proposed.yaml)
+    if (tooLarge) throw new ProcessError(`run ${run.id}: ${tooLarge}`, 'BAD_STATE')
     const proc = parseProcessYaml(proposed.yaml)
     this.store.processes.put(proc, undefined, proposed.yaml)
     this.core.record('process/definition-changed', decidedBy, { run_id: run.id, process_id: proc.id, version: proc.version, summary: proposed.summary }, { kind: 'process', id: proc.id })

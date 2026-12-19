@@ -86,6 +86,14 @@ export interface Config {
   memory: { reflect: boolean; reviewThreshold: number; /** Where a review started by a persona's count must bring that persona: well below `reviewThreshold`, or the next reflection starts the next review. */ reviewTarget: number; /** After a review ends, how long before the scheduler starts another for the same project. */ reviewCooldownMs: number; staleDays: number; maxPerScope: number; promptChars: number; reflectMinCostUsd: number; reflectShortCostUsd: number; /** How many deferred housekeeping runs (reflections, dream cycles) may execute at once; one of them beside project work. */ housekeepingLanes: number }
   /** `auto`: a stage that recorded a search starts a dream cycle when its gate closes. */
   dream: { auto: boolean }
+  /**
+   * Who may change a process definition, and how large one may grow. `fromPersonas` false (the default) withholds
+   * `companai_propose_process_change` from reflections, so a definition changes only when a person asks for it
+   * (`processes.request_change`). `maxDefinitionChars` bounds the YAML a process change may install: the Drone
+   * Detection company grew experiment-series from 5.7k to ~98k characters over 194 persona-driven changes while
+   * running 125 experiment series, and every stage turn read that text. 0 = unbounded.
+   */
+  processChanges: { fromPersonas: boolean; maxDefinitionChars: number }
   collaboration: { autoReply: boolean; replyTimeoutMs: number }
   /** Runs execute and gates are proposed without a human click; the human steers, decides when a jury cannot, interrupts. */
   autonomy: boolean
@@ -304,6 +312,7 @@ export const Config: z<Config, LiveConfig> = z.object({
   }).default({ maxSpeakersPerTurn: 2, replySentences: 2, allowCrosstalk: true } as never).volatile(),
   memory: z.object({ reflect: z.boolean().default(true), reviewThreshold: z.number().default(40), reviewTarget: z.number().min(0).default(30), reviewCooldownMs: z.number().min(0).default(12 * 3600_000), staleDays: z.number().default(60), maxPerScope: z.number().default(5), promptChars: z.number().default(3000), reflectMinCostUsd: z.number().default(0.05), reflectShortCostUsd: z.number().default(0.5), housekeepingLanes: z.number().min(0).default(2) }).default({} as never).volatile(),
   dream: z.object({ auto: z.boolean().default(true) }).default({} as never).volatile(),
+  processChanges: z.object({ fromPersonas: z.boolean().default(false), maxDefinitionChars: z.number().min(0).default(24000) }).default({} as never).volatile(),
   collaboration: z.object({ autoReply: z.boolean().default(true), replyTimeoutMs: z.number().min(0).default(0) }).default({} as never).volatile(),
   autonomy: z.boolean().default(true).volatile(),
   autonomyPolicy: z.object({
@@ -401,7 +410,7 @@ export const Config: z<Config, LiveConfig> = z.object({
   projectsDir: z.string().default(''),
 })
 /** Config fields that change while the company runs, held as references the Loader keeps current. */
-export const LIVE_FIELDS = ['models', 'endpoints', 'health', 'budget', 'meeting', 'memory', 'dream', 'collaboration', 'autonomy', 'autonomyPolicy', 'secretaryReviews', 'maxReworks', 'artefactDigest', 'agents', 'identity', 'gates', 'defaultJury', 'roles', 'freeProviders', 'companyTimeZone'] as const
+export const LIVE_FIELDS = ['models', 'endpoints', 'health', 'budget', 'meeting', 'memory', 'dream', 'processChanges', 'collaboration', 'autonomy', 'autonomyPolicy', 'secretaryReviews', 'maxReworks', 'artefactDigest', 'agents', 'identity', 'gates', 'defaultJury', 'roles', 'freeProviders', 'companyTimeZone'] as const
 
 /** The Loader's own view: the plain fields, plus one stable reference per live field. */
 export type LiveConfig = Omit<Config, typeof LIVE_FIELDS[number]> & { [K in typeof LIVE_FIELDS[number]]: Volatile<Config[K]> }
