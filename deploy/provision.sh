@@ -63,9 +63,12 @@ LM_STUDIO_API_KEY=
 AIT_INTERN_LLM_API_KEY=
 MISTRAL_API_KEY=
 OPENROUTER_API_KEY=
+# Where those endpoints are. Unset, the first has no address and the second is LM Studio on this machine.
+# COMPANAI_AIT_BASE_URL=http://<host>:<port>/api
+# LMSTUDIO_BASE_URL=http://<host>:<port>/v1
 ENV
   chmod 600 "$ETC/env"
-  echo "created $ETC/env — put the model keys in it"
+  echo "created $ETC/env — put the model keys and addresses in it"
 else
   echo "$ETC/env exists, left alone"
 fi

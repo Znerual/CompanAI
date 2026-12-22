@@ -124,7 +124,7 @@ All human answers below are **implemented or architecturally reserved**; no bloc
 
 ### OQ-001 — Provider & model (answered 2026-09-03)
 - **Q:** Default model? LM Studio vs DeepSeek?
-- **A:** Multi-provider via harness adapter (`llm-pi-ai`). Dev default = LM Studio `qwen3.5-35b-a3b` (and `qwen3-27b` variant) at `LMSTUDIO_BASE_URL=http://192.0.2.10:11242/v1`; prod toggle = `OPENROUTER_API_KEY` (`qwen/qwen-3-32b`, `claude-3.5-sonnet`) or `DEEPSEEK_API_KEY` (`deepseek-v4-flash`) via `apiKeyEnv`. `pricing.yaml:1` covers LM Studio + OpenRouter + Echo.
+- **A:** Multi-provider via harness adapter (`llm-pi-ai`). Dev default = LM Studio `qwen3.5-35b-a3b` (and `qwen3-27b` variant) at `LMSTUDIO_BASE_URL=http://<lm-studio-host>:11242/v1`; prod toggle = `OPENROUTER_API_KEY` (`qwen/qwen-3-32b`, `claude-3.5-sonnet`) or `DEEPSEEK_API_KEY` (`deepseek-v4-flash`) via `apiKeyEnv`. `pricing.yaml:1` covers LM Studio + OpenRouter + Echo.
 - **State:** ✅ Implemented (`harness-profile/cordis.patch.yml:10`), harness-deferred for live calls.
 
 ### OQ-002 — Persistence (answered 2026-09-03)

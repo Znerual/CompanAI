@@ -5,3 +5,7 @@ REMOTE =
 
 # Name or address the console is served under. For `make stack` it is the site name in deploy/Caddyfile.
 HOSTNAME =
+
+# Addresses of the model servers, if they are not set in .env (which wins).
+# export COMPANAI_AIT_BASE_URL = http://<host>:<port>/api
+# export LMSTUDIO_BASE_URL = http://<host>:<port>/v1

@@ -531,7 +531,7 @@ describe('meetings (scripted agents)', () => {
     const repo = join(import.meta.dirname, '../../..')
     const patch = readFileSync(join(repo, 'companai.dev.patch.yml'), 'utf8')
     const providersWith = (env: Record<string, string>) => (evalPatch(patch, env).find(p => p.id === 'llm-pi-ai') as { config: { providers: Record<string, { baseURL: string; apiKeyEnv: string; headers?: Record<string, string>; models: { id: string }[] }> } }).config.providers
-    const upstreams = { 'ait-internal': 'http://192.0.2.20:3001/api', lmstudio: 'http://192.0.2.10:11242/v1', mistral: 'https://api.mistral.ai/v1' }
+    const upstreams = { 'ait-internal': 'http://ait-internal.invalid/api', lmstudio: 'http://127.0.0.1:1234/v1', mistral: 'https://api.mistral.ai/v1' }
     const providers = providersWith({})
     // AIT's hosting for everything, LM Studio as the LAN box behind it, Mistral as the paid degrade path; no fourth
     // provider carries an LLM route.

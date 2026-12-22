@@ -177,7 +177,7 @@ FastAPI `companai/console/api.py:1` — `X-Role` 4-tier `chairman|manager|specia
 
 All harness wiring is **architecturally ready but not required** to run (`uvicorn companai.console.api:app` is default).
 
-- Profile: `harness-profile/package.json:3` (`dsh-base`+`dsh-web-app`) + `harness-profile/cordis.patch.yml:1` (`llm-pi-ai` with `lmstudio@192.0.2.10:11242/v1` + `openrouter`, `agent-default-model: lmstudio/qwen3.5-35b-a3b`).
+- Profile: `harness-profile/package.json:3` (`dsh-base`+`dsh-web-app`) + `harness-profile/cordis.patch.yml:1` (`llm-pi-ai` with `lmstudio@<lm-studio-host>:11242/v1` + `openrouter`, `agent-default-model: lmstudio/qwen3.5-35b-a3b`).
 - Bridge: `packages/companai-bridge/src/index.ts:1` (`CompanaiService` `ctx.provide('companai', ...)`, 6 `defineTool` wrappers: `list_processes, create_run, execute_stage, propose_gate, jury_ask, gate_inspect`, config `apiBase=COMPANAI_API_BASE`).
 - Patch refs `name: '/abs/.../src/index.ts'` mount over `dsh-base` via profile layer (`dsh.profile.bundles` → `cordis.patch.yml` → `--patch`), last write wins per row (`packages/bundle/README.md`). Build: `cd ../deepseek-harness && corepack enable && pnpm install && pnpm run build` → `apps/cli/lib/bin.js`; run: `DSH_HOME=/tmp/companai-dsh-home node apps/cli/lib/bin.js --profile companai --patch .../cordis.patch.yml "task"` (or `--dump-config` to verify). See `README.md:77`.
 

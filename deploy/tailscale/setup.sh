@@ -137,7 +137,7 @@ if [ -n "$LAN_IF" ]; then
   LAN_NET=$(ip -4 route show dev "$LAN_IF" proto kernel scope link 2>/dev/null | awk '{print $1; exit}' || true)
 fi
 # Whoever is running this over ssh right now. Their address is added explicitly, because provisioning from another
-# subnet is normal — `make remote-provision REMOTE=user@192.0.2.30` — and the LAN rule below would not cover it.
+# subnet is normal — `make remote-provision REMOTE=user@192.0.2.10` — and the LAN rule below would not cover it.
 ADMIN_IP=""
 [ -n "${SSH_CLIENT:-}" ] && ADMIN_IP=$(echo "$SSH_CLIENT" | awk '{print $1}')
 

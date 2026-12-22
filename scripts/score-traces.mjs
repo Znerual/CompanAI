@@ -39,7 +39,7 @@ const argv = process.argv.slice(2)
 const flag = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : fallback }
 const dbPath = resolve(flag('--db', 'dsh_home/companai/companai.sqlite'))
 const tracesDir = resolve(flag('--traces', 'dsh_home/companai/traces'))
-const base = flag('--base', 'http://192.0.2.20:3001/api').replace(/\/$/, '')
+const base = flag('--base', process.env.COMPANAI_AIT_BASE_URL ?? '').replace(/\/$/, '')
 const onlyModel = flag('--model', null)
 // A score is the probability THIS model gave its own answer, so it is only meaningful from the endpoint that
 // produced it. `--base` serves one Endpoint; a Trace from another is skipped rather than scored against whatever
@@ -48,6 +48,7 @@ const onlyProvider = flag('--provider', 'ait-internal')
 const limit = Number(flag('--limit', '50'))
 const dryRun = argv.includes('--dry-run')
 const apiKey = process.env.AIT_INTERN_LLM_API_KEY
+if (!base && !dryRun) { console.error('no endpoint to ask: set COMPANAI_AIT_BASE_URL or pass --base'); process.exit(1) }
 
 if (!apiKey && !dryRun) {
   console.error('AIT_INTERN_LLM_API_KEY is not set; pass --dry-run to see what would be scored')

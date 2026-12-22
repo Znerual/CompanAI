@@ -5,11 +5,12 @@
       # AIT's own LLM hosting, on the institute network. Open WebUI in front of the models, so the OpenAI-compatible
       # path is `/api/chat/completions` and the base URL carries the `/api` rather than a `/v1`. It is institute
       # hardware and bills nothing, hence `free: true` on its policy row below; what it costs is other people's
-      # patience, which is what the Allowance schedule is for.
+      # patience, which is what the Allowance schedule is for. The address belongs to the installation: set
+      # COMPANAI_AIT_BASE_URL. Without it the route points at a name that never resolves, so turns fall through.
       ait-internal:
         displayName: AIT LLM Hosting (internal)
         api: openai-completions
-        baseURL: !!js process.env.COMPANAI_AIT_BASE_URL || 'http://192.0.2.20:3001/api'
+        baseURL: !!js process.env.COMPANAI_AIT_BASE_URL || 'http://ait-internal.invalid/api'
         apiKeyEnv: AIT_INTERN_LLM_API_KEY
         # The box holds several models and thinks for a long time before the first token, same as LM Studio does.
         streamIdleTimeoutMs: 300000
@@ -35,7 +36,7 @@
       lmstudio:
         displayName: LM Studio (LAN)
         api: openai-completions
-        baseURL: !!js process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
+        baseURL: !!js process.env.LMSTUDIO_BASE_URL || 'http://127.0.0.1:1234/v1'
         apiKeyEnv: LM_STUDIO_API_KEY
         # Local 27B models pause for minutes while they think before the first token; 45 s killed jurors mid-thought.
         streamIdleTimeoutMs: 180000
@@ -243,7 +244,7 @@
           # ~7 s to reload the chat model on the one GPU that serves them. `openai-compatible` (with baseURL) and
           # `lexical` stay available via COMPANAI_EMBEDDINGS_PROVIDER; a model change re-embeds the corpus itself.
           provider: !!js process.env.COMPANAI_EMBEDDINGS_PROVIDER || 'local'
-          baseURL: !!js process.env.COMPANAI_EMBEDDINGS_BASE_URL || process.env.LMSTUDIO_BASE_URL || 'http://192.0.2.10:11242/v1'
+          baseURL: !!js process.env.COMPANAI_EMBEDDINGS_BASE_URL || process.env.LMSTUDIO_BASE_URL || 'http://127.0.0.1:1234/v1'
           apiKeyEnv: !!js process.env.COMPANAI_EMBEDDINGS_API_KEY_ENV || 'LM_STUDIO_API_KEY'
           # Multilingual (the library holds German and English): 384 dims, ~120 MB, no query/passage prefixes.
           model: !!js process.env.COMPANAI_EMBEDDINGS_MODEL || 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
