@@ -39,7 +39,7 @@ Prerequisites: Node ≥ 24, pnpm 11 (corepack), a built checkout of DeepSeek Har
 (`../deepseek-harness`, `pnpm install && pnpm run build` there once).
 
 ```bash
-git clone https://github.com/<org>/CompanAI.git && cd CompanAI
+git clone https://github.com/Znerual/CompanAI.git && cd CompanAI
 pnpm install                 # symlinks the harness (no side effects beyond node_modules)
 pnpm build:ui                # build the console once (rebuild after UI changes)
 cp .env.example .env         # set LM_STUDIO_API_KEY / OPENROUTER_API_KEY / MISTRAL_API_KEY
@@ -66,9 +66,29 @@ covers it; otherwise the switch is declined (`endpoint/failover-declined`) rathe
 is probed with `GET {baseURL}/models` every 30 s and comes back on the first success.
 
 ```bash
-make test                    # typecheck + 20 tests: domain, store, engine/decisions/meetings with scripted agents
+make test                    # typecheck + all specs; the runtime specs use scripted agents, no model is called
 pnpm build                   # tsc + tsdown → packages/*/lib (for the installable bundle)
 ```
+
+### Tests
+
+The type check and most runtime specs need the built DeepSeek Harness checkout: its packages are not on npm and are
+symlinked into `node_modules` by `scripts/link-harness.mjs`. Without it those spec files fail to load with
+`Cannot find package '@deepseek-ai/…'`. The domain and store specs run without it:
+
+```bash
+pnpm vitest run packages/domain packages/store
+```
+
+The checkout is expected at `../deepseek-harness`. For another place:
+
+```bash
+make test HARNESS=/path/to/deepseek-harness                                  # through make
+COMPANAI_HARNESS_DIR=/path/to/deepseek-harness node scripts/link-harness.mjs  # or link once, then pnpm test
+```
+
+Run the link script itself after adding the harness to an existing install: `pnpm install` reports "Already up to
+date" and does not link.
 
 ## Two ways to run
 

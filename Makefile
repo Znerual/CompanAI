@@ -91,7 +91,7 @@ sandbox:
 	@bash scripts/sandbox.sh
 
 deps:
-	@if [ ! -d node_modules/@deepseek-ai/cordis ] || [ ! -d node_modules/vitest ]; then echo ">> pnpm install (CompanAI)"; pnpm install; fi
+	@if [ ! -d node_modules/@deepseek-ai/cordis ] || [ ! -d node_modules/vitest ]; then echo ">> pnpm install (CompanAI)"; pnpm install && node scripts/link-harness.mjs; fi
 
 ui:
 	@if [ ! -f ui/dist/index.html ] || [ -n "$$(find ui/src -newer ui/dist/index.html -type f 2>/dev/null | head -1)" ]; then echo ">> building console"; pnpm build:ui; fi
