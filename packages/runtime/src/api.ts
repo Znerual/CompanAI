@@ -761,8 +761,10 @@ export class CompanaiApi {
         const named = [params.actor, params.decided_by, params.rated_by, params.speaker, params.from].find(v => typeof v === 'string' && v && v !== self && v !== 'human') as string | undefined
         this.core.record('user/action', self, { op, params: truncateParams(params), ...(named ? { acting_as: named } : {}) }, refOf(params))
       }
-      const value = await fn(params)
-      if (!READ_OPS.test(op)) this.enrol(op, params, value)
+      // After the audit row, so a refused attempt is on record too. A read may filter by anybody's name.
+      const given = READ_OPS.test(op) ? params : ownName(params, this.core.operators.actor())
+      const value = await fn(given)
+      if (!READ_OPS.test(op)) this.enrol(op, given, value)
       return { status: 200, body: { ok: true, value: value ?? null } }
     } catch (error) {
       const status = error instanceof NotFoundError ? 404 : error instanceof ProcessError ? (error.code === 'BAD_REQUEST' ? 400 : error.code === 'UNAUTHENTICATED' ? 401 : error.code === 'FORBIDDEN' ? 403 : 409) : 500
@@ -842,6 +844,26 @@ export class CompanaiApi {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' })
     res.end(readFileSync(index, 'utf8').replace(/<head(?:\s[^>]*)?>/i, open => `${open}<base href="/companai/">`))
   }
+}
+
+/** The fields in which a call can say who is acting. */
+const IDENTITY_FIELDS = ['actor', 'decided_by', 'rated_by', 'speaker', 'from', 'created_by', 'initiator'] as const
+
+/**
+ * Who a person is comes from the request (ADR 0017), never from the call: a call that names another person is refused.
+ * Roles (`chairman`) stay choosable. `human:you` is the console's word for its own seat, and `human` the shared one;
+ * for a signed-in Operator both are left out of the fields below, so the record names the Operator.
+ */
+function ownName(params: Params, self: string): Params {
+  const out = { ...params }
+  for (const field of IDENTITY_FIELDS) {
+    const v = out[field]
+    if (typeof v !== 'string') continue
+    if (v.startsWith('human:') && v !== 'human:you' && v !== self) throw new ProcessError(`${field}: ${v} is another person; a call is recorded under the name it is signed in with`, 'FORBIDDEN')
+    // `speaker`, `from` and `initiator` keep the shared seat (ADR 0020).
+    if (self !== 'human' && (v === 'human' || v === 'human:you') && (field === 'actor' || field === 'decided_by' || field === 'rated_by' || field === 'created_by')) delete out[field]
+  }
+  return out
 }
 
 /** An unidentified caller is 401 and a deactivated one 403; neither is a conflict. */

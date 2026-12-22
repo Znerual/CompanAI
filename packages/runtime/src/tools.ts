@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { Companai } from './core.ts'
-import type { ProcessEngine } from './engine.ts'
+import { ProcessError, type ProcessEngine } from './engine.ts'
 import type { DecisionChain } from './decisions.ts'
 import type { MeetingEngine } from './meetings.ts'
 
@@ -78,7 +78,7 @@ export function registerCompanaiTools(ctx: Context, core: Companai, engine: Proc
     parameters: {
       action: { type: 'string', enum: ['inspect', 'jury', 'ask', 'decide', 'pending'], required: true },
       proposal_id: { type: 'string' }, to: { type: 'string' }, question: { type: 'string' },
-      outcome: { type: 'string', enum: ['approve', 'reject'] }, reason: { type: 'string' }, decided_by: { type: 'string', description: 'Actor deciding, e.g. chairman, management, human:alice' },
+      outcome: { type: 'string', enum: ['approve', 'reject'] }, reason: { type: 'string' }, decided_by: { type: 'string', description: 'Role deciding, e.g. chairman, management' },
     },
     output: text,
     async execute(args) {
@@ -91,6 +91,8 @@ export function registerCompanaiTools(ctx: Context, core: Companai, engine: Proc
         case 'jury': { const j = await decisions.runJury(args.proposal_id!, undefined, 'human:chat'); return `${j.synthesis.rationale}\n${j.votes.map(v => `- ${v.instance_id ?? v.role}: ${v.vote} — ${v.rationale}`).join('\n')}` }
         case 'ask': { const r = await decisions.ask(args.proposal_id!, args.question ?? '', args.to ?? core.config.roles.defaultAddressee, { from: 'human:chat' }); return r.answer }
         case 'decide': {
+          // The chat is the console's shared seat; it cannot sign for a named person.
+          if (args.decided_by?.startsWith('human:') && args.decided_by !== 'human:chat') throw new ProcessError(`decided_by: the chat cannot decide as ${args.decided_by}; that person decides in the console`, 'FORBIDDEN')
           const rec = await decisions.decide(args.proposal_id!, args.outcome === 'approve' ? 'approved' : 'rejected', args.decided_by ?? core.config.roles.humanDecidesAs, args.reason ?? '')
           return `Decision ${rec.id}: ${rec.outcome} (hash ${rec.hash.slice(0, 12)}). Run state: ${engine.run(rec.run_id).state}, stage ${engine.run(rec.run_id).current_stage_id ?? 'completed'}.`
         }
