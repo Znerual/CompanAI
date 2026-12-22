@@ -33,3 +33,5 @@ vite.box.config.mts
 # Python caches
 __pycache__/
 *.pyc
+# per-installation make variables (see local.mk.example)
+local.mk

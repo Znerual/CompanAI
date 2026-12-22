@@ -1,0 +1,7 @@
+# Copy to local.mk (ignored by git) and fill in. `make remote-*`, `make backup*` and `make stack*` read it.
+
+# ssh destination of the always-on machine, e.g. user@box.
+REMOTE =
+
+# Name or address the console is served under. For `make stack` it is the site name in deploy/Caddyfile.
+HOSTNAME =

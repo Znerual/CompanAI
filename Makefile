@@ -12,14 +12,16 @@ BROWSER   ?= $(shell command -v xdg-open || command -v open || command -v sensib
 DSH_HOME  ?= $(ROOT)/dsh_home
 COMPANAI_PATCH ?=
 export COMPANAI_PATCH
-# The authenticated console: the name devices open, and the machine that answers for it.
-HOSTNAME  ?= companai.lan
-REMOTE    ?= companai.lan
+# Which machine to reach (REMOTE, an ssh destination) and the name the console is served under (HOSTNAME) belong to
+# an installation, not to the repository: set both in local.mk (ignored by git, copy local.mk.example) or pass them on
+# the command line. Targets that need one stop with a message if it is unset.
+-include $(ROOT)/local.mk
+require = $(if $(value $(1)),,$(error $(1) is not set. Set it in local.mk (see local.mk.example) or pass $(1)=... to make))
 COMPOSE   ?= docker compose -f $(ROOT)/deploy/docker-compose.yml
 # What a copy onto the box must never touch: its own build, its own data, and the secrets that live only there.
 # The copy to the staging directory uses the same list: ui/dist is rebuilt on the box, and every local build gives
 # it new hashed filenames, so shipping it is 4 MB per deploy that the box throws away — minutes on a lossy link.
-KEEP      := --exclude node_modules --exclude dsh_home --exclude ui/dist --exclude deploy/local --exclude .git --exclude .serena
+KEEP      := --exclude node_modules --exclude dsh_home --exclude ui/dist --exclude deploy/local --exclude .git --exclude .serena --exclude local.mk
 # How the box installs: through this machine. See remote-deploy.
 PROXY_PORT  ?= 3128
 BOX_INSTALL := corepack pnpm install --frozen-lockfile --prefer-offline --config.trust-lockfile=true
@@ -157,13 +159,19 @@ clean:
 reset-data: stop
 	@rm -rf $(DSH_HOME)/companai $(DSH_HOME)/sessions && echo ">> data wiped"
 
+need-remote:
+	@: $(call require,REMOTE)
+
+need-hostname:
+	@: $(call require,HOSTNAME)
+
 # ---- the authenticated console -------------------------------------------------------------------
 # `make start` is the console with no login: identity is off, one unnamed seat, everything done by `human`.
 # `make stack` is the console as people will actually meet it — Caddy terminating TLS, Authelia asking who you are,
 # and the harness on loopback behind both (ADR 0017). Same three pieces here and on the always-on machine.
 
 ## stack: bring up Caddy + Authelia + the harness, and open the console at https://$(HOSTNAME)/companai/
-stack: stack-init build
+stack: need-hostname stack-init build
 	@$(MAKE) --no-print-directory start-bg OPEN=0 COMPANAI_PATCH=$(ROOT)/deploy/companai.lan.patch.yml
 	@$(COMPOSE) up -d
 	@echo ">> waiting for the proxy"
@@ -176,7 +184,7 @@ stack: stack-init build
 	@if [ "$(OPEN)" != "0" ]; then $(BROWSER) "https://$(HOSTNAME)/companai/" >/dev/null 2>&1 || true; fi
 
 ## stack-init: generate the secrets and the first account, once. Never overwrites what is already there.
-stack-init:
+stack-init: need-hostname
 	@mkdir -p $(LOCAL)
 	@if [ ! -f $(LOCAL)/secrets.env ]; then
 		umask 077
@@ -199,7 +207,7 @@ stack-init:
 	@grep -q " $(HOSTNAME)\b" /etc/hosts || { echo ">> $(HOSTNAME) does not resolve. Add it:"; echo "     echo '127.0.0.1 $(HOSTNAME)' | sudo tee -a /etc/hosts"; exit 1; }
 
 ## stack-cookie: hand the proxy the harness's own cookie, so signing in at the portal is all anyone does
-stack-cookie:
+stack-cookie: need-hostname
 	@node $(ROOT)/deploy/mint-harness-cookie.mjs $(DSH_HOME)/.credentials.yaml $(HOSTNAME) 3650 \
 	  | sed 's/^/DSH_COOKIE=/' > $(LOCAL)/caddy.env
 	@chmod 600 $(LOCAL)/caddy.env
@@ -227,23 +235,24 @@ stack-logs:
 	@tail -f $(LOG)
 
 # ---- the always-on machine -----------------------------------------------------------------------
-# REMOTE is the host to reach over SSH; it is the same name the console is served under unless you say otherwise.
-#   make remote-start REMOTE=companai.lan
+# REMOTE is the host to reach over SSH and HOSTNAME the name the console is served under (often the same); set both in
+# local.mk, or per call:
+#   make remote-start REMOTE=<user@box> HOSTNAME=<name>
 #
 # Over the LAN instead of the tailnet — the box on the same network as this machine, which is faster and does not
 # relay — point both at its address and tell provisioning to leave Tailscale alone:
-#   make remote-deploy    REMOTE=ruzickal@192.168.0.42 HOSTNAME=192.168.0.42
-#   make remote-provision REMOTE=ruzickal@192.168.0.42 HOSTNAME=192.168.0.42 TAILSCALE=0
+#   make remote-deploy    REMOTE=<user@address> HOSTNAME=<address>
+#   make remote-provision REMOTE=<user@address> HOSTNAME=<address> TAILSCALE=0
 # `make remote-ip` prints the box's LAN address if you can already reach it any other way. HOSTNAME is what the
 # console is served under, so it must be a name or address the browser can resolve: over the tailnet that is
-# companai.lan, answered by the box's own dnsmasq; over the LAN it is the address, or companai.lan again once the
+# the name the box's own dnsmasq answers; over the LAN it is the address, or that name again once the
 # router's DNS points at it.
 
 ## remote-provision: copy both checkouts to the box and install everything there. Asks for the box's sudo password.
-##   make remote-provision REMOTE=ruzickal@192.0.2.30
+##   make remote-provision REMOTE=<user@box>
 ##   TAILSCALE=0 skips joining the tailnet — for a box reached over the LAN, where relaying through DERP is the
 ##   slow path rather than the only one.
-remote-provision:
+remote-provision: need-remote need-hostname
 	@echo ">> copying the checkouts to $(REMOTE)"
 	@ssh $(REMOTE) 'sudo -n true 2>/dev/null || echo ">> you will be asked for your sudo password on the box"'
 	@ssh $(REMOTE) 'mkdir -p ~/companai-stage/companai ~/companai-stage/deepseek-harness'
@@ -255,19 +264,19 @@ remote-provision:
 ## remote-tailscale: install and configure remote access on the box — Tailscale, the DNS name, the firewall.
 ## Copies the current tree first, then runs deploy/tailscale/setup.sh there. `ssh -t` because joining the tailnet
 ## is interactive: it prints a URL and waits.
-##   make remote-tailscale REMOTE=ruzickal@192.0.2.30
-remote-tailscale:
+##   make remote-tailscale REMOTE=<user@box>
+remote-tailscale: need-remote need-hostname
 	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh -t $(REMOTE) "sudo install -d /srv/companai && sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo COMPANAI_HOSTNAME=$(HOSTNAME) bash /srv/companai/deploy/tailscale/setup.sh"
 
 ## remote-drain: stop the box taking new work and wait for what is running. DRAIN_TIMEOUT seconds (default 180).
 ##   Restarting without this costs whatever was mid-flight, and three restarts in a row give up on the run entirely.
 DRAIN_TIMEOUT ?= 180
-remote-drain:
+remote-drain: need-remote
 	@node scripts/remote-op.mjs system.drain '{"timeout_ms": $(shell expr $(DRAIN_TIMEOUT) \* 1000)}' --remote $(REMOTE)
 
 ## remote-undrain: take work again without restarting — for a deploy that was called off after draining.
-remote-undrain:
+remote-undrain: need-remote
 	@node scripts/remote-op.mjs system.undrain --remote $(REMOTE)
 
 ## remote-deploy: copy the current working tree to the box, rebuild it, restart the harness there.
@@ -305,7 +314,7 @@ remote-undrain:
 ##   the prompt appeared only after the drain had waited on in-flight work, up to DRAIN_TIMEOUT, and a prompt
 ##   that appears three minutes in is one somebody has to sit and wait for.
 HARNESS_REV := $(shell git -C $(HARNESS) rev-parse HEAD 2>/dev/null || echo unknown)
-remote-deploy:
+remote-deploy: need-remote
 	@set -e; $(if $(FORCE)$(NO_DRAIN),true,node scripts/deploy-preflight.mjs --remote $(REMOTE) --timeout $(DRAIN_TIMEOUT))
 	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@ssh $(REMOTE) "printf %s '$(shell git -C $(ROOT) rev-parse --short HEAD)$(if $(shell git -C $(ROOT) status --porcelain),-dirty,)' > companai-stage/companai/.code-version"
@@ -327,31 +336,31 @@ remote-deploy:
 ##   `ssh -t` because the check runs as `companai` and sudo needs somewhere to ask for a password. Without the
 ##   TTY it dies with `sudo: A terminal is required to authenticate`, which is how it failed at the end of a
 ##   deploy: the deploy's own ssh had a TTY and this one did not.
-remote-sandbox:
+remote-sandbox: need-remote
 	@ssh -t $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COMPANAI_ROOT=/srv/companai bash /srv/companai/deploy/sandbox-check.sh'
 
 ## remote-test: run the suite on the box, where the sandbox tests are not skipped. Needs the dev dependencies,
 ##   which the deploy install already puts there.
-remote-test:
+remote-test: need-remote
 	@ssh -t $(REMOTE) 'sudo -u companai env HOME=/var/lib/companai COREPACK_ENABLE_DOWNLOAD_PROMPT=0 bash -c "cd /srv/companai && corepack pnpm vitest run packages/runtime/tests/dream.spec.ts packages/runtime/tests/search.spec.ts"'
 
 ## remote-ui: rebuild only the console on the box. No restart: the API serves ui/dist from disk per request, so a
 ##   rebuilt index.html points at the new hashed assets immediately. Use this for UI-only changes.
-remote-ui:
+remote-ui: need-remote
 	@rsync -a --delete --info=progress2 $(KEEP) $(ROOT)/ $(REMOTE):companai-stage/companai/
 	@$(WITH_PROXY)
 	@$(BOX_SSH) 'set -e; sudo rsync -a --delete $(KEEP) ~/companai-stage/companai/ /srv/companai/ && sudo chown -R companai:companai /srv/companai && sudo -u companai $(BOX_ENV) bash -c "cd /srv/companai && $(BOX_INSTALL) && corepack pnpm build:ui"'
 	@echo ">> console rebuilt; no restart needed. Reload the page."
 
 ## remote-start: bring the box up — the proxy pair in Docker, the harness under systemd
-remote-start:
+remote-start: need-remote need-hostname
 	@ssh $(REMOTE) 'set -e; cd /srv/companai && docker compose -f deploy/docker-compose.yml up -d && sudo systemctl start companai'
 	@$(MAKE) --no-print-directory remote-status
 	@echo ">> console: https://$(HOSTNAME)/companai/"
 	@if [ "$(OPEN)" != "0" ]; then $(BROWSER) "https://$(HOSTNAME)/companai/" >/dev/null 2>&1 || true; fi
 
 ## remote-stop: stop the harness and the proxy on the box
-remote-stop:
+remote-stop: need-remote
 	@ssh $(REMOTE) 'set -e; cd /srv/companai && sudo systemctl stop companai && docker compose -f deploy/docker-compose.yml down'
 
 ## backup: pull the box's company data onto this machine. The box has no backup of its own and cannot push.
@@ -360,11 +369,11 @@ remote-stop:
 ##   snapshots to keep (KEEP is already the rsync exclude list for the deploy targets).
 BACKUP_DIR  ?= $(HOME)/companai-backups
 BACKUP_KEEP ?= 8
-backup:
+backup: need-remote
 	@COMPANAI_BACKUP_DIR=$(BACKUP_DIR) node scripts/backup.mjs --remote $(REMOTE) --keep $(BACKUP_KEEP) $(if $(DRY),--dry-run,)
 
 ## backup-check: say whether the last backup is recent enough. Exits 2 when it is not, so a timer can shout.
-backup-check:
+backup-check: need-remote
 	@COMPANAI_BACKUP_DIR=$(BACKUP_DIR) node scripts/backup.mjs --check --remote $(REMOTE)
 
 ## backup-install: install the weekly user timer on THIS machine (no root). `make backup-uninstall` removes it.
@@ -383,21 +392,21 @@ backup-uninstall:
 ## remote-ip: the box's own address on the network it is actually on — what to pass as REMOTE and HOSTNAME when
 ##   the tailnet is the slow way round. Prints the source address of its default route, not `hostname -I`, which
 ##   lists tailscale0's 100.x among the rest in an order nothing guarantees.
-remote-ip:
+remote-ip: need-remote
 	@ssh $(REMOTE) 'ip -4 route get 1.1.1.1 2>/dev/null | sed -n "s/.* src \\([0-9.]*\\).*/\\1/p" | head -1'
 
-remote-status:
+remote-status: need-remote need-hostname
 	@ssh $(REMOTE) 'systemctl is-active companai; cd /srv/companai && docker compose -f deploy/docker-compose.yml ps; echo "clock synchronised: $$(timedatectl show -p NTPSynchronized --value)"; echo "front door: $$(curl -sk -o /dev/null -w %{http_code} --resolve $(HOSTNAME):443:127.0.0.1 https://$(HOSTNAME)/companai/) (302 or 200 is up; 502 means Authelia is down)"'
 
 # No `sudo`: the deploying account is in `adm`, which already grants journal read, and asking for a password over a
 # non-interactive ssh hangs with nowhere to prompt. `--no-pager` because a pager on the far end waits for a keypress
 # nobody is there to give. And never run these targets under `sudo` locally — that makes `ssh` use root's identity
 # here and try `root@$(REMOTE)`, a user the box does not have.
-remote-logs:
+remote-logs: need-remote
 	@ssh $(REMOTE) 'journalctl -u companai --no-pager -f -n 50'
 
 ## remote-console: the harness handshake URL for a new browser (once per device, see ADR 0017)
-remote-console:
+remote-console: need-remote need-hostname
 	@t=$$(ssh $(REMOTE) 'journalctl -u companai --no-pager -n 5000 | grep -ao "token=[A-Za-z0-9_-]*" | tail -1'); \
 	  if [ -z "$$t" ]; then echo "no launch token in the last 5000 journal lines — restart the unit to log a fresh one: make remote-deploy"; exit 1; fi; \
 	  echo "https://$(HOSTNAME)/?$$t"

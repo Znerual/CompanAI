@@ -27,11 +27,15 @@ loopback, and the proxy runs beside it rather than on another box.
 
 ## From this machine
 
+The Makefile names no machine of its own. Copy `local.mk.example` to `local.mk` (ignored by git) once and set
+`REMOTE` (ssh destination of the box) and `HOSTNAME` (the name the console is served under, the one in `Caddyfile`);
+the targets below then need no arguments. A variable passed on the command line overrides the file.
+
 ```bash
 make stack                      # the whole thing locally, login included, at https://companai.lan/companai/
 make stack-trust                # install Caddy's root so the browser stops warning
-make remote-provision REMOTE=user@host    # install it all on the always-on box
-make remote-deploy REMOTE=user@host       # push the current tree there and restart
+make remote-provision                     # install it all on the always-on box
+make remote-deploy                        # push the current tree there and restart
 make remote-start | remote-stop | remote-status | remote-logs
 ```
 
